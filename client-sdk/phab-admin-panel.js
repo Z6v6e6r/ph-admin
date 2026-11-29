@@ -40573,7 +40573,7 @@
     async function publishSubscriptionPolicyVersion() {
       var publication = state.subscriptions.publication;
       var preview = publication.preview;
-      if (publication.busy || !preview || preview.blocked) return;
+      if (publication.busy || !preview) return;
       var inputs = {
         providerStudioId: String(publication.inputs.providerStudioId || '').trim(),
         dictionaryRevision: String(publication.inputs.dictionaryRevision || '').trim(),
@@ -40756,13 +40756,6 @@
         });
         summary.appendChild(list);
         card.appendChild(summary);
-        if (preview.blocked) {
-          (preview.blockers || []).forEach(function (blocker) {
-            card.appendChild(residentElement('div', 'phab-subscriptions-unavailable', String(blocker.message || blocker.code)));
-          });
-          root.appendChild(card);
-          return;
-        }
 
         var reason = residentElement('textarea', 'phab-admin-input');
         reason.maxLength = 500;
