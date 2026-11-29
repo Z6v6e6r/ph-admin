@@ -28,6 +28,7 @@ export const MEDIA_RECOVERY_SDK_SHA256 = '649fa97a3b42cee1422e25aec35bfad0ea7d0c
 export const MEDIA_FPR_CANDIDATE_SDK_SHA256 = '3eec0814027643f0c26e15ad68d2f0e9d530eb5688b37ce2b39562eecbed9a65';
 export const MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256 = '51282022b440ac642a397b930cda2fac9b094f3dc743516014412d90290c5df8';
 export const MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256 = '4766b09de2c2171a5554840d23911f28727b7de55babb069a63126a1168fac2f';
+export const MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256 = 'e111fd00a67e8f67590b9e4ea850526a5537f7c324cdbd3608c1637192be63ee';
 const digest = body => createHash('sha256').update(body).digest('hex');
 
 export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recoverySha256) {
@@ -37,7 +38,8 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
       MEDIA_RECOVERY_SDK_SHA256,
       MEDIA_FPR_CANDIDATE_SDK_SHA256,
       MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256,
-      MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256
+      MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256,
+      MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256
     ].includes(candidateSha256), 'Unreviewed candidate SDK drift');
     return;
   }
