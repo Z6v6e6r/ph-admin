@@ -18,6 +18,7 @@ jobs:
       - run: node --test test/subscriptions-benefit-editor.test.mjs
       - run: npx ts-node test/residency-booking-policy.test.ts
       - run: npx ts-node test/residency-provider-sync.test.ts
+      - run: npx ts-node test/residency-quote-context.test.ts
       - run: npx ts-node test/residency-financial-window.test.ts
       - run: npx ts-node test/residency-viva-reader.test.ts
       - run: node --test test/managed-subscriptions-backup.test.mjs test/managed-subscriptions-indexes.test.mjs
@@ -51,3 +52,28 @@ jobs:
       - run: npm run test:subscriptions
       - run: npx tsc -p tsconfig.build.json --noEmit --incremental false
       - run: npm run build
+  lk1-consumer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Z6v6e6r/lk
+          ref: 261eb2d252531545f54cef7f4d97f4235c841fde
+          path: lk1-consumer
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.1'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test CUP evidence with the pinned LK1 preview router
+        env:
+          LK1_QUOTE_CONTRACT_DIR: ${{ github.workspace }}/lk1-consumer
+        run: |
+          mkdir -p lk1-consumer/node_modules
+          ln -s "${PWD}/node_modules/typescript" lk1-consumer/node_modules/typescript
+          node --test --test-name-pattern='CUP read-only quote context' test/residency-quote-context-lk1.test.mjs

@@ -81,6 +81,28 @@ export class SubscriptionRuntimeContextService {
     return this.verifiedIdentity(authorizationHeader, integrationToken, true);
   }
 
+  async authorizeResidencyQuote(authorizationHeader?: string, quoteToken?: string): Promise<SubscriptionRuntimeIdentity> {
+    if (!this.flag('SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED')) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_QUOTE_CONTEXT_DISABLED' });
+    }
+    const expected = String(process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_TOKEN ?? '').trim();
+    const allowedOwner = String(process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_VIVA_CLIENT_ID ?? '').trim();
+    if (Buffer.byteLength(expected) < 32 || !ID_PATTERN.test(allowedOwner)
+      || expected === String(process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN ?? '').trim()) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_QUOTE_CONTEXT_CONFIG_INVALID' });
+    }
+    const supplied = Buffer.from(String(quoteToken ?? '').trim());
+    const configured = Buffer.from(expected);
+    if (supplied.length !== configured.length || !timingSafeEqual(supplied, configured)) {
+      throw new ForbiddenException({ code: 'RESIDENCY_QUOTE_CONTEXT_FORBIDDEN' });
+    }
+    const actor = await this.verifiedActor(authorizationHeader, true);
+    if (actor.providerClientId !== allowedOwner) {
+      throw new ForbiddenException({ code: 'RESIDENCY_QUOTE_CONTEXT_FORBIDDEN' });
+    }
+    return actor;
+  }
+
   async resolveResidency(
     authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto
   ) {
@@ -139,6 +161,10 @@ export class SubscriptionRuntimeContextService {
 
   private async verifiedIdentity(authorizationHeader?: string, integrationToken?: string, allowResidencyProfile = false): Promise<SubscriptionRuntimeIdentity> {
     this.assertIntegrationToken(integrationToken);
+    return this.verifiedActor(authorizationHeader, allowResidencyProfile);
+  }
+
+  private async verifiedActor(authorizationHeader?: string, allowResidencyProfile = false): Promise<SubscriptionRuntimeIdentity> {
     const tenantId = this.requireConfiguredId('SUBSCRIPTIONS_RUNTIME_TENANT_ID');
     const pepper = String(process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER ?? '');
     if (Buffer.byteLength(pepper, 'utf8') < 32) {
