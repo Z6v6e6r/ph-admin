@@ -59,6 +59,21 @@ export interface SubscriptionRuntimeIdentity {
   clientRefHash: string;
 }
 
+export interface ResidencyBookingContextResult {
+  schemaVersion: 1;
+  contextKind: 'RESIDENCY_BOOKING_CONTEXT';
+  providerProductId: string;
+  purchasedAt: string;
+  runtimeCompatibility: NonNullable<StoredSubscriptionPolicyPublication['runtimeCompatibility']>;
+  context: Omit<SubscriptionRuntimeContextResult, 'instance'> & {
+    instance: Omit<SubscriptionRuntimeContextResult['instance'], 'homeStationId'> & {
+      homeStationId: string | null;
+    };
+  };
+  observedAt: string;
+  validUntil: string;
+}
+
 @Injectable()
 export class SubscriptionRuntimeContextService {
   constructor(
@@ -69,7 +84,9 @@ export class SubscriptionRuntimeContextService {
   async resolve(
     authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto
   ): Promise<SubscriptionRuntimeContextResult> {
-    return (await this.resolveValidated(authorizationHeader, integrationToken, dto)).context;
+    this.assertEnabled();
+    const actor = await this.verifiedIdentity(authorizationHeader, integrationToken);
+    return (await this.validateOwnedInstance(await this.readOwnedInstance(actor, dto), actor)).context;
   }
 
   /** Internal identity boundary for the separately named, explicitly mutating refresh route. */
@@ -82,13 +99,22 @@ export class SubscriptionRuntimeContextService {
   }
 
   async resolveResidency(
-    authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto
-  ) {
+    authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto,
+    readPilotObservation?: (actor: SubscriptionRuntimeIdentity, projectionExists: () => Promise<boolean>) =>
+      Promise<ResidencyBookingContextResult | null>
+  ): Promise<ResidencyBookingContextResult> {
     if (!this.flag('SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED')) {
       throw new ServiceUnavailableException({code:'RESIDENCY_BOOKING_CONTEXT_DISABLED'});
     }
-    const {context, providerProductId, publication, purchasedAt} = await this.resolveValidated(
-      authorizationHeader, integrationToken, dto, { allowResidencyProfile: true });
+    this.assertEnabled();
+    const actor = await this.verifiedIdentity(authorizationHeader, integrationToken, true);
+    const instance = await this.readOwnedInstance(actor, dto);
+    if (!instance && readPilotObservation && this.flag('SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED')) {
+      const observed = await readPilotObservation(actor, () =>
+        this.repository.runtimeInstanceExistsForSubscription(actor.tenantId, dto.clientSubscriptionId));
+      if (observed) return observed;
+    }
+    const {context, providerProductId, publication, purchasedAt} = await this.validateOwnedInstance(instance, actor);
     const compatibility = publication.runtimeCompatibility;
     if (providerProductId !== RESIDENCY_PRODUCT_ID || !compatibility
       || !residencyBookingCompatibilityMatches(context.policy, compatibility)) {
@@ -113,22 +139,16 @@ export class SubscriptionRuntimeContextService {
       observedAt:new Date(now).toISOString(),validUntil:new Date(validUntil).toISOString()};
   }
 
-  private async resolveValidated(
-    authorizationHeader: string | undefined,
-    integrationToken: string | undefined,
-    dto: SubscriptionRuntimeContextDto,
-    options: { allowResidencyProfile?: boolean } = {}
-  ): Promise<{ context: SubscriptionRuntimeContextResult; providerProductId: string; publication: StoredSubscriptionPolicyPublication; purchasedAt: string }> {
-    this.assertEnabled();
-    const { tenantId, providerClientId, clientRefHash } = await this.verifiedIdentity(
-      authorizationHeader, integrationToken, options.allowResidencyProfile);
-
+  private async readOwnedInstance({ tenantId, providerClientId }: SubscriptionRuntimeIdentity, dto: SubscriptionRuntimeContextDto) {
     await this.repository.connectReadOnly();
-    const instance = await this.repository.runtimeInstanceByProviderIdentity({
+    return this.repository.runtimeInstanceByProviderIdentity({
       tenantId,
       providerClientId,
       clientSubscriptionId: dto.clientSubscriptionId
     });
+  }
+
+  private async validateOwnedInstance(instance: StoredSubscriptionInstance | null, { clientRefHash }: SubscriptionRuntimeIdentity) {
     if (!instance || instance.clientRefHash !== clientRefHash) {
       throw new NotFoundException({
         code: 'SUBSCRIPTION_RUNTIME_CONTEXT_NOT_FOUND',

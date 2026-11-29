@@ -412,6 +412,46 @@ async function main(): Promise<void> {
   assert.equal(resident.context.instance.state,'ACTIVE');
   assert.equal(resident.purchasedAt,instance.purchasedAt);
 
+  const priorSyncFlag = process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED;
+  const projected = storedInstance;
+  let observationCalls = 0;
+  let conflict = false;
+  const observation = async (actor: { providerClientId: string; clientRefHash: string }, projectionExists: () => Promise<boolean>) => {
+    observationCalls++;
+    assert.equal(actor.providerClientId, instance.providerClientId);
+    assert.equal(actor.clientRefHash, instance.clientRefHash);
+    return await projectionExists() ? null : resident;
+  };
+  const pilotReader = new FixedClockRuntimeContext(identity as any, {
+    ...repository,
+    runtimeInstanceExistsForSubscription: async (tenantId: string, clientSubscriptionId: string) => {
+      assert.equal(tenantId, instance.tenantId);
+      assert.equal(clientSubscriptionId, instance.clientSubscriptionId);
+      return conflict;
+    }
+  } as any);
+  try {
+    process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'true';
+    assert.deepEqual(await pilotReader.resolveResidency('Bearer user', TOKEN, dto, observation), resident);
+    storedInstance = { ...projected!, clientRefHash: 'a'.repeat(64) };
+    await assert.rejects(pilotReader.resolveResidency('Bearer user', TOKEN, dto, observation), NotFoundException);
+    assert.equal(observationCalls, 0);
+    storedInstance = null;
+    await assert.rejects(pilotReader.resolve('Bearer user', TOKEN, dto), NotFoundException);
+    await assert.rejects(pilotReader.resolveResidency('Bearer user', 'wrong', dto, observation), ForbiddenException);
+    assert.equal(observationCalls, 0);
+    assert.deepEqual(await pilotReader.resolveResidency('Bearer user', TOKEN, dto, observation), resident);
+    conflict = true;
+    await assert.rejects(pilotReader.resolveResidency('Bearer user', TOKEN, dto, observation), NotFoundException);
+    process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'false';
+    await assert.rejects(pilotReader.resolveResidency('Bearer user', TOKEN, dto, observation), NotFoundException);
+    assert.equal(observationCalls, 2);
+  } finally {
+    storedInstance = projected;
+    if (priorSyncFlag === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = priorSyncFlag;
+  }
+
   // An authenticated widget token can omit clientId. Only the Residency
   // context may use the same bearer's profile before opening the read-only store.
   const profileUrl = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/profile';
