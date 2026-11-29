@@ -32,6 +32,7 @@ export class RequestMetricsInterceptor implements NestInterceptor {
     '/api/internal/subscriptions/runtime-context',
     '/api/internal/subscriptions/residency-booking-context',
     '/api/internal/subscriptions/residency-booking-refresh',
+    '/api/internal/subscriptions/lk-test-residency-quote-context',
     '/api/internal/subscriptions/sale-readiness',
     '/api/internal/subscriptions/sale-bindings/confirm',
     '/api/internal/subscriptions/activate-first-use',
@@ -44,6 +45,7 @@ export class RequestMetricsInterceptor implements NestInterceptor {
     '/internal/subscriptions/runtime-context',
     '/internal/subscriptions/residency-booking-context',
     '/internal/subscriptions/residency-booking-refresh',
+    '/internal/subscriptions/lk-test-residency-quote-context',
     '/internal/subscriptions/sale-readiness',
     '/internal/subscriptions/sale-bindings/confirm',
     '/internal/subscriptions/activate-first-use'

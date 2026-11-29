@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Header,
   Headers,
@@ -83,6 +84,7 @@ import {
 import { SubscriptionsTestRuntimeService } from './subscriptions-test-runtime.service';
 import { SubscriptionsExceptionFilter } from './subscriptions-exception.filter';
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
+import { ResidencyQuoteContextService } from './residency-quote-context.service';
 import {
   ReleaseProgram,
   ReleaseProgramPage,
@@ -323,7 +325,8 @@ export class SubscriptionTrustedShadowController {
     private readonly saleReadinessService: SubscriptionSaleReadinessService,
     private readonly saleBindingService: SubscriptionSaleBindingService,
     private readonly quoteJournal: SubscriptionShadowQuoteJournalService,
-    @Optional() private readonly residencySync?: ResidencyProviderSyncService
+    @Optional() private readonly residencySync?: ResidencyProviderSyncService,
+    @Optional() private readonly residencyQuote?: ResidencyQuoteContextService
   ) {}
 
   @Post('shadow-quote')
@@ -456,6 +459,22 @@ export class SubscriptionTrustedShadowController {
   ) {
     if (!this.residencySync) throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_DISABLED' });
     return this.residencySync.refresh(authorization, integrationToken, dto);
+  }
+
+  @Post('lk-test-residency-quote-context')
+  @SkipAdminMutationAudit()
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @Header('Referrer-Policy', 'no-referrer')
+  residencyQuoteContext(
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-residency-quote-context-token') quoteToken: string | undefined,
+    @Headers('x-subscriptions-integration-token') integrationToken: string | undefined,
+    @Body() dto: SubscriptionRuntimeContextDto
+  ) {
+    if (integrationToken !== undefined) throw new ForbiddenException({ code: 'RESIDENCY_QUOTE_CONTEXT_FORBIDDEN' });
+    if (!this.residencyQuote) throw new ServiceUnavailableException({ code: 'RESIDENCY_QUOTE_CONTEXT_DISABLED' });
+    return this.residencyQuote.read(authorization, quoteToken, dto);
   }
 
   @Get('policy-registry')

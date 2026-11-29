@@ -28,9 +28,9 @@ export function providerFixture() {
 export const normalize = (fixture = providerFixture()) => normalizeResidencyProviderFacts({
   ...fixture, providerClientId: actor.providerClientId, clientSubscriptionId: 'subscription:residency-test', observedAt: NOW
 });
-export function bindingFixture(tournaments=false) {
+export function bindingFixture(tournaments=false, groupTrainingEventTypeIds = ['viva:direction:2468:type:605']) {
   const dto = buildResidencyPolicyCandidate({ effectiveAt: '2026-11-09T00:00:00.000Z',
-    gameEventTypeIds: ['viva:direction:4588:type:1613'], groupTrainingEventTypeIds: ['viva:direction:2468:type:605'],
+    gameEventTypeIds: ['viva:direction:4588:type:1613'], groupTrainingEventTypeIds,
     ...(tournaments?{tournamentEventTypeIds:['viva:direction:5280:type:1013']}: {}) });
   const service = Object.create(SubscriptionsService.prototype) as any;
   const policy = service.normalizePolicy(dto);

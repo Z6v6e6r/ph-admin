@@ -181,6 +181,13 @@ interface VivaClientsSearchResponse {
   content?: Array<Record<string, unknown>>;
 }
 
+interface ResidencyEvidenceReadInput {
+  clientId: string;
+  clientSubscriptionId: string;
+  studioId: string;
+  deadline?: number;
+}
+
 interface VivaTokenResponse {
   access_token?: string;
   expires_in?: number | string;
@@ -640,15 +647,27 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return null;
   }
 
+  async readResidencySubscriptionEvidence(input: ResidencyEvidenceReadInput) {
+    const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
+    if (!['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED ?? '').toLowerCase())) return fail();
+    return this.readResidencyEvidence(input);
+  }
+
+  async readResidencyQuoteEvidence(input: ResidencyEvidenceReadInput) {
+    if (!['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED ?? '').trim().toLowerCase())) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_QUOTE_CONTEXT_DISABLED' });
+    }
+    return this.readResidencyEvidence(input);
+  }
+
   /** GET-only, exact owned-client coverage. Never exports an admin token or unrelated subscriptions. */
-  async readResidencySubscriptionEvidence(input: {
-    clientId: string; clientSubscriptionId: string; studioId: string; deadline?: number;
-  }): Promise<{ subscription: Record<string, unknown>; transaction: Record<string, unknown>;
-    instanceObservedAt: string; productObservedAt: string; productEvidenceRef: string }> {
+  private async readResidencyEvidence(input: ResidencyEvidenceReadInput): Promise<{
+    subscription: Record<string, unknown>; transaction: Record<string, unknown>;
+    instanceObservedAt: string; productObservedAt: string; productEvidenceRef: string;
+  }> {
     const id = (v: string) => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(v);
     const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
-    if (!['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED ?? '').toLowerCase())
-      || ![input.clientId, input.clientSubscriptionId, input.studioId].every(id)) return fail();
+    if (![input.clientId, input.clientSubscriptionId, input.studioId].every(id)) return fail();
     const deadline = Math.min(Date.now() + 8000, input.deadline ?? Infinity);
     const bounded = async <T>(work: () => Promise<T>): Promise<T> => {
       const remaining = Math.floor(deadline - Date.now());
