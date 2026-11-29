@@ -439,9 +439,10 @@ export class SubscriptionTrustedShadowController {
   residencyBookingContext(
     @Headers('authorization') authorization: string | undefined,
     @Headers('x-subscriptions-integration-token') integrationToken: string | undefined,
-    @Body() dto: SubscriptionRuntimeContextDto
+    @Body() dto: SubscriptionRuntimeContextDto,
+    @Headers('x-subscriptions-lk-test-residency-read-token') lkTestReadToken?: string
   ) {
-    return this.runtimeContext.resolveResidency(authorization, integrationToken, dto);
+    return this.runtimeContext.resolveResidency(authorization, integrationToken, dto, lkTestReadToken);
   }
 
   @Post('residency-booking-refresh')

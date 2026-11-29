@@ -25,7 +25,10 @@ import {
   assertPolicySupportedByPublicationAdapter,
   LK_REGIONAL_BOOKING_GATEWAY_CAPABILITY_DIGEST,
   LK_REGIONAL_BOOKING_GATEWAY_CAPABILITY_MANIFEST,
-  LK_NODE_RED_ANNUAL_BOOKING_V1
+  LK_NODE_RED_ANNUAL_BOOKING_V1,
+  LK_NODE_RED_RA_BOOST_PREVIEW_V1,
+  RA_BOOST_PREVIEW_PRODUCT_ID,
+  RA_BOOST_PREVIEW_TYPE_CODE,
 } from '../src/subscriptions/subscription-publication-enforcement-adapter';
 import { SubscriptionPublicationService } from '../src/subscriptions/subscription-publication.service';
 import {
@@ -836,6 +839,54 @@ async function main(): Promise<void> {
   process.env.SUBSCRIPTIONS_PUBLICATION_ENFORCEMENT_ADAPTER_VERSION = 'LK_NODE_RED_ANNUAL_BOOKING_V1';
   process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = 'tenant:iSkq6G';
   process.env.SUBSCRIPTIONS_PROVIDER_MAPPING_PREVIEW_CLIENT_ID = 'client:synthetic-preview';
+
+  const boost = createService();
+  const draft = policyFixture();
+  boost.repository.type.code = RA_BOOST_PREVIEW_TYPE_CODE;
+  boost.repository.policy = { ...draft, validityDays: 7,
+    createGame: { enabled: false, durationsMinutes: [] },
+    joinGame: { ...draft.joinGame, enabled: false },
+    benefitRules: [],
+    providerBinding: { provider: 'VIVA', externalId: RA_BOOST_PREVIEW_PRODUCT_ID,
+      referenceKind: 'PRODUCT_CANDIDATE', evidenceState: 'UNVERIFIED' },
+    capabilities: { ...draft.capabilities, engagement: { ...draft.capabilities.engagement, expirationReminderDays: [] } }
+  };
+  process.env.SUBSCRIPTIONS_PUBLICATION_ENFORCEMENT_ADAPTER_VERSION = LK_NODE_RED_RA_BOOST_PREVIEW_V1;
+  delete process.env.SUBSCRIPTIONS_ISOLATED_RA_BOOST_PREVIEW_ENABLED;
+  const askBoost = (user = globalAdmin) => boost.service.preview(boost.repository.type.subscriptionTypeId, '1', previewDto(), user);
+  await assert.rejects(askBoost(), ServiceUnavailableException);
+  process.env.SUBSCRIPTIONS_ISOLATED_RA_BOOST_PREVIEW_ENABLED = 'true';
+  await assert.rejects(askBoost(stationAdmin), ForbiddenException);
+  const proof = await askBoost();
+  assert.equal(proof.readOnly, true);
+  assert.equal(proof.blocked, true);
+  assert.equal(proof.providerProductId, RA_BOOST_PREVIEW_PRODUCT_ID);
+  assert.ok(proof.blockers.some(blocker => blocker.code === 'RA_BOOST_PREVIEW_ONLY'));
+  assert.equal(proof.runtimeCompatibility.adapterId, LK_NODE_RED_RA_BOOST_PREVIEW_V1);
+  assert.equal(boost.repository.policy.status, 'DRAFT');
+  let writeConnections = 0;
+  boost.repository.connect = async () => { writeConnections += 1; };
+  await assert.rejects(boost.service.publish(boost.repository.type.subscriptionTypeId, '1', {
+    ...previewDto(), expectedPolicyDigest: proof.policyDigest,
+    expectedImpactPreviewRef: proof.impactPreviewRef, approvalReason: 'Test that publication remains forbidden'
+  }, headers('ra-boost'), globalAdmin), ServiceUnavailableException);
+  assert.equal(writeConnections, 0);
+  assert.equal(boost.repository.publishCalls, 0);
+  assert.equal(boost.audit.entries.length, 0);
+  const boostPolicy = boost.repository.policy;
+  const negative = [
+    { ...boostPolicy, validityDays: 30 },
+    { ...boostPolicy, providerBinding: { ...boostPolicy.providerBinding!, externalId: RESIDENCY_PRODUCT_ID } },
+    { ...boostPolicy, createGame: draft.createGame },
+    { ...boostPolicy, benefitRules: draft.benefitRules }
+  ];
+  for (const policy of negative) {
+    assert.throws(() => assertPolicySupportedByPublicationAdapter(LK_NODE_RED_RA_BOOST_PREVIEW_V1, policy));
+  }
+  boost.repository.type.code = 'unrelated-product';
+  await assert.rejects(askBoost(), ServiceUnavailableException);
+  delete process.env.SUBSCRIPTIONS_ISOLATED_RA_BOOST_PREVIEW_ENABLED;
+  process.env.SUBSCRIPTIONS_PUBLICATION_ENFORCEMENT_ADAPTER_VERSION = LK_NODE_RED_ANNUAL_BOOKING_V1;
 
   const quarter = parseQuarterDescriptor({ schemaVersion: 1, kind: 'ORGANIZER_QUARTER_CREATE', directionId: '4588', typeId: '1613',
     selectorRevision: 'selector:quarter-v1', durationMinutes: 60, participantCount: 4, spot: 1, currency: 'RUB',

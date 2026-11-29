@@ -26,6 +26,7 @@ import {
 } from './subscriptions.types';
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/;
+const LK_TEST_READ_TOKEN = /^lk-test-residency-read-v1\.[a-f0-9]{64}$/;
 
 export interface SubscriptionRuntimeContextResult {
   schemaVersion: 1;
@@ -78,16 +79,18 @@ export class SubscriptionRuntimeContextService {
     if (!this.flag('SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED') || !this.flag('SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED')) {
       throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_DISABLED' });
     }
-    return this.verifiedIdentity(authorizationHeader, integrationToken, true);
+    this.assertIntegrationToken(integrationToken);
+    return this.verifiedIdentity(authorizationHeader, true);
   }
 
   async resolveResidency(
-    authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto
+    authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto,
+    lkTestReadToken?: string
   ) {
     if (!this.flag('SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED')) {
       throw new ServiceUnavailableException({code:'RESIDENCY_BOOKING_CONTEXT_DISABLED'});
     }
-    const {context, providerProductId, publication, purchasedAt} = await this.resolveValidated(authorizationHeader, integrationToken, dto);
+    const {context, providerProductId, publication, purchasedAt} = await this.resolveValidated(authorizationHeader, integrationToken, dto, lkTestReadToken);
     const compatibility = publication.runtimeCompatibility;
     if (providerProductId !== RESIDENCY_PRODUCT_ID || !compatibility
       || !residencyBookingCompatibilityMatches(context.policy, compatibility)) {
@@ -115,10 +118,21 @@ export class SubscriptionRuntimeContextService {
   private async resolveValidated(
     authorizationHeader: string | undefined,
     integrationToken: string | undefined,
-    dto: SubscriptionRuntimeContextDto
+    dto: SubscriptionRuntimeContextDto,
+    lkTestReadToken?: string
   ): Promise<{ context: SubscriptionRuntimeContextResult; providerProductId: string; publication: StoredSubscriptionPolicyPublication; purchasedAt: string }> {
     this.assertEnabled();
-    const { tenantId, providerClientId, clientRefHash } = await this.verifiedIdentity(authorizationHeader, integrationToken);
+    let lkTestClientId: string | undefined;
+    if (lkTestReadToken === undefined) {
+      this.assertIntegrationToken(integrationToken);
+    } else {
+      this.assertLkTestReadToken(lkTestReadToken, integrationToken);
+      lkTestClientId = this.requireConfiguredId('SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_CLIENT_ID');
+    }
+    const { tenantId, providerClientId, clientRefHash } = await this.verifiedIdentity(authorizationHeader, lkTestClientId !== undefined);
+    if (lkTestClientId !== undefined && providerClientId !== lkTestClientId) {
+      throw new ForbiddenException({ code: 'SUBSCRIPTIONS_LK_TEST_RESIDENCY_CLIENT_FORBIDDEN' });
+    }
 
     await this.repository.connectReadOnly();
     const instance = await this.repository.runtimeInstanceByProviderIdentity({
@@ -137,8 +151,7 @@ export class SubscriptionRuntimeContextService {
     return this.validateInstance(instance);
   }
 
-  private async verifiedIdentity(authorizationHeader?: string, integrationToken?: string, allowResidencyProfile = false): Promise<SubscriptionRuntimeIdentity> {
-    this.assertIntegrationToken(integrationToken);
+  private async verifiedIdentity(authorizationHeader?: string, allowResidencyProfile = false): Promise<SubscriptionRuntimeIdentity> {
     const tenantId = this.requireConfiguredId('SUBSCRIPTIONS_RUNTIME_TENANT_ID');
     const pepper = String(process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER ?? '');
     if (Buffer.byteLength(pepper, 'utf8') < 32) {
@@ -310,7 +323,7 @@ export class SubscriptionRuntimeContextService {
 
   private assertIntegrationToken(suppliedToken?: string): void {
     const expected = String(process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN ?? '').trim();
-    if (Buffer.byteLength(expected, 'utf8') < 32) {
+    if (Buffer.byteLength(expected, 'utf8') < 32 || LK_TEST_READ_TOKEN.test(expected)) {
       throw new ServiceUnavailableException({
         code: 'SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_NOT_CONFIGURED',
         message: 'Subscription runtime context is not configured'
@@ -324,6 +337,16 @@ export class SubscriptionRuntimeContextService {
         code: 'SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_FORBIDDEN',
         message: 'Subscription runtime context access is forbidden'
       });
+    }
+  }
+
+  private assertLkTestReadToken(supplied: string, integrationToken?: string): void {
+    const expected = String(process.env.SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_TOKEN ?? '').trim();
+    if (!this.flag('SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_ENABLED')
+      || !LK_TEST_READ_TOKEN.test(expected) || !LK_TEST_READ_TOKEN.test(supplied)
+      || integrationToken !== undefined
+      || !timingSafeEqual(Buffer.from(expected), Buffer.from(supplied))) {
+      throw new ForbiddenException({ code: 'SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_FORBIDDEN' });
     }
   }
 
