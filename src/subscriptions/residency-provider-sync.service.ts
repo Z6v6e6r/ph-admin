@@ -1,11 +1,15 @@
 import { ForbiddenException, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
-import { SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
+import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
 import { SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
-import { ResidencyObservationRepository } from './residency-observation.repository';
+import { ResidencyBindingSnapshot, ResidencyObservationRepository } from './residency-observation.repository';
 import { normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
-  StoredResidencyObservation } from './residency-provider-observation';
+  ResidencyProviderFacts, StoredResidencyObservation } from './residency-provider-observation';
 import { resolveSubscriptionSalePeriod } from './subscription-sale-period-resolver';
 
 @Injectable()
@@ -19,28 +23,137 @@ export class ResidencyProviderSyncService {
     return this.refreshOwned(actor, dto.clientSubscriptionId);
   }
 
-  private async refreshOwned(actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string) {
+  async readPilotObservation(
+    actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string, projectionExists: () => Promise<boolean>
+  ): Promise<ResidencyBookingContextResult | null> {
+    const observationId = residencyInstanceId(actor.tenantId, clientSubscriptionId);
+    if (!await this.previewAllows(observationId)) return null;
+
+    const { studioId, ttl } = this.readConfig();
+    const deadline = Date.now() + 6000;
+    const readStored = () => this.repository.read(actor.tenantId, clientSubscriptionId, deadline);
+    const saved = await withinResidencyDeadline(readStored, deadline);
+    if (!saved || saved.schemaVersion !== 1 || saved.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
+      || saved.tenantId !== actor.tenantId || saved.providerClientId !== actor.providerClientId
+      || saved.clientSubscriptionId !== clientSubscriptionId || saved.clientRefHash !== actor.clientRefHash
+      || saved.subscriptionInstanceId !== observationId
+      || !saved.facts || saved.facts.providerClientId !== actor.providerClientId
+      || saved.facts.clientSubscriptionId !== clientSubscriptionId || saved.facts.providerProductId !== RESIDENCY_PRODUCT_ID
+      || saved.facts.eligible !== true || saved.facts.denialReason !== null) return null;
+
+    if (!saved.binding || !saved.evidence || !Number.isSafeInteger(saved.revision) || saved.revision < 1
+      || !Number.isSafeInteger(saved.evidence.mappingRevision) || saved.evidence.mappingRevision < 2
+      || saved.evidence.sourceDigest !== saved.facts.sourceDigest
+      || ![saved.evidence.instanceObservedAt, saved.evidence.productObservedAt].every(value =>
+        Number.isFinite(Date.parse(value)) && Date.parse(value) <= this.now().getTime())
+      || saved.refreshId !== residencyDigest({
+        actor, clientSubscriptionId, binding: saved.binding, sourceDigest: saved.facts.sourceDigest,
+        instanceObservedAt: saved.evidence.instanceObservedAt, productObservedAt: saved.evidence.productObservedAt,
+        mappingRevision: saved.evidence.mappingRevision - 1
+      })) residencyFailure('STORED_OBSERVATION_INVALID');
+
+    const { source, facts, earliest } = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline);
+    const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
+    const { publication, binding } = this.bindPurchase(snapshot, facts);
+    if (!isDeepStrictEqual(saved.binding, binding) || saved.evidence.mappingRevision > snapshot.mapping.revision
+      || !isDeepStrictEqual(this.purchaseIdentity(saved.facts), this.purchaseIdentity(facts))
+      || !isDeepStrictEqual(saved, await withinResidencyDeadline(readStored, deadline))) {
+      residencyFailure('STORED_OBSERVATION_MISMATCH');
+    }
+
+    // The ordinary projection stays authoritative if there is one for this instance, even for another holder.
+    if (await withinResidencyDeadline(projectionExists, deadline) || !await this.previewAllows(observationId)) return null;
+    if (Date.now() >= deadline) residencyFailure('DEADLINE');
+    return this.contextFor(facts, publication, {
+      subscriptionInstanceId: observationId,
+      revision: saved.revision,
+      evidence: {
+        mappingRevision: snapshot.mapping.revision,
+        productObservedAt: source.productObservedAt,
+        instanceObservedAt: source.instanceObservedAt
+      }
+    }, earliest, ttl);
+  }
+
+  private async previewAllows(observationId: string): Promise<boolean> {
+    if (process.env.SUBSCRIPTIONS_RESIDENCY_PILOT_OBSERVATION_ID !== observationId) return false;
+    const filename = process.env.SUBSCRIPTIONS_RESIDENCY_PILOT_CONTROL_FILE;
+    if (!filename || !isAbsolute(filename)) return false;
+    const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
+    if (!file) return false;
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.uid !== process.geteuid?.() || stat.size > 8 || (stat.mode & 0o022) !== 0) return false;
+      const bytes = Buffer.alloc(9);
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+      const mode = bytes.toString('utf8', 0, bytesRead);
+      return mode === 'preview' || mode === 'preview\n';
+    } catch {
+      return false;
+    } finally {
+      await file.close().catch(() => undefined);
+    }
+  }
+
+  private purchaseIdentity(facts: ResidencyProviderFacts) {
+    return {
+      transactionId: facts.transactionId,
+      purchasedAt: facts.purchasedAt,
+      windowOrigin: facts.windowOrigin,
+      paymentDateRaw: facts.paymentDateRaw,
+      acquisitionInstantNs: facts.acquisitionInstantNs,
+      purchaseAmountMinor: facts.purchaseAmountMinor,
+      activeFrom: facts.activeFrom,
+      activeTo: facts.activeTo
+    };
+  }
+
+  private readConfig() {
     const studioId = String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_STUDIO_ID || '');
     const ttl = Number(process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_MAX_STALENESS_SECONDS);
-    const deadline = Date.now() + 8000;
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(studioId) || !Number.isSafeInteger(ttl) || ttl < 30 || ttl > 300) {
       residencyFailure('CONFIG_INVALID');
     }
+    return { studioId, ttl };
+  }
+
+  private async readEvidence(actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string, studioId: string, deadline: number) {
+    const source = await withinResidencyDeadline(() => this.viva.readResidencySubscriptionEvidence({
+      clientId: actor.providerClientId, clientSubscriptionId, studioId, deadline
+    }), deadline);
+    const now = this.now();
+    const facts = normalizeResidencyProviderFacts({
+      providerClientId: actor.providerClientId, clientSubscriptionId,
+      subscription: source.subscription, transaction: source.transaction, observedAt: now.toISOString()
+    });
+    const observationTimes = [source.instanceObservedAt, source.productObservedAt].map(Date.parse);
+    const earliest = Math.min(...observationTimes);
+    if (!Number.isFinite(earliest) || Math.max(...observationTimes) > now.getTime()
+      || now.getTime() - earliest >= 30000) residencyFailure('OBSERVATION_EXPIRED');
+    return { source, facts, earliest };
+  }
+
+  private bindPurchase(snapshot: ResidencyBindingSnapshot, facts: ResidencyProviderFacts) {
+    const resolution = resolveSubscriptionSalePeriod({ purchasedAt: facts.purchasedAt, publications: snapshot.publications });
+    if (resolution.kind !== 'MATCH') residencyFailure('SALE_PERIOD');
+    const publication = resolution.publication;
+    if (publication.mappingId !== snapshot.mapping.mappingId || publication.state === 'DISABLED_FOR_NEW_OPERATIONS'
+      || !residencyBookingCompatibilityMatches(publication.runtimeProjection, publication.runtimeCompatibility)) {
+      residencyFailure('POLICY_UNSUPPORTED');
+    }
+    const binding = { subscriptionTypeId: publication.subscriptionTypeId, policyVersion: publication.policyVersion,
+      policyDigest: publication.policyDigest, publicationId: publication.publicationId, mappingId: publication.mappingId };
+    return { publication, binding };
+  }
+
+  private async refreshOwned(actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string) {
+    const { studioId, ttl } = this.readConfig();
+    const deadline = Date.now() + 8000;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (Date.now() >= deadline) residencyFailure('DEADLINE');
       const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
-      const source = await withinResidencyDeadline(() => this.viva.readResidencySubscriptionEvidence({ clientId: actor.providerClientId, clientSubscriptionId, studioId, deadline }), deadline);
-      const facts = normalizeResidencyProviderFacts({ providerClientId: actor.providerClientId, clientSubscriptionId,
-        subscription: source.subscription, transaction: source.transaction, observedAt: this.now().toISOString() });
-      const resolution = resolveSubscriptionSalePeriod({ purchasedAt: facts.purchasedAt, publications: snapshot.publications });
-      if (resolution.kind !== 'MATCH') residencyFailure('SALE_PERIOD');
-      const publication = resolution.publication;
-      if (publication.mappingId !== snapshot.mapping.mappingId || publication.state === 'DISABLED_FOR_NEW_OPERATIONS'
-        || !residencyBookingCompatibilityMatches(publication.runtimeProjection, publication.runtimeCompatibility)) residencyFailure('POLICY_UNSUPPORTED');
-      const earliest = Math.min(Date.parse(source.instanceObservedAt), Date.parse(source.productObservedAt));
-      if (!Number.isFinite(earliest) || earliest > this.now().getTime() || this.now().getTime() - earliest >= 30000) residencyFailure('OBSERVATION_EXPIRED');
-      const binding = { subscriptionTypeId: publication.subscriptionTypeId, policyVersion: publication.policyVersion,
-        policyDigest: publication.policyDigest, publicationId: publication.publicationId, mappingId: publication.mappingId };
+      const { source, facts, earliest } = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline);
+      const { publication, binding } = this.bindPurchase(snapshot, facts);
       const now = this.now().toISOString();
       const observation: StoredResidencyObservation = { schemaVersion: 1, sourceKind: 'VIVA_OWNED_SUBSCRIPTION_READ',
         subscriptionInstanceId: residencyInstanceId(actor.tenantId, clientSubscriptionId), ...actor, clientSubscriptionId,
@@ -60,24 +173,53 @@ export class ResidencyProviderSyncService {
       if (Date.now() >= deadline) residencyFailure('DEADLINE');
       if (residencyDigest(stored.facts) !== residencyDigest(facts) || residencyDigest(stored.binding) !== residencyDigest(binding)
         || stored.clientRefHash !== actor.clientRefHash || stored.refreshId !== observation.refreshId) residencyFailure('STORED_OBSERVATION_MISMATCH');
-      const validUntil = Math.min(earliest + 30000, earliest + ttl * 1000, Date.parse(facts.activeTo || ''));
-      if (!facts.eligible) throw new ForbiddenException({ code: 'RESIDENCY_SYNC_' + facts.denialReason });
-      if (!Number.isFinite(validUntil) || validUntil <= this.now().getTime()) residencyFailure('OBSERVATION_EXPIRED');
-      return { schemaVersion: 1 as const, contextKind: 'RESIDENCY_BOOKING_CONTEXT' as const,
-        providerProductId: RESIDENCY_PRODUCT_ID, purchasedAt: facts.purchasedAt,
-        runtimeCompatibility: publication.runtimeCompatibility, observedAt: new Date(earliest).toISOString(),
-        validUntil: new Date(validUntil).toISOString(), context: { schemaVersion: 1 as const,
-          subscriptionInstanceId: stored.subscriptionInstanceId, clientSubscriptionId, policyDigest: publication.policyDigest,
-          policy: publication.runtimeProjection, instance: { subscriptionInstanceId: stored.subscriptionInstanceId,
-            subscriptionTypeId: publication.subscriptionTypeId, policyVersion: publication.policyVersion,
-            state: 'ACTIVE' as const, activeFrom: facts.activeFrom!, activeTo: facts.activeTo!,
-            frozenUntil: null, homeStationId: null, noShowBlockedUntil: null },
-          evidence: { mappingId: publication.mappingId, mappingRevision: stored.evidence.mappingRevision,
-            mappingVerifiedAt: stored.evidence.productObservedAt, publicationId: publication.publicationId,
-            publishedAt: publication.publishedAt, instanceRevision: stored.revision,
-            instanceAsOf: stored.evidence.instanceObservedAt } } };
+      return this.contextFor(facts, publication, stored, earliest, ttl);
     }
     return residencyFailure('REFRESH_CONFLICT');
   }
+  private contextFor(
+    facts: ResidencyProviderFacts,
+    publication: ResidencyBindingSnapshot['publications'][number],
+    stored: Pick<StoredResidencyObservation, 'subscriptionInstanceId' | 'revision'> & {
+      evidence: Pick<StoredResidencyObservation['evidence'], 'mappingRevision' | 'productObservedAt' | 'instanceObservedAt'>
+    },
+    earliest: number,
+    ttl: number
+  ): ResidencyBookingContextResult {
+    if (!facts.eligible) throw new ForbiddenException({ code: 'RESIDENCY_SYNC_' + facts.denialReason });
+    if (!publication.runtimeCompatibility || !facts.activeFrom || !facts.activeTo) residencyFailure('POLICY_UNSUPPORTED');
+    const validUntil = Math.min(earliest + 30000, earliest + ttl * 1000, Date.parse(facts.activeTo));
+    if (!Number.isFinite(validUntil) || validUntil <= this.now().getTime()) residencyFailure('OBSERVATION_EXPIRED');
+    return {
+      schemaVersion: 1,
+      contextKind: 'RESIDENCY_BOOKING_CONTEXT',
+      providerProductId: RESIDENCY_PRODUCT_ID,
+      purchasedAt: facts.purchasedAt,
+      runtimeCompatibility: publication.runtimeCompatibility,
+      observedAt: new Date(earliest).toISOString(),
+      validUntil: new Date(validUntil).toISOString(),
+      context: {
+        schemaVersion: 1,
+        subscriptionInstanceId: stored.subscriptionInstanceId,
+        clientSubscriptionId: facts.clientSubscriptionId,
+        policyDigest: publication.policyDigest,
+        policy: publication.runtimeProjection,
+        instance: {
+          subscriptionInstanceId: stored.subscriptionInstanceId,
+          subscriptionTypeId: publication.subscriptionTypeId,
+          policyVersion: publication.policyVersion,
+          state: 'ACTIVE', activeFrom: facts.activeFrom, activeTo: facts.activeTo,
+          frozenUntil: null, homeStationId: null, noShowBlockedUntil: null
+        },
+        evidence: {
+          mappingId: publication.mappingId, mappingRevision: stored.evidence.mappingRevision,
+          mappingVerifiedAt: stored.evidence.productObservedAt, publicationId: publication.publicationId,
+          publishedAt: publication.publishedAt, instanceRevision: stored.revision,
+          instanceAsOf: stored.evidence.instanceObservedAt
+        }
+      }
+    };
+  }
+
   protected now(): Date { return new Date(); }
 }

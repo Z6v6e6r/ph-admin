@@ -86,10 +86,40 @@ client hash, exact VERIFIED mapping, pinned sale-period publication, policy dige
 and fresh provider-instance evidence. It additionally verifies the residency
 profile, ACTIVE state, purchase interval and supported capability.
 
+If the verified Viva widget bearer omits the provider client ID, this route
+resolves it with a GET to the same bearer's Viva profile. The profile phone
+must match the phone from the verified bearer. The tenant, client hash and
+requested instance are still checked against the read-only store. A present
+but invalid client claim is refused. Other runtime-context readers still
+require the client ID claim.
+
 The read is non-mutating. It creates no entitlement or booking. Its validity ends
 at the earliest of 30 seconds, the instance expiry, mapping freshness deadline,
 and instance freshness deadline. LK must repeat the read before writing and bind
 the exact policy/publication/instance and price into its existing durable operation.
+
+### Read-only pilot observation
+
+The same route can read one previously confirmed provider observation when the
+ordinary projection is missing. This is disabled unless the CUP release
+operator pins `SUBSCRIPTIONS_RESIDENCY_PILOT_OBSERVATION_ID` to the verified
+stored observation ID and points `SUBSCRIPTIONS_RESIDENCY_PILOT_CONTROL_FILE`
+at the existing LK preview mode file. The absolute file must be regular, owned
+by the effective CUP user, and writable only by its owner. The value must be
+`preview` before and after the checks. The Node-RED pilot still restricts
+the account and blocks order creation and reconciliation in preview.
+
+Authorization and the owner hash are checked before any provider reads. The
+stored observation supplies the exact owner, instance, linked transaction
+and purchase policy. The current Viva product, instance and paid transaction
+must corroborate that purchase with fresh evidence. A conflicting ordinary
+projection, changed purchase, refund, hold, expired evidence or changed
+observation blocks the result. The proof expires within 30 seconds of the
+earliest provider read. The envelope reports the saved observation revision
+and the timestamps of the new provider reads. The existing refresh command
+remains the write path. Leave this pilot scope disabled for checkout and
+activation recovery, where the expected order transaction must be bound
+separately.
 
 ## Release and recovery boundaries
 

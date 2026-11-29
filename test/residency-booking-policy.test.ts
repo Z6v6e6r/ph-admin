@@ -76,7 +76,12 @@ async function main() {
   const context={schemaVersion:1,policy:nextProjection,instance:{subscriptionInstanceId:'instance:fixture',subscriptionTypeId:'type:residency',policyVersion:2,
     state:'ACTIVE',activeFrom:dto.effectiveAt,activeTo:'2026-12-10T00:00:00.000Z',frozenUntil:null},
     evidence:{mappingVerifiedAt:'2026-11-11T10:00:00.000Z',instanceAsOf:'2026-11-11T10:00:00.000Z'}};
-  resolver.resolveValidated=async()=>({context,providerProductId:RESIDENCY_PRODUCT_ID,publication:nextPublication,purchasedAt:dto.effectiveAt});
+  resolver.assertEnabled = () => undefined;
+  resolver.verifiedIdentity = async () => ({ tenantId: 'tenant:fixture' });
+  resolver.readOwnedInstance = async () => context.instance;
+  resolver.validateOwnedInstance = async () => ({
+    context, providerProductId: RESIDENCY_PRODUCT_ID, publication: nextPublication, purchasedAt: dto.effectiveAt
+  });
   const previousStaleness=process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_MAX_STALENESS_SECONDS;
   process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_MAX_STALENESS_SECONDS='60';
   assert.deepEqual((await resolver.resolveResidency(undefined,undefined,{} as any)).runtimeCompatibility,RESIDENCY_TOURNAMENT_COMPATIBILITY);

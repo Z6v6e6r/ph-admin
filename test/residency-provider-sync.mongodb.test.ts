@@ -68,6 +68,10 @@ async function main() {
     let b = await seed(), o = observation(b);
     const first = await repo.persist(b, o);
     assert.equal(first.revision, 1); assert.equal(await mappingRevision(), 2);
+    assert.deepEqual(await repo.read(actor.tenantId, o.clientSubscriptionId, Date.now() + 5000), first);
+    assert.equal(await repo.read('tenant:foreign', o.clientSubscriptionId, Date.now() + 5000), null);
+    assert.equal(await repo.read(actor.tenantId, 'subscription:foreign', Date.now() + 5000), null);
+    assert.equal(await mappingRevision(), 2);
     const fence = await db.collection('subscription_projection_fences').findOne({});
     assert.equal(fence!.binding.mappingRevision, 2); assert.equal(fence!.bindingRevision, 2); assert.equal(fence!.lastProjectorReconciliationDigest, null); cases++;
 
