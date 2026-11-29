@@ -9658,6 +9658,12 @@
     };
   }
 
+  var LOCATION_COURT_TYPES = [
+    { id: 'panoramic', label: 'Панорамик' },
+    { id: 'single', label: 'Сингл' },
+    { id: 'outdoor', label: 'Открытый' }
+  ];
+
   var LOCATION_WEEKDAYS = [
     { id: 'MON', label: 'Пн' },
     { id: 'TUE', label: 'Вт' },
@@ -9736,6 +9742,26 @@
     });
   }
 
+  function locationCourtTotal(counts) {
+    return counts.panoramic + counts.single + counts.outdoor;
+  }
+
+  function validLocationCourtCounts(counts) {
+    return !!counts && LOCATION_COURT_TYPES.every(function (type) {
+      return Number.isInteger(counts[type.id]) && counts[type.id] >= 0 && counts[type.id] <= 999;
+    }) && locationCourtTotal(counts) <= 999;
+  }
+
+  function locationCourtSummary(location) {
+    var counts = location.courtCounts;
+    if (!validLocationCourtCounts(counts)) return Number(location.courtCount || 0) + ' кортов';
+    return LOCATION_COURT_TYPES.filter(function (type) {
+      return counts[type.id] > 0;
+    }).map(function (type) {
+      return type.label + ': ' + counts[type.id];
+    }).join(' · ');
+  }
+
   function createEmptyLocationProfile() {
     return {
       slug: '',
@@ -9774,6 +9800,14 @@
     profile.shortTitle = source.shortTitle ? String(source.shortTitle) : null;
     profile.city = source.city ? String(source.city) : null;
     profile.courtCount = Math.max(0, Number(source.courtCount || 0));
+    if (validLocationCourtCounts(source.courtCounts)) {
+      profile.courtCounts = {
+        panoramic: source.courtCounts.panoramic,
+        single: source.courtCounts.single,
+        outdoor: source.courtCounts.outdoor
+      };
+      profile.courtCount = locationCourtTotal(profile.courtCounts);
+    }
     profile.address = source.address ? String(source.address) : null;
     profile.latitude = source.latitude === null || source.latitude === undefined
       ? null
@@ -16433,7 +16467,22 @@
       current.shortTitle = locationNullable(field('shortTitle').value);
       current.slug = String(field('slug').value || '').trim().toLowerCase();
       current.city = locationNullable(field('city').value);
-      current.courtCount = Math.max(0, Math.round(Number(field('courtCount').value || 0)));
+      var courtCounts = {};
+      var hasCourtCounts = !!current.courtCounts;
+      LOCATION_COURT_TYPES.forEach(function (type) {
+        var input = field(type.id + 'CourtCount');
+        var badInput = input.validity && input.validity.badInput;
+        if (input.value !== '' || badInput) hasCourtCounts = true;
+        courtCounts[type.id] = badInput ? NaN : Number(input.value);
+      });
+      if (hasCourtCounts) {
+        if (validLocationCourtCounts(courtCounts)) {
+          current.courtCounts = courtCounts;
+          current.courtCount = locationCourtTotal(courtCounts);
+        } else if (strict) {
+          throw new Error('Количество кортов должно быть целым неотрицательным числом. Всего не больше 999.');
+        }
+      }
       current.address = locationNullable(field('address').value);
       current.latitude = locationNumber(field('latitude').value);
       current.longitude = locationNumber(field('longitude').value);
@@ -16525,6 +16574,10 @@
       } catch (_error) {
         profile = locationAdminState.profile;
       }
+      editor.querySelector('[data-location-court-total]').textContent =
+        !profile.courtCounts && profile.courtCount > 0
+          ? 'Ранее указано всего — ' + profile.courtCount + '. Заполните разбивку по типам.'
+          : 'Всего кортов — ' + profile.courtCount;
       var preview = editor.querySelector('[data-location-preview]');
       if (!preview) return;
       var cover = profile.gallery.find(function (image) { return image.isCover; });
@@ -16592,7 +16645,8 @@
         title.textContent = location.title || 'Без названия';
         copy.appendChild(title);
         var meta = document.createElement('span');
-        meta.textContent = (location.city || 'Город не указан') + ' · ' + Number(location.courtCount || 0) + ' кортов';
+        var courtSummary = locationCourtSummary(location);
+        meta.textContent = (location.city || 'Город не указан') + (courtSummary ? ' · ' + courtSummary : '');
         copy.appendChild(meta);
         var status = document.createElement('span');
         status.className = 'phab-location-status is-' + String(location.publicationStatus || 'DRAFT').toLowerCase();
@@ -16882,7 +16936,11 @@
               '<label class="phab-location-field">Короткое название<input data-location-field="shortTitle" maxlength="80"></label>' +
               '<label class="phab-location-field">URL-код<input data-location-field="slug" maxlength="79" placeholder="hub-nagatinskaya"></label>' +
               '<label class="phab-location-field">Город<input data-location-field="city" maxlength="120"></label>' +
-              '<label class="phab-location-field">Количество кортов<input type="number" min="0" max="999" data-location-field="courtCount"></label>' +
+              LOCATION_COURT_TYPES.map(function (type) {
+                return '<label class="phab-location-field">' + type.label +
+                  '<input type="number" min="0" max="999" step="1" data-location-field="' + type.id + 'CourtCount"></label>';
+              }).join('') +
+              '<output class="phab-location-field is-wide" aria-live="polite" data-location-court-total></output>' +
             '</div></section>' +
             '<section class="phab-location-section"><div class="phab-location-panel-head"><h4>Галерея</h4><input class="phab-admin-hidden" type="file" accept="image/jpeg,image/png,image/webp" data-location-upload-input><button type="button" class="phab-admin-btn-secondary" data-location-upload title="JPEG, PNG или WebP до 25 МБ — фото уменьшится автоматически">+ Загрузить фото</button><button type="button" class="phab-admin-btn-secondary" data-location-add-image>+ Ссылка</button></div><div class="phab-location-repeat-list" data-location-gallery></div></section>' +
             '<section class="phab-location-section" data-location-recommendation-photos><h4>Фото рекомендательных карточек</h4><p class="phab-admin-settings-row-meta">Загрузите фото для типа карточки, активируйте нужные варианты, затем сохраните черновик или опубликуйте станцию.</p></section>' +
@@ -16926,7 +16984,9 @@
       setField('shortTitle', profile.shortTitle);
       setField('slug', profile.slug);
       setField('city', profile.city);
-      setField('courtCount', profile.courtCount);
+      LOCATION_COURT_TYPES.forEach(function (type) {
+        setField(type.id + 'CourtCount', profile.courtCounts && profile.courtCounts[type.id]);
+      });
       setField('address', profile.address);
       setField('latitude', profile.latitude);
       setField('longitude', profile.longitude);
