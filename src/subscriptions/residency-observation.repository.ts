@@ -61,6 +61,19 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
   async onModuleDestroy(): Promise<void> { await this.client?.close(); this.db = undefined; this.client = undefined; }
   protected database(): Db { if (!this.db) residencyFailure('DATABASE_NOT_CONNECTED'); return this.db; }
 
+  async read(tenantId: string, clientSubscriptionId: string, deadline: number): Promise<StoredResidencyObservation | null> {
+    await this.connect(true, deadline);
+    const timeoutMS = residencyRemainingMS(deadline);
+    return withinResidencyDeadline(() => this.database().collection<StoredResidencyObservation>(
+      RESIDENCY_OBSERVATION_COLLECTION
+    ).findOne({ tenantId, clientSubscriptionId }, {
+      projection: { _id: 0 },
+      timeoutMS,
+      readConcern: { level: 'majority' },
+      readPreference: 'primary'
+    }), deadline);
+  }
+
   async binding(tenantId: string, deadline = Date.now() + 8000): Promise<ResidencyBindingSnapshot> {
     await this.connect(false, deadline);
     for (const [collection, required] of [
