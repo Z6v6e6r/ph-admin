@@ -1195,10 +1195,9 @@ export class TournamentsService {
     const trainerId = tournament.trainerId ?? this.pickString(this.getSourceTournamentSnapshot(tournament).trainerId);
     const hasAllowlist = tournament.allowedManagerPhones.length > 0;
     const phone = hasAllowlist ? this.extractLkAuthPhone(profile ?? {}) : undefined;
-    const explicitlyAllowed = Boolean(phone && tournament.allowedManagerPhones.includes(phone));
+    const blockedByAllowlist = hasAllowlist && (!phone || !tournament.allowedManagerPhones.includes(phone));
     if ((!hasHostingAccess && profileId !== trainerId)
-      || (hasAllowlist && !explicitlyAllowed)
-      || (tournament.isPublic === false && profileId !== trainerId && !explicitlyAllowed)) {
+      || blockedByAllowlist) {
       throw new ForbiddenException({ code: 'TOURNAMENT_ROSTER_FORBIDDEN' });
     }
     if (this.resolveRosterExerciseId(tournament) !== exerciseId) {

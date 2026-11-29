@@ -174,3 +174,79 @@ test('Mongo write is fenced by the document ID, exercise mapping and snapshot fr
   });
   assert.equal(await persistence.saveVivaMechanicsRoster(id, [mapping], roster), false);
 });
+
+test('closed roster uses the LK hosting role and honors an explicit tournament allowlist', async () => {
+  const service = Object.create(TournamentsService.prototype) as TournamentsService;
+  const tournament = {
+    id: 'synthetic-closed-tournament',
+    exerciseId,
+    isPublic: false,
+    trainerId: thirdClient,
+    allowedManagerPhones: [] as string[],
+    participants: [],
+    details: {}
+  };
+  const hostingFields = [{
+    id: 'e17a32f3-65f7-47c5-bda1-33d79932c884',
+    value: ['hosting-option'],
+    attributes: { options: [{ id: 'hosting-option', name: 'Проводит турниры' }] }
+  }];
+  const profile = { id: secondClient, phone: '+7 (000) 000-00-01', customFields: hostingFields };
+  const roster = {
+    exerciseId,
+    fetchedAt: '2026-11-29T10:00:00.000Z',
+    participants: [{ id: firstClient, vivaBookingId: firstBooking, name: 'Тестовый игрок' }]
+  };
+  let reads = 0;
+  let saves = 0;
+  Object.assign(service, {
+    publicTenantKey: 'synthetic-tenant',
+    requireTournamentLkAccessToken: async () => 'fixture',
+    fetchVivaOwnProfile: async () => profile,
+    loadVivaMechanicsRoster: async () => {
+      reads += 1;
+      return roster;
+    },
+    tournamentsPersistence: {
+      findCheckoutTournamentByExerciseId: async () => ({ tournament, mappingChecks: [], rosterAccessChecks: [] }),
+      readVivaMechanicsRoster: async () => null,
+      saveVivaMechanicsRoster: async () => {
+        saves += 1;
+        return true;
+      }
+    }
+  });
+  const input = { exerciseId, tenantKeyHeader: 'synthetic-tenant' };
+  const assertRoster = async (refresh: boolean) => {
+    const result = await service.getVivaMechanicsRoster({ ...input, refresh });
+    assert.equal(result.exerciseId, exerciseId);
+    assert.equal(result.refreshed, refresh ? true : undefined);
+    assert.deepEqual(result.participants.map(row => row.id), [firstClient]);
+    assert.equal(result.participants[0].vivaBookingId, undefined);
+  };
+
+  await assertRoster(false);
+  await assertRoster(true);
+
+  tournament.allowedManagerPhones = ['70000000002'];
+  for (const isPublic of [true, false]) {
+    tournament.isPublic = isPublic;
+    for (const refresh of [false, true]) {
+      await assert.rejects(service.getVivaMechanicsRoster({ ...input, refresh }), { status: 403 });
+    }
+  }
+  tournament.allowedManagerPhones = ['70000000001'];
+  await assertRoster(false);
+  await assertRoster(true);
+
+  tournament.allowedManagerPhones = [];
+  profile.customFields = [];
+  for (const refresh of [false, true]) {
+    await assert.rejects(service.getVivaMechanicsRoster({ ...input, refresh }), { status: 403 });
+  }
+  profile.id = thirdClient;
+  await assertRoster(false);
+  await assert.rejects(service.getVivaMechanicsRoster({ ...input, refresh: true }), { status: 403 });
+  assert.equal(reads, 5);
+  assert.equal(saves, 2);
+});
