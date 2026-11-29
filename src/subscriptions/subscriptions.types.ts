@@ -1113,8 +1113,8 @@ export interface SubscriptionPolicyPublicationPreview {
   policyVersion: number;
   policyStatus: 'DRAFT';
   readOnly: true;
-  blocked: false;
-  blockers: [];
+  blocked: boolean;
+  blockers: Array<{ code: string; message: string }>;
   tenantId: string;
   providerStudioId: string;
   providerScope: SubscriptionProviderScope;

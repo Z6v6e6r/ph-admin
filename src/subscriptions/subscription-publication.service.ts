@@ -31,6 +31,9 @@ import {
 } from './subscription-provider-scope';
 import {
   assertPolicySupportedByPublicationAdapter,
+  assertPublicationCommandAdapter,
+  LK_NODE_RED_RA_BOOST_PREVIEW_V1,
+  RA_BOOST_PREVIEW_TYPE_CODE,
   publicationAdapterRuntimeCompatibility,
   requirePublicationEnforcementAdapter,
   SubscriptionPublicationAdapterError
@@ -82,7 +85,7 @@ export class SubscriptionPublicationService {
   ): Promise<SubscriptionPolicyPublicationPreview> {
     this.requireFlags('PREVIEW');
     this.requireGlobalPublicationActor(user);
-    const adapterVersion = this.requirePublicationEnforcementAdapter();
+    const adapterVersion = this.requirePublicationEnforcementAdapter('PREVIEW');
     const input = this.normalizePreviewInput(subscriptionTypeId, rawVersion, dto);
     const plan = await this.buildPlan(input, adapterVersion);
     return plan.preview;
@@ -97,6 +100,9 @@ export class SubscriptionPublicationService {
   ): Promise<SubscriptionCreateResult<SubscriptionPolicyPublicationResult>> {
     this.requireFlags('COMMAND');
     const actorId = this.requireGlobalPublicationActor(user);
+    // Advisory evidence must not create a mapping, publication or idempotency record.
+    try { assertPublicationCommandAdapter(); }
+    catch (error) { this.throwPublicationAdapterError(error); }
     const command = this.validateCommandHeaders(headers);
     const input = this.normalizePublishInput(subscriptionTypeId, rawVersion, dto);
     const tenantId = this.tenantId();
@@ -305,6 +311,10 @@ export class SubscriptionPublicationService {
     ]));
     if (!type) throw new NotFoundException('Subscription type not found');
     if (!policy) throw new NotFoundException('Subscription policy version not found');
+    if (adapterVersion === LK_NODE_RED_RA_BOOST_PREVIEW_V1
+      && (type.code !== RA_BOOST_PREVIEW_TYPE_CODE || input.createQuarterDescriptor)) {
+      this.throwPublicationAdapterError(new SubscriptionPublicationAdapterError(adapterVersion, ['RA_BOOST_PREVIEW_POLICY_UNSUPPORTED']));
+    }
     const publicationMode = type.state === 'DRAFT' && type.currentPolicyVersion === null
       ? 'INITIAL'
       : type.state === 'ACTIVE'
@@ -350,14 +360,18 @@ export class SubscriptionPublicationService {
     });
     this.assertPublicationAdapterCompatibility(adapterVersion, policy);
     const policyDigest = computeSubscriptionRuntimeProjectionDigest(runtimeProjection);
-    this.assertRuntimeProjectionPublishable({
-      subscriptionTypeId: input.subscriptionTypeId,
-      policyVersion: input.policyVersion,
-      policyDigest,
-      runtimeCompatibility,
-      dictionaryRevision: input.dictionaryRevision,
-      runtimeProjection
-    });
+    // The add-on has no independent booking benefit. Its read-only
+    // preview carries evidence, never a publishable runtime projection.
+    if (adapterVersion !== LK_NODE_RED_RA_BOOST_PREVIEW_V1) {
+      this.assertRuntimeProjectionPublishable({
+        subscriptionTypeId: input.subscriptionTypeId,
+        policyVersion: input.policyVersion,
+        policyDigest,
+        runtimeCompatibility,
+        dictionaryRevision: input.dictionaryRevision,
+        runtimeProjection
+      });
+    }
     const currentPolicyVersion = publicationMode === 'SUPERSESSION'
       ? Number(type.currentPolicyVersion)
       : null;
@@ -479,8 +493,10 @@ export class SubscriptionPublicationService {
         policyVersion: input.policyVersion,
         policyStatus: 'DRAFT',
         readOnly: true,
-        blocked: false,
-        blockers: [],
+        blocked: adapterVersion === LK_NODE_RED_RA_BOOST_PREVIEW_V1,
+        blockers: adapterVersion === LK_NODE_RED_RA_BOOST_PREVIEW_V1
+          ? [{ code: 'RA_BOOST_PREVIEW_ONLY', message: 'РАбуста проверяется только для lk-test. Публикация правил запрещена.' }]
+          : [],
         tenantId,
         providerStudioId: input.providerStudioId,
         providerScope,
@@ -508,9 +524,11 @@ export class SubscriptionPublicationService {
     };
   }
 
-  private requirePublicationEnforcementAdapter(): ReturnType<typeof requirePublicationEnforcementAdapter> {
+  private requirePublicationEnforcementAdapter(
+    purpose: 'PREVIEW' | 'COMMAND' = 'COMMAND'
+  ): ReturnType<typeof requirePublicationEnforcementAdapter> {
     try {
-      return requirePublicationEnforcementAdapter();
+      return requirePublicationEnforcementAdapter(purpose);
     } catch (error) {
       this.throwPublicationAdapterError(error);
     }

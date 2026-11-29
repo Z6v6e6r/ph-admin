@@ -6,7 +6,12 @@ import { SubscriptionPolicyVersion, SubscriptionRuntimeCompatibility } from './s
 
 export const LK_NODE_RED_ANNUAL_BOOKING_V1 = 'LK_NODE_RED_ANNUAL_BOOKING_V1' as const;
 
-type PublicationEnforcementAdapterVersion = typeof LK_NODE_RED_ANNUAL_BOOKING_V1 | typeof LK_NODE_RED_RESIDENCY_BOOKING_V1 | typeof LK_NODE_RED_RESIDENCY_BOOKING_V2;
+export const LK_NODE_RED_RA_BOOST_PREVIEW_V1 = 'LK_NODE_RED_RA_BOOST_PREVIEW_V1' as const;
+export const RA_BOOST_PREVIEW_PRODUCT_ID = 'aa5f492e-17d1-4f02-be28-16dad1660f84';
+export const RA_BOOST_PREVIEW_TYPE_CODE = 'ra-boost-7d';
+type PublicationEnforcementAdapterVersion = typeof LK_NODE_RED_ANNUAL_BOOKING_V1
+  | typeof LK_NODE_RED_RESIDENCY_BOOKING_V1 | typeof LK_NODE_RED_RESIDENCY_BOOKING_V2
+  | typeof LK_NODE_RED_RA_BOOST_PREVIEW_V1;
 
 const PITER_PRODUCT_ID = '8bf334ba-3050-4017-b40a-7eef2db1eb16';
 const HUB_PRODUCT_ID = 'db7a5250-7369-4f43-8ac5-9111be24bc74';
@@ -36,6 +41,18 @@ const deepFreeze = <T>(value: T): T => {
   }
   return value;
 };
+
+const RA_BOOST_PREVIEW_CAPABILITY = deepFreeze({
+  adapterId: LK_NODE_RED_RA_BOOST_PREVIEW_V1,
+  contractVersion: 1,
+  usage: 'ADVISORY_ONLY',
+  target: 'lk-test',
+  provider: 'VIVA',
+  providerProductId: RA_BOOST_PREVIEW_PRODUCT_ID,
+  validityDays: 7,
+  productAmountMinor: 880000,
+  orderEvidence: ['PAID', 'OWNER_MATCH', 'ACTIVE_LINKED_INSTANCE']
+});
 
 export const LK_REGIONAL_BOOKING_GATEWAY_CAPABILITY_MANIFEST = deepFreeze({
   adapterId: LK_REGIONAL_BOOKING_GATEWAY_ADAPTER_ID,
@@ -102,8 +119,20 @@ export class SubscriptionPublicationAdapterError extends Error {
  * evaluator. Lifecycle cancellation and commerce fields are modeled by CUP but
  * are separate release gates; they do not participate in LK booking admission.
  */
-export function requirePublicationEnforcementAdapter(): PublicationEnforcementAdapterVersion {
+export function assertPublicationCommandAdapter(): void {
+  if (process.env.SUBSCRIPTIONS_PUBLICATION_ENFORCEMENT_ADAPTER_VERSION?.trim() === LK_NODE_RED_RA_BOOST_PREVIEW_V1) {
+    throw new SubscriptionPublicationAdapterError(LK_NODE_RED_RA_BOOST_PREVIEW_V1, ['RA_BOOST_PREVIEW_ONLY']);
+  }
+}
+
+export function requirePublicationEnforcementAdapter(
+  purpose: 'PREVIEW' | 'COMMAND' = 'COMMAND'
+): PublicationEnforcementAdapterVersion {
   const configured = String(process.env.SUBSCRIPTIONS_PUBLICATION_ENFORCEMENT_ADAPTER_VERSION ?? '').trim();
+  if (configured === LK_NODE_RED_RA_BOOST_PREVIEW_V1) {
+    if (purpose === 'PREVIEW' && process.env.SUBSCRIPTIONS_ISOLATED_RA_BOOST_PREVIEW_ENABLED === 'true') return configured;
+    throw new SubscriptionPublicationAdapterError(configured, ['RA_BOOST_PREVIEW_ONLY']);
+  }
   if (configured === LK_NODE_RED_ANNUAL_BOOKING_V1 || configured === LK_NODE_RED_RESIDENCY_BOOKING_V1 || configured === LK_NODE_RED_RESIDENCY_BOOKING_V2) return configured;
   throw new SubscriptionPublicationAdapterError(
     configured || null,
@@ -114,6 +143,13 @@ export function requirePublicationEnforcementAdapter(): PublicationEnforcementAd
 export function publicationAdapterRuntimeCompatibility(
   adapterVersion: PublicationEnforcementAdapterVersion
 ): SubscriptionRuntimeCompatibility {
+  if (adapterVersion === LK_NODE_RED_RA_BOOST_PREVIEW_V1) {
+    return {
+      adapterId: RA_BOOST_PREVIEW_CAPABILITY.adapterId,
+      contractVersion: RA_BOOST_PREVIEW_CAPABILITY.contractVersion,
+      capabilityDigest: `sha256:${createHash('sha256').update(canonicalStringify(RA_BOOST_PREVIEW_CAPABILITY)).digest('hex')}`
+    };
+  }
   if (adapterVersion === LK_NODE_RED_RESIDENCY_BOOKING_V1) return { ...RESIDENCY_BOOKING_COMPATIBILITY };
   if (adapterVersion === LK_NODE_RED_RESIDENCY_BOOKING_V2) return { ...RESIDENCY_TOURNAMENT_COMPATIBILITY };
   if (adapterVersion !== LK_NODE_RED_ANNUAL_BOOKING_V1) {
@@ -130,6 +166,23 @@ export function assertPolicySupportedByPublicationAdapter(
   adapterVersion: PublicationEnforcementAdapterVersion,
   policy: SubscriptionPolicyVersion
 ): void {
+  if (adapterVersion === LK_NODE_RED_RA_BOOST_PREVIEW_V1) {
+    const binding = policy.providerBinding;
+    const blockers = [];
+    if (binding?.provider !== 'VIVA' || binding.externalId !== RA_BOOST_PREVIEW_PRODUCT_ID
+      || binding.referenceKind !== 'PRODUCT_CANDIDATE' || binding.evidenceState !== 'UNVERIFIED') {
+      blockers.push('PROVIDER_PRODUCT_UNSUPPORTED');
+    }
+    if (policy.modelVersion !== 3 || policy.status !== 'DRAFT' || policy.applyTo !== 'NEW_ONLY'
+      || policy.validityDays !== RA_BOOST_PREVIEW_CAPABILITY.validityDays) {
+      blockers.push('RA_BOOST_PREVIEW_POLICY_UNSUPPORTED');
+    }
+    if (policy.createGame.enabled || policy.joinGame.enabled || policy.benefitRules.some(rule => rule.enabled)) {
+      blockers.push('RA_BOOST_BOOKING_GRANT_UNSUPPORTED');
+    }
+    if (blockers.length) throw new SubscriptionPublicationAdapterError(adapterVersion, blockers);
+    return;
+  }
   if (adapterVersion === LK_NODE_RED_RESIDENCY_BOOKING_V1 || adapterVersion === LK_NODE_RED_RESIDENCY_BOOKING_V2) {
     const projection = compileSubscriptionRuntimeProjection({...policy,status:'PUBLISHED'});
     const blockers = residencyBookingPolicyBlockers(projection);
