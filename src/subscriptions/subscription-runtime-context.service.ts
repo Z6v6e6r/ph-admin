@@ -87,7 +87,8 @@ export class SubscriptionRuntimeContextService {
     if (!this.flag('SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED')) {
       throw new ServiceUnavailableException({code:'RESIDENCY_BOOKING_CONTEXT_DISABLED'});
     }
-    const {context, providerProductId, publication, purchasedAt} = await this.resolveValidated(authorizationHeader, integrationToken, dto);
+    const {context, providerProductId, publication, purchasedAt} = await this.resolveValidated(
+      authorizationHeader, integrationToken, dto, { allowResidencyProfile: true });
     const compatibility = publication.runtimeCompatibility;
     if (providerProductId !== RESIDENCY_PRODUCT_ID || !compatibility
       || !residencyBookingCompatibilityMatches(context.policy, compatibility)) {
@@ -115,10 +116,12 @@ export class SubscriptionRuntimeContextService {
   private async resolveValidated(
     authorizationHeader: string | undefined,
     integrationToken: string | undefined,
-    dto: SubscriptionRuntimeContextDto
+    dto: SubscriptionRuntimeContextDto,
+    options: { allowResidencyProfile?: boolean } = {}
   ): Promise<{ context: SubscriptionRuntimeContextResult; providerProductId: string; publication: StoredSubscriptionPolicyPublication; purchasedAt: string }> {
     this.assertEnabled();
-    const { tenantId, providerClientId, clientRefHash } = await this.verifiedIdentity(authorizationHeader, integrationToken);
+    const { tenantId, providerClientId, clientRefHash } = await this.verifiedIdentity(
+      authorizationHeader, integrationToken, options.allowResidencyProfile);
 
     await this.repository.connectReadOnly();
     const instance = await this.repository.runtimeInstanceByProviderIdentity({

@@ -86,6 +86,13 @@ client hash, exact VERIFIED mapping, pinned sale-period publication, policy dige
 and fresh provider-instance evidence. It additionally verifies the residency
 profile, ACTIVE state, purchase interval and supported capability.
 
+If the verified Viva widget bearer omits the provider client ID, this route
+resolves it with a GET to the same bearer's Viva profile. The profile phone
+must match the phone from the verified bearer. The tenant, client hash and
+requested instance are still checked against the read-only store. A present
+but invalid client claim is refused. Other runtime-context readers still
+require the client ID claim.
+
 The read is non-mutating. It creates no entitlement or booking. Its validity ends
 at the earliest of 30 seconds, the instance expiry, mapping freshness deadline,
 and instance freshness deadline. LK must repeat the read before writing and bind
