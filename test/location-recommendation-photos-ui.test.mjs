@@ -88,10 +88,11 @@ function setup(overrides = {}) {
     prepareLocationPhotoFile: async (file) => file,
     ...overrides
   });
-  for (const name of ['LOCATION_WEEKDAYS', 'LOCATION_RECOMMENDATION_EVENT_TYPES']) {
+  for (const name of ['LOCATION_COURT_TYPES', 'LOCATION_WEEKDAYS', 'LOCATION_RECOMMENDATION_EVENT_TYPES']) {
     vm.runInContext(constantSource(name), context);
   }
   for (const name of [
+    'locationCourtTotal', 'validLocationCourtCounts', 'locationCourtSummary',
     'createEmptyLocationProfile', 'editableLocationProfile', 'slugifyLocationTitle',
     'locationNullable', 'locationNumber', 'isLocationGalleryUrl', 'parseLocationIntervals',
     'locationCompleteness', 'locationRecommendationMediaUrl', 'validateLocationRecommendationPhotos',
@@ -110,7 +111,7 @@ function setup(overrides = {}) {
 function editorFor(context) {
   const root = new Element();
   for (const name of [
-    'title', 'shortTitle', 'slug', 'city', 'courtCount', 'address', 'latitude', 'longitude',
+    'title', 'shortTitle', 'slug', 'city', 'address', 'latitude', 'longitude',
     'timezone', 'metroName', 'metroDistanceMeters', 'phoneE164', 'showOnHome', 'sortOrder'
   ]) {
     const field = new Element('input');
@@ -118,6 +119,12 @@ function editorFor(context) {
     const value = context.locationAdminState.profile[name];
     field.value = value === null || value === undefined ? '' : String(value);
     field.checked = value === true;
+    root.appendChild(field);
+  }
+  for (const type of ['panoramic', 'single', 'outdoor']) {
+    const field = new Element('input');
+    field.setAttribute('data-location-field', type + 'CourtCount');
+    field.value = String(context.locationAdminState.profile.courtCounts?.[type] ?? '');
     root.appendChild(field);
   }
   const photos = new Element();
@@ -148,6 +155,47 @@ test('editable station profiles preserve and deep-copy photo bindings; old respo
   editable.recommendationPhotos[0].isActive = false;
   assert.equal(original.recommendationPhotos[0].isActive, true);
   assert.deepEqual(plain(context.editableLocationProfile({ title: 'Legacy' }).recommendationPhotos), []);
+});
+
+test('station editor preserves a legacy total and sends the three counts and their sum once entered', async () => {
+  let saved;
+  const { context } = setup({
+    notificationApi: { updateLocation: async (_id, _version, profile) => { saved = plain(profile); } },
+  });
+  context.locationAdminState.profile.courtCount = 6;
+  const editor = editorFor(context);
+  const legacy = context.readLocationProfileFromEditor(editor, true);
+  assert.equal(legacy.courtCount, 6);
+  assert.equal(Object.hasOwn(legacy, 'courtCounts'), false);
+  for (const [type, count] of Object.entries({ panoramic: 4, single: 2, outdoor: 2 })) {
+    editor.querySelector('[data-location-field="' + type + 'CourtCount"]').value = String(count);
+  }
+  await context.saveLocationAdmin('DRAFT', editor);
+  assert.equal(saved.courtCount, 8);
+  assert.deepEqual(saved.courtCounts, { panoramic: 4, single: 2, outdoor: 2 });
+  assert.equal(context.locationCourtSummary(saved), 'Панорамик: 4 · Сингл: 2 · Открытый: 2');
+});
+
+test('station editor reloads a breakdown, rejects invalid inputs and accepts explicit zeros', () => {
+  const { context } = setup();
+  context.locationAdminState.profile = context.editableLocationProfile({
+    title: 'Станция', slug: 'station', courtCount: 6,
+    courtCounts: { panoramic: 4, single: 0, outdoor: 2 },
+  });
+  const editor = editorFor(context);
+  const panoramic = editor.querySelector('[data-location-field="panoramicCourtCount"]');
+  const outdoor = editor.querySelector('[data-location-field="outdoorCourtCount"]');
+  assert.equal(panoramic.value, '4');
+  assert.equal(outdoor.value, '2');
+  for (const invalid of ['-1', '1.5', '998']) {
+    panoramic.value = invalid;
+    assert.throws(() => context.readLocationProfileFromEditor(editor, true), /Всего не больше 999/);
+  }
+  panoramic.value = '';
+  outdoor.value = '';
+  const zero = context.readLocationProfileFromEditor(editor, true);
+  assert.equal(zero.courtCount, 0);
+  assert.deepEqual(plain(zero.courtCounts), { panoramic: 0, single: 0, outdoor: 0 });
 });
 
 test('photo validation rejects malformed IDs/types, duplicate pairs and more than 48 bindings', () => {
