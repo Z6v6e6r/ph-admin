@@ -86,6 +86,23 @@ client hash, exact VERIFIED mapping, pinned sale-period publication, policy dige
 and fresh provider-instance evidence. It additionally verifies the residency
 profile, ACTIVE state, purchase interval and supported capability.
 
+The isolated `lk-test` caller can use `X-Subscriptions-Lk-Test-Residency-Read-Token`
+instead of the general integration header. The named read flag must be enabled
+and the verified Viva provider client must match
+`SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_CLIENT_ID`. Set the dedicated token from the
+secret store as `lk-test-residency-read-v1.<64 lowercase hex>`. This token is
+rejected by the general context and refresh. The dedicated header is the only
+integration credential the isolated caller requires. The owner-specific context
+still requires fresh, already stored Residency evidence. A stale read does not
+initiate refresh.
+
+Use an isolated loopback instance with its own Mongo principal. It needs `find`
+on `subscription_instances`, `subscription_provider_mappings` and
+`subscription_policy_publications`, plus `listIndexes` for the repositories it
+initializes in verify-only mode. Keep index creation, publication commands,
+refresh and `SUBSCRIPTIONS_ACTIVATION_DEADLINE_WORKER_ENABLED` disabled. The
+instance reads existing records with the configured client-hash pepper.
+
 The read is non-mutating. It creates no entitlement or booking. Its validity ends
 at the earliest of 30 seconds, the instance expiry, mapping freshness deadline,
 and instance freshness deadline. LK must repeat the read before writing and bind

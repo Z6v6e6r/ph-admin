@@ -18,11 +18,16 @@ import {
 
 const HASH = 'a'.repeat(64);
 const TOKEN = 'runtime-context-token-'.repeat(2);
+const LK_TEST_TOKEN = 'lk-test-residency-read-v1.' + 'a'.repeat(64);
 const PEPPER = 'runtime-context-pepper-'.repeat(2);
 const NOW = '2026-08-20T10:00:00.000Z';
 const ENV_NAMES = [
   'SUBSCRIPTIONS_RUNTIME_CONTEXT_ENABLED',
   'SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED',
+  'SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED',
+  'SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_ENABLED',
+  'SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_TOKEN',
+  'SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_CLIENT_ID',
   'SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN',
   'SUBSCRIPTIONS_RUNTIME_CONTEXT_MAX_STALENESS_SECONDS',
   'SUBSCRIPTIONS_RUNTIME_TENANT_ID',
@@ -183,16 +188,22 @@ async function main(): Promise<void> {
   let mapping = mappingFixture();
   let publication = publicationFixture();
   let publications = [publication];
+  let identityReads = 0;
+  let repositoryReads = 0;
+  let actorClientId = instance.providerClientId;
   const identity = {
-    verifyTrustedBearer: async () => ({
-      actor: {
-        tenantKey: 'iSkq6G', clientId: instance.providerClientId,
-        issuer: 'issuer:prod', subject: 'subject:piter-1'
-      }
-    })
+    verifyTrustedBearer: async () => {
+      identityReads++;
+      return {
+        actor: {
+          tenantKey: 'iSkq6G', clientId: actorClientId,
+          issuer: 'issuer:prod', subject: 'subject:piter-1'
+        }
+      };
+    }
   } as any;
   const repository = {
-    connectReadOnly: async () => undefined,
+    connectReadOnly: async () => { repositoryReads++; },
     runtimeInstanceByProviderIdentity: async () => storedInstance,
     runtimeProviderMappingById: async () => mapping,
     runtimePolicyPublicationHistoryByType: async () => publications
@@ -410,6 +421,33 @@ async function main(): Promise<void> {
   assert.equal(Date.parse(resident.validUntil)-Date.parse(NOW),30000);
   assert.equal(resident.context.instance.state,'ACTIVE');
   assert.equal(resident.purchasedAt,instance.purchasedAt);
+
+  process.env.SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_TOKEN = LK_TEST_TOKEN;
+  process.env.SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_CLIENT_ID = instance.providerClientId;
+  process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'true';
+  process.env.SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_ENABLED = 'false';
+  const identitiesBefore = identityReads;
+  const repositoryBefore = repositoryReads;
+  await assert.rejects(service.resolveResidency('Bearer user', undefined, dto, LK_TEST_TOKEN), ForbiddenException);
+  process.env.SUBSCRIPTIONS_LK_TEST_RESIDENCY_READ_ENABLED = 'true';
+  await assert.rejects(service.resolveResidency('Bearer user', TOKEN, dto, LK_TEST_TOKEN), ForbiddenException);
+  await assert.rejects(service.resolveResidency('Bearer user', undefined, dto, TOKEN), ForbiddenException);
+  await assert.rejects(service.resolve('Bearer user', LK_TEST_TOKEN, dto), ForbiddenException);
+  await assert.rejects(service.authorizeResidencyRefresh('Bearer user', LK_TEST_TOKEN), ForbiddenException);
+  assert.equal(identityReads, identitiesBefore);
+  assert.equal(repositoryReads, repositoryBefore);
+
+  actorClientId = 'viva:other-test-actor';
+  await assert.rejects(service.resolveResidency('Bearer user', undefined, dto, LK_TEST_TOKEN), ForbiddenException);
+  assert.equal(repositoryReads, repositoryBefore);
+  actorClientId = instance.providerClientId;
+  delete process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN;
+  assert.deepEqual(await service.resolveResidency('Bearer user', undefined, dto, LK_TEST_TOKEN), resident);
+  process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN = LK_TEST_TOKEN;
+  await assert.rejects(service.authorizeResidencyRefresh('Bearer user', LK_TEST_TOKEN), ServiceUnavailableException);
+  process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN = TOKEN;
+  assert.equal((await service.authorizeResidencyRefresh('Bearer user', TOKEN)).providerClientId, actorClientId);
+  assert.deepEqual(await service.resolveResidency('Bearer user', TOKEN, dto), resident);
   storedInstance={...storedInstance!,activeFrom:'2026-08-20T09:00:01.000Z'};
   await assert.rejects(service.resolveResidency('Bearer user',TOKEN,dto),ForbiddenException);
   storedInstance={...storedInstance!,activeFrom:instance.activeFrom,activeTo:'2026-08-21T09:00:00.000Z'};
