@@ -71,6 +71,28 @@ rather than rolling back to a reader that cannot validate existing operations.
 Already created paid-carrier checkout operations require separate provider/payment
 reconciliation and are not repriced by this patch.
 
+### FPR benefit for existing residents
+
+`SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED=true` enables an optional
+`existingFprBenefit` on the authenticated refresh response. The default is off.
+The refresh returns the supplement for an eligible, owned v1 or v2 purchase
+without a tournament rule only if fenced publication v3 is published and
+effective, shares the same verified product mapping, and has exactly the
+reviewed FPR selectors `viva:direction:5278:type:839` and
+`viva:direction:5280:type:1013`. The supplement attests 50% for durations
+60/90/120. The purchase must precede the v3 effective time.
+
+The response carries both publication identities and digests. The original
+instance and sale-period policy, paid date, expiry and durable observation keep
+their existing binding. V3 purchases continue to use their own policy. There
+are no extra provider reads or persistence operations. The context expiry
+also bounds use of the supplement.
+
+Enable the supplement only after the paired LK consumer verifies its distinct
+binding and checks the exact FPR target, effective time and original expiry at
+quote and before booking. Turning the flag off stops new supplemental quotes.
+Previously saved booking operation identities and payment recovery remain valid.
+
 ## Authenticated read contract
 
 `POST /api/internal/subscriptions/residency-booking-context` accepts the existing
