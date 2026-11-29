@@ -48,6 +48,158 @@ export function bindingFixture(tournaments=false) {
   return { mapping, publications: [publication], fence: buildSubscriptionProjectionFence({ mapping, publication, previous: null }) };
 }
 
+function fprHistory(effectiveAt = '2026-11-10T12:30:00.000Z') {
+  const snapshot = bindingFixture();
+  const [previous] = snapshot.publications;
+  const [current] = bindingFixture(true).publications;
+  current.publicationId = 'publication:residency-fpr-v3';
+  current.policyVersion = 3;
+  current.effectiveAt = effectiveAt;
+  current.publishedAt = '2026-11-10T12:20:00.000Z';
+  current.runtimeProjection.policyVersion = 3;
+  current.runtimeProjection.effectiveAt = effectiveAt;
+  current.runtimeProjection.benefitRules.find((rule: any) => rule.category === 'TOURNAMENT')
+    .externalEventTypeIds = ['viva:direction:5280:type:1013', 'viva:direction:5278:type:839'];
+  previous.state = 'SUPERSEDED';
+  previous.supersededAt = current.publishedAt;
+  previous.supersededBy = current.publicationId;
+  snapshot.publications.push(current);
+  attestFprHistory(snapshot, current);
+  return snapshot;
+}
+
+function attestFprHistory(snapshot: ReturnType<typeof bindingFixture>, current: any) {
+  current.policyDigest = computeSubscriptionRuntimeProjectionDigest(current.runtimeProjection);
+  snapshot.fence = buildSubscriptionProjectionFence({ mapping: snapshot.mapping, publication: current, previous: snapshot.fence });
+}
+
+async function testExistingFprBenefit() {
+  const flag = 'SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED';
+  let snapshot = fprHistory();
+  let vivaFixture = providerFixture();
+  let fetches = 0;
+  let writes = 0;
+  const sourceBindings: Array<{ policyVersion: number; publicationId: string }> = [];
+  const identity: any = { authorizeResidencyRefresh: async () => actor };
+  const repository: any = {
+    binding: async () => snapshot,
+    persist: async (_: any, observation: any) => {
+      writes++;
+      assert.equal('existingFprBenefit' in observation, false);
+      sourceBindings.push(observation.binding);
+      return observation;
+    }
+  };
+  const viva: any = {
+    readResidencySubscriptionEvidence: async () => {
+      fetches++;
+      return vivaFixture;
+    }
+  };
+  class Service extends ResidencyProviderSyncService {
+    protected now() { return new Date(NOW); }
+  }
+  const service = new Service(identity, repository, viva);
+  const refresh = () => service.refresh('Bearer test', 'test-token', { clientSubscriptionId: 'subscription:residency-test' });
+
+  delete process.env[flag];
+  const disabled = await refresh();
+  assert.equal('existingFprBenefit' in disabled, false);
+  process.env[flag] = '1';
+  assert.deepEqual(await refresh(), disabled);
+  process.env[flag] = 'true';
+  const { existingFprBenefit: benefit, ...unchanged } = await refresh();
+  assert.deepEqual(unchanged, disabled);
+  const [previous, current] = snapshot.publications;
+  assert.deepEqual(benefit, {
+    schemaVersion: 1,
+    subscriptionInstanceId: disabled.context.subscriptionInstanceId,
+    sourcePublicationId: previous.publicationId,
+    sourcePolicyDigest: previous.policyDigest,
+    publicationId: current.publicationId,
+    policyVersion: 3,
+    policyDigest: current.policyDigest,
+    mappingId: current.mappingId,
+    dictionaryRevision: current.dictionaryRevision,
+    effectiveAt: current.effectiveAt,
+    ruleId: 'residency:tournament',
+    externalEventTypeIds: ['viva:direction:5278:type:839', 'viva:direction:5280:type:1013'],
+    durationMinutes: [60, 90, 120],
+    percentage: 50
+  });
+  assert.equal(disabled.runtimeCompatibility, RESIDENCY_BOOKING_COMPATIBILITY);
+  assert.equal(disabled.purchasedAt, '2026-11-10T12:00:00.000Z');
+  assert.equal(disabled.context.instance.activeFrom, disabled.purchasedAt);
+  assert.equal(disabled.context.instance.activeTo, '2026-12-10T12:00:00.000Z');
+  assert.equal(sourceBindings.at(-1)?.policyVersion, 2);
+
+  const legacyV1 = structuredClone(previous);
+  legacyV1.policyVersion = 1;
+  legacyV1.publicationId = 'publication:residency-v1';
+  legacyV1.runtimeProjection.policyVersion = 1;
+  legacyV1.policyDigest = computeSubscriptionRuntimeProjectionDigest(legacyV1.runtimeProjection);
+  previous.effectiveAt = '2026-11-10T12:15:00.000Z';
+  previous.publishedAt = '2026-11-10T12:10:00.000Z';
+  previous.runtimeProjection.effectiveAt = previous.effectiveAt;
+  previous.policyDigest = computeSubscriptionRuntimeProjectionDigest(previous.runtimeProjection);
+  legacyV1.supersededAt = previous.publishedAt;
+  legacyV1.supersededBy = previous.publicationId;
+  snapshot.publications.unshift(legacyV1);
+  const earlier = await refresh();
+  assert.equal(earlier.existingFprBenefit?.sourcePublicationId, legacyV1.publicationId);
+  assert.equal(earlier.context.instance.policyVersion, 1);
+
+  snapshot = fprHistory();
+  const effectiveAt = snapshot.publications[1].effectiveAt;
+  vivaFixture = providerFixture();
+  vivaFixture.transaction.paymentDate = effectiveAt;
+  const native = await refresh();
+  assert.equal(native.context.instance.policyVersion, 3);
+  assert.equal(native.context.instance.activeFrom, effectiveAt);
+  assert.equal('existingFprBenefit' in native, false);
+  assert.equal(native.context.policy.benefitRules.find(rule => rule.category === 'TOURNAMENT')?.percentage, 50);
+
+  vivaFixture = providerFixture();
+  snapshot = bindingFixture(); // A draft v3 is outside the fenced publication history.
+  assert.equal('existingFprBenefit' in await refresh(), false);
+  snapshot = fprHistory('2026-11-10T14:00:00.000Z');
+  assert.equal('existingFprBenefit' in await refresh(), false);
+  for (const mutate of [
+    (snapshot: ReturnType<typeof bindingFixture>, current: any) => {
+      current.publishedAt = '2026-11-10T14:00:00.000Z';
+      snapshot.publications[0].supersededAt = current.publishedAt;
+      attestFprHistory(snapshot, current);
+    },
+    (snapshot: ReturnType<typeof bindingFixture>, current: any) => {
+      current.runtimeProjection.benefitRules.find((rule: any) => rule.category === 'TOURNAMENT')
+        .externalEventTypeIds[0] = 'viva:direction:5281:type:1013';
+      attestFprHistory(snapshot, current);
+    },
+    (snapshot: ReturnType<typeof bindingFixture>, current: any) => {
+      current.mappingId = 'mapping:foreign';
+      attestFprHistory(snapshot, current);
+    },
+    (snapshot: ReturnType<typeof bindingFixture>) => {
+      snapshot.fence.binding.policyDigest = `sha256:${'0'.repeat(64)}`;
+    }
+  ]) {
+    snapshot = fprHistory();
+    mutate(snapshot, snapshot.publications[1]);
+    assert.equal('existingFprBenefit' in await refresh(), false);
+  }
+  snapshot = fprHistory();
+  snapshot.publications[1].state = 'DISABLED_FOR_NEW_OPERATIONS';
+  await assert.rejects(refresh, /Service Unavailable/);
+
+  snapshot = fprHistory();
+  vivaFixture.subscription.frozenUntil = '2026-11-11T12:00:00.000Z';
+  await assert.rejects(refresh, /Forbidden/);
+  // One provider read per refresh attempt and no additional database writes per grant.
+  assert.equal(fetches, writes + 1);
+  assert.equal(sourceBindings.some(binding => binding.policyVersion === 3), true);
+  console.log('Residency FPR supplement preserves historical binding and refuses unsupported grants');
+}
+
 async function main() {
   let cases = 0;
   assert.equal(normalize().eligible, true); assert.equal(normalize().purchaseAmountMinor, 79000); cases += 1;
@@ -113,11 +265,14 @@ async function main() {
 
   const env = ['SUBSCRIPTIONS_RESIDENCY_SYNC_STUDIO_ID', 'SUBSCRIPTIONS_RUNTIME_CONTEXT_MAX_STALENESS_SECONDS',
     'SUBSCRIPTIONS_RUNTIME_CONTEXT_ENABLED', 'SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED', 'SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED',
-    'SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN', 'SUBSCRIPTIONS_RUNTIME_HASH_PEPPER', 'SUBSCRIPTIONS_RUNTIME_TENANT_ID'];
+    'SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN', 'SUBSCRIPTIONS_RUNTIME_HASH_PEPPER', 'SUBSCRIPTIONS_RUNTIME_TENANT_ID',
+    'SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED'];
   const saved = env.map(k => process.env[k]);
   process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_STUDIO_ID = 'studio:test';
   process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_MAX_STALENESS_SECONDS = '60';
   try {
+    await testExistingFprBenefit();
+    delete process.env.SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED;
     process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_ENABLED = 'true';
     process.env.SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED = 'true';
     process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'true';
