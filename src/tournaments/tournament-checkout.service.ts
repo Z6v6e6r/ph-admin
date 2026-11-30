@@ -68,6 +68,17 @@ function matchesCopayTransaction(transaction: Row, operation: Row): boolean {
     && !hasCancellationOrRefund(transaction);
 }
 
+function matchesCopayBooking(booking: Row, operation: Row, required: { client?: boolean; exercise?: boolean } = {}): boolean {
+  return !hasCancellationOrRefund(booking)
+    && booking.waitlist !== true && booking.isWaitlist !== true
+    && ![booking.status, booking.state, booking.bookingStatus].some(status =>
+      /CANCEL|REFUND|FAIL|EXPIRE|DELETE|REJECT|WAIT(?:ING)?[_ -]?LIST/i.test(String(status ?? '')))
+    && agree([booking.id, booking.bookingId], operation.ownerReceipt.bookingId, true)
+    && agree([booking.clientId, booking.client?.id, booking.client?.clientId], operation.clientId, required.client)
+    && agree([booking.exerciseId, booking.exercise?.id], operation.exerciseId, required.exercise)
+    && agree([booking.studioId, booking.studio?.id], operation.studioId);
+}
+
 /** Same Viva v2 cart as LK1; only authenticated catalog data can supply product fields. */
 export function tournamentCheckoutProduct(row: Row, source: string, exerciseId: string): Row {
   const productId = str(row, ['id', 'productId', 'subscriptionId', 'clientSubscriptionId', 'oneTimeId', 'clientOneTimeId', 'uuid']);
@@ -116,19 +127,29 @@ export class TournamentCheckoutService {
   private async reconcileSubscriptionPayment(context: CheckoutContext, operation: Row, auth?: string): Promise<Row> {
     const receipt = operation.ownerReceipt;
     if (operation.state === 'OWNER_COMPLETED') return this.subscriptionPaymentView(operation);
+    if (operation.providerBookingId && operation.providerBookingId !== receipt.bookingId) {
+      return this.subscriptionPaymentView(operation);
+    }
     const raw = await this.vivaAdmin?.readTournamentCopayTransaction(receipt.transactionId).catch(() => undefined);
     const transaction = record(raw) && record(raw.data) ? raw.data : raw;
     if (!record(transaction) || !matchesCopayTransaction(transaction, operation)
       || (raw !== transaction && record(raw) && hasCancellationOrRefund(raw))) {
       return this.subscriptionPaymentView(operation);
     }
-    const bookings = await this.readProviderBookings(operation, auth).catch(() => []);
-    const booking = bookings.length === 1 ? bookings[0] : undefined;
-    if (!booking || hasCancellationOrRefund(booking)
-      || !agree([booking.id, booking.bookingId], receipt.bookingId, true)
-      || !agree([booking.clientId, booking.client?.id, booking.client?.clientId], operation.clientId, true)
-      || !agree([booking.exerciseId, booking.exercise?.id], operation.exerciseId, true)
-      || !agree([booking.studioId, booking.studio?.id], operation.studioId)) return this.subscriptionPaymentView(operation);
+    const bookings = await this.readProviderBookings(operation, auth, false, 'exact-copay-booking').catch(() => []);
+    const booking = bookings[0];
+    if (bookings.length !== 1 || !matchesCopayBooking(booking, operation)) {
+      return this.subscriptionPaymentView(operation);
+    }
+    if (!matchesCopayBooking(booking, operation, { client: true, exercise: true })) {
+      // The end-user list may omit the client ID. Read the exact exercise's active roster for that evidence.
+      const active = await this.vivaAdmin?.readActiveExerciseBookings(operation.exerciseId).catch(() => []);
+      const matches = (active ?? []).filter(row => row.id === receipt.bookingId);
+      if (matches.length !== 1 || matches[0].isCancelled !== false
+        || !matchesCopayBooking(matches[0], operation, { client: true })) {
+        return this.subscriptionPaymentView(operation);
+      }
+    }
     if (await this.persistence.completeTournamentCheckout(context.tournament.id, operation, receipt.bookingId, true)) {
       return this.subscriptionPaymentView({ ...operation, state: 'OWNER_COMPLETED' });
     }
@@ -405,16 +426,18 @@ export class TournamentCheckoutService {
       && operation.widgetId === context.tenantKey && operation.ownerCommand?.version === 1;
   }
 
-  private async readProviderBookings(operation: Row, auth?: string, history = false): Promise<Row[]> {
+  private async readProviderBookings(
+    operation: Row, auth?: string, history = false, binding: 'actor' | 'exact-copay-booking' = 'actor'
+  ): Promise<Row[]> {
     const storedBooking = operation.providerBookingId ?? operation.ownerReceipt?.bookingId;
     const tx = operation.ownerReceipt?.transactionId;
     if (operation.ownerCommand?.kind === 'CHECKOUT' ? !id(tx) : !id(storedBooking)) return [];
     const page = history ? '/history?includeCanceled=true&size=1000' : '?size=1000';
     const raw = await this.http(`https://api.vivacrm.ru/end-user/api/v2/${encodeURIComponent(operation.widgetId)}/bookings${page}`, auth);
     return this.rows(raw).filter(row => id(row.id)
-      && (row.exerciseId ?? row.exercise?.id) === operation.exerciseId
-      && (row.clientId ?? row.client?.id) === operation.clientId
       && (!storedBooking || row.id === storedBooking)
+      && (binding === 'exact-copay-booking' || ((row.exerciseId ?? row.exercise?.id) === operation.exerciseId
+        && (row.clientId ?? row.client?.id) === operation.clientId))
       && (operation.ownerCommand.kind !== 'CHECKOUT' || (row.transactionId ?? row.transactionStatus?.transactionId) === tx));
   }
 
