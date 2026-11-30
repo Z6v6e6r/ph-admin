@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
@@ -12,6 +12,8 @@ import { normalizeResidencyProviderFacts, residencyDigest, residencyFailure, res
   ResidencyProviderFacts, StoredResidencyObservation } from './residency-provider-observation';
 import { resolveSubscriptionSalePeriod } from './subscription-sale-period-resolver';
 
+const PAID_RESIDENCY_ORDER_AMOUNT_MINOR = 79_000;
+
 @Injectable()
 export class ResidencyProviderSyncService {
   constructor(private readonly identity: SubscriptionRuntimeContextService,
@@ -21,6 +23,22 @@ export class ResidencyProviderSyncService {
     const actor = await this.identity.authorizeResidencyRefresh(authorization, integrationToken);
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(dto.clientSubscriptionId)) residencyFailure('INSTANCE_ID_INVALID');
     return this.refreshOwned(actor, dto.clientSubscriptionId);
+  }
+
+  async activatePaidOrder(
+    authorization: string | undefined, integrationToken: string | undefined, dto: ResidencyActivationReadbackDto
+  ) {
+    const { clientSubscriptionId, providerTransactionId } = dto;
+    const id = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/;
+    if (typeof clientSubscriptionId !== 'string' || !id.test(clientSubscriptionId)
+      || typeof providerTransactionId !== 'string' || !id.test(providerTransactionId)) residencyFailure('ACTIVATION_ID_INVALID');
+    const actor = await this.identity.authorizeResidencyRefresh(authorization, integrationToken);
+    const result = await this.refreshOwned(actor, clientSubscriptionId, providerTransactionId);
+    return {
+      state: 'ACTIVE' as const, clientSubscriptionId, providerTransactionId,
+      activeFrom: result.context.instance.activeFrom, activeTo: result.context.instance.activeTo,
+      observedAt: result.observedAt, validUntil: result.validUntil
+    };
   }
 
   async readPilotObservation(
@@ -70,7 +88,8 @@ export class ResidencyProviderSyncService {
       || !saved.facts || saved.facts.providerClientId !== actor.providerClientId
       || saved.facts.clientSubscriptionId !== clientSubscriptionId || saved.facts.providerProductId !== RESIDENCY_PRODUCT_ID
       || saved.facts.eligible !== true || saved.facts.denialReason !== null
-      || (proof.providerTransactionId !== undefined && saved.facts.transactionId !== proof.providerTransactionId)) return null;
+      || (proof.providerTransactionId !== undefined && (saved.facts.transactionId !== proof.providerTransactionId
+        || saved.facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR))) return null;
 
     if (!saved.binding || !saved.evidence || !Number.isSafeInteger(saved.revision) || saved.revision < 1
       || !Number.isSafeInteger(saved.evidence.mappingRevision) || saved.evidence.mappingRevision < 2
@@ -177,13 +196,26 @@ export class ResidencyProviderSyncService {
     return { publication, binding };
   }
 
-  private async refreshOwned(actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string) {
+  private async refreshOwned(
+    actor: SubscriptionRuntimeIdentity,
+    clientSubscriptionId: string,
+    providerTransactionId?: string
+  ): Promise<ResidencyBookingContextResult> {
     const { studioId, ttl } = this.readConfig();
     const deadline = Date.now() + 8000;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (Date.now() >= deadline) residencyFailure('DEADLINE');
       const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
       const { source, facts, earliest } = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline);
+      if (providerTransactionId !== undefined) {
+        if (facts.transactionId !== providerTransactionId) {
+          throw new ConflictException({ code: 'RESIDENCY_ACTIVATION_TRANSACTION_MISMATCH' });
+        }
+        if (!facts.eligible) throw new ForbiddenException({ code: 'RESIDENCY_SYNC_' + facts.denialReason });
+        if (facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR) {
+          throw new ConflictException({ code: 'RESIDENCY_ACTIVATION_AMOUNT_MISMATCH' });
+        }
+      }
       const { publication, binding } = this.bindPurchase(snapshot, facts);
       const now = this.now().toISOString();
       const observation: StoredResidencyObservation = { schemaVersion: 1, sourceKind: 'VIVA_OWNED_SUBSCRIPTION_READ',
@@ -195,15 +227,19 @@ export class ResidencyProviderSyncService {
           instanceObservedAt: source.instanceObservedAt, productObservedAt: source.productObservedAt,
           mappingRevision: snapshot.mapping.revision }) };
       let stored: StoredResidencyObservation;
-      try { stored = await this.repository.persist(snapshot, observation, deadline); }
+      try { stored = await this.repository.persist(snapshot, observation, deadline, providerTransactionId !== undefined); }
       catch (error) {
         const code = error instanceof ServiceUnavailableException ? (error.getResponse() as { code?: string }).code : null;
         if (code === 'RESIDENCY_SYNC_BINDING_CHANGED' && attempt === 0) continue;
         throw error;
       }
       if (Date.now() >= deadline) residencyFailure('DEADLINE');
-      if (residencyDigest(stored.facts) !== residencyDigest(facts) || residencyDigest(stored.binding) !== residencyDigest(binding)
-        || stored.clientRefHash !== actor.clientRefHash || stored.refreshId !== observation.refreshId) residencyFailure('STORED_OBSERVATION_MISMATCH');
+      const sameRefresh = stored.refreshId === observation.refreshId
+        && residencyDigest(stored.facts) === residencyDigest(facts);
+      const paidOrderReplay = providerTransactionId !== undefined && stored.facts.eligible
+        && isDeepStrictEqual(this.purchaseIdentity(stored.facts), this.purchaseIdentity(facts));
+      if ((!sameRefresh && !paidOrderReplay) || !isDeepStrictEqual(stored.binding, binding)
+        || stored.clientRefHash !== actor.clientRefHash) residencyFailure('STORED_OBSERVATION_MISMATCH');
       return this.contextFor(facts, publication, stored, earliest, ttl);
     }
     return residencyFailure('REFRESH_CONFLICT');

@@ -51,6 +51,64 @@ export function bindingFixture(tournaments=false) {
   return { mapping, publications: [publication], fence: buildSubscriptionProjectionFence({ mapping, publication, previous: null }) };
 }
 
+async function testFirstPaidActivation() {
+  const clientSubscriptionId = 'subscription:residency-test';
+  const providerTransactionId = 'transaction:residency-test';
+  let evidence = providerFixture();
+  let writes = 0;
+  const identity = { authorizeResidencyRefresh: async (auth: string) => {
+    if (auth !== 'Bearer owner') throw new Error('unauthorized');
+    return actor;
+  } };
+  const repository = {
+    binding: async (tenant: string) => {
+      assert.equal(tenant, actor.tenantId);
+      return bindingFixture();
+    },
+    persist: async (_: unknown, observation: StoredResidencyObservation) => {
+      writes++;
+      return observation;
+    }
+  };
+  const viva = { readResidencySubscriptionEvidence: async (input: { clientId: string; clientSubscriptionId: string }) => {
+    assert.equal(input.clientId, actor.providerClientId);
+    assert.equal(input.clientSubscriptionId, clientSubscriptionId);
+    return structuredClone(evidence);
+  } };
+  class Service extends ResidencyProviderSyncService { protected now() { return new Date(NOW); } }
+  const service = new Service(identity as any, repository as any, viva as any);
+  const activate = (transaction = providerTransactionId, auth = 'Bearer owner') =>
+    service.activatePaidOrder(auth, 'synthetic', { clientSubscriptionId, providerTransactionId: transaction });
+
+  // Viva says both transactions are paid. Only the order's exact transaction may be used.
+  evidence.subscription.transactionId = evidence.transaction.id = 'transaction:other-paid';
+  await assert.rejects(() => activate(), (error: any) => error.getResponse()?.code === 'RESIDENCY_ACTIVATION_TRANSACTION_MISMATCH');
+  assert.equal(writes, 0);
+  for (const patch of [
+    (f: ReturnType<typeof providerFixture>) => { f.transaction.paymentStatus = f.transaction.status = 'PARTIALLY_PAID'; },
+    (f: ReturnType<typeof providerFixture>) => { f.transaction.refundSum = 1; },
+    (f: ReturnType<typeof providerFixture>) => { f.transaction.toPay = 78000; f.transaction.discount = f.transaction.products[0].discount = 1000; },
+    (f: ReturnType<typeof providerFixture>) => { f.transaction.toPay = 0; f.transaction.discount = f.transaction.products[0].discount = 79000; },
+    (f: ReturnType<typeof providerFixture>) => { f.transaction.client.id = 'client:other'; },
+    (f: ReturnType<typeof providerFixture>) => { f.transaction.products[0].id = 'product:other'; },
+    (f: ReturnType<typeof providerFixture>) => { f.subscription.subscriptionId = 'subscription:other'; },
+  ]) {
+    evidence = providerFixture();
+    patch(evidence);
+    await assert.rejects(() => activate());
+    assert.equal(writes, 0);
+  }
+  evidence = providerFixture();
+  await assert.rejects(() => activate(providerTransactionId, 'Bearer other'), /unauthorized/);
+  const result = await activate();
+  assert.equal(result.state, 'ACTIVE');
+  assert.equal(result.clientSubscriptionId, clientSubscriptionId);
+  assert.equal(result.providerTransactionId, providerTransactionId);
+  assert.equal(result.activeTo, '2026-12-10T12:00:00.000Z');
+  assert.equal(writes, 1);
+  console.log('First paid activation refuses another paid transaction and other invalid payment evidence before persist');
+}
+
 async function testObservationPreview() {
   const subscriptionId = 'subscription:residency-test';
   const directory = await mkdtemp(join(tmpdir(), 'residency-preview-'));
@@ -191,6 +249,9 @@ async function testObservationPreview() {
       observedAt: '2026-11-10T12:59:59.000Z', validUntil: '2026-11-10T13:00:29.000Z',
     });
     const recoveryReads = sourceReads;
+    stored = { ...originalStored, facts: { ...originalStored.facts, purchaseAmountMinor: 0 } };
+    await assert.rejects(() => proof());
+    stored = originalStored;
     await assert.rejects(() => proof('transaction:different'));
     await assert.rejects(() => proof(''));
     await assert.rejects(() => proof(transaction, 'Bearer foreign'), /unauthorized/);
@@ -300,6 +361,7 @@ async function main() {
     process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN = 'synthetic-integration-token-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER = 'synthetic-client-hash-pepper-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = actor.tenantId;
+    await testFirstPaidActivation();
     await testObservationPreview();
     let verified = 0;
     const trusted: any = { verifyTrustedBearer: async () => { verified++; return { actor: { tenantKey: actor.tenantId, clientId: actor.providerClientId } }; } };

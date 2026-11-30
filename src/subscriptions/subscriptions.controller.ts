@@ -461,6 +461,20 @@ export class SubscriptionTrustedShadowController {
     return this.residencySync.readActivationProof(authorization, integrationToken, dto);
   }
 
+  @Post('residency-activate-paid-order')
+  @SkipAdminMutationAudit()
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @Header('Referrer-Policy', 'no-referrer')
+  activatePaidResidencyOrder(
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-subscriptions-integration-token') integrationToken: string | undefined,
+    @Body() dto: ResidencyActivationReadbackDto
+  ) {
+    if (!this.residencySync) throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_DISABLED' });
+    return this.residencySync.activatePaidOrder(authorization, integrationToken, dto);
+  }
+
   @Post('residency-booking-refresh')
   @SkipAdminMutationAudit()
   @HttpCode(HttpStatus.OK)
