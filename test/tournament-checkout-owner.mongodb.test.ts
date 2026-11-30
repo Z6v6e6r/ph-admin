@@ -537,14 +537,28 @@ async function main() {
 
       let readback: Row = { ...transaction, status: 'WAITING' };
       let activeBooking: Row | null = booking;
+      let adminBookings: Row[] = [];
+      let adminReadUnavailable = false;
       let readbackUnavailable = false;
-      const viva = { readTournamentCopayTransaction: async (id: string) => {
-        assert.equal(id, transaction.id);
-        if (readbackUnavailable) throw new Error('Synthetic Viva timeout');
-        return readback;
-      } } as unknown as VivaAdminService;
+      let activeReadUnavailable = false;
+      const viva = {
+        readTournamentCopayTransaction: async (id: string) => {
+          assert.equal(id, transaction.id);
+          if (readbackUnavailable) throw new Error('Synthetic Viva timeout');
+          return readback;
+        },
+        readActiveExerciseBookings: async (id: string) => {
+          assert.equal(id, exerciseId);
+          if (adminReadUnavailable) throw new Error('Synthetic Viva timeout');
+          return adminBookings;
+        }
+      } as unknown as VivaAdminService;
       const reconciler = new TournamentCheckoutService(f.tournaments, f.repo, viva);
-      (reconciler as any).http = async (url: string) => url.includes('/history?') || !activeBooking ? [] : [activeBooking];
+      (reconciler as any).http = async (url: string) => {
+        if (url.includes('/history?')) return [];
+        if (activeReadUnavailable) throw new Error('Synthetic Viva timeout');
+        return activeBooking ? [activeBooking] : [];
+      };
       const query = () => reconciler.reconcile(exerciseId, token);
       assert.equal((await query()).state, 'PAYMENT_PENDING');
       for (const invalid of [{ id: 'wrong-tx' }, { toPayMinor: 49999 }, { transactionStatus: 'WAITING' },
@@ -560,9 +574,44 @@ async function main() {
       assert.equal((await query()).state, 'PAYMENT_PENDING');
       assert.deepEqual(await collection.findOne({ id: name }), before);
       readbackUnavailable = false;
+      const adminBooking = { id: booking.id, client: { id: booking.clientId }, isCancelled: false };
+      adminBookings = [adminBooking];
+      activeBooking = null;
+      assert.equal((await query()).state, 'PAYMENT_PENDING');
+      activeReadUnavailable = true;
+      assert.equal((await query()).state, 'PAYMENT_PENDING');
+      assert.deepEqual(await collection.findOne({ id: name }), before);
+      activeReadUnavailable = false;
       activeBooking = { ...booking, isCancelled: true };
       assert.equal((await query()).state, 'PAYMENT_PENDING');
-      activeBooking = booking;
+      const incompleteBooking = { id: booking.id, exercise: { id: exerciseId }, isCancelled: false };
+      for (const invalid of [
+        { isCancelled: true }, { state: 'CANCELLED' }, { client: { id: 'another-client' } },
+        { exercise: { id: 'another-exercise' } }
+      ]) {
+        activeBooking = { ...incompleteBooking, ...invalid };
+        assert.equal((await query()).state, 'PAYMENT_PENDING');
+        assert.deepEqual(await collection.findOne({ id: name }), before);
+      }
+      // The end-user booking response can omit the client's ID. The admin exercise roster provides it.
+      activeBooking = incompleteBooking;
+      for (const invalid of [
+        { id: 'another-booking' }, { bookingId: 'another-booking' }, { client: { id: 'another-client' } },
+        { exerciseId: 'another-exercise' }, { studioId: 'another-studio' },
+        { isCancelled: true }, { isCancelled: undefined }, { status: 'WAITLIST' },
+        { state: 'WAITLIST' }, { status: 'ACTIVE', state: 'CANCELLED' }, { bookingStatus: 'REFUNDED' }
+      ]) {
+        adminBookings = [{ ...adminBooking, ...invalid }];
+        assert.equal((await query()).state, 'PAYMENT_PENDING');
+        assert.deepEqual(await collection.findOne({ id: name }), before);
+      }
+      adminBookings = [adminBooking, adminBooking];
+      assert.equal((await query()).state, 'PAYMENT_PENDING');
+      adminBookings = [adminBooking];
+      adminReadUnavailable = true;
+      assert.equal((await query()).state, 'PAYMENT_PENDING');
+      assert.deepEqual(await collection.findOne({ id: name }), before);
+      adminReadUnavailable = false;
       for (const reply of await Promise.all([query(), query(), query()])) {
         assert.deepEqual(reply, { state: 'COMPLETED', bookingId: booking.id, transactionId: transaction.id,
           requestOperationId: request.operationId });
