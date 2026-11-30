@@ -127,6 +127,15 @@ export class SubscriptionRuntimeContextService {
     if (expected.length < 32 || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
       throw new UnauthorizedException({ code: 'RESIDENCY_WORKER_AUTH_REQUIRED' });
     }
+    return this.residencyBackgroundIdentity(providerClientId);
+  }
+
+  /** For the in-process Viva reader. No caller-supplied tenant or browser identity is used. */
+  residencyBackgroundIdentity(providerClientId: string): SubscriptionRuntimeIdentity {
+    this.assertEnabled();
+    if (!this.flag('SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED') || !this.flag('SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED')) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_WORKER_DISABLED' });
+    }
     const tenantId = this.requireConfiguredId('SUBSCRIPTIONS_RUNTIME_TENANT_ID');
     const pepper = String(process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER ?? '');
     if (Buffer.byteLength(pepper, 'utf8') < 32 || !ID_PATTERN.test(providerClientId)) {

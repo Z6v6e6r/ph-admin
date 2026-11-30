@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { RESIDENCY_PRODUCT_ID } from './residency-booking-policy';
 
+export const PAID_RESIDENCY_ORDER_AMOUNT_MINOR = 79_000;
+
 export type ProviderObject = Record<string, any>;
 export const residencyDigest = (value: unknown): string => {
   const stable = (v: any): any => Array.isArray(v) ? v.map(stable) : v && typeof v === 'object'
@@ -92,6 +94,57 @@ function rawProviderDate(value: unknown): string | null {
   return value as string;
 }
 
+export function residencyClientAliases(row: ProviderObject) {
+  return [row.clientId, row.client?.id, row.client?.uuid, row.client?.clientId];
+}
+
+export function residencyTransactionAliases(subscription: ProviderObject) {
+  return [subscription.transactionId, subscription.transactionUuid, subscription.transaction?.id, subscription.transaction?.uuid];
+}
+
+function residencyCancelled(row: ProviderObject) {
+  return Boolean(row.cancelledAt || row.canceledAt || row.cancellationDate || row.cancelled || row.canceled
+    || [row.status, row.state, row.processingStatus].some(value => /CANCEL|VOID|REVOK/i.test(String(value ?? ''))));
+}
+
+function residencyRefunded(row: ProviderObject) {
+  if ((row.transactionRefunds != null && !Array.isArray(row.transactionRefunds))
+    || (row.refundSum != null && (!Number.isSafeInteger(row.refundSum) || row.refundSum < 0))
+    || (row.refunded != null && typeof row.refunded !== 'boolean')) residencyFailure('REFUND_SHAPE');
+  return Boolean(row.refundedAt || row.refunded === true || Number(row.refundSum) > 0
+    || (row.refundStatus != null && row.refundStatus !== 'NONE')
+    || row.transactionRefunds?.some((refund: ProviderObject | null) => refund?.status !== 'FAILED'));
+}
+
+/** Admission for the unchanged, paid public offer. Currency is implicit in the Viva tenant contract. */
+export function validateResidencyPublicPayment(transaction: ProviderObject, now: number) {
+  const status = exactProviderId([transaction.status, transaction.state, transaction.paymentStatus]);
+  if (!Array.isArray(transaction.products)) residencyFailure('PAYMENT_LINES');
+  const lines = transaction.products.map(providerObject);
+  if (residencyCancelled(transaction) || residencyRefunded(transaction) || /REFUND/.test(status)
+    || lines.some(line => residencyCancelled(line) || residencyRefunded(line))) return null;
+  if (status === 'COMPLETED') residencyFailure('PAYMENT_STATUS_UNSUPPORTED');
+  if (status !== 'PAID') return null;
+  if (transaction.toPay === 0 && transaction.paymentMethod === 'NO_PAYMENT') return null;
+  const [line] = lines;
+  if (lines.length !== 1 || line.type !== 'SUBSCRIPTION' || line.count !== 1) residencyFailure('PAYMENT_LINES');
+  exactProviderId([line.id, line.uuid, line.productId, line.product?.id, transaction.productId], RESIDENCY_PRODUCT_ID);
+  if (transaction.toPay !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+    || !Number.isSafeInteger(line.cost) || !Number.isSafeInteger(line.discount)
+    || line.discount < 0 || line.cost - line.discount !== transaction.toPay
+    || transaction.sum !== line.cost || transaction.discount !== line.discount
+    || typeof transaction.paymentMethod !== 'string' || !transaction.paymentMethod.trim()
+    || transaction.paymentMethod === 'NO_PAYMENT'
+    || [transaction.currency, line.currency].some(currency => currency != null && currency !== 'RUB')) {
+    residencyFailure('PAYMENT_AMOUNTS');
+  }
+  const paid = providerPaymentInstant(transaction.paymentDate);
+  const created = providerPaymentInstant(transaction.createDate);
+  if (paid.ceilMs > now || BigInt(paid.exactNs) < BigInt(created.exactNs)) residencyFailure('PAYMENT_DATE');
+  const until = paid.floorMs + 30 * 86400000;
+  return now < until ? { paidAt: paid.floorMs, until } : null;
+}
+
 export interface ResidencyProviderFacts {
   providerClientId: string;
   clientSubscriptionId: string;
@@ -124,11 +177,11 @@ export function normalizeResidencyProviderFacts(input: {
   const s = providerObject(input.subscription), t = providerObject(input.transaction);
   exactProviderId([s.subscriptionId, s.clientSubscriptionId, s.id, s.uuid], input.clientSubscriptionId);
   exactProviderId([s.productId, s.subscriptionProductId, s.product?.id, s.product?.uuid], RESIDENCY_PRODUCT_ID);
-  const clientAliases = [s.clientId, s.client?.id, s.client?.uuid, s.client?.clientId].filter(v => v != null);
+  const clientAliases = residencyClientAliases(s).filter(v => v != null);
   if (clientAliases.length) exactProviderId(clientAliases, input.providerClientId);
-  const transactionId = exactProviderId([s.transactionId, s.transactionUuid, s.transaction?.id, s.transaction?.uuid]);
+  const transactionId = exactProviderId(residencyTransactionAliases(s));
   exactProviderId([t.id, t.uuid, t.transactionId], transactionId);
-  exactProviderId([t.clientId, t.client?.id, t.client?.uuid, t.client?.clientId], input.providerClientId);
+  exactProviderId(residencyClientAliases(t), input.providerClientId);
   if (!Array.isArray(t.products) || t.products.length !== 1) residencyFailure('PAYMENT_LINES');
   const line = providerObject(t.products[0]);
   exactProviderId([line.id, line.uuid, line.productId, line.product?.id, t.productId], RESIDENCY_PRODUCT_ID);
@@ -161,11 +214,12 @@ export function normalizeResidencyProviderFacts(input: {
   const refunds = (t.transactionRefunds ?? []) as ProviderObject[];
   const refund = !!t.refundedAt || !!s.refundedAt || (t.refundSum ?? 0) > 0 || (s.refundSum ?? 0) > 0
     || [s, t, line].some(row => row.refunded === true || (row.refundStatus != null && row.refundStatus !== 'NONE'))
-    || refunds.some(r => !r || r.status !== 'FAILED');
+    || refunds.some(r => !r || r.status !== 'FAILED') || residencyRefunded(line) || residencyRefunded(s);
   // These timestamps belong to provider hold/counter bookkeeping. Presence is a conservative
   // denial; no timezone is guessed to turn ambiguous hold evidence into permission.
   const frozen = ['holdUntil', 'frozenUntil', 'frozenAt'].some(key => rawProviderDate(s[key]) !== null);
-  const denialReason = frozen ? 'FROZEN'
+  const denialReason = [s, t, line].some(residencyCancelled) ? 'CANCELLED'
+    : frozen ? 'FROZEN'
     : refund ? 'REFUND_OR_PENDING_REFUND'
       : paymentStatus !== 'PAID' ? 'NOT_PAID'
         : !['NEW', 'ACTIVE'].includes(providerStatus) ? 'NOT_ACTIVE'
