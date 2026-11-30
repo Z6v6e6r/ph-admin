@@ -111,7 +111,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
 
   async persist(
     snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
-    deadline = Date.now() + 5000, paidOrder = false
+    deadline = Date.now() + 5000, paidOrder = false, publicPayment = false
   ): Promise<StoredResidencyObservation> {
     const times = [observation.evidence.productObservedAt, observation.evidence.instanceObservedAt, observation.updatedAt].map(Date.parse);
     if (observation.schemaVersion !== 1 || observation.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
@@ -165,6 +165,17 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           || residencyDigest([...publications].sort((a, b) => a.policyVersion - b.policyVersion))
           !== residencyDigest([...snapshot.publications].sort((a, b) => a.policyVersion - b.policyVersion))) {
           residencyFailure('BINDING_CHANGED');
+        }
+        if (publicPayment) {
+          const projectorEnabled = ['SUBSCRIPTIONS_INSTANCE_PROJECTOR_CONTRACTS_ENABLED',
+            'SUBSCRIPTIONS_INSTANCE_PROJECTOR_READINESS_ENABLED'].some(name =>
+            /^(true|1|yes)$/i.test((process.env[name] ?? '').trim()));
+          const checkpoint = await db.collection('subscription_instance_projector_checkpoints').findOne({
+            tenantId: observation.tenantId, providerProductId: RESIDENCY_PRODUCT_ID
+          }, { session, projection: { _id: 1 } });
+          if (projectorEnabled || snapshot.fence.lastProjectorReconciliationDigest !== null || checkpoint) {
+            residencyFailure('PUBLIC_PROJECTOR_STATE');
+          }
         }
         if (paidOrder) {
           const anotherInstance = await observations.findOne({

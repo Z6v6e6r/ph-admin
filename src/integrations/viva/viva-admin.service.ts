@@ -11,7 +11,12 @@ import { createHash } from 'crypto';
 import { Collection, Db, MongoClient } from 'mongodb';
 import { DEFAULT_DIALOGS_MONGODB_DB } from '../../common/constants/dialogs-mongo.constants';
 import { ensureMongoIndex, isMongoIndexReadinessError } from '../../common/mongo-index.guard';
+import { RESIDENCY_PRODUCT_ID } from '../../subscriptions/residency-booking-policy';
+import { exactProviderId, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
+  residencyFailure, residencyTransactionAliases, validateResidencyPublicPayment } from '../../subscriptions/residency-provider-observation';
 import type { TournamentMechanicsParticipant } from '../../tournaments/tournaments.types';
+
+type ResidencyAdminReader = (path: string) => Promise<Record<string, unknown>>;
 
 export type VivaClientCabinetStatus = 'FOUND' | 'NOT_FOUND' | 'DISABLED';
 
@@ -671,14 +676,139 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
   /** GET-only, exact owned-client coverage. Never exports an admin token or unrelated subscriptions. */
   async readResidencySubscriptionEvidence(input: {
-    clientId: string; clientSubscriptionId: string; studioId: string; deadline?: number;
+    clientId: string; clientSubscriptionId: string; studioId: string; deadline?: number; requireUniqueTransaction?: boolean;
   }): Promise<{ subscription: Record<string, unknown>; transaction: Record<string, unknown>;
     instanceObservedAt: string; productObservedAt: string; productEvidenceRef: string }> {
     const id = (v: string) => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(v);
-    const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
-    if (!['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED ?? '').toLowerCase())
-      || ![input.clientId, input.clientSubscriptionId, input.studioId].every(id)) return fail();
+    const fail = (): never => residencyFailure('PROVIDER_UNAVAILABLE');
+    if (![input.clientId, input.clientSubscriptionId, input.studioId].every(id)) return fail();
     const deadline = Math.min(Date.now() + 8000, input.deadline ?? Infinity);
+    const read = await this.residencyAdminReader(deadline);
+    const productId = RESIDENCY_PRODUCT_ID;
+    const productQuery = new URLSearchParams({ clientId: input.clientId, studioId: input.studioId });
+    const productStartedAt = new Date().toISOString();
+    const productRead = read(`/api/v1/products/subscriptions/${productId}?${productQuery}`);
+    const instancesRead = async () => {
+      const startedAt = new Date().toISOString();
+      const subscriptions = await this.residencyOwnedSubscriptions(read, input.clientId);
+      const subscription = subscriptions.get(input.clientSubscriptionId);
+      if (!subscription) return fail();
+      if (input.requireUniqueTransaction) {
+        const transactionId = exactProviderId(residencyTransactionAliases(subscription));
+        if (this.residencyTransactionMatches(subscriptions, transactionId).length !== 1) return fail();
+      }
+      return { subscription, startedAt };
+    };
+    // Settle both reads even when one fails; no orphaned requests or unhandled rejection.
+    const [productResult, instancesResult] = await Promise.allSettled([productRead, instancesRead()]);
+    if (productResult.status !== 'fulfilled' || instancesResult.status !== 'fulfilled') return fail();
+    const product = productResult.value, { subscription, startedAt } = instancesResult.value;
+    if (product.id !== productId || product.productType !== 'SUBSCRIPTION' || product.validityDays !== 30
+      || product.hasStudioLimitation !== false || !Array.isArray(product.availableStudios)
+      || product.availableStudios.length !== 0) return fail();
+    const transactionId = exactProviderId(residencyTransactionAliases(subscription));
+    const transaction = await read(`/api/v1/transactions/${encodeURIComponent(transactionId)}`).catch(() => fail());
+    const productEvidenceRef = 'evidence:residency-product:' + createHash('sha256')
+      .update(JSON.stringify({ productId, validityDays: 30, allStations: true,
+        studioId: input.studioId, observedAt: productStartedAt, raw: product })).digest('hex');
+    return { subscription, transaction, instanceObservedAt: startedAt,
+      productObservedAt: productStartedAt, productEvidenceRef };
+  }
+
+  /** The existing Viva admin transaction list, including open transactions on every scan. */
+  async scanResidencyTransactions(expectedStudios: number, studioId: string, deadline: number) {
+    const read = await this.residencyAdminReader(deadline);
+    const studios = await this.residencyPages(read, '/api/v1/studios', {}, 100, 100,
+      row => exactProviderId([row.id]));
+    if (studios.size !== expectedStudios || !studios.has(studioId)) residencyFailure('STUDIO_SCOPE');
+    const transactions = new Map<string, { clientId: string; status: string }>();
+    for (const id of studios.keys()) {
+      const page = await this.residencyPages(read, '/api/v1/transactions',
+        { studioId: id, productIds: RESIDENCY_PRODUCT_ID, sort: 'createDate,DESC' }, 100, 100,
+        row => exactProviderId([row.id, row.uuid, row.transactionId]));
+      for (const [transactionId, row] of page) {
+        if (!Array.isArray(row.products) || !row.products.some(value => {
+          const line = providerObject(value);
+          return [line.id, line.uuid, line.productId, line.product?.id].includes(RESIDENCY_PRODUCT_ID);
+        })) residencyFailure('PRODUCT_FILTER_MISMATCH');
+        const entry = { clientId: exactProviderId(residencyClientAliases(row)),
+          status: exactProviderId([row.status, row.state, row.paymentStatus]) };
+        const previous = transactions.get(transactionId);
+        if (previous && (previous.clientId !== entry.clientId || previous.status !== entry.status)) {
+          residencyFailure('TRANSACTION_LIST_DRIFT');
+        }
+        transactions.set(transactionId, entry);
+      }
+    }
+    return [...transactions].filter(([, row]) => ['PAID', 'COMPLETED'].includes(row.status))
+      .map(([transactionId, { clientId }]) => ({ transactionId, clientId }));
+  }
+
+  async readResidencyPaymentCandidate(input: { clientId: string; transactionId: string }, deadline: number) {
+    const read = await this.residencyAdminReader(Math.min(deadline, Date.now() + 8000));
+    const transaction = await read(`/api/v1/transactions/${encodeURIComponent(input.transactionId)}`);
+    const tx = providerObject(transaction);
+    exactProviderId([tx.id, tx.uuid, tx.transactionId], input.transactionId);
+    exactProviderId(residencyClientAliases(tx), input.clientId);
+    const payment = validateResidencyPublicPayment(tx, Date.now());
+    if (!payment) return null;
+    const subscriptions = await this.residencyOwnedSubscriptions(read, input.clientId);
+    const matches = this.residencyTransactionMatches(subscriptions, input.transactionId);
+    if (matches.length > 1) residencyFailure('PAYMENT_INSTANCE_AMBIGUOUS');
+    const match = matches[0];
+    if (!match) return { ...payment, clientSubscriptionId: null, eligible: false, reversed: false };
+    const [clientSubscriptionId, subscription] = match;
+    const facts = normalizeResidencyProviderFacts({ providerClientId: input.clientId, clientSubscriptionId,
+      subscription, transaction, observedAt: new Date().toISOString() });
+    return { ...payment, clientSubscriptionId, eligible: facts.eligible,
+      reversed: ['CANCELLED', 'REFUND_OR_PENDING_REFUND'].includes(facts.denialReason ?? '')
+        || ['REFUNDED'].includes(facts.providerStatus) };
+  }
+
+  private residencyTransactionMatches(subscriptions: Map<string, Record<string, unknown>>, transactionId: string) {
+    return [...subscriptions].filter(([, row]) => {
+      const links = residencyTransactionAliases(row).filter(value => value != null);
+      return links.includes(transactionId) && exactProviderId(links) === transactionId;
+    });
+  }
+
+  private residencyOwnedSubscriptions(read: ResidencyAdminReader, clientId: string) {
+    return this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/subscriptions`,
+      { includeFinished: 'true' }, 200, 25, row => exactProviderId([row.subscriptionId, row.clientSubscriptionId, row.id, row.uuid]));
+  }
+
+  private async residencyPages(read: ResidencyAdminReader, path: string, query: Record<string, string>,
+    size: number, maxPages: number, identify: (row: Record<string, unknown>) => string) {
+    const rows = new Map<string, Record<string, unknown>>();
+    let total: unknown, pages: unknown;
+    for (let page = 0; page < maxPages; page += 1) {
+      const payload = await read(`${path}?${new URLSearchParams({ ...query, size: String(size), page: String(page) })}`);
+      if (page === 0) { total = payload.totalElements; pages = payload.totalPages; }
+      if (!Array.isArray(payload.content) || payload.content.length > size || payload.number !== page
+        || !Number.isSafeInteger(total) || Number(total) < 0 || !Number.isSafeInteger(pages)
+        || Number(pages) < 0 || Number(pages) > maxPages || payload.totalElements !== total
+        || payload.totalPages !== pages || payload.numberOfElements !== payload.content.length
+        || payload.last !== (page >= Number(pages) - 1)) residencyFailure('PAGINATION');
+      for (const item of payload.content) {
+        const row = providerObject(item);
+        const id = identify(row);
+        if (rows.has(id)) residencyFailure('PAGINATION_DUPLICATE');
+        rows.set(id, row);
+      }
+      if (payload.last) {
+        if (rows.size !== total || (total === 0 ? ![0, 1].includes(Number(pages)) : page + 1 !== pages)) {
+          residencyFailure('PAGINATION');
+        }
+        return rows;
+      }
+      if (!payload.content.length || rows.size >= Number(total)) residencyFailure('PAGINATION');
+    }
+    return residencyFailure('PAGINATION_LIMIT');
+  }
+
+  private async residencyAdminReader(deadline: number): Promise<ResidencyAdminReader> {
+    const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
+    if (!['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED ?? '').toLowerCase())) return fail();
     const bounded = async <T>(work: () => Promise<T>): Promise<T> => {
       const remaining = Math.floor(deadline - Date.now());
       if (!Number.isFinite(remaining) || remaining <= 0) return fail();
@@ -693,13 +823,13 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       const base = new URL(resolved.config.baseUrl);
       if (base.origin !== 'https://api.vivacrm.ru' || base.username || base.password) return fail();
     } catch { return fail(); }
-    const read = async (path: string): Promise<Record<string, unknown>> => {
+    return async (path: string): Promise<Record<string, unknown>> => {
       const remaining = deadline - Date.now();
       if (remaining <= 0) return fail();
       const url = new URL(path, 'https://api.vivacrm.ru').toString();
       const response = await fetch(url, { method: 'GET', redirect: 'error',
         headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(remaining) });
+        signal: AbortSignal.timeout(Math.min(remaining, 8000)) });
       if (response.status !== 200 || response.redirected || response.url !== url) return fail();
       const reader = response.body?.getReader();
       if (!reader) return fail();
@@ -717,58 +847,6 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         return parsed;
       } finally { reader.releaseLock(); }
     };
-    const productId = '4037a3a3-e551-4f9a-a9db-1410e46b8635';
-    const productQuery = new URLSearchParams({ clientId: input.clientId, studioId: input.studioId });
-    const productStartedAt = new Date().toISOString();
-    const productRead = read(`/api/v1/products/subscriptions/${productId}?${productQuery}`);
-    const instancesRead = async () => {
-      let total: number | undefined; let totalPages: number | undefined;
-      const ids = new Set<string>(); let selected: Record<string, unknown> | undefined;
-      let count = 0;
-      const startedAt = new Date().toISOString();
-      for (let page = 0; page < 25; page += 1) {
-        const payload = await read(`/api/v1/clients/${encodeURIComponent(input.clientId)}/subscriptions?includeFinished=true&size=200&page=${page}`);
-        if (!Array.isArray(payload.content) || payload.number !== page || typeof payload.last !== 'boolean'
-          || !Number.isSafeInteger(payload.totalElements) || Number(payload.totalElements) < 0
-          || !Number.isSafeInteger(payload.totalPages) || Number(payload.totalPages) < 0
-          || payload.numberOfElements !== payload.content.length) return fail();
-        if (page === 0) { total = Number(payload.totalElements); totalPages = Number(payload.totalPages); }
-        if (payload.totalElements !== total || payload.totalPages !== totalPages) return fail();
-        for (const value of payload.content) {
-          if (!this.isRecord(value)) return fail();
-          const aliases = [value.subscriptionId, value.clientSubscriptionId, value.id, value.uuid].filter(v => v != null);
-          if (!aliases.length || aliases.some(v => typeof v !== 'string' || !id(v) || v !== aliases[0])) return fail();
-          const instanceId = aliases[0] as string;
-          if (ids.has(instanceId)) return fail();
-          ids.add(instanceId); count += 1;
-          if (instanceId === input.clientSubscriptionId) selected = value;
-        }
-        if (payload.last) {
-          if (count !== total || (total === 0 ? totalPages !== 0 : page + 1 !== totalPages)) return fail();
-          if (!selected) throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_OWNED_SUBSCRIPTION_NOT_FOUND' });
-          return { subscription: selected, startedAt };
-        }
-        if (!payload.content.length || count >= Number(total)) return fail();
-      }
-      return fail();
-    };
-    // Settle both reads even when one fails; no orphaned requests or unhandled rejection.
-    const [productResult, instancesResult] = await Promise.allSettled([productRead, instancesRead()]);
-    if (productResult.status !== 'fulfilled' || instancesResult.status !== 'fulfilled') return fail();
-    const product = productResult.value, { subscription, startedAt } = instancesResult.value;
-    if (product.id !== productId || product.productType !== 'SUBSCRIPTION' || product.validityDays !== 30
-      || product.hasStudioLimitation !== false || !Array.isArray(product.availableStudios)
-      || product.availableStudios.length !== 0) return fail();
-    const transactionIds = [subscription.transactionId, subscription.transactionUuid,
-      this.isRecord(subscription.transaction) ? subscription.transaction.id : undefined,
-      this.isRecord(subscription.transaction) ? subscription.transaction.uuid : undefined].filter(v => v != null);
-    if (!transactionIds.length || transactionIds.some(v => typeof v !== 'string' || !id(v) || v !== transactionIds[0])) return fail();
-    const transaction = await read(`/api/v1/transactions/${encodeURIComponent(transactionIds[0] as string)}`).catch(() => fail());
-    const productEvidenceRef = 'evidence:residency-product:' + createHash('sha256')
-      .update(JSON.stringify({ productId, validityDays: 30, allStations: true,
-        studioId: input.studioId, observedAt: productStartedAt, raw: product })).digest('hex');
-    return { subscription, transaction, instanceObservedAt: startedAt,
-      productObservedAt: productStartedAt, productEvidenceRef };
   }
 
   async inspectSubscriptionProduct(input: {
