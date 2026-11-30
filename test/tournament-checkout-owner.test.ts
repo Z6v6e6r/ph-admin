@@ -3,6 +3,7 @@ import * as assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { TRUSTED_TOURNAMENT_CLIENT } from '../src/tournaments/tournaments.types';
+import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { TournamentsController } from '../src/tournaments/tournaments.controller';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { TournamentsService } from '../src/tournaments/tournaments.service';
@@ -81,10 +82,15 @@ function fixture() {
     } },
   });
   let copayProof: Row | undefined;
+  let rosterProof: Row[] = [];
   let response: () => Promise<unknown> = async () => ({ transactionId: 'provider-original', paymentUrl: 'https://pay.example/original' });
   const make = () => {
     const service = new TournamentCheckoutService(tournaments, persistence as TournamentsPersistenceService,
-      { readTournamentCopayTransaction: async () => copayProof } as never);
+      { readTournamentCopayTransaction: async () => copayProof,
+        readActiveExerciseBookings: async (target: string) => {
+          assert.equal(target, exerciseId);
+          return clone(rosterProof);
+        } } as never);
     (service as any).http = async (url: string, header: string, body?: Row) => {
       assert.equal(header, auth); calls.push({ url, ...(body ? { body: clone(body) } : {}) });
       if (body) return response();
@@ -98,6 +104,7 @@ function fixture() {
   };
   return { service: make(), restart: make, row, exercise, products, calls, persistence, tournaments, bookings, ratingClientIds,
     setCopayProof: (value: Row) => { copayProof = value; },
+    setRosterProof: (value: Row[]) => { rosterProof = value; },
     setVerifiedActor: (value: Row) => { verifiedActor = value; },
 
     setRating: (value: number) => { rating = value; }, setResponse: (value: typeof response) => { response = value; },
@@ -132,6 +139,89 @@ test('subscription purchase keeps subscription identifiers and tournament bookin
     bookingRequests: [{ exerciseId, client: null, comment: null, marketingAttribution: {} }],
     clientSubscriptionId: 'provider-owned-subscription', subscriptionId: 'catalog-subscription' }]);
   assert.ok(f.calls.some(c => c.url.endsWith('/products/subscriptions?exerciseId=synthetic-exercise')));
+  assert.equal(postCalls(f).length, 1);
+});
+
+const residencyCart = { productId: RESIDENCY_PRODUCT_ID, source: 'subscription' };
+const residencyProduct = { id: RESIDENCY_PRODUCT_ID, name: 'Резидентство ПадлхАБ', type: 'SUBSCRIPTION', cost: 79000 };
+const residencyCreate = { transactionId: 'provider-residency', paymentUrl: 'https://pay.example/residency' };
+
+test('Residency persists exact provider amount and booking with the original transaction across restart', async () => {
+  const f = fixture();
+  f.products.push(residencyProduct);
+  f.setResponse(async () => ({ ...residencyCreate, data: { transactionId: residencyCreate.transactionId,
+    toPay: 79000, toPayMinor: 79000, bookingId: 'residency-booking' } }));
+  const response = await f.service.checkout(exerciseId, auth, residencyCart, 'residency-first');
+  assert.deepEqual(f.operation?.ownerReceipt, { ...residencyCreate, toPayMinor: 79000, bookingId: 'residency-booking' });
+  assert.deepEqual(response, { ...f.operation?.ownerReceipt, operationId: f.operation?.transactionId,
+    paymentExpiresAt: new Date(Date.parse(f.operation!.createdAt) + 20 * 60_000).toISOString() });
+  assert.deepEqual(await f.restart().checkout(exerciseId, auth, residencyCart, 'residency-first'), response);
+  assert.deepEqual(await f.restart().checkout(exerciseId, auth, residencyCart, 'residency-alternate'), response);
+  assert.equal(postCalls(f).length, 1);
+});
+
+test('Residency records the transaction first and obtains late amount and booking only for the exact admin readback', async () => {
+  const f = fixture();
+  f.products.push(residencyProduct);
+  f.setResponse(async () => residencyCreate);
+  const first = await f.service.checkout(exerciseId, auth, residencyCart, 'residency-readback');
+  assert.deepEqual(f.operation?.ownerReceipt, residencyCreate);
+  assert.equal(first.toPayMinor, undefined);
+  assert.equal(first.bookingId, undefined);
+
+  const proof = {
+    id: residencyCreate.transactionId, status: 'UNPAID', toPay: 79000, client: { id: actor.clientId },
+    products: [{ ...residencyProduct, clientBookingId: 'residency-booking', paymentBookingIds: ['residency-booking'] }],
+  };
+  for (const rejected of [
+    { ...proof, id: 'different-transaction' },
+    { ...proof, client: { id: 'different-client' } },
+    { ...proof, products: [{ ...proof.products[0], id: 'different-product' }] },
+    { ...proof, status: 'CANCELLED' },
+  ]) {
+    f.setCopayProof(rejected);
+    const result = await f.restart().checkout(exerciseId, auth, residencyCart, 'residency-readback');
+    assert.equal(result.toPayMinor, undefined);
+    assert.equal(result.bookingId, undefined);
+  }
+  f.setCopayProof(proof);
+  const unbound = await f.restart().checkout(exerciseId, auth, residencyCart, 'residency-readback');
+  assert.equal(unbound.toPayMinor, 79000);
+  assert.equal(unbound.bookingId, undefined);
+  f.setRosterProof([{ id: 'residency-booking', clientId: 'another-client', isCancelled: false }]);
+  assert.equal((await f.restart().checkout(exerciseId, auth, residencyCart, 'residency-readback')).bookingId, undefined);
+  f.setRosterProof([{ id: 'residency-booking', client: { id: actor.clientId }, isCancelled: false }]);
+  const replay = await f.restart().checkout(exerciseId, auth, residencyCart, 'residency-readback');
+  assert.deepEqual(replay, { ...first, toPayMinor: 79000, bookingId: 'residency-booking' });
+  assert.equal(postCalls(f).length, 1);
+});
+
+test('Residency does not treat catalog cost, invalid or contradictory amounts as payment evidence', async () => {
+  for (const fields of [
+    { cost: 79000, sum: 79000 }, { toPay: '79000' }, { toPay: 79000.1 },
+    { toPay: 79000, toPayMinor: 80000 }, { data: { transactionId: 'another', toPay: 79000 } },
+  ]) {
+    const f = fixture();
+    f.products.push(residencyProduct);
+    f.setResponse(async () => ({ ...residencyCreate, ...fields }));
+    const result = await f.service.checkout(exerciseId, auth, residencyCart, 'residency-amount');
+    assert.equal(result.toPayMinor, undefined);
+    assert.equal(f.operation?.ownerReceipt.toPayMinor, undefined);
+    assert.equal(postCalls(f).length, 1);
+  }
+});
+
+test('Residency never restores a conflicting provider URL by attaching proof from a later read', async () => {
+  const f = fixture();
+  f.products.push(residencyProduct);
+  f.setResponse(async () => ({ ...residencyCreate, toPay: 80000, toPayMinor: 79000 }));
+  f.setCopayProof({ id: residencyCreate.transactionId, clientId: actor.clientId, toPay: 79000,
+    products: [{ ...residencyProduct, clientBookingId: 'residency-booking' }] });
+  f.setRosterProof([{ id: 'residency-booking', clientId: actor.clientId, isCancelled: false }]);
+  const result = await f.service.checkout(exerciseId, auth, residencyCart, 'residency-conflict');
+  assert.equal(result.paymentUrl, undefined);
+  assert.deepEqual(f.operation?.ownerReceipt, { transactionId: residencyCreate.transactionId });
+  assert.deepEqual(await f.restart().checkout(exerciseId, auth, residencyCart, 'residency-conflict'), result);
   assert.equal(postCalls(f).length, 1);
 });
 
