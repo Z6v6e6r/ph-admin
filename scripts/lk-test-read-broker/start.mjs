@@ -4,6 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { createBroker, PORT } from './broker.mjs';
 import { createRuntime, CUP_RELEASE, loadCupRuntime } from './runtime.mjs';
 import { uuid } from './store.mjs';
+import { createSocketVivaTokenSource, createVivaClient } from './viva-token.mjs';
 
 async function start() {
   const base = process.env.CREDENTIALS_DIRECTORY;
@@ -11,8 +12,10 @@ async function start() {
   const ownerId = process.env.LK_TEST_OWNER_ID;
   const studioId = process.env.LK_TEST_STUDIO_ID;
   const cupDbName = process.env.LK_TEST_CUP_DB;
+  const vivaTokenMode = process.env.LK_TEST_VIVA_TOKEN_SOURCE ?? 'static';
   if (!base || !isAbsolute(base) || !runtime || !isAbsolute(runtime)
-    || !uuid(ownerId) || !uuid(studioId) || !/^[A-Za-z0-9_-]{1,63}$/.test(cupDbName ?? '') || cupDbName === 'games') {
+    || !uuid(ownerId) || !uuid(studioId) || !/^[A-Za-z0-9_-]{1,63}$/.test(cupDbName ?? '') || cupDbName === 'games'
+    || !['static', 'node-red-relay'].includes(vivaTokenMode)) {
     throw new Error('INVALID_CONFIGURATION');
   }
   const manifest = JSON.parse(await readFile(join(runtime, 'runtime-manifest.json'), 'utf8'));
@@ -24,11 +27,12 @@ async function start() {
     if (!value || /[\r\n]/.test(value)) throw new Error('INVALID_CREDENTIAL');
     return value;
   };
-  const [lkMongo, cupMongo, brokerToken, quoteToken, hashPepper, vivaReadToken] = await Promise.all([
-    'lk-mongo-uri', 'cup-mongo-uri', 'broker-token', 'cup-quote-token', 'cup-hash-pepper', 'viva-read-token'
-  ].map(secret));
+  const names = ['lk-mongo-uri', 'cup-mongo-uri', 'broker-token', 'cup-quote-token', 'cup-hash-pepper'];
+  if (vivaTokenMode === 'static') names.push('viva-read-token');
+  const [lkMongo, cupMongo, brokerToken, quoteToken, hashPepper, vivaReadToken] = await Promise.all(names.map(secret));
+  const accessKeys = [brokerToken, quoteToken, hashPepper, ...(vivaReadToken ? [vivaReadToken] : [])];
   if ([brokerToken, quoteToken, hashPepper].some(value => value.length < 32)
-    || new Set([brokerToken, quoteToken, hashPepper, vivaReadToken]).size !== 4
+    || new Set(accessKeys).size !== accessKeys.length
     || [lkMongo, cupMongo].some(uri => !/^mongodb(?:\+srv)?:\/\//.test(uri))) throw new Error('INVALID_CREDENTIAL');
   if (process.env.MONGODB_URI || process.env.SUBSCRIPTIONS_MONGODB_URI
     || process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN || process.env.VIVA_ADMIN_USERNAME
@@ -48,7 +52,7 @@ async function start() {
     SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_STUDIO_ID: studioId,
     SUBSCRIPTIONS_RUNTIME_HASH_PEPPER: hashPepper,
     VIVA_ADMIN_API_BASE_URL: 'https://api.vivacrm.ru',
-    VIVA_ADMIN_API_TOKEN: vivaReadToken
+    VIVA_ADMIN_API_TOKEN: vivaReadToken ?? ''
   });
 
   const modules = loadCupRuntime(runtime);
@@ -61,7 +65,8 @@ async function start() {
     await Promise.all(clients.map(client => client.connect()));
     const identity = new modules.SubscriptionRuntimeContextService(new modules.LkIdentityService(), null);
     // No Nest bootstrap and no Viva module lifecycle hooks are installed.
-    const viva = new modules.VivaAdminService();
+    const readToken = vivaTokenMode === 'node-red-relay' ? createSocketVivaTokenSource() : undefined;
+    const viva = createVivaClient(modules.VivaAdminService, readToken);
     const runtimeHandlers = createRuntime({
       modules, lkDb: lkMongoClient.db('games'), cupDb: cupMongoClient.db(cupDbName),
       tenantId, ownerId, quoteToken, identity, viva

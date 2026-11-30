@@ -50,10 +50,36 @@ credentials только через `LoadCredential=`. Его unit не долж
 Нужны `LK_TEST_CUP_RUNTIME` (путь к распакованному пакету с runtime-манифестом),
 `LK_TEST_OWNER_ID`, `LK_TEST_STUDIO_ID`, `LK_TEST_CUP_DB`. Имена приватных
 credentials: `lk-mongo-uri`, `cup-mongo-uri`, `broker-token`, `cup-quote-token`,
-`cup-hash-pepper`, `viva-read-token`. Для Viva применяется предоставленный
-read token, без динамического получения токена при запуске. `cup-hash-pepper`
+`cup-hash-pepper`. В режиме `static` требуется также `viva-read-token`.
+`cup-hash-pepper`
 должен совпадать с использованным для наблюдения действительного владельца.
 Точка входа — `start.mjs`.
+
+## Токен Viva из отдельного процесса чтения
+
+Режим брокера `LK_TEST_VIVA_TOKEN_SOURCE=node-red-relay` использует только
+Unix-сокет `/run/lk-test-viva-token/token.sock`. Отдельный reader
+`viva-relay-start.mjs` получает credential `node-red-context-reader` под своим
+системным пользователем. Он выполняет один фиксированный локальный GET
+`/context/global/vivacrm_access_token` в Node-RED. Для этого требуется уже
+разрешённый доступ с `context.read`. Операторский credential доступен только
+reader. Брокер получает актуальный Viva bearer. Истёкшие, отсутствующие или
+неподходящие по издателю токены приводят к отказу. Перенаправления, чтение
+другого ключа и резервный запрос к `refresh` в этом режиме отсутствуют.
+Node-RED 4.0.9 обрезает значения контекста длиннее 1 000 символов. Перед
+включением нужно подтвердить получение целого токена без вывода его значения.
+Усечённый ответ relay отклоняет.
+
+Reader принимает один дескриптор через systemd socket activation. Socket unit
+должен использовать `ListenStream=/run/lk-test-viva-token/token.sock`,
+`FileDescriptorName=lk-test-viva-token`, `SocketMode=0660` и отдельную группу
+только для брокера и reader. Родительский каталог создаёт systemd-tmpfiles
+с владельцем root, этой группой и режимом 0750. Пилотный Node-RED, основной ЛК
+и публичный прокси не входят в группу. Перед включением проверьте отказ
+доступа с другой системной учётки.
+
+JWT проверяется здесь по издателю и оставшемуся сроку. Подпись и право
+на конкретные API подтверждает Viva в действующем read-only адаптере CUP.
 
 После проверки синтетических сценариев на целевом Node.js, доступа по loopback
 и совпадения версии роутера требуется отдельное действие для включения маршрута.

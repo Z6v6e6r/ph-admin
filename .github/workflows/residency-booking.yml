@@ -1,7 +1,7 @@
 name: Residency booking contracts
 on:
   pull_request:
-    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', '.github/workflows/residency-booking.yml']
+    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', 'scripts/lk-test-read-broker/**', '.github/workflows/residency-booking.yml']
 permissions:
   contents: read
 jobs:
@@ -83,3 +83,4 @@ jobs:
         run: |
           npm run build
           node --test --test-name-pattern='LK pilot broker reads six collections' test/residency-lk-test-read-broker.test.mjs
+          node --test test/residency-lk-test-viva-token.test.mjs
