@@ -3,6 +3,7 @@ import * as assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { MongoClient } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
+import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { TournamentsService } from '../src/tournaments/tournaments.service';
 import { TournamentsPersistenceService } from '../src/tournaments/tournaments-persistence.service';
@@ -51,6 +52,7 @@ async function main() {
     (service as any).http = async (url: string, _auth: string, payload?: Row) => {
       if (payload) { postCount++; return result(); }
       if (url.includes('/exercises/')) return { id: decodeURIComponent(url.split('/exercises/')[1]), studio: { id: 'synthetic-studio' }, timeFrom: '2099-11-18T10:00:00+03:00' };
+      if (url.includes('/products/subscriptions?')) return [{ id: RESIDENCY_PRODUCT_ID, type: 'SUBSCRIPTION', cost: 79000 }];
       if (url.includes('/products/')) return [{ id: 'one-time', name: 'Разовое участие', type: 'SERVICE' }];
       throw Error('Unexpected synthetic transport');
     };
@@ -59,6 +61,25 @@ async function main() {
   const checkout = (service: TournamentCheckoutService, name: string, key: string) => service.checkout("exercise-" + name, 'Bearer synthetic-token', { productId: 'one-time', source: 'one-time' }, key);
   const check = async (name: string, run: () => Promise<void>) => { await run(); console.log(`PASS ${name}`); };
   try {
+    await check('Residency amount and booking survive the majority receipt and alternate-key replay', async () => {
+      await seed('residency-paid-receipt');
+      const before = postCount;
+      const previousResult = result;
+      const receipt = { transactionId: 'provider-residency-tx', paymentUrl: 'https://pay.example/residency',
+        bookingId: 'provider-residency-booking', toPayMinor: 79000 };
+      result = async () => ({ ...receipt, toPay: 79000 });
+      try {
+        const buy = (service: TournamentCheckoutService, key: string) => service.checkout('exercise-residency-paid-receipt',
+          'Bearer synthetic-token', { productId: RESIDENCY_PRODUCT_ID, source: 'subscription' }, key);
+        const response = await buy(instance().service, 'residency-first');
+        const stored = await collection.findOne({ id: 'residency-paid-receipt' });
+        assert.deepEqual(stored?.details.booking.pendingJoinPayments[0].ownerReceipt, receipt);
+        assert.deepEqual(await buy(instance().service, 'residency-alternate'), response);
+        assert.equal(postCount - before, 1);
+      } finally {
+        result = previousResult;
+      }
+    });
     await check('LK1 paid and subscription admission skip only the player gender check', async () => {
       await seed('lk1-gender-policy');
       await collection.updateOne({ id: 'lk1-gender-policy' }, { $set: { gender: 'FEMALE' } });

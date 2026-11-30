@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
+import { RESIDENCY_PRODUCT_ID } from '../subscriptions/residency-booking-policy';
 import { TournamentsService } from './tournaments.service';
 import { TournamentsPersistenceService, type VivaTennisCheckoutAttempt } from './tournaments-persistence.service';
 
@@ -41,6 +42,42 @@ function hasCancellationOrRefund(row: Row): boolean {
       marker !== undefined && marker !== null && marker !== '')
     || (value.refundedAmountMinor != null && value.refundedAmountMinor !== 0)
     || /CANCEL|REFUND|FAIL|EXPIRE|DELETE|REJECT/.test(String(value.status ?? '').toUpperCase()));
+}
+
+function isResidencyCheckout(operation: Row): boolean {
+  const products = operation.ownerCommand?.payload?.products;
+  return operation.ownerCommand?.kind === 'CHECKOUT' && Array.isArray(products)
+    && products.length === 1 && products[0]?.id === RESIDENCY_PRODUCT_ID && products[0]?.type === 'SUBSCRIPTION';
+}
+
+function residencyPaymentEvidence(value: unknown, transactionId: string, operation: Row, admin = false): Row | null {
+  if (!record(value)) return null;
+  const rows = [value, value.data, value.transaction, value.data?.transaction].filter(record);
+  if (!agree(rows.flatMap(row => [row.id, row.transactionId, row.transaction_id, row.uuid]), transactionId, true)
+    || !agree(rows.flatMap(row => [row.clientId, row.client?.id, row.client?.uuid]), operation.clientId, admin)
+    || !agree(rows.flatMap(row => [row.exerciseId, row.exercise?.id]), operation.exerciseId)
+    || !agree(rows.map(row => row.currency), 'RUB')
+    || rows.some(hasCancellationOrRefund)) return null;
+
+  const productLists = rows.filter(row => row.products !== undefined).map(row => row.products);
+  if ((admin && productLists.length === 0) || productLists.some(products =>
+    !Array.isArray(products) || products.length !== 1 || !record(products[0])
+    || !agree([products[0].id, products[0].productId, products[0].product?.id], RESIDENCY_PRODUCT_ID, true)
+    || !agree([products[0].type, products[0].productType], 'SUBSCRIPTION')
+    || !agree([products[0].exerciseId, products[0].exercise?.id], operation.exerciseId))) return null;
+
+  const amounts = rows.flatMap(row => [row.toPayMinor, row.toPayKopecks, row.toPay]).filter(amount => amount != null);
+  const toPayMinor = amounts[0];
+  const bookingIds = [...rows, ...productLists.flat()].flatMap(row =>
+    [row.bookingId, row.clientBookingId, row.bookingIds, row.paymentBookingIds].flat()).filter(value => value != null);
+  const bookingId = bookingIds[0];
+  const deadlines = rows.flatMap(row => [row.paymentDueDate, row.paymentExpiresAt, row.paymentDeadline]).filter(value => value != null)
+    .map(value => typeof value === 'string' ? Date.parse(value) : NaN);
+  if ((amounts.length > 0 && (!Number.isSafeInteger(toPayMinor) || toPayMinor < 0 || !agree(amounts, toPayMinor)))
+    || (bookingIds.length > 0 && (!id(bookingId) || bookingId === transactionId || !agree(bookingIds, bookingId)))
+    || deadlines.some(value => !Number.isFinite(value))) return null;
+  return { ...(amounts.length > 0 ? { toPayMinor } : {}), ...(bookingId ? { bookingId } : {}),
+    ...(deadlines.length > 0 ? { paymentExpiresAt: new Date(Math.min(...deadlines)).toISOString() } : {}) };
 }
 
 function matchesCopayTransaction(transaction: Row, operation: Row): boolean {
@@ -188,6 +225,43 @@ export class TournamentCheckoutService {
       state: 'ADMITTED', schemaVersion: 1,
     };
     return operation.ownerReceipt ? { ...operation.ownerReceipt, operationId: operation.transactionId } : pending(operation);
+  }
+
+  private async checkoutReceiptView(operation: Row, auth?: string): Promise<Row> {
+    const result = this.view(operation);
+    if (!isResidencyCheckout(operation) || !id(result.transactionId)) return result;
+    // A replay retains the original checkout window even when Viva omits the deadline.
+    const fallbackDeadline = Date.parse(operation.createdAt) + 20 * 60_000;
+    if (!Number.isFinite(fallbackDeadline)) return pending(operation);
+    const deadline = (provider?: string) => new Date(provider ? Math.min(Date.parse(provider), fallbackDeadline) : fallbackDeadline).toISOString();
+    if (result.bookingId && result.toPayMinor != null) return { ...result, paymentExpiresAt: deadline(result.paymentExpiresAt) };
+    const raw = await this.vivaAdmin?.readTournamentCopayTransaction(result.transactionId).catch(() => undefined);
+    const evidence = residencyPaymentEvidence(raw, result.transactionId, operation, true);
+    if ((result.toPayMinor != null && evidence?.toPayMinor != null && result.toPayMinor !== evidence.toPayMinor)
+      || (result.bookingId && evidence?.bookingId && result.bookingId !== evidence.bookingId)) {
+      return pending(operation);
+    }
+    const bookingId = result.bookingId ?? await this.readResidencyCheckoutBooking(operation, result.transactionId, evidence?.bookingId, auth);
+    return { ...result, ...(evidence?.toPayMinor != null ? { toPayMinor: evidence.toPayMinor } : {}), ...(bookingId ? { bookingId } : {}),
+      paymentExpiresAt: [deadline(result.paymentExpiresAt), deadline(evidence?.paymentExpiresAt)].sort()[0] };
+  }
+
+  private async readResidencyCheckoutBooking(operation: Row, transactionId: string, expectedBooking?: string, auth?: string) {
+    const matches = (row: Row, requireTransaction: boolean) => id(row.id) && row.id !== transactionId
+      && (!expectedBooking || row.id === expectedBooking) && !hasCancellationOrRefund(row)
+      && !row.waitlist && !row.isWaitlist && !/WAIT(?:ING)?[_ -]?LIST/i.test(String(row.status ?? ''))
+      && agree([row.clientId, row.client?.id, row.client?.uuid], operation.clientId, true)
+      && agree([row.exerciseId, row.exercise?.id], operation.exerciseId, requireTransaction)
+      && agree([row.transactionId, row.transactionStatus?.transactionId], transactionId, requireTransaction);
+    if (expectedBooking && this.vivaAdmin) {
+      // The exact transaction already attested the booking ID. The active exercise roster
+      // proves the corresponding player and exercise when the transaction omits the latter.
+      const roster = await this.vivaAdmin.readActiveExerciseBookings(operation.exerciseId).catch(() => []);
+      const evidence = roster.filter(row => row.id === expectedBooking);
+      if (evidence.length === 1 && evidence[0].isCancelled === false && matches(evidence[0], false)) return evidence[0].id;
+    }
+    const bookings = await this.readProviderBookings(operation, auth).catch(() => []);
+    return bookings.length === 1 && matches(bookings[0], true) ? bookings[0].id : undefined;
   }
 
   async checkout(ref: string, auth: string | undefined, body: unknown, requestKey: unknown): Promise<Row> {
@@ -599,7 +673,7 @@ export class TournamentCheckoutService {
     if (operation.ownerCommand.kind !== 'CHECKOUT') {
       throw new ConflictException({ code: 'TOURNAMENT_OPERATION_ALREADY_STARTED', operationId: operation.transactionId });
     }
-    if (operation.ownerReceipt || operation.state !== 'PROVIDER_CREATE_PENDING') return this.view(operation);
+    if (operation.ownerReceipt || operation.state !== 'PROVIDER_CREATE_PENDING') return this.checkoutReceiptView(operation, auth);
     // A persisted preparation is resumable, but never grants a new dispatch on stale facts.
     const currentContext = await this.tournaments.refreshCheckoutIdentity(context.exerciseId, context.actor);
     if (currentContext.tournament.id !== context.tournament.id
@@ -621,7 +695,7 @@ export class TournamentCheckoutService {
       const original = await this.persistence.readTournamentCheckoutOperation(context.tournament.id, context.actor.phoneNorm, {
         transactionId: operation.transactionId, requestKey: operation.ownerCommand.requestKey
       });
-      return this.view(original ?? operation);
+      return this.checkoutReceiptView(original ?? operation, auth);
     }
     let result: unknown;
     try {
@@ -631,8 +705,10 @@ export class TournamentCheckoutService {
     const transactionId = providerTransactionId(result);
     if (!transactionId) return pending(operation);
     // Retain only response fields used by the widget; no provider identity/profile is exposed.
-    const receipt = { transactionId, ...(str(result, ['paymentUrl', 'checkoutUrl']) ? { paymentUrl: str(result, ['paymentUrl', 'checkoutUrl']) } : {}) };
+    const evidence = isResidencyCheckout(operation) ? residencyPaymentEvidence(result, transactionId, operation) : {};
+    const paymentUrl = evidence ? str(result, ['paymentUrl', 'checkoutUrl']) : undefined;
+    const receipt = { transactionId, ...(paymentUrl ? { paymentUrl } : {}), ...evidence };
     await this.persistence.recordTournamentCheckoutReceipt(context.tournament.id, operation, receipt);
-    return { ...receipt, operationId: operation.transactionId };
+    return this.checkoutReceiptView({ ...operation, ownerReceipt: receipt }, auth);
   }
 }
