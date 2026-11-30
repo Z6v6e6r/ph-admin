@@ -171,7 +171,8 @@ test('LK pilot broker reads six collections and preserves RA across CUP refusal'
     ]),
     lk_subscription_daily_booking_ops: [
       { actorClientId: ownerId, tenantKey: tenantId, serviceDate: '2026-11-01', clientSubscriptionId: raId, state: 'FAILED',
-        lk1: { rule: { productId: ra }, decision: { subscriptionVisitCount: 0 }, visitJob: { private: 'unused' } } },
+        lk1: { rule: { productId: ra }, decision: { subscriptionVisitCount: 0 }, visitJob: { private: 'unused' },
+          target: { direction: { name: 'Topokraty fixture', private: 'unused' }, exerciseDirectionId: 5278 } } },
       { actorClientId: uuid(2), tenantKey: tenantId, lk1: { rule: { productId: ra } } }
     ]
   };
@@ -223,6 +224,7 @@ test('LK pilot broker reads six collections and preserves RA across CUP refusal'
     const ops = await broker.lkFind(bearer, 'operations', [residentId, raId]);
     assert.equal(ops.length, 1);
     assert.equal(ops[0].lk1.visitJob, true);
+    assert.deepEqual(ops[0].lk1.target, { direction: { name: 'Topokraty fixture' }, exerciseDirectionId: 5278 });
     lkRows.lk_subscription_daily_booking_ops.push(...Array(1000).fill(lkRows.lk_subscription_daily_booking_ops[0]));
     assert.equal((await send(LK_ROUTE, { operation: 'operations', subscriptionIds: [raId] })).status, 503);
     lkRows.lk_subscription_daily_booking_ops.length = 2;

@@ -11,6 +11,8 @@ const operationFields = {
   state: 1, category: 1, updatedAt: 1, bookingId: 1, upstreamBookingId: 1, exerciseId: 1,
   'lk1.rule.productId': 1, 'lk1.target.category': 1, 'lk1.target.proTraining': 1,
   'lk1.target.directionId': 1, 'lk1.target.durationMinutes': 1, 'lk1.visitJob': 1,
+  'lk1.target.direction': 1, 'lk1.target.exerciseDirection': 1, 'lk1.target.exerciseDirectionId': 1,
+  'lk1.target.directionName': 1, 'lk1.target.title': 1, 'lk1.target.name': 1,
   'lk1.decision.subscriptionVisitCount': 1, 'lk1.decision.benefit.finalPriceMinor': 1,
   'lk1.decision.gameMinutes': 1, 'lk1.decision.courtMinutes': 1
 };
@@ -52,6 +54,14 @@ export function createLkReader(db, { tenantId, ownerId }) {
     }, operationFields, 1000, 3000);
     for (const row of rows) {
       if (row.lk1 && Object.hasOwn(row.lk1, 'visitJob')) row.lk1.visitJob = Boolean(row.lk1.visitJob);
+      const target = row.lk1?.target;
+      for (const key of ['direction', 'exerciseDirection']) {
+        const alias = target?.[key];
+        if (alias && typeof alias === 'object' && !Array.isArray(alias)) {
+          const { id, directionId, name, title } = alias;
+          target[key] = { id, directionId, name, title };
+        }
+      }
     }
     return rows;
   };
