@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
-import { ResidencyActivationReadbackDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
+import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import { ResidencyBindingSnapshot, ResidencyObservationRepository } from './residency-observation.repository';
 import { normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
   ResidencyProviderFacts, StoredResidencyObservation } from './residency-provider-observation';
@@ -33,7 +33,26 @@ export class ResidencyProviderSyncService {
     if (typeof clientSubscriptionId !== 'string' || !id.test(clientSubscriptionId)
       || typeof providerTransactionId !== 'string' || !id.test(providerTransactionId)) residencyFailure('ACTIVATION_ID_INVALID');
     const actor = await this.identity.authorizeResidencyRefresh(authorization, integrationToken);
+    return this.activateExact(actor, dto);
+  }
+
+  async settleBackground(workerToken: string | undefined, dto: ResidencyWorkerActivationDto, readback: boolean) {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    if (![dto.clientSubscriptionId, dto.providerTransactionId, dto.providerClientId].every(value => uuid.test(value))) {
+      residencyFailure('ACTIVATION_ID_INVALID');
+    }
+    const actor = this.identity.authorizeResidencyWorker(workerToken, dto.providerClientId, readback);
+    if (!readback) return this.activateExact(actor, dto);
+    const exists = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, dto.clientSubscriptionId);
+    return this.activationProof(actor, dto, exists);
+  }
+
+  private async activateExact(actor: SubscriptionRuntimeIdentity, { clientSubscriptionId, providerTransactionId }: ResidencyActivationReadbackDto) {
     const result = await this.refreshOwned(actor, clientSubscriptionId, providerTransactionId);
+    return this.toActivationProof(result, clientSubscriptionId, providerTransactionId);
+  }
+
+  private toActivationProof(result: ResidencyBookingContextResult, clientSubscriptionId: string, providerTransactionId: string) {
     return {
       state: 'ACTIVE' as const, clientSubscriptionId, providerTransactionId,
       activeFrom: result.context.instance.activeFrom, activeTo: result.context.instance.activeTo,
@@ -62,13 +81,16 @@ export class ResidencyProviderSyncService {
     const { actor, projectionExists } = await this.identity.authorizeResidencyActivationReadback(
       authorization, integrationToken, clientSubscriptionId
     );
+    return this.activationProof(actor, dto, projectionExists);
+  }
+
+  private async activationProof(
+    actor: SubscriptionRuntimeIdentity, { clientSubscriptionId, providerTransactionId }: ResidencyActivationReadbackDto,
+    projectionExists: () => Promise<boolean>
+  ) {
     const result = await this.readBoundObservation(actor, clientSubscriptionId, projectionExists, { providerTransactionId });
     if (!result) residencyFailure('ACTIVATION_NOT_VERIFIED');
-    return {
-      state: 'ACTIVE' as const, clientSubscriptionId, providerTransactionId,
-      activeFrom: result.context.instance.activeFrom, activeTo: result.context.instance.activeTo,
-      observedAt: result.observedAt, validUntil: result.validUntil,
-    };
+    return this.toActivationProof(result, clientSubscriptionId, providerTransactionId);
   }
 
   private async readBoundObservation(
