@@ -88,7 +88,16 @@ async function testObservationPreview() {
     }
   };
   class Preview extends ResidencyProviderSyncService { protected now() { return clock; } }
-  const service = new Preview({ authorizeResidencyRefresh: async () => actor } as any, repository as any, viva as any);
+  let recoveryActor = actor;
+  let canonicalExists = false;
+  const service = new Preview({
+    authorizeResidencyRefresh: async () => actor,
+    authorizeResidencyActivationReadback: async (bearer: string, token: string, instance: string) => {
+      assert.equal(instance, subscriptionId);
+      if (bearer !== 'Bearer synthetic' || token !== 'test-token') throw new Error('unauthorized');
+      return { actor: recoveryActor, projectionExists: async () => canonicalExists };
+    }
+  } as any, repository as any, viva as any);
   const noProjection = async () => false;
   const read = () => service.readPilotObservation(actor, subscriptionId, noProjection);
   try {
@@ -167,6 +176,43 @@ async function testObservationPreview() {
     await writeFile(control, 'preview\n');
     afterProvider = () => writeFile(control, 'checkout\n');
     assert.equal(await read(), null);
+    assert.equal(writes, 1);
+    assert.deepEqual(stored, originalStored);
+
+    // A lost refresh ACK leaves the observation available even when pilot reading is off.
+    afterProvider = undefined;
+    delete process.env[idName];
+    const transaction = 'transaction:residency-test';
+    const proof = (providerTransactionId = transaction, bearer = 'Bearer synthetic') =>
+      service.readActivationProof(bearer, 'test-token', { clientSubscriptionId: subscriptionId, providerTransactionId });
+    assert.deepEqual(await proof(), {
+      state: 'ACTIVE', clientSubscriptionId: subscriptionId, providerTransactionId: transaction,
+      activeFrom: '2026-11-10T12:00:00.000Z', activeTo: '2026-12-10T12:00:00.000Z',
+      observedAt: '2026-11-10T12:59:59.000Z', validUntil: '2026-11-10T13:00:29.000Z',
+    });
+    const recoveryReads = sourceReads;
+    await assert.rejects(() => proof('transaction:different'));
+    await assert.rejects(() => proof(''));
+    await assert.rejects(() => proof(transaction, 'Bearer foreign'), /unauthorized/);
+    stored = null;
+    await assert.rejects(() => proof());
+    stored = originalStored;
+    recoveryActor = { ...actor, providerClientId: 'client:foreign' };
+    await assert.rejects(() => proof());
+    assert.equal(sourceReads, recoveryReads);
+    recoveryActor = actor;
+    canonicalExists = true;
+    await assert.rejects(() => proof());
+    canonicalExists = false;
+    currentFixture.transaction.refundSum = 1;
+    await assert.rejects(() => proof());
+    currentFixture = providerFixture();
+    currentFixture.productObservedAt = '2026-11-10T12:59:01.000Z';
+    await assert.rejects(() => proof());
+    currentFixture = providerFixture();
+    currentFixture.subscription.transactionId = 'transaction:different';
+    currentFixture.transaction.id = 'transaction:different';
+    await assert.rejects(() => proof());
     assert.equal(writes, 1);
     assert.deepEqual(stored, originalStored);
   } finally {

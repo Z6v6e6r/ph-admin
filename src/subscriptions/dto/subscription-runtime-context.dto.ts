@@ -9,3 +9,11 @@ export class SubscriptionRuntimeContextDto {
   @Matches(ID_PATTERN)
   clientSubscriptionId!: string;
 }
+
+export class ResidencyActivationReadbackDto extends SubscriptionRuntimeContextDto {
+  @IsString()
+  @MinLength(3)
+  @MaxLength(200)
+  @Matches(ID_PATTERN)
+  providerTransactionId!: string;
+}

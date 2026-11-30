@@ -27,7 +27,7 @@ import { CreateReleaseProgramDto } from './dto/create-release-program.dto';
 import { CreateSubscriptionTypeDto } from './dto/create-subscription-type.dto';
 import { SubscriptionProviderMappingPreviewDto } from './dto/subscription-provider-mapping-preview.dto';
 import { SubscriptionShadowQuoteAdapterDto } from './dto/subscription-shadow-quote-adapter.dto';
-import { SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
+import { ResidencyActivationReadbackDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import {
   ConfirmSubscriptionEntitlementDto,
   PreflightSubscriptionEntitlementDto,
@@ -445,6 +445,20 @@ export class SubscriptionTrustedShadowController {
     return this.runtimeContext.resolveResidency(authorization, integrationToken, dto,
       residencySync ? (actor, projectionExists) =>
         residencySync.readPilotObservation(actor, dto.clientSubscriptionId, projectionExists) : undefined);
+  }
+
+  @Post('residency-activation-readback')
+  @SkipAdminMutationAudit()
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @Header('Referrer-Policy', 'no-referrer')
+  residencyActivationReadback(
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-subscriptions-integration-token') integrationToken: string | undefined,
+    @Body() dto: ResidencyActivationReadbackDto
+  ) {
+    if (!this.residencySync) throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_DISABLED' });
+    return this.residencySync.readActivationProof(authorization, integrationToken, dto);
   }
 
   @Post('residency-booking-refresh')

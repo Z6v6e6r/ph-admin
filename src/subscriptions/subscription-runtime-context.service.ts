@@ -98,6 +98,23 @@ export class SubscriptionRuntimeContextService {
     return this.verifiedIdentity(authorizationHeader, integrationToken, true);
   }
 
+  async authorizeResidencyActivationReadback(
+    authorizationHeader: string | undefined, integrationToken: string | undefined, clientSubscriptionId: string
+  ) {
+    this.assertEnabled();
+    if (!this.flag('SUBSCRIPTIONS_RESIDENCY_ACTIVATION_READBACK_ENABLED')) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_ACTIVATION_READBACK_DISABLED' });
+    }
+    const actor = await this.verifiedIdentity(authorizationHeader, integrationToken, true);
+    return {
+      actor,
+      projectionExists: async () => {
+        await this.repository.connectReadOnly();
+        return this.repository.runtimeInstanceExistsForSubscription(actor.tenantId, clientSubscriptionId);
+      }
+    };
+  }
+
   async resolveResidency(
     authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto,
     readPilotObservation?: (actor: SubscriptionRuntimeIdentity, projectionExists: () => Promise<boolean>) =>

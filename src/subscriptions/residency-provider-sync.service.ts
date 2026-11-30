@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
-import { SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
+import { ResidencyActivationReadbackDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import { ResidencyBindingSnapshot, ResidencyObservationRepository } from './residency-observation.repository';
 import { normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
   ResidencyProviderFacts, StoredResidencyObservation } from './residency-provider-observation';
@@ -27,8 +27,38 @@ export class ResidencyProviderSyncService {
     actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string, projectionExists: () => Promise<boolean>
   ): Promise<ResidencyBookingContextResult | null> {
     const observationId = residencyInstanceId(actor.tenantId, clientSubscriptionId);
-    if (!await this.previewAllows(observationId)) return null;
+    const pilotAllowed = () => this.previewAllows(observationId);
+    if (!await pilotAllowed()) return null;
+    return this.readBoundObservation(actor, clientSubscriptionId, projectionExists, { pilotAllowed });
+  }
 
+  async readActivationProof(
+    authorization: string | undefined, integrationToken: string | undefined, dto: ResidencyActivationReadbackDto
+  ) {
+    const { clientSubscriptionId, providerTransactionId } = dto;
+    const id = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/;
+    if (typeof clientSubscriptionId !== 'string' || !id.test(clientSubscriptionId)
+      || typeof providerTransactionId !== 'string' || !id.test(providerTransactionId)) {
+      residencyFailure('ACTIVATION_ID_INVALID');
+    }
+    const { actor, projectionExists } = await this.identity.authorizeResidencyActivationReadback(
+      authorization, integrationToken, clientSubscriptionId
+    );
+    const result = await this.readBoundObservation(actor, clientSubscriptionId, projectionExists, { providerTransactionId });
+    if (!result) residencyFailure('ACTIVATION_NOT_VERIFIED');
+    return {
+      state: 'ACTIVE' as const, clientSubscriptionId, providerTransactionId,
+      activeFrom: result.context.instance.activeFrom, activeTo: result.context.instance.activeTo,
+      observedAt: result.observedAt, validUntil: result.validUntil,
+    };
+  }
+
+  private async readBoundObservation(
+    actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string, projectionExists: () => Promise<boolean>,
+    proof: { pilotAllowed: () => Promise<boolean>; providerTransactionId?: never }
+      | { providerTransactionId: string; pilotAllowed?: never }
+  ): Promise<ResidencyBookingContextResult | null> {
+    const observationId = residencyInstanceId(actor.tenantId, clientSubscriptionId);
     const { studioId, ttl } = this.readConfig();
     const deadline = Date.now() + 6000;
     const readStored = () => this.repository.read(actor.tenantId, clientSubscriptionId, deadline);
@@ -39,7 +69,8 @@ export class ResidencyProviderSyncService {
       || saved.subscriptionInstanceId !== observationId
       || !saved.facts || saved.facts.providerClientId !== actor.providerClientId
       || saved.facts.clientSubscriptionId !== clientSubscriptionId || saved.facts.providerProductId !== RESIDENCY_PRODUCT_ID
-      || saved.facts.eligible !== true || saved.facts.denialReason !== null) return null;
+      || saved.facts.eligible !== true || saved.facts.denialReason !== null
+      || (proof.providerTransactionId !== undefined && saved.facts.transactionId !== proof.providerTransactionId)) return null;
 
     if (!saved.binding || !saved.evidence || !Number.isSafeInteger(saved.revision) || saved.revision < 1
       || !Number.isSafeInteger(saved.evidence.mappingRevision) || saved.evidence.mappingRevision < 2
@@ -62,7 +93,7 @@ export class ResidencyProviderSyncService {
     }
 
     // The ordinary projection stays authoritative if there is one for this instance, even for another holder.
-    if (await withinResidencyDeadline(projectionExists, deadline) || !await this.previewAllows(observationId)) return null;
+    if (await withinResidencyDeadline(projectionExists, deadline) || (proof.pilotAllowed && !await proof.pilotAllowed())) return null;
     if (Date.now() >= deadline) residencyFailure('DEADLINE');
     return this.contextFor(facts, publication, {
       subscriptionInstanceId: observationId,
