@@ -77,3 +77,9 @@ jobs:
           mkdir -p lk1-consumer/node_modules
           ln -s "${PWD}/node_modules/typescript" lk1-consumer/node_modules/typescript
           node --test --test-name-pattern='CUP read-only quote context' test/residency-quote-context-lk1.test.mjs
+      - name: Test isolated LK and CUP broker with the pinned LK1 preview router
+        env:
+          LK1_QUOTE_CONTRACT_DIR: ${{ github.workspace }}/lk1-consumer
+        run: |
+          npm run build
+          node --test --test-name-pattern='LK pilot broker reads six collections' test/residency-lk-test-read-broker.test.mjs
