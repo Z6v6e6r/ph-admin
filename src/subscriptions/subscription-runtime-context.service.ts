@@ -98,6 +98,48 @@ export class SubscriptionRuntimeContextService {
     return this.verifiedIdentity(authorizationHeader, integrationToken, true);
   }
 
+  async authorizeResidencyActivationReadback(
+    authorizationHeader: string | undefined, integrationToken: string | undefined, clientSubscriptionId: string
+  ) {
+    this.assertEnabled();
+    if (!this.flag('SUBSCRIPTIONS_RESIDENCY_ACTIVATION_READBACK_ENABLED')) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_ACTIVATION_READBACK_DISABLED' });
+    }
+    const actor = await this.verifiedIdentity(authorizationHeader, integrationToken, true);
+    return {
+      actor,
+      projectionExists: async () => {
+        await this.repository.connectReadOnly();
+        return this.repository.runtimeInstanceExistsForSubscription(actor.tenantId, clientSubscriptionId);
+      }
+    };
+  }
+
+  authorizeResidencyWorker(workerToken: string | undefined, providerClientId: string, readback: boolean) {
+    this.assertEnabled();
+    if (!this.flag('SUBSCRIPTIONS_RESIDENCY_WORKER_ENABLED') || !this.flag('SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED')
+      || !this.flag('SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED')
+      || (readback && !this.flag('SUBSCRIPTIONS_RESIDENCY_ACTIVATION_READBACK_ENABLED'))) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_WORKER_DISABLED' });
+    }
+    const expected = Buffer.from(process.env.SUBSCRIPTIONS_RESIDENCY_WORKER_TOKEN ?? '');
+    const supplied = Buffer.from(typeof workerToken === 'string' ? workerToken : '');
+    if (expected.length < 32 || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+      throw new UnauthorizedException({ code: 'RESIDENCY_WORKER_AUTH_REQUIRED' });
+    }
+    const tenantId = this.requireConfiguredId('SUBSCRIPTIONS_RUNTIME_TENANT_ID');
+    const pepper = String(process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER ?? '');
+    if (Buffer.byteLength(pepper, 'utf8') < 32 || !ID_PATTERN.test(providerClientId)) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_WORKER_IDENTITY_INVALID' });
+    }
+    return { tenantId, providerClientId, clientRefHash: computeSubscriptionClientRefHash({ pepper, tenantId, providerClientId }) };
+  }
+
+  async residencyWorkerProjectionExists(tenantId: string, clientSubscriptionId: string) {
+    await this.repository.connectReadOnly();
+    return this.repository.runtimeInstanceExistsForSubscription(tenantId, clientSubscriptionId);
+  }
+
   async resolveResidency(
     authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto,
     readPilotObservation?: (actor: SubscriptionRuntimeIdentity, projectionExists: () => Promise<boolean>) =>

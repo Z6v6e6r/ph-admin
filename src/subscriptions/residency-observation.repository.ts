@@ -109,7 +109,10 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
     return { mapping, publications, fence };
   }
 
-  async persist(snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation, deadline = Date.now() + 5000): Promise<StoredResidencyObservation> {
+  async persist(
+    snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
+    deadline = Date.now() + 5000, paidOrder = false
+  ): Promise<StoredResidencyObservation> {
     const times = [observation.evidence.productObservedAt, observation.evidence.instanceObservedAt, observation.updatedAt].map(Date.parse);
     if (observation.schemaVersion !== 1 || observation.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
       || times.some(t => !Number.isFinite(t) || t > Date.now()) || Date.now() - Math.min(...times) >= 30000
@@ -132,6 +135,15 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
       };
       return isDeepStrictEqual(semantic(saved), semantic(observation));
     };
+    const samePaidPurchase = (saved: StoredResidencyObservation): boolean => {
+      const before = saved.facts;
+      const after = observation.facts;
+      return paidOrder && before.eligible && after.eligible
+        && saved.providerClientId === observation.providerClientId && saved.clientRefHash === observation.clientRefHash
+        && before.transactionId === after.transactionId && before.purchaseAmountMinor === after.purchaseAmountMinor
+        && before.paymentDateRaw === after.paymentDateRaw && before.acquisitionInstantNs === after.acquisitionInstantNs
+        && isDeepStrictEqual(saved.binding, observation.binding);
+    };
     let committed: StoredResidencyObservation | undefined;
     try {
       await session.withTransaction(async () => {
@@ -153,6 +165,17 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           || residencyDigest([...publications].sort((a, b) => a.policyVersion - b.policyVersion))
           !== residencyDigest([...snapshot.publications].sort((a, b) => a.policyVersion - b.policyVersion))) {
           residencyFailure('BINDING_CHANGED');
+        }
+        if (paidOrder) {
+          const anotherInstance = await observations.findOne({
+            tenantId: identity.tenantId, clientSubscriptionId: { $ne: identity.clientSubscriptionId },
+            'facts.transactionId': observation.facts.transactionId
+          }, { session, projection: { _id: 1 } });
+          if (anotherInstance) residencyFailure('ACTIVATION_TRANSACTION_ALREADY_BOUND');
+          if (existing && samePaidPurchase(existing)) {
+            committed = existing;
+            return;
+          }
         }
         const resolution = resolveSubscriptionSalePeriod({ purchasedAt: observation.facts.purchasedAt,
           publications: snapshot.publications });
