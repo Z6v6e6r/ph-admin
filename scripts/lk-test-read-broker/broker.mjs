@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { exactKeys, uuid } from './store.mjs';
 
@@ -8,9 +8,11 @@ export const PORT = 18943;
 const MAX_BODY = 4096;
 const MAX_RESPONSE = 512 * 1024;
 const MAX_IN_FLIGHT = 4;
+const RECEIPT_LIFETIME_MS = 30_000;
 const tokenPattern = /^[A-Za-z0-9_-]{32,128}$/;
 const bearerPattern = /^Bearer [\w.-]{3,12000}$/;
 const remoteLoopback = new Set(['127.0.0.1', '::ffff:127.0.0.1']);
+const receiptFormat = /^(\d{13})\.([A-Za-z0-9_-]{43})$/;
 
 const statusError = status => Object.assign(new Error('BROKER_REFUSED'), { status });
 const readJson = async (stream, cap) => {
@@ -38,9 +40,12 @@ function equivalentToken(value, key) {
     && timingSafeEqual(Buffer.from(value), key);
 }
 
-export function createBroker({ token, authorizeLk, findLk, readCup, observe = () => {} }) {
+export function createBroker({ token, authorizeLk, findLk, readCup, observe = () => {}, now = Date.now }) {
   if (!tokenPattern.test(token ?? '')) throw new Error('INVALID_BROKER_TOKEN');
   const key = Buffer.from(token);
+  const receiptKey = randomBytes(32);
+  const signature = (deadline, authorization, binding) => createHmac('sha256', receiptKey)
+    .update(JSON.stringify(['lk-test-metadata-v1', deadline, authorization, binding])).digest('base64url');
   let inFlight = 0;
   const server = createServer(async (req, res) => {
     if (!remoteLoopback.has(req.socket.remoteAddress) || req.method !== 'POST'
@@ -63,15 +68,28 @@ export function createBroker({ token, authorizeLk, findLk, readCup, observe = ()
         const result = await readCup(authorization, { clientSubscriptionId: input.clientSubscriptionId });
         response(res, 200, result);
       } else {
-        if (!exactKeys(input, ['operation', 'subscriptionIds']) || !['metadata', 'catalog', 'operations'].includes(input.operation)
+        const first = input?.operation === 'metadata';
+        if (!exactKeys(input, first ? ['operation', 'subscriptionIds'] : ['operation', 'subscriptionIds', 'receipt'])
+          || !['metadata', 'catalog', 'operations'].includes(input.operation)
           || !Array.isArray(input.subscriptionIds) || input.subscriptionIds.length < 1 || input.subscriptionIds.length > 20
           || !input.subscriptionIds.every(uuid) || new Set(input.subscriptionIds.map(id => id.toLowerCase())).size !== input.subscriptionIds.length) throw statusError(400);
+        const previous = first ? null : typeof input.receipt === 'string' && receiptFormat.exec(input.receipt);
+        if (!first && (!previous || Number(previous[1]) <= now())) throw statusError(409);
         await authorizeLk(authorization);
-        response(res, 200, await findLk(input.operation, input.subscriptionIds));
+        let receipt;
+        const rows = await findLk(input.operation, input.subscriptionIds, binding => {
+          if (first) {
+            const deadline = String(now() + RECEIPT_LIFETIME_MS);
+            receipt = deadline + '.' + signature(deadline, authorization, binding);
+          } else if (Number(previous[1]) <= now() || !timingSafeEqual(
+            Buffer.from(previous[2]), Buffer.from(signature(previous[1], authorization, binding))
+          )) throw statusError(409);
+        });
+        response(res, 200, { rows, ...(first ? { receipt } : {}) });
       }
     } catch (error) {
       const code = typeof error?.getStatus === 'function' ? error.getStatus() : error?.status;
-      status = [400, 401, 403, 413].includes(code) ? code : 503;
+      status = [400, 401, 403, 409, 413].includes(code) ? code : 503;
       if (!res.destroyed && !res.headersSent) response(res, status, { code: status < 500 ? 'LK_TEST_READ_REFUSED' : 'LK_TEST_READ_UNAVAILABLE' });
     } finally {
       inFlight--;
@@ -94,8 +112,8 @@ export function createBrokerClient({ token, port = PORT, send = fetch }) {
   });
   return Object.freeze({
     cupContext: (authorization, clientSubscriptionId, signal) => post(CUP_ROUTE, authorization, { clientSubscriptionId }, signal),
-    async lkFind(authorization, operation, subscriptionIds, signal) {
-      const res = await post(LK_ROUTE, authorization, { operation, subscriptionIds }, signal);
+    async lkFind(authorization, operation, subscriptionIds, { signal, receipt } = {}) {
+      const res = await post(LK_ROUTE, authorization, { operation, subscriptionIds, receipt }, signal);
       if (!res.ok || !res.body) throw new Error('LK_TEST_READ_UNAVAILABLE');
       return readJson(res.body, MAX_RESPONSE);
     }

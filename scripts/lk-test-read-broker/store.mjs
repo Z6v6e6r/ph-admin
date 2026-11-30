@@ -30,18 +30,31 @@ export async function findRows(db, collection, criteria, projection, limit, time
 
 export function createLkReader(db, { tenantId, ownerId }) {
   if (!id(tenantId) || !uuid(ownerId)) throw new Error('INVALID_SCOPE');
-  return async (operation, subscriptionIds) => {
+  return async (operation, subscriptionIds, verifyMetadata) => {
     if (!['metadata', 'catalog', 'operations'].includes(operation)
       || !Array.isArray(subscriptionIds) || subscriptionIds.length < 1 || subscriptionIds.length > 20
       || !subscriptionIds.every(uuid) || new Set(subscriptionIds.map(value => value.toLowerCase())).size !== subscriptionIds.length) {
       throw new Error('INVALID_LK_READ');
     }
-    const keys = subscriptionIds.map(subscriptionId => JSON.stringify(['instance', tenantId, ownerId, subscriptionId]));
-    const metadata = await findRows(db, identityCollection, {
-      _id: { $in: keys }, tenantKey: tenantId, actorClientId: ownerId, kind: 'instance'
-    }, metadataFields, keys.length, 3000);
+    const keyToId = new Map(subscriptionIds.map(subscriptionId =>
+      [JSON.stringify(['instance', tenantId, ownerId, subscriptionId]), subscriptionId]));
+    const metadata = await findRows(db, identityCollection,
+      { _id: { $in: [...keyToId.keys()] } }, metadataFields, keyToId.size, 3000);
+    const productsById = new Map();
+    for (const row of metadata) {
+      if (!keyToId.has(row?._id) || row.subscriptionId !== keyToId.get(row._id)
+        || row.tenantKey !== tenantId || row.actorClientId !== ownerId || row.kind !== 'instance'
+        || row.invalid === true || !uuid(row.productId) || productsById.has(row.subscriptionId)) {
+        throw new Error('INVALID_LK_METADATA');
+      }
+      productsById.set(row.subscriptionId, row.productId);
+    }
+    // Include absent rows and pair each instance with its exact product. Swapping
+    // products between instances must fail even when the product set is unchanged.
+    verifyMetadata([...subscriptionIds].sort().map(subscriptionId =>
+      [subscriptionId, productsById.get(subscriptionId) ?? null]));
     if (operation === 'metadata') return metadata;
-    const products = [...new Set(metadata.filter(row => row.invalid !== true && uuid(row.productId)).map(row => row.productId))];
+    const products = [...new Set(productsById.values())];
     if (!products.length) return [];
     if (operation === 'catalog') {
       return findRows(db, identityCollection, {

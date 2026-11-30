@@ -73,7 +73,13 @@ async function consumerTests(broker, observedPaths, setUnavailable) {
       'const evidence=options.residencyContext(ctx.residencyPending);\n      message={...message,payload:evidence,statusCode:200,responseUrl:message.url};',
       'const response=await options.broker.cupContext(ctx.auth,ctx.residencyPending.id);\n      message={...message,payload:await response.json(),statusCode:response.status,responseUrl:message.url};')
     .replace('      message = { ...message, payload: provider[ctx.step], ...(database ? {} : { statusCode: 200 }) };',
-      '      const payload = database ? await options.broker.lkFind(ctx.auth,ctx.step,ctx.requestedIds) : provider[ctx.step];\n      message = { ...message, payload, ...(database ? {} : { statusCode: 200 }) };');
+      '      let payload = provider[ctx.step];\n'
+      + '      if (database) {\n'
+      + '        const result = await options.broker.lkFind(ctx.auth,ctx.step,ctx.requestedIds,{receipt:ctx.brokerReceipt});\n'
+      + '        if (ctx.step === "metadata") ctx.brokerReceipt = result.receipt;\n'
+      + '        payload = result.rows;\n'
+      + '      }\n'
+      + '      message = { ...message, payload, ...(database ? {} : { statusCode: 200 }) };');
   assert.match(driver, /await options.broker.cupContext/);
   assert.match(driver, /await options.broker.lkFind/);
   await writeFile(modulePath, original + '\n' + driver
@@ -136,7 +142,7 @@ test('LK pilot broker reads six collections and preserves RA across CUP refusal'
   });
   const identity = new modules.SubscriptionRuntimeContextService({
     async verifyTrustedBearer(token) {
-      if (token === bearer) return { actor: { tenantKey: tenantId, clientId: ownerId } };
+      if (token === bearer || token === 'Bearer same-owner-alternative') return { actor: { tenantKey: tenantId, clientId: ownerId } };
       if (token === 'Bearer foreign') return { actor: { tenantKey: tenantId, clientId: uuid(2) } };
       throw Object.assign(new Error('EXPIRED_OR_WRONG_AUDIENCE'), { status: 401 });
     }
@@ -183,7 +189,10 @@ test('LK pilot broker reads six collections and preserves RA across CUP refusal'
   const runtime = createRuntime({ modules, lkDb: syntheticDatabase(lkRows, calls),
     cupDb: syntheticDatabase(cupRows, calls), tenantId, ownerId, quoteToken, identity, viva });
   const audit = [];
-  const server = createBroker({ token: brokerToken, ...runtime, observe: item => audit.push(item) });
+  let timeOffset = 0;
+  const server = createBroker({
+    token: brokerToken, ...runtime, observe: item => audit.push(item), now: () => Date.now() + timeOffset
+  });
   const ready = once(server, 'listening');
   server.listen(0, '127.0.0.1');
   await ready;
@@ -218,16 +227,40 @@ test('LK pilot broker reads six collections and preserves RA across CUP refusal'
     const denied = await broker.cupContext(bearer, uuid(30));
     assert.equal(denied.status, 403);
     assert.equal(providerReads, 0);
-    const own = await broker.lkFind(bearer, 'metadata', [residentId, uuid(30)]);
+    const { rows: own } = await broker.lkFind(bearer, 'metadata', [residentId, uuid(30)]);
     assert.deepEqual(own.map(x => x.subscriptionId), [residentId]);
     assert.ok(!Object.hasOwn(own[0], 'private'));
-    const ops = await broker.lkFind(bearer, 'operations', [residentId, raId]);
+    const ids = [residentId, raId];
+    const { receipt } = await broker.lkFind(bearer, 'metadata', ids);
+    const { rows: ops } = await broker.lkFind(bearer, 'operations', ids, { receipt });
     assert.equal(ops.length, 1);
     assert.equal(ops[0].lk1.visitJob, true);
     assert.deepEqual(ops[0].lk1.target, { direction: { name: 'Topokraty fixture' }, exerciseDirectionId: 5278 });
     lkRows.lk_subscription_daily_booking_ops.push(...Array(1000).fill(lkRows.lk_subscription_daily_booking_ops[0]));
-    assert.equal((await send(LK_ROUTE, { operation: 'operations', subscriptionIds: [raId] })).status, 503);
+    assert.equal((await send(LK_ROUTE, { operation: 'operations', subscriptionIds: ids, receipt })).status, 503);
     lkRows.lk_subscription_daily_booking_ops.length = 2;
+    const metadata = lkRows.lk_subscription_product_identity;
+    const resident = metadata.find(row => row.subscriptionId === residentId);
+    const other = metadata.find(row => row.subscriptionId === raId);
+    const operationsBeforeDrift = () => calls.filter(item => item.name === 'lk_subscription_daily_booking_ops').length;
+    const operationRequest = { operation: 'operations', subscriptionIds: ids, receipt };
+    const beforeDrift = operationsBeforeDrift();
+    [resident.productId, other.productId] = [other.productId, resident.productId];
+    assert.equal((await send(LK_ROUTE, operationRequest)).status, 409, 'same product set with swapped instances');
+    [resident.productId, other.productId] = [other.productId, resident.productId];
+    metadata.splice(metadata.indexOf(other), 1);
+    assert.equal((await send(LK_ROUTE, operationRequest)).status, 409, 'missing RA mapping');
+    assert.equal((await send(LK_ROUTE, { ...operationRequest, operation: 'catalog' })).status, 409);
+    metadata.push(other);
+    other.actorClientId = uuid(31);
+    assert.equal((await send(LK_ROUTE, { operation: 'metadata', subscriptionIds: ids })).status, 503);
+    other.actorClientId = ownerId;
+    assert.equal((await send(LK_ROUTE, operationRequest, { Authorization: 'Bearer same-owner-alternative' })).status, 409);
+    assert.equal((await send(LK_ROUTE, { ...operationRequest, receipt: receipt.slice(0, -1) + (receipt.endsWith('A') ? 'B' : 'A') })).status, 409);
+    timeOffset = 31_000;
+    assert.equal((await send(LK_ROUTE, operationRequest)).status, 409);
+    timeOffset = 0;
+    assert.equal(operationsBeforeDrift(), beforeDrift);
     const before = providerReads;
     await consumerTests(broker, observedPaths, value => { unavailable = value; });
     assert.equal(providerReads - before, 6);
