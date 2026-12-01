@@ -13,6 +13,18 @@ import { normalizeResidencyProviderFacts, residencyDigest, residencyFailure, res
 import { resolveSubscriptionSalePeriod } from './subscription-sale-period-resolver';
 
 
+/**
+ * Default-off admission for the ordinary buyer refresh. The installed public offer is a
+ * single 790 RUB residency subscription; until this flag is enabled the buyer path keeps
+ * accepting any internally consistent PAID amount for the same product.
+ */
+const RESIDENCY_PUBLIC_EXACT_PAYMENT_FLAG = 'SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT';
+
+function residencyPublicExactPaymentEnabled() {
+  return process.env[RESIDENCY_PUBLIC_EXACT_PAYMENT_FLAG] === 'true';
+}
+
+
 @Injectable()
 export class ResidencyProviderSyncService {
   constructor(private readonly identity: SubscriptionRuntimeContextService,
@@ -215,10 +227,12 @@ export class ResidencyProviderSyncService {
     return { studioId, ttl };
   }
 
-  private async readEvidence(actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string, studioId: string, deadline: number, publicPayment = false) {
+  private async readEvidence(actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string, studioId: string,
+    deadline: number, publicPayment = false, exactPublicPayment = false) {
+    const exact = publicPayment || exactPublicPayment;
     const source = await withinResidencyDeadline(() => this.viva.readResidencySubscriptionEvidence({
       clientId: actor.providerClientId, clientSubscriptionId, studioId, deadline,
-      ...(publicPayment ? { requireUniqueTransaction: true } : {})
+      ...(exact ? { requireUniqueTransaction: true } : {})
     }), deadline);
     const now = this.now();
     if (publicPayment && !validateResidencyPublicPayment(source.transaction, now.getTime())) {
@@ -228,6 +242,18 @@ export class ResidencyProviderSyncService {
       providerClientId: actor.providerClientId, clientSubscriptionId,
       subscription: source.subscription, transaction: source.transaction, observedAt: now.toISOString()
     });
+    // Unpaid, refunded or foreign evidence keeps its existing denial code on the buyer path.
+    // Only a confirmed active paid public-residency tuple may proceed, and it must be exactly
+    // 790 RUB with the published line, method and currency. A rejected amount or tuple never
+    // reaches the observation write; known ineligible evidence keeps its truthful denial row.
+    if (exactPublicPayment && facts.eligible) {
+      if (facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR) {
+        throw new ConflictException({ code: 'RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH' });
+      }
+      if (!validateResidencyPublicPayment(source.transaction, now.getTime())) {
+        residencyFailure('PUBLIC_PAYMENT_INELIGIBLE');
+      }
+    }
     const observationTimes = [source.instanceObservedAt, source.productObservedAt].map(Date.parse);
     const earliest = Math.min(...observationTimes);
     if (!Number.isFinite(earliest) || Math.max(...observationTimes) > now.getTime()
@@ -259,7 +285,9 @@ export class ResidencyProviderSyncService {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (Date.now() >= deadline) residencyFailure('DEADLINE');
       const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
-      const { source, facts, earliest } = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline, publicPayment);
+      const exactPublicPayment = providerTransactionId === undefined && !publicPayment && residencyPublicExactPaymentEnabled();
+      const { source, facts, earliest } = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline,
+        publicPayment, exactPublicPayment);
       if (providerTransactionId !== undefined) {
         if (facts.transactionId !== providerTransactionId) {
           throw new ConflictException({ code: 'RESIDENCY_ACTIVATION_TRANSACTION_MISMATCH' });

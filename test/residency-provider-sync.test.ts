@@ -285,6 +285,163 @@ async function testObservationPreview() {
   }
 }
 
+/**
+ * Ordinary buyer refresh: the strict 790 RUB public-residency admission is default-off and,
+ * once enabled, accepts only the confirmed public tuple. Every denial must happen before the
+ * observation write, so no entitlement can be derived from a wrong, unpaid, refunded or
+ * foreign payment. Replay of the same confirmed tuple stays idempotent.
+ */
+async function testExactPublicPaymentGuard() {
+  const flag = 'SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT';
+  const saved = process.env[flag];
+  let cases = 0;
+  const publicFixture = (patch?: (f: any) => void) => {
+    const fixture: any = providerFixture();
+    fixture.transaction.paymentMethod = 'CARD';
+    fixture.transaction.createDate = '2026-11-10T11:00:00.000Z';
+    fixture.transaction.currency = 'RUB';
+    fixture.transaction.products[0].type = 'SUBSCRIPTION';
+    fixture.transaction.products[0].currency = 'RUB';
+    patch?.(fixture);
+    return fixture;
+  };
+  const run = async (evidence: any, activate?: string) => {
+    const calls: any[][] = [];
+    const identity: any = { authorizeResidencyRefresh: async () => actor };
+    const repository: any = { binding: async () => bindingFixture(),
+      persist: async (...args: any[]) => { calls.push(args); return args[1]; } };
+    const reads: any[] = [];
+    const viva: any = { readResidencySubscriptionEvidence: async (input: any) => { reads.push(input); return structuredClone(evidence); } };
+    class Service extends ResidencyProviderSyncService { protected now() { return new Date(NOW); } }
+    const service = new Service(identity, repository, viva);
+    const response = async (): Promise<{ result: any; code: string | null }> => { try {
+      const result = activate === undefined
+        ? await service.refresh('Bearer test', 'test-token', { clientSubscriptionId: 'subscription:residency-test' })
+        : await service.activatePaidOrder('Bearer test', 'test-token',
+          { clientSubscriptionId: 'subscription:residency-test', providerTransactionId: activate });
+      return { result, code: null };
+    } catch (error: any) { return { result: null, code: error.getResponse?.().code ?? error.message }; } };
+    const first = await response();
+    return { ...first, calls, reads, replay: () => response() };
+  };
+
+  try {
+    delete process.env[flag];
+    // Default-off keeps the installed behaviour exactly as shipped.
+    const off = await run(publicFixture(f => { f.transaction.toPay = 69000;
+      f.transaction.discount = f.transaction.products[0].discount = 10000; }));
+    assert.equal(off.code, null); assert.equal(off.calls.length, 1);
+    assert.equal(off.result.contextKind, 'RESIDENCY_BOOKING_CONTEXT'); cases += 1;
+
+    process.env[flag] = 'true';
+    // Correct amount on the confirmed public tuple is admitted and writes an eligible observation.
+    const exact = await run(publicFixture());
+    assert.equal(exact.code, null); assert.equal(exact.calls.length, 1);
+    assert.equal(exact.result.contextKind, 'RESIDENCY_BOOKING_CONTEXT');
+    assert.equal(exact.result.context.policy.benefitRules.find((r: any) => r.category === 'GAME').percentage, 30);
+    const [snapshot, observation, , paidOrder, publicPayment] = exact.calls[0];
+    assert.ok(snapshot); assert.equal(observation.facts.purchaseAmountMinor, 79000);
+    assert.equal(observation.facts.eligible, true);
+    // The buyer path stays the ordinary writer: no paid-order flag and no projector fence.
+    assert.equal(paidOrder, false); assert.equal(publicPayment, false);
+    // Strict admission also requires the transaction to be linked to exactly one owned
+    // subscription; the default-off read stays byte-identical to the installed request.
+    assert.equal(exact.reads[0].requireUniqueTransaction, true);
+    assert.equal(off.reads[0].requireUniqueTransaction, undefined); cases += 1;
+
+    // Exact replay of the same confirmed tuple is idempotent: same refresh identity, no new
+    // purchase intent and the identical context, so a retried read never re-issues the right.
+    const replayRun = await run(publicFixture());
+    const replayFirst = replayRun.calls[0][1];
+    const replayed = await replayRun.replay();
+    assert.equal(replayed.code, null);
+    assert.deepEqual(replayed.result, replayRun.result);
+    assert.equal(replayRun.calls.length, 2);
+    assert.equal(replayRun.calls[1][1].refreshId, replayFirst.refreshId);
+    assert.equal(replayRun.calls[1][1].facts.transactionId, replayRun.calls[0][1].facts.transactionId); cases += 1;
+
+    // Wrong amounts are denied before any observation write. An internally inconsistent
+    // transaction keeps its existing code; a consistent but non-790 RUB payment is refused
+    // by the new exact admission, including one produced by an applied discount.
+    const wrongAmounts: Array<[(f: any) => void, string]> = [
+      [(f: any) => { f.transaction.toPay = 78000; }, 'RESIDENCY_SYNC_PAYMENT_AMOUNTS'],
+      [(f: any) => { f.transaction.toPay = 78000; f.transaction.discount = f.transaction.products[0].discount = 1000; },
+        'RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH'],
+      [(f: any) => { f.transaction.toPay = 790000; f.transaction.sum = f.transaction.products[0].cost = 790000; },
+        'RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH'],
+      [(f: any) => { f.transaction.toPay = 0; f.transaction.discount = f.transaction.products[0].discount = 79000; },
+        'RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH'],
+    ];
+    for (const [patch, code] of wrongAmounts) {
+      const wrong = await run(publicFixture(patch));
+      assert.equal(wrong.code, code);
+      assert.equal(wrong.calls.length, 0); cases += 1;
+    }
+
+    // Unpaid evidence keeps its existing denial code and never yields a context.
+    const unpaid = await run(publicFixture(f => { f.transaction.status = 'WAITING'; }));
+    assert.equal(unpaid.code, 'RESIDENCY_SYNC_NOT_PAID');
+    assert.equal(unpaid.result, null);
+    assert.equal(unpaid.calls.length, 1);
+    assert.equal(unpaid.calls[0][1].facts.eligible, false);
+    assert.equal(unpaid.calls[0][1].facts.denialReason, 'NOT_PAID'); cases += 1;
+    const explicitlyUnpaid = await run(publicFixture(f => { f.transaction.status = 'UNPAID'; }));
+    assert.equal(explicitlyUnpaid.code, 'RESIDENCY_SYNC_PAYMENT_DATE');
+    assert.equal(explicitlyUnpaid.calls.length, 0); cases += 1;
+
+    // A foreign owner is rejected by the exact ownership check before persist.
+    const foreign = await run(publicFixture(f => { f.transaction.client.id = 'client:foreign'; }));
+    assert.equal(foreign.code, 'RESIDENCY_SYNC_PROVIDER_IDENTITY');
+    assert.equal(foreign.calls.length, 0); cases += 1;
+
+    // Confirmed refunds deny the buyer context.
+    for (const patch of [
+      (f: any) => { f.transaction.refundSum = 1; },
+      (f: any) => { f.transaction.refunded = true; },
+      (f: any) => { f.transaction.transactionRefunds = [{ status: 'COMPLETED' }]; },
+    ]) {
+      const refunded = await run(publicFixture(patch));
+      assert.equal(refunded.code, 'RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND');
+      assert.equal(refunded.result, null);
+      assert.equal(refunded.calls.length, 1);
+      assert.equal(refunded.calls[0][1].facts.eligible, false); cases += 1;
+    }
+
+    // Other currencies and a missing method are not the confirmed public tuple.
+    const wrongTuples: Array<[(f: any) => void, string]> = [
+      [(f: any) => { f.transaction.currency = 'USD'; }, 'RESIDENCY_SYNC_PAYMENT_AMOUNTS'],
+      [(f: any) => { f.transaction.products[0].currency = 'USD'; }, 'RESIDENCY_SYNC_PAYMENT_AMOUNTS'],
+      [(f: any) => { delete f.transaction.paymentMethod; }, 'RESIDENCY_SYNC_PAYMENT_AMOUNTS'],
+      [(f: any) => { f.transaction.paymentMethod = 'NO_PAYMENT'; },
+        'RESIDENCY_SYNC_NO_PAYMENT_AMOUNT_CONTRADICTION'],
+      [(f: any) => { f.transaction.products[0].type = 'GAME'; }, 'RESIDENCY_SYNC_PAYMENT_LINES'],
+    ];
+    for (const [patch, code] of wrongTuples) {
+      const tuple = await run(publicFixture(patch));
+      assert.equal(tuple.code, code);
+      assert.equal(tuple.calls.length, 0); cases += 1;
+    }
+
+    // The confirmed tuple also requires a provider creation instant before the payment.
+    const noCreated = await run(publicFixture(f => { delete f.transaction.createDate; }));
+    assert.equal(noCreated.code, 'RESIDENCY_SYNC_PROVIDER_TIMESTAMP');
+    assert.equal(noCreated.calls.length, 0); cases += 1;
+
+    // The paid-order activation path and its error contract are unchanged by the buyer guard.
+    const activation = await run(publicFixture(f => { f.transaction.toPay = 78000;
+      f.transaction.discount = f.transaction.products[0].discount = 1000; }), 'transaction:residency-test');
+    assert.equal(activation.code, 'RESIDENCY_ACTIVATION_AMOUNT_MISMATCH');
+    assert.equal(activation.calls.length, 0); cases += 1;
+    const activationOk = await run(publicFixture(), 'transaction:residency-test');
+    assert.equal(activationOk.code, null);
+    assert.equal(activationOk.result.state, 'ACTIVE'); cases += 1;
+  } finally {
+    if (saved === undefined) delete process.env[flag]; else process.env[flag] = saved;
+  }
+  console.log(`residency exact public 790 admission: ${cases} cases PASS`);
+  return cases;
+}
+
 async function main() {
   let cases = 0;
   assert.equal(normalize().eligible, true); assert.equal(normalize().purchaseAmountMinor, 79000); cases += 1;
@@ -363,6 +520,7 @@ async function main() {
     process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = actor.tenantId;
     await testFirstPaidActivation();
     await testObservationPreview();
+    cases += await testExactPublicPaymentGuard();
     let verified = 0;
     const trusted: any = { verifyTrustedBearer: async () => { verified++; return { actor: { tenantKey: actor.tenantId, clientId: actor.providerClientId } }; } };
     const authentication = new SubscriptionRuntimeContextService(trusted, {} as any);
