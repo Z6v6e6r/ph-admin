@@ -26,6 +26,8 @@ jobs:
         run: npx ts-node test/ecp2-variant-b-candidate.ts
       - name: Validate the FPR D0/D1 publication and historical boundary
         run: npx ts-node test/residency-fpr-d1.test.ts
+      - name: Validate the historical FPR admission scope against Variant B
+        run: npx ts-node test/residency-fpr-booking-gate.test.ts
       - run: npx ts-node test/residency-provider-sync.test.ts
       - run: npx ts-node test/residency-financial-window.test.ts
       - run: npx ts-node test/residency-viva-reader.test.ts
