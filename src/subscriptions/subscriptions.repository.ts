@@ -48,6 +48,7 @@ import {
   SubscriptionTestPurchaseStatus
 } from './subscriptions.types';
 import {
+  SUBSCRIPTION_INSTANCE_TERMINAL_CAS_CONFLICT,
   SubscriptionRuntimeContractError,
   validateStoredSubscriptionCanonicalTargetSnapshot,
   validateStoredSubscriptionEntitlementAggregate,
@@ -2177,7 +2178,7 @@ export class SubscriptionsRepository {
           throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_ALREADY_TERMINAL');
         }
         if (current.state !== input.expectedState || current.revision !== input.expectedRevision) {
-          throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_CAS_CONFLICT');
+          throw new SubscriptionRuntimeContractError(SUBSCRIPTION_INSTANCE_TERMINAL_CAS_CONFLICT);
         }
         const updated = await this.runtimeInstances().findOneAndUpdate(
           {
@@ -2198,7 +2199,7 @@ export class SubscriptionsRepository {
           { projection: { _id: 0 }, returnDocument: 'after', session }
         );
         if (!updated) {
-          throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_CAS_CONFLICT');
+          throw new SubscriptionRuntimeContractError(SUBSCRIPTION_INSTANCE_TERMINAL_CAS_CONFLICT);
         }
         validateStoredSubscriptionInstance(updated);
         if (updated.revision !== input.expectedRevision + 1) {
