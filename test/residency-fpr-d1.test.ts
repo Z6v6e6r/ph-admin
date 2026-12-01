@@ -1,22 +1,45 @@
 import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
 import { CreatePolicyVersionDto } from '../src/subscriptions/dto/create-policy-version.dto';
 import { SubscriptionsService } from '../src/subscriptions/subscriptions.service';
 import { compileSubscriptionRuntimeProjection } from '../src/subscriptions/subscription-runtime-projection';
 import {
-  RESIDENCY_FPR_EVENT_TYPES, RESIDENCY_PRODUCT_ID, RESIDENCY_TOURNAMENT_COMPATIBILITY,
+  buildResidencyPolicyCandidate, RESIDENCY_BOOKING_COMPATIBILITY, RESIDENCY_FPR_EVENT_TYPES, RESIDENCY_PRODUCT_ID, RESIDENCY_TOURNAMENT_COMPATIBILITY,
   residencyBookingPolicyBlockers, residencyPublicationBlockers
 } from '../src/subscriptions/residency-booking-policy';
 import { existingFprBenefit } from '../src/subscriptions/residency-provider-sync.service';
 import { buildSubscriptionProjectionFence } from '../src/subscriptions/subscription-projection-fence';
 import { computeSubscriptionRuntimeProjectionDigest } from '../src/subscriptions/subscription-runtime-contracts';
 
-const base = JSON.parse(readFileSync(join(__dirname, '../..', 'v2-policy-projection.json'), 'utf8'));
-const candidate = JSON.parse(readFileSync(join(__dirname, '../..', 'CUP_POLICY_V3_CANDIDATE.json'), 'utf8'));
+const service: any = Object.create(SubscriptionsService.prototype);
+const subscriptionTypeId = 'type:residency-d1-fixture';
+const scope = {
+  gameEventTypeIds: ['viva:direction:4588:type:1613'],
+  groupTrainingEventTypeIds: ['viva:direction:6307:type:2349']
+};
+const effectiveAt = '2026-12-07T21:00:00.000Z';
+const createDto = buildResidencyPolicyCandidate({
+  ...scope, effectiveAt, tournamentEventTypeIds: [...RESIDENCY_FPR_EVENT_TYPES]
+});
+const legacyProjection = compileSubscriptionRuntimeProjection({
+  ...service.normalizePolicy(buildResidencyPolicyCandidate({
+    ...scope, effectiveAt: '2026-11-01T00:00:00.000Z'
+  })), subscriptionTypeId, version: 2, status: 'PUBLISHED'
+});
+const base = {
+  subscriptionTypeId, mappingId: 'mapping:residency-d1-fixture', publicationId: 'publication:v2-fixture',
+  policyVersion: 2, runtimeProjection: legacyProjection, runtimeCompatibility: RESIDENCY_BOOKING_COMPATIBILITY,
+  policyDigest: computeSubscriptionRuntimeProjectionDigest(legacyProjection)
+};
+const v3Projection = compileSubscriptionRuntimeProjection({
+  ...service.normalizePolicy(createDto), subscriptionTypeId, version: 3, status: 'PUBLISHED'
+});
+const candidate = {
+  createDto, runtimeProjection: v3Projection,
+  target: { policyDigest: computeSubscriptionRuntimeProjectionDigest(v3Projection) }
+};
 const mapping: any = { mappingId: base.mappingId, revision: 235, subscriptionTypeId: base.subscriptionTypeId };
 const publication = (): any => ({
   schemaVersion: 3, publicationId: 'publication:v3-fixture', subscriptionTypeId: base.subscriptionTypeId,
@@ -41,7 +64,6 @@ assert.deepEqual(residencyBookingPolicyBlockers(candidate.runtimeProjection), []
 assert.equal(candidate.target.policyDigest, computeSubscriptionRuntimeProjectionDigest(candidate.runtimeProjection));
 const dto = plainToInstance(CreatePolicyVersionDto, candidate.createDto);
 assert.deepEqual(validateSync(dto), []);
-const service: any = Object.create(SubscriptionsService.prototype);
 service.validateRawPolicyControls(dto);
 const normalized = service.normalizePolicy(dto);
 service.validatePolicy(normalized);
@@ -50,6 +72,9 @@ const compiled = compileSubscriptionRuntimeProjection({
 });
 assert.equal(computeSubscriptionRuntimeProjectionDigest(compiled), candidate.target.policyDigest);
 assert.deepEqual(candidate.runtimeProjection.benefitRules[2].externalEventTypeIds, [...RESIDENCY_FPR_EVENT_TYPES]);
+assert.deepEqual(candidate.runtimeProjection.benefitRules.slice(0, 2), base.runtimeProjection.benefitRules);
+assert.equal(base.runtimeProjection.lifecycle.validityDays, 30);
+assert.equal(candidate.runtimeProjection.lifecycle.validityDays, 30);
 assert.deepEqual(residencyPublicationBlockers({ providerProductId: RESIDENCY_PRODUCT_ID, policyVersion: 3, effectiveAt: '2026-12-07T21:00:00.000Z', now: Date.parse('2026-12-08T00:00:00.000Z') }), ['RESIDENCY_V3_EFFECTIVE_AT_MUST_BE_FUTURE']);
 assert.deepEqual(residencyPublicationBlockers({ providerProductId: RESIDENCY_PRODUCT_ID, policyVersion: 3, effectiveAt: '2026-12-09T21:00:00.000Z', now: Date.parse('2026-12-08T00:00:00.000Z') }), []);
 assert.deepEqual(residencyPublicationBlockers({ providerProductId: 'other', policyVersion: 3, effectiveAt: '2026-12-07T21:00:00.000Z', now: Date.parse('2026-12-08T00:00:00.000Z') }), []);

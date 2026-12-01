@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import * as fs from 'node:fs';
+import {execFileSync} from 'node:child_process';
 import {plainToInstance} from 'class-transformer';
 import {validate} from 'class-validator';
 import {
@@ -14,14 +15,17 @@ import {computeSubscriptionRuntimeProjectionDigest} from '../src/subscriptions/s
 import {evaluateSubscriptionShadowQuote} from '../src/subscriptions/subscription-shadow-quote';
 
 const OUT_DIR = process.env.ECP2_OUT;
+const sourceCommit = execFileSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).trim();
 const effectiveAt = '2026-12-01T11:30:00.000Z';
-const result: any = {candidateAt: new Date().toISOString(), repository: 'Z6v6e6r/ph-admin', ref: 'origin/main@f7745be1e07c2784bc2d28e5fc26d992efd6b0bc',
+const result: any = {candidateAt: new Date().toISOString(), repository: 'Z6v6e6r/ph-admin', sourceCommit,
   variant: 'B', productId: RESIDENCY_PRODUCT_ID, productScope: {types: [839, 2572], directions: [7291], entry: '/sub_hab'},
   tournamentEventTypeIds: ['viva:direction:7291:type:839'], checks: []};
 const check = (name: string, fn: () => void) => { try { fn(); result.checks.push({name, pass: true}); } catch (e: any) { result.checks.push({name, pass: false, error: String(e && e.message || e)}); } };
 
 async function main() {
-  if (!OUT_DIR) throw new Error('ECP2_OUT_REQUIRED');
+  if (process.env.EXPECT_SOURCE_COMMIT && process.env.EXPECT_SOURCE_COMMIT !== sourceCommit) {
+    throw new Error('SOURCE_COMMIT_MISMATCH');
+  }
   const dto = buildResidencyPolicyCandidate({effectiveAt,
     gameEventTypeIds: ['viva:direction:4588:type:1613'],
     groupTrainingEventTypeIds: ['viva:direction:6307:type:2349'],
@@ -79,10 +83,12 @@ async function main() {
   const game = quotes.find(q => q.action === 'CREATE_GAME');
   result.checks.push({name: 'CREATE_GAME 30% unchanged', pass: Boolean(game && game.finalPriceMinor === 70000)});
 
-  fs.mkdirSync(OUT_DIR, {recursive: true});
-  fs.writeFileSync(OUT_DIR + '/cup-policy-candidate-v3.json', JSON.stringify({policy: dto, projection, publication}, null, 2));
-  fs.writeFileSync(OUT_DIR + '/cup-policy-candidate-validation.json', JSON.stringify(result, null, 2));
-  console.log(JSON.stringify({pass: result.checks.every((c: any) => c.pass), checks: result.checks, tournamentRule: result.tournamentRule, quotes: result.quotes, projectionDigest: result.projectionDigest}, null, 1));
+  if (OUT_DIR) {
+    fs.mkdirSync(OUT_DIR, {recursive: true});
+    fs.writeFileSync(OUT_DIR + '/cup-policy-candidate-v3.json', JSON.stringify({policy: dto, projection, publication}, null, 2));
+    fs.writeFileSync(OUT_DIR + '/cup-policy-candidate-validation.json', JSON.stringify(result, null, 2));
+  }
+  console.log(JSON.stringify({sourceCommit, pass: result.checks.every((c: any) => c.pass), checks: result.checks, tournamentRule: result.tournamentRule, quotes: result.quotes, projectionDigest: result.projectionDigest}, null, 1));
   process.exit(result.checks.every((c: any) => c.pass) ? 0 : 1);
 }
 main().catch(e => { console.error('FATAL', e && e.message, e && e.stack); process.exit(2); });
