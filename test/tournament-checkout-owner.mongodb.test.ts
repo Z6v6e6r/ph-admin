@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { MongoClient } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
+import { RESIDENCY_FPR_BOOKING_GATE } from '../src/tournaments/residency-fpr-booking-gate';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { TournamentsService } from '../src/tournaments/tournaments.service';
 import { TournamentsPersistenceService } from '../src/tournaments/tournaments-persistence.service';
@@ -30,7 +31,7 @@ async function main() {
   const repositories: TournamentsPersistenceService[] = [];
   let postCount = 0, result: () => Promise<unknown> = async () => ({ transactionId: `provider-${postCount}`, paymentUrl: 'https://pay.example/synthetic' });
   let rating = 3.25;
-  const actor = (n = 1) => ({ clientId: `synthetic-client-${n}`, phoneNorm: `1202555${String(n).padStart(4, '0')}`, tenantKey: 'fixture-tenant' });
+  const actor = (n = 1) => ({ clientId: `synthetic-client-${n}`, phoneNorm: `1202555${String(n).padStart(4, '0')}`, tenantKey: 'fixture-tenant', verified: true });
   async function seed(name: string, capacity = 4) {
     await collection.insertOne({ id: name, slug: name, source: 'CUSTOM', gender: 'MIXED',
       accessLevels: levels, levelTolerance: 0, updatedAt: '2026-11-18T00:00:00.000Z', createdAt: '2026-11-18T00:00:00.000Z',
@@ -45,6 +46,10 @@ async function main() {
       vivaEndUserWidgetId: 'fixture-tenant',
       lkIdentityService: { verifyTrustedBearer: async (header: string) => {
         assert.equal(header, 'Bearer synthetic-token'); return { actor: actor(n) };
+      }, verify: async (header: string, token: string) => {
+        assert.equal(header, 'Bearer synthetic-token');
+        assert.equal(token, 'synthetic-owner-token');
+        return { actor: actor(n) };
       } },
       playerRatingsService: { resolveCanonicalLevelByIdentity: async () => ({ ratingNumeric: rating, levelLabel: String(rating) }) },
     });
@@ -61,6 +66,38 @@ async function main() {
   const checkout = (service: TournamentCheckoutService, name: string, key: string) => service.checkout("exercise-" + name, 'Bearer synthetic-token', { productId: 'one-time', source: 'one-time' }, key);
   const check = async (name: string, run: () => Promise<void>) => { await run(); console.log(`PASS ${name}`); };
   try {
+    await check('FPR gate requires a current revision and replays only the admitted price while off', async () => {
+      await seed('residency-fpr-admission');
+      const gate = client.db(databaseName).collection<{ _id: string; enabled: boolean; revision: number }>('tournament_booking_controls');
+      const auth = 'Bearer synthetic-token';
+      const token = 'synthetic-owner-token';
+      const target = 'exercise-residency-fpr-admission';
+      const input = {
+        operationId: 'residency-fpr-first', clientSubscriptionId: 'synthetic-residency',
+        fpr: { revision: 1, selector: 'viva:direction:5278:type:839', baseMinor: 100001, priceMinor: 50001 }
+      };
+      const requote = (error: any) => error.getResponse?.().code === 'FPR_REQUOTE_REQUIRED';
+      const f = instance();
+      const before = postCount;
+      assert.deepEqual(await f.repo.readResidencyFprGate(), { enabled: false, revision: 0 });
+      await assert.rejects(f.service.subscriptionAdmission(target, auth, input, token), requote);
+      await gate.insertOne({ _id: RESIDENCY_FPR_BOOKING_GATE, enabled: true, revision: 2 });
+      assert.deepEqual(await f.repo.readResidencyFprGate(), { enabled: true, revision: 2 });
+      await assert.rejects(f.service.subscriptionAdmission(target, auth, input, token), requote);
+      const current = { ...input, fpr: { ...input.fpr, revision: 2 } };
+      const admission = await f.service.subscriptionAdmission(target, auth, current, token);
+      assert.equal(admission.state, 'ADMITTED');
+      assert.deepEqual(admission.fpr, current.fpr);
+      await gate.updateOne({ _id: RESIDENCY_FPR_BOOKING_GATE }, { $set: { enabled: false, revision: 3 } });
+      assert.deepEqual(await instance().service.subscriptionAdmission(target, auth, current, token), admission);
+      const replacement = { ...current, operationId: 'residency-fpr-other' };
+      await assert.rejects(instance(2).service.subscriptionAdmission(target, auth, replacement, token), requote);
+      const pending = (await collection.findOne({ id: 'residency-fpr-admission' }))?.details.booking.pendingJoinPayments;
+      assert.equal(pending.length, 1);
+      assert.deepEqual(pending[0].ownerCommand.fpr, current.fpr);
+      assert.equal(postCount, before, 'CUP admission does not write to Viva');
+    });
+
     await check('Residency amount and booking survive the majority receipt and alternate-key replay', async () => {
       await seed('residency-paid-receipt');
       const before = postCount;

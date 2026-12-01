@@ -57,6 +57,7 @@ import { TournamentsVivaStatusSyncService } from './tournaments-viva-status-sync
     VivaReferenceCacheService,
     VivaTournamentSnapshotService,
     VivaAdminService
-  ]
+  ],
+  exports: [TournamentsPersistenceService]
 })
 export class TournamentsModule {}

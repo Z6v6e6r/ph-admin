@@ -18,7 +18,8 @@ import {
   Logger,
   OnModuleDestroy
 } from '@nestjs/common';
-import { Collection, Db, Document, Filter, MongoClient, ObjectId, OptionalId } from 'mongodb';
+import { ClientSession, Collection, Db, Document, Filter, MongoClient, ObjectId, OptionalId } from 'mongodb';
+import { RESIDENCY_FPR_BOOKING_GATE } from './residency-fpr-booking-gate';
 import {
   ensureMongoIndex,
   isMongoIndexReadinessError
@@ -945,12 +946,40 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     return row ? this.toCustomTournament(row) : null;
   }
 
+  async readResidencyFprGate(): Promise<{ enabled: boolean; revision: number }> {
+    await this.collection(false);
+    const gate = await this.requireDb().collection<{ _id: string; enabled: boolean; revision: number }>('tournament_booking_controls')
+      .findOne({ _id: RESIDENCY_FPR_BOOKING_GATE }, { readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 2000 });
+    return gate?.enabled === true && Number.isSafeInteger(gate.revision) && gate.revision > 0
+      ? { enabled: true, revision: gate.revision } : { enabled: false, revision: 0 };
+  }
+
+  async reserveResidencyFprPayment(
+    id: string, pending: Record<string, unknown>, rule: TournamentAdmissionRule, revision: number
+  ): Promise<CustomTournament | 'GATE_CLOSED' | null> {
+    await this.collection();
+    const session = this.client!.startSession();
+    try {
+      return await session.withTransaction(async () => {
+        const gate = await this.requireDb().collection<{ _id: string; enabled: boolean; revision: number }>('tournament_booking_controls')
+          .updateOne({ _id: RESIDENCY_FPR_BOOKING_GATE, enabled: true, revision },
+            { $inc: { admissions: 1 } }, { session });
+        if (gate.matchedCount !== 1) return 'GATE_CLOSED';
+        return this.reservePublicJoinPayment(id, pending, rule, session);
+      }, { readConcern: { level: 'snapshot' }, readPreference: 'primary',
+        writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 }, maxCommitTimeMS: 5000 });
+    } finally {
+      await session.endSession();
+    }
+  }
+
   async reservePublicJoinPayment(
     id: string,
     pending: Record<string, unknown>,
-    admissionRule?: TournamentAdmissionRule
+    admissionRule?: TournamentAdmissionRule,
+    session?: ClientSession
   ): Promise<CustomTournament | null> {
-    const collection = await this.collection();
+    const collection = await this.collection(!session);
     const phone = this.pickString(pending.phone);
     const transactionId = this.pickString(pending.transactionId);
     if (!phone || !transactionId) {
@@ -1049,7 +1078,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
           updatedAt
         }
       }],
-      { returnDocument: 'after', writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } }
+      { returnDocument: 'after', ...(session ? { session } : { writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } }) }
     );
     return document ? this.toCustomTournament(document) : null;
   }

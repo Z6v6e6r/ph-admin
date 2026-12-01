@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID } from '../subscriptions/residency-booking-policy';
 import { TournamentsService } from './tournaments.service';
+import { parseResidencyFprAdmission } from './residency-fpr-booking-gate';
 import { TournamentsPersistenceService, type VivaTennisCheckoutAttempt } from './tournaments-persistence.service';
 
 type Row = Record<string, any>;
@@ -223,6 +224,7 @@ export class TournamentCheckoutService {
       actorClientId: operation.clientId, exerciseId: operation.exerciseId,
       clientSubscriptionId: operation.ownerCommand.clientSubscriptionId,
       state: 'ADMITTED', schemaVersion: 1,
+      ...(operation.ownerCommand.fpr ? { fpr: operation.ownerCommand.fpr } : {}),
     };
     return operation.ownerReceipt ? { ...operation.ownerReceipt, operationId: operation.transactionId } : pending(operation);
   }
@@ -459,9 +461,14 @@ export class TournamentCheckoutService {
     return String(tx.transactionStatus?.transactionStatus ?? tx.transactionStatus ?? tx.status ?? '').toUpperCase();
   }
 
-  async subscriptionAdmission(ref: string, auth: string | undefined, body: unknown): Promise<Row> {
+  async subscriptionAdmission(ref: string, auth: string | undefined, body: unknown, ownerToken?: string): Promise<Row> {
     if (!record(body) || !id(body.operationId) || !id(body.clientSubscriptionId)) throw new BadRequestException('Invalid subscription admission');
-    let context = await this.tournaments.resolveCheckoutIdentity(ref, auth);
+    const fpr = body.fpr === undefined ? null : parseResidencyFprAdmission(body.fpr);
+    if (body.fpr !== undefined && !fpr) throw new BadRequestException({ code: 'FPR_ADMISSION_INVALID' });
+    let context = fpr ? await this.tournaments.refreshCheckoutIdentity(ref, await this.tournaments.verifyCheckoutOwner(auth, ownerToken))
+      : await this.tournaments.resolveCheckoutIdentity(ref, auth);
+    const matchesFpr = (operation: Row) => JSON.stringify(parseResidencyFprAdmission(operation.ownerCommand?.fpr)) === JSON.stringify(fpr);
+    const requote = () => new ConflictException({ code: 'FPR_REQUOTE_REQUIRED', message: 'Обновите котировку ФПР и повторите запись.' });
     if (await this.readVivaTennisAttempt(context)) {
       throw new ConflictException({ code: 'TOURNAMENT_OPERATION_ALREADY_STARTED' });
     }
@@ -478,17 +485,26 @@ export class TournamentCheckoutService {
         || previous.ownerCommand.clientSubscriptionId !== body.clientSubscriptionId) {
         throw new ConflictException({ code: 'TOURNAMENT_OPERATION_ALREADY_STARTED', operationId: previous.transactionId });
       }
+      if (!matchesFpr(previous)) throw requote();
       return this.view(previous);
     }
     this.tournaments.assertTournamentOwnerNewOperationsOpen();
     const rule = await this.tournaments.checkCheckoutAdmission(context, auth, 'LK1');
     const operation = this.operation(context, body.operationId, { kind: 'SUBSCRIPTION',
-      requestOperationId: body.operationId, clientSubscriptionId: body.clientSubscriptionId });
-    const saved = await this.persistence.reservePublicJoinPayment(context.tournament.id, operation, rule);
+      requestOperationId: body.operationId, clientSubscriptionId: body.clientSubscriptionId, ...(fpr ? { fpr } : {}) });
+    const saved = fpr ? await this.persistence.reserveResidencyFprPayment(context.tournament.id, operation, rule, fpr.revision)
+      : await this.persistence.reservePublicJoinPayment(context.tournament.id, operation, rule);
+    if (saved === 'GATE_CLOSED') {
+      const winner = await this.persistence.readTournamentCheckoutOperation(context.tournament.id, context.actor.phoneNorm, { requestKey: body.operationId });
+      if (winner?.ownerCommand?.kind === 'SUBSCRIPTION' && this.boundToContext(winner, context)
+        && winner.ownerCommand.requestOperationId === body.operationId && winner.ownerCommand.clientSubscriptionId === body.clientSubscriptionId
+        && matchesFpr(winner)) return this.view(winner);
+      throw requote();
+    }
     if (!saved) {
       const winner = await this.persistence.readTournamentCheckoutOperation(context.tournament.id, context.actor.phoneNorm);
       if (winner?.ownerCommand?.kind === 'SUBSCRIPTION' && this.boundToContext(winner, context) && winner.ownerCommand.requestOperationId === body.operationId
-        && winner.ownerCommand.clientSubscriptionId === body.clientSubscriptionId) return this.view(winner);
+        && winner.ownerCommand.clientSubscriptionId === body.clientSubscriptionId && matchesFpr(winner)) return this.view(winner);
       throw new ConflictException({ code: 'TOURNAMENT_RULE_OR_CAPACITY_CHANGED' });
     }
     return this.view(operation);
@@ -617,13 +633,22 @@ export class TournamentCheckoutService {
     if (body.payment !== undefined) {
       if (!id(body.ownerOperationId) || !record(body.payment) || !id(body.payment.transactionId)
         || !Number.isSafeInteger(body.payment.amountMinor) || body.payment.amountMinor <= 0
-        || body.payment.amountMinor > 1_000_000) throw new BadRequestException();
+        || body.payment.amountMinor > 1_000_000
+        || (operation.ownerCommand.fpr && operation.ownerCommand.fpr.priceMinor !== body.payment.amountMinor)) throw new BadRequestException();
       const receipt = { kind: 'COPAY', bookingId: body.bookingId,
         transactionId: body.payment.transactionId, amountMinor: body.payment.amountMinor };
       const state = await this.persistence.bindTournamentSubscriptionCopay(context.tournament.id, operation, receipt);
       if (!state) throw new ConflictException({ code: 'TOURNAMENT_OPERATION_BINDING_MISMATCH' });
       return { state, requestOperationId: body.operationId, bookingId: body.bookingId,
         transactionId: receipt.transactionId };
+    }
+    if (operation.ownerCommand.fpr) {
+      if (operation.state === 'OWNER_COMPLETED' && operation.ownerReceipt?.kind === 'COPAY'
+        && operation.ownerReceipt.bookingId === body.bookingId
+        && operation.ownerReceipt.amountMinor === operation.ownerCommand.fpr.priceMinor) {
+        return { state: 'COMPLETED', requestOperationId: body.operationId, bookingId: body.bookingId };
+      }
+      throw new ConflictException({ code: 'FPR_COPAY_RECEIPT_REQUIRED' });
     }
     if (operation.ownerReceipt?.kind === 'COPAY' && operation.state !== 'OWNER_COMPLETED') {
       throw new ConflictException({ code: 'TOURNAMENT_PAYMENT_PENDING' });
