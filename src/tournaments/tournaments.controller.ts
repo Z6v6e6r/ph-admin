@@ -439,7 +439,8 @@ export class TournamentsController {
   @Roles()
   subscriptionAdmission(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
     if (!this.checkoutService) throw new ServiceUnavailableException();
-    return this.checkoutService.subscriptionAdmission(id, this.pickString(request.headers.authorization), body);
+    return this.checkoutService.subscriptionAdmission(id, this.pickString(request.headers.authorization), body,
+      this.pickString(request.headers['x-cup-integration-token']));
   }
 
   @Post(':exerciseId/custom-energy-checkout')

@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { TournamentsModule } from '../tournaments/tournaments.module';
 import { AuthModule } from '../auth/auth.module';
 import { VivaAdminModule } from '../integrations/viva/viva-admin.module';
 import { LkIdentityModule } from '../lk-identity/lk-identity.module';
@@ -39,7 +40,7 @@ import { loadLk2QuoteDelegationConfig } from './lk2-runtime/lk2-quote-delegation
 import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluator';
 
 @Module({
-  imports: [AuthModule, LkIdentityModule, VivaAdminModule],
+  imports: [AuthModule, LkIdentityModule, VivaAdminModule, TournamentsModule],
   controllers: [
     SubscriptionsController,
     SubscriptionTestController,

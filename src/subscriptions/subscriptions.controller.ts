@@ -15,6 +15,7 @@ import {
   UseFilters
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { TournamentsPersistenceService } from '../tournaments/tournaments-persistence.service';
 import { Response } from 'express';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { SkipAdminMutationAudit } from '../common/observability/admin-audit.decorator';
@@ -323,7 +324,8 @@ export class SubscriptionTrustedShadowController {
     private readonly saleReadinessService: SubscriptionSaleReadinessService,
     private readonly saleBindingService: SubscriptionSaleBindingService,
     private readonly quoteJournal: SubscriptionShadowQuoteJournalService,
-    @Optional() private readonly residencySync?: ResidencyProviderSyncService
+    @Optional() private readonly residencySync?: ResidencyProviderSyncService,
+    @Optional() private readonly tournamentPersistence?: TournamentsPersistenceService
   ) {}
 
   @Post('shadow-quote')
@@ -431,6 +433,20 @@ export class SubscriptionTrustedShadowController {
     return this.runtimeContext.resolve(authorization, integrationToken, dto);
   }
 
+  @Post('residency-status')
+  @SkipAdminMutationAudit()
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @Header('Referrer-Policy', 'no-referrer')
+  residencyStatus(
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-subscriptions-integration-token') integrationToken: string | undefined,
+    @Body() dto: SubscriptionRuntimeContextDto
+  ) {
+    if (!this.residencySync) throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_DISABLED' });
+    return this.residencySync.readStatus(authorization, integrationToken, dto);
+  }
+
   @Post('residency-booking-context')
   @SkipAdminMutationAudit()
   @HttpCode(HttpStatus.OK)
@@ -506,13 +522,15 @@ export class SubscriptionTrustedShadowController {
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')
   @Header('Referrer-Policy', 'no-referrer')
-  residencyBookingRefresh(
+  async residencyBookingRefresh(
     @Headers('authorization') authorization: string | undefined,
     @Headers('x-subscriptions-integration-token') integrationToken: string | undefined,
     @Body() dto: SubscriptionRuntimeContextDto
   ) {
     if (!this.residencySync) throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_DISABLED' });
-    return this.residencySync.refresh(authorization, integrationToken, dto);
+    const result = await this.residencySync.refresh(authorization, integrationToken, dto);
+    const fprBookingGate = await this.tournamentPersistence?.readResidencyFprGate().catch(() => null);
+    return { ...result, fprBookingGate: fprBookingGate ?? { enabled: false, revision: 0 } };
   }
 
   @Get('policy-registry')
