@@ -6,9 +6,11 @@ import { CreatePolicyVersionDto } from '../src/subscriptions/dto/create-policy-v
 import { SubscriptionsService } from '../src/subscriptions/subscriptions.service';
 import { compileSubscriptionRuntimeProjection } from '../src/subscriptions/subscription-runtime-projection';
 import {
-  buildResidencyPolicyCandidate, RESIDENCY_BOOKING_COMPATIBILITY, RESIDENCY_FPR_EVENT_TYPES, RESIDENCY_PRODUCT_ID, RESIDENCY_TOURNAMENT_COMPATIBILITY,
+  buildResidencyPolicyCandidate, RESIDENCY_BOOKING_COMPATIBILITY, RESIDENCY_FPR_EVENT_TYPES,
+  RESIDENCY_PRODUCT_ID, RESIDENCY_TOURNAMENT_COMPATIBILITY, RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES,
   residencyBookingPolicyBlockers, residencyPublicationBlockers
 } from '../src/subscriptions/residency-booking-policy';
+import { parseResidencyFprAdmission } from '../src/tournaments/residency-fpr-booking-gate';
 import { existingFprBenefit } from '../src/subscriptions/residency-provider-sync.service';
 import { buildSubscriptionProjectionFence } from '../src/subscriptions/subscription-projection-fence';
 import { computeSubscriptionRuntimeProjectionDigest } from '../src/subscriptions/subscription-runtime-contracts';
@@ -103,10 +105,34 @@ assert.deepEqual(benefit?.externalEventTypeIds, [...RESIDENCY_FPR_EVENT_TYPES]);
 assert.equal(existingFprBenefit(snapshot(current) as any, source, { ...observation, facts: { purchasedAt: '2026-12-08T00:00:00.000Z' } }, now), undefined);
 assert.equal(existingFprBenefit(snapshot(current) as any, { ...source, policyVersion: 3 }, observation, now), undefined);
 const variantB = publication();
-variantB.runtimeProjection.benefitRules[2].externalEventTypeIds = ['viva:direction:7291:type:839'];
+variantB.runtimeProjection.benefitRules[2].externalEventTypeIds = [...RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES];
 variantB.policyDigest = computeSubscriptionRuntimeProjectionDigest(variantB.runtimeProjection);
 assert.deepEqual(residencyBookingPolicyBlockers(variantB.runtimeProjection), []);
-assert.equal(existingFprBenefit(snapshot(variantB) as any, source, observation, now), undefined);
+const benefitB = existingFprBenefit(snapshot(variantB) as any, source, observation, now);
+assert.equal(benefitB?.policyVersion, 3);
+assert.equal(benefitB?.percentage, 50);
+assert.deepEqual(benefitB?.externalEventTypeIds, [...RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES]);
+assert.deepEqual(benefitB?.durationMinutes, [60, 90, 120]);
+const mixedVariantB = publication();
+mixedVariantB.runtimeProjection.benefitRules[2].externalEventTypeIds = [
+  ...RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES, ...RESIDENCY_FPR_EVENT_TYPES
+];
+mixedVariantB.policyDigest = computeSubscriptionRuntimeProjectionDigest(mixedVariantB.runtimeProjection);
+assert.ok(residencyBookingPolicyBlockers(mixedVariantB.runtimeProjection).includes('FPR_SCOPE_UNSUPPORTED'));
+assert.equal(existingFprBenefit(snapshot(mixedVariantB) as any, source, observation, now), undefined);
+const foreignVariant = publication();
+foreignVariant.runtimeProjection.benefitRules[2].externalEventTypeIds = ['viva:direction:5279:type:839'];
+foreignVariant.policyDigest = computeSubscriptionRuntimeProjectionDigest(foreignVariant.runtimeProjection);
+assert.equal(existingFprBenefit(snapshot(foreignVariant) as any, source, observation, now), undefined);
+for (const selector of [...RESIDENCY_FPR_EVENT_TYPES, ...RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES]) {
+  assert.deepEqual(parseResidencyFprAdmission({ revision: 1, selector, baseMinor: 100000, priceMinor: 50000 }),
+    { revision: 1, selector, baseMinor: 100000, priceMinor: 50000 });
+}
+for (const selector of ['viva:direction:5279:type:839', 'viva:direction:5278:type:1013', 'viva:direction:7291:type:2572']) {
+  assert.equal(parseResidencyFprAdmission({ revision: 1, selector, baseMinor: 100000, priceMinor: 50000 }), null, selector);
+}
+assert.equal(parseResidencyFprAdmission({ revision: 1, selector: 'viva:direction:7291:type:839', baseMinor: 100000, priceMinor: 49999 }), null);
+assert.equal(parseResidencyFprAdmission({ revision: 1, selector: 'viva:direction:7291:type:839', baseMinor: 100000, priceMinor: 50000, extra: true } as any), null);
 assert.equal(existingFprBenefit(snapshot(current) as any, source, observation, Date.parse('2026-12-07T00:00:00.000Z')), undefined);
 process.env.SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED = 'false';
 assert.equal(existingFprBenefit(snapshot(current) as any, source, observation, now), undefined);

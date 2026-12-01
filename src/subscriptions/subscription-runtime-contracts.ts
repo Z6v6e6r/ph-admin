@@ -1414,6 +1414,20 @@ export function validateStoredSubscriptionRuntimeOperation(
     fail('SUBSCRIPTION_OPERATION_EVIDENCE_DUPLICATE');
   }
   value.providerEvidenceRefs.forEach((item) => requiredText(item, 'providerEvidenceRefs'));
+  if (value.settlement !== undefined && value.settlement !== null) {
+    if (value.kind !== 'REFUND') {
+      fail('SUBSCRIPTION_OPERATION_SETTLEMENT_KIND_INVALID', { kind: value.kind });
+    }
+    assertExactKeys(value.settlement as object, [
+      'providerTransactionId', 'providerRefundId', 'amountMinor', 'currency', 'settledAt', 'kind'
+    ], 'settlement');
+    requiredId(value.settlement.providerTransactionId, 'settlement.providerTransactionId');
+    requiredId(value.settlement.providerRefundId, 'settlement.providerRefundId');
+    nonNegativeInteger(value.settlement.amountMinor, 'settlement.amountMinor');
+    if (value.settlement.currency !== 'RUB') fail('SUBSCRIPTION_RUNTIME_CURRENCY_INVALID');
+    requiredInstant(value.settlement.settledAt, 'settlement.settledAt');
+    if (value.settlement.kind !== 'FULL') fail('SUBSCRIPTION_OPERATION_SETTLEMENT_KIND_INVALID');
+  }
 }
 
 const PROVIDER_EVIDENCE_REQUIRED_EVENTS = new Set([

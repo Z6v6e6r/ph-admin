@@ -2111,6 +2111,170 @@ export class SubscriptionsRepository {
     }
   }
 
+  async applyRuntimeInstanceTerminalTransition(input: {
+    tenantId: string;
+    subscriptionInstanceId: string;
+    expectedRevision: number;
+    expectedState: StoredSubscriptionInstance['state'];
+    targetState: StoredSubscriptionInstance['state'];
+    reconciliation: StoredSubscriptionInstance['reconciliation'];
+    operation: StoredSubscriptionRuntimeOperation;
+    ledger: StoredSubscriptionUsageLedgerEvent;
+    outbox: StoredSubscriptionOutboxEvent;
+  }): Promise<{ instance: StoredSubscriptionInstance; replayed: boolean }> {
+    this.assertRuntimeContractsEnabled();
+    validateStoredSubscriptionRuntimeOperation(input.operation);
+    validateStoredSubscriptionUsageLedgerEvent(input.ledger);
+    validateStoredSubscriptionOutboxEvent(input.outbox);
+    const refund = input.operation.kind === 'REFUND';
+    const expectedEventType = refund ? 'PURCHASE_REFUNDED' : 'INSTANCE_REVOKED';
+    const refundTarget = input.targetState === 'REFUNDED' || input.targetState === 'REFUNDED_PRE_ACTIVATION';
+    if (refund !== refundTarget
+      || (refund && input.ledger.moneyDeltaMinor !== -input.operation.settlement!.amountMinor)
+      || (!refund && input.ledger.moneyDeltaMinor !== 0)
+      || (!refund && input.operation.kind !== 'ADMIN_ADJUSTMENT')
+      || input.operation.state !== 'CONFIRMED'
+      || input.operation.tenantId !== input.tenantId
+      || input.operation.subscriptionInstanceId !== input.subscriptionInstanceId
+      || (refund && !input.operation.settlement)
+      || input.ledger.eventType !== expectedEventType
+      || input.ledger.tenantId !== input.tenantId
+      || input.ledger.subscriptionInstanceId !== input.subscriptionInstanceId
+      || input.ledger.operationId !== input.operation.operationId
+      || input.outbox.ledgerEventId !== input.ledger.eventId
+      || input.outbox.subscriptionInstanceId !== input.subscriptionInstanceId
+      || !['REFUNDED_PRE_ACTIVATION', 'REFUNDED', 'CANCELLED_PRE_ACTIVATION', 'REVOKED']
+        .includes(input.targetState)) {
+      throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_LINK_MISMATCH');
+    }
+    const existing = await this.runtimeOperations().findOne(
+      { operationId: input.operation.operationId },
+      { projection: { _id: 0 } }
+    );
+    if (existing) return this.resolveRuntimeInstanceTerminalReplay(input, existing);
+
+    const session = this.requireClient().startSession();
+    let result: { instance: StoredSubscriptionInstance; replayed: boolean } | null = null;
+    try {
+      await session.withTransaction(async () => {
+        const current = await this.runtimeInstances().findOne(
+          { tenantId: input.tenantId, subscriptionInstanceId: input.subscriptionInstanceId },
+          { projection: { _id: 0 }, session }
+        );
+        if (!current) {
+          throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_INSTANCE_NOT_FOUND');
+        }
+        validateStoredSubscriptionInstance(current);
+        if (current.state === input.targetState) {
+          const operation = await this.runtimeOperations().findOne(
+            { operationId: input.operation.operationId },
+            { projection: { _id: 0 }, session }
+          );
+          if (operation) {
+            result = this.terminalReplayResult(input, current, operation);
+            return;
+          }
+          throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_ALREADY_TERMINAL');
+        }
+        if (current.state !== input.expectedState || current.revision !== input.expectedRevision) {
+          throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_CAS_CONFLICT');
+        }
+        const updated = await this.runtimeInstances().findOneAndUpdate(
+          {
+            tenantId: input.tenantId,
+            subscriptionInstanceId: input.subscriptionInstanceId,
+            state: input.expectedState,
+            revision: input.expectedRevision
+          },
+          {
+            $set: {
+              state: input.targetState,
+              frozenUntil: null,
+              reconciliation: input.reconciliation,
+              updatedAt: input.operation.updatedAt
+            },
+            $inc: { revision: 1 }
+          },
+          { projection: { _id: 0 }, returnDocument: 'after', session }
+        );
+        if (!updated) {
+          throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_CAS_CONFLICT');
+        }
+        validateStoredSubscriptionInstance(updated);
+        if (updated.revision !== input.expectedRevision + 1) {
+          throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_REVISION_INVARIANT');
+        }
+        await this.runtimeOperations().insertOne(structuredClone(input.operation), { session });
+        await this.runtimeLedger().insertOne(structuredClone(input.ledger), { session });
+        await this.runtimeOutbox().insertOne(structuredClone(input.outbox), { session });
+        result = { instance: updated, replayed: false };
+      });
+      if (!result) {
+        throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_TRANSACTION_EMPTY');
+      }
+      return result;
+    } catch (error) {
+      if (!this.isDuplicateKey(error)) throw error;
+      const operation = await this.runtimeOperations().findOne(
+        { operationId: input.operation.operationId },
+        { projection: { _id: 0 } }
+      );
+      const current = await this.runtimeInstances().findOne(
+        { tenantId: input.tenantId, subscriptionInstanceId: input.subscriptionInstanceId },
+        { projection: { _id: 0 } }
+      );
+      if (!operation || !current) {
+        throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_IDEMPOTENCY_CONFLICT');
+      }
+      return this.terminalReplayResult(input, current, operation);
+    } finally {
+      await session.endSession();
+    }
+  }
+
+  private async resolveRuntimeInstanceTerminalReplay(
+    input: {
+      tenantId: string;
+      subscriptionInstanceId: string;
+      targetState: StoredSubscriptionInstance['state'];
+      operation: StoredSubscriptionRuntimeOperation;
+      ledger: StoredSubscriptionUsageLedgerEvent;
+      outbox: StoredSubscriptionOutboxEvent;
+    },
+    operation: StoredSubscriptionRuntimeOperation
+  ): Promise<{ instance: StoredSubscriptionInstance; replayed: boolean }> {
+    const current = await this.runtimeInstances().findOne(
+      { tenantId: input.tenantId, subscriptionInstanceId: input.subscriptionInstanceId },
+      { projection: { _id: 0 } }
+    );
+    if (!current) {
+      throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_INSTANCE_NOT_FOUND');
+    }
+    validateStoredSubscriptionInstance(current);
+    return this.terminalReplayResult(input, current, operation);
+  }
+
+  private terminalReplayResult(
+    input: {
+      targetState: StoredSubscriptionInstance['state'];
+      operation: StoredSubscriptionRuntimeOperation;
+      ledger: StoredSubscriptionUsageLedgerEvent;
+    },
+    current: StoredSubscriptionInstance,
+    operation: StoredSubscriptionRuntimeOperation
+  ): { instance: StoredSubscriptionInstance; replayed: boolean } {
+    validateStoredSubscriptionRuntimeOperation(operation);
+    if (current.state !== input.targetState
+      || operation.operationId !== input.operation.operationId
+      || operation.tenantId !== current.tenantId
+      || operation.subscriptionInstanceId !== current.subscriptionInstanceId
+      || operation.idempotency.keyHash !== input.operation.idempotency.keyHash
+      || operation.idempotency.requestHash !== input.operation.idempotency.requestHash) {
+      throw new SubscriptionRuntimeContractError('SUBSCRIPTION_INSTANCE_TERMINAL_IDEMPOTENCY_CONFLICT');
+    }
+    return { instance: current, replayed: true };
+  }
+
   async runtimeEntitlementAggregateByInstance(
     subscriptionInstanceId: string
   ): Promise<StoredSubscriptionEntitlementAggregate | null> {

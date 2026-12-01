@@ -3,8 +3,13 @@ import type { CreatePolicyVersionDto } from './dto/create-policy-version.dto';
 import type { SubscriptionRuntimeCompatibility, SubscriptionRuntimeProjectionSnapshot } from './subscriptions.types';
 
 export const RESIDENCY_PRODUCT_ID = '4037a3a3-e551-4f9a-a9db-1410e46b8635';
-const RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES = ['viva:direction:7291:type:839'] as const;
+export const RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES = ['viva:direction:7291:type:839'] as const;
 export const RESIDENCY_FPR_EVENT_TYPES = ['viva:direction:5278:type:839', 'viva:direction:5280:type:1013'] as const;
+// Both approved variants are exact, closed selector sets. Never widen one with the other.
+export const RESIDENCY_FPR_APPROVED_EVENT_TYPE_SETS = [
+  RESIDENCY_FPR_EVENT_TYPES,
+  RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES
+] as const;
 export const LK_NODE_RED_RESIDENCY_BOOKING_V1 = 'LK_NODE_RED_RESIDENCY_BOOKING_V1' as const;
 export const LK_NODE_RED_RESIDENCY_BOOKING_V2 = 'LK_NODE_RED_RESIDENCY_BOOKING_V2' as const;
 // Keep this manifest identical to the Node-RED consumer. Dictionary selectors are
@@ -45,6 +50,14 @@ export function residencyPublicationBlockers(input: {
 const equal = (a: readonly unknown[], b: readonly unknown[]): boolean =>
   a.length === b.length && [...a].sort().every((v, i) => v === [...b].sort()[i]);
 
+export function residencyFprApprovedEventTypes(
+  eventTypeIds: readonly string[]
+): readonly string[] | null {
+  return RESIDENCY_FPR_APPROVED_EVENT_TYPE_SETS.find(
+    approved => equal(eventTypeIds, approved)
+  ) ?? null;
+}
+
 /** Exact monetary profile. An annual/free-visit policy cannot attest as residency. */
 export function residencyBookingPolicyBlockers(p: SubscriptionRuntimeProjectionSnapshot): string[] {
   const errors: string[] = [];
@@ -69,8 +82,7 @@ export function residencyBookingPolicyBlockers(p: SubscriptionRuntimeProjectionS
   const training = rules.find(r => r.category === 'GROUP_TRAINING');
   const tournament = rules.find(r => r.category === 'TOURNAMENT');
   if (p.policyVersion === 3 && (!tournament
-    || (!equal(tournament.externalEventTypeIds, RESIDENCY_FPR_EVENT_TYPES)
-      && !equal(tournament.externalEventTypeIds, RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES)))) {
+    || residencyFprApprovedEventTypes(tournament.externalEventTypeIds) === null)) {
     errors.push('FPR_SCOPE_UNSUPPORTED');
   }
   if (rules.length !== (tournament ? 3 : 2) || !game || !training

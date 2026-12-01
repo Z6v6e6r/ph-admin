@@ -1190,6 +1190,15 @@ export type SubscriptionRuntimeDecisionSnapshot =
   | SubscriptionRuntimeEntitlementDecisionSnapshot
   | SubscriptionRuntimePurchaseDecisionSnapshot;
 
+export interface SubscriptionInstanceSettlementEvidence {
+  providerTransactionId: string;
+  providerRefundId: string;
+  amountMinor: number;
+  currency: 'RUB';
+  settledAt: string;
+  kind: 'FULL';
+}
+
 export interface StoredSubscriptionRuntimeOperation {
   schemaVersion: 1;
   operationId: string;
@@ -1210,6 +1219,7 @@ export interface StoredSubscriptionRuntimeOperation {
   decision: SubscriptionRuntimeDecisionSnapshot | null;
   providerCorrelationId: string | null;
   providerEvidenceRefs: string[];
+  settlement?: SubscriptionInstanceSettlementEvidence | null;
   attempts: number;
   nextAttemptAt: string | null;
   compensationState: 'NONE' | 'PENDING' | 'APPLIED' | 'MANUAL_REVIEW';

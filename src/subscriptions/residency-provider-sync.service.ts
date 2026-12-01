@@ -4,7 +4,11 @@ import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
-import { RESIDENCY_FPR_EVENT_TYPES, RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
+import {
+  RESIDENCY_PRODUCT_ID,
+  residencyBookingCompatibilityMatches,
+  residencyFprApprovedEventTypes
+} from './residency-booking-policy';
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
 import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import { ResidencyBindingSnapshot, ResidencyObservationRepository } from './residency-observation.repository';
@@ -36,8 +40,8 @@ export function existingFprBenefit(snapshot: ResidencyBindingSnapshot, source: S
   if (!(Date.parse(observation.facts.purchasedAt) < effectiveAt && effectiveAt <= now
     && Date.parse(current.publishedAt) <= now)) return;
   const rule = current.runtimeProjection.benefitRules.find(candidate => candidate.enabled && candidate.category === 'TOURNAMENT');
-  if (!rule || rule.externalEventTypeIds.length !== RESIDENCY_FPR_EVENT_TYPES.length
-    || !RESIDENCY_FPR_EVENT_TYPES.every(eventType => rule.externalEventTypeIds.includes(eventType))) return;
+  const approvedEventTypes = rule ? residencyFprApprovedEventTypes(rule.externalEventTypeIds) : null;
+  if (!rule || !approvedEventTypes) return;
 
   return {
     schemaVersion: 1 as const,
@@ -51,7 +55,7 @@ export function existingFprBenefit(snapshot: ResidencyBindingSnapshot, source: S
     dictionaryRevision: current.dictionaryRevision,
     effectiveAt: current.effectiveAt,
     ruleId: rule.ruleId,
-    externalEventTypeIds: [...RESIDENCY_FPR_EVENT_TYPES],
+    externalEventTypeIds: [...approvedEventTypes],
     durationMinutes: [60, 90, 120] as const,
     percentage: 50 as const
   };
