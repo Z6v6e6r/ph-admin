@@ -11,7 +11,7 @@ import { computeSubscriptionRuntimeProjectionDigest } from '../src/subscriptions
 import { buildSubscriptionProjectionFence } from '../src/subscriptions/subscription-projection-fence';
 import { ResidencyProviderSyncService } from '../src/subscriptions/residency-provider-sync.service';
 import { ResidencyObservationRepository } from '../src/subscriptions/residency-observation.repository';
-import { ServiceUnavailableException } from '@nestjs/common';
+import { HttpException, ServiceUnavailableException } from '@nestjs/common';
 import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
 
 export const NOW = '2026-11-10T13:00:00.000Z';
@@ -285,6 +285,86 @@ async function testObservationPreview() {
   }
 }
 
+async function testPublicBuyerExactPayment() {
+  const flag = 'SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT';
+  const previous = process.env[flag];
+  const clientSubscriptionId = 'subscription:residency-test';
+  const exactEvidence = () => {
+    const evidence = providerFixture();
+    evidence.transaction.createDate = '2026-11-10T11:59:00.000Z';
+    evidence.transaction.paymentMethod = 'CARD';
+    evidence.transaction.products[0].type = 'SUBSCRIPTION';
+    return evidence;
+  };
+  let evidence = exactEvidence();
+  let stored: StoredResidencyObservation | undefined;
+  let writes = 0;
+  const identity = { authorizeResidencyRefresh: async () => actor };
+  const repository = {
+    binding: async () => bindingFixture(),
+    persist: async (_: unknown, observation: StoredResidencyObservation) => {
+      if (stored?.refreshId === observation.refreshId) return stored;
+      writes++;
+      stored = observation;
+      return stored;
+    }
+  };
+  const viva = { readResidencySubscriptionEvidence: async () => structuredClone(evidence) };
+  class Service extends ResidencyProviderSyncService { protected now() { return new Date(NOW); } }
+  const service = new Service(identity as any, repository as any, viva as any);
+  const refresh = () => service.refresh('Bearer synthetic', 'synthetic', { clientSubscriptionId });
+  const code = (expected: string) => (error: unknown) =>
+    error instanceof HttpException && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_' + expected;
+  const wrongAmount = () => {
+    evidence.transaction.toPay = 78_999;
+    evidence.transaction.discount = evidence.transaction.products[0].discount = 1;
+  };
+  try {
+    process.env[flag] = 'true';
+    wrongAmount();
+    await assert.rejects(refresh, code('PAYMENT_AMOUNTS'));
+    assert.equal(writes, 0);
+
+    evidence = exactEvidence();
+    const first = await refresh();
+    assert.equal(first.context.instance.state, 'ACTIVE');
+    assert.equal(stored!.facts.purchaseAmountMinor, 79_000);
+    const paid = structuredClone(stored);
+    assert.deepEqual(await refresh(), first);
+    assert.deepEqual(stored, paid);
+    assert.equal(writes, 1);
+
+    evidence = exactEvidence();
+    evidence.transaction.status = 'UNPAID';
+    evidence.transaction.paymentDate = null;
+    await assert.rejects(refresh, code('PROVIDER_TIMESTAMP'));
+    evidence = exactEvidence();
+    evidence.transaction.client.id = 'client:foreign';
+    await assert.rejects(refresh, code('PROVIDER_IDENTITY'));
+    evidence = exactEvidence();
+    evidence.transaction.refundSum = 79_000;
+    await assert.rejects(refresh, code('REFUND_OR_PENDING_REFUND'));
+    evidence = exactEvidence();
+    evidence.subscription.product.id = 'product:other';
+    await assert.rejects(refresh, code('PROVIDER_IDENTITY'));
+    evidence = exactEvidence();
+    evidence.transaction.currency = 'USD';
+    await assert.rejects(refresh, code('PAYMENT_AMOUNTS'));
+    assert.equal(writes, 1);
+    assert.deepEqual(stored, paid);
+
+    delete process.env[flag];
+    evidence = exactEvidence();
+    wrongAmount();
+    assert.equal((await refresh()).context.instance.state, 'ACTIVE');
+    assert.equal(writes, 2);
+  } finally {
+    if (previous === undefined) delete process.env[flag];
+    else process.env[flag] = previous;
+  }
+  console.log('Public buyer exact payment: amount, binding replay, unpaid, ownership, refund, product, currency and default-off PASS');
+}
+
 async function main() {
   let cases = 0;
   assert.equal(normalize().eligible, true); assert.equal(normalize().purchaseAmountMinor, 79000); cases += 1;
@@ -363,6 +443,7 @@ async function main() {
     process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = actor.tenantId;
     await testFirstPaidActivation();
     await testObservationPreview();
+    await testPublicBuyerExactPayment();
     let verified = 0;
     const trusted: any = { verifyTrustedBearer: async () => { verified++; return { actor: { tenantKey: actor.tenantId, clientId: actor.providerClientId } }; } };
     const authentication = new SubscriptionRuntimeContextService(trusted, {} as any);

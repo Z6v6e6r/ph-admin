@@ -215,10 +215,11 @@ export class ResidencyProviderSyncService {
     return { studioId, ttl };
   }
 
-  private async readEvidence(actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string, studioId: string, deadline: number, publicPayment = false) {
+  private async readEvidence(actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string, studioId: string, deadline: number,
+    publicPayment = false, strictBuyerPayment = false) {
     const source = await withinResidencyDeadline(() => this.viva.readResidencySubscriptionEvidence({
       clientId: actor.providerClientId, clientSubscriptionId, studioId, deadline,
-      ...(publicPayment ? { requireUniqueTransaction: true } : {})
+      ...(publicPayment || strictBuyerPayment ? { requireUniqueTransaction: true } : {})
     }), deadline);
     const now = this.now();
     if (publicPayment && !validateResidencyPublicPayment(source.transaction, now.getTime())) {
@@ -228,6 +229,11 @@ export class ResidencyProviderSyncService {
       providerClientId: actor.providerClientId, clientSubscriptionId,
       subscription: source.subscription, transaction: source.transaction, observedAt: now.toISOString()
     });
+    if (strictBuyerPayment) {
+      // Only the exact owned Residency SKU reaches this check.
+      if (!facts.eligible) throw new ForbiddenException({ code: 'RESIDENCY_SYNC_' + facts.denialReason });
+      if (!validateResidencyPublicPayment(source.transaction, now.getTime())) residencyFailure('PUBLIC_PAYMENT_INELIGIBLE');
+    }
     const observationTimes = [source.instanceObservedAt, source.productObservedAt].map(Date.parse);
     const earliest = Math.min(...observationTimes);
     if (!Number.isFinite(earliest) || Math.max(...observationTimes) > now.getTime()
@@ -254,12 +260,17 @@ export class ResidencyProviderSyncService {
     providerTransactionId?: string,
     publicPayment = false
   ): Promise<ResidencyBookingContextResult> {
+    const strictBuyerPayment = providerTransactionId === undefined
+      && process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT === 'true';
+    const paidOrder = providerTransactionId !== undefined || strictBuyerPayment;
     const { studioId, ttl } = this.readConfig();
     const deadline = Date.now() + 8000;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (Date.now() >= deadline) residencyFailure('DEADLINE');
       const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
-      const { source, facts, earliest } = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline, publicPayment);
+      const { source, facts, earliest } = await this.readEvidence(
+        actor, clientSubscriptionId, studioId, deadline, publicPayment, strictBuyerPayment
+      );
       if (providerTransactionId !== undefined) {
         if (facts.transactionId !== providerTransactionId) {
           throw new ConflictException({ code: 'RESIDENCY_ACTIVATION_TRANSACTION_MISMATCH' });
@@ -280,7 +291,7 @@ export class ResidencyProviderSyncService {
           instanceObservedAt: source.instanceObservedAt, productObservedAt: source.productObservedAt,
           mappingRevision: snapshot.mapping.revision }) };
       let stored: StoredResidencyObservation;
-      try { stored = await this.repository.persist(snapshot, observation, deadline, providerTransactionId !== undefined, publicPayment); }
+      try { stored = await this.repository.persist(snapshot, observation, deadline, paidOrder, publicPayment); }
       catch (error) {
         const code = error instanceof ServiceUnavailableException ? (error.getResponse() as { code?: string }).code : null;
         if (code === 'RESIDENCY_SYNC_BINDING_CHANGED' && attempt === 0) continue;
@@ -289,7 +300,7 @@ export class ResidencyProviderSyncService {
       if (Date.now() >= deadline) residencyFailure('DEADLINE');
       const sameRefresh = stored.refreshId === observation.refreshId
         && residencyDigest(stored.facts) === residencyDigest(facts);
-      const paidOrderReplay = providerTransactionId !== undefined && stored.facts.eligible
+      const paidOrderReplay = paidOrder && stored.facts.eligible
         && isDeepStrictEqual(this.purchaseIdentity(stored.facts), this.purchaseIdentity(facts));
       if ((!sameRefresh && !paidOrderReplay) || !isDeepStrictEqual(stored.binding, binding)
         || stored.clientRefHash !== actor.clientRefHash) residencyFailure('STORED_OBSERVATION_MISMATCH');

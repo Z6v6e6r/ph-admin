@@ -178,7 +178,8 @@ async function main() {
       SUBSCRIPTIONS_RUNTIME_TENANT_ID: actor.tenantId,
       SUBSCRIPTIONS_RUNTIME_HASH_PEPPER: 'p'.repeat(64),
       SUBSCRIPTIONS_RUNTIME_CONTEXT_MAX_STALENESS_SECONDS: '60',
-      SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE: 'activate'
+      SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE: 'activate',
+      SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT: 'true'
     };
     const oldSettings = Object.fromEntries(Object.keys(keys).map(key => [key, process.env[key]]));
     Object.assign(process.env, keys);
@@ -227,7 +228,9 @@ async function main() {
 
       const identity = new SubscriptionRuntimeContextService({} as never, {} as never);
       identity.residencyWorkerProjectionExists = async () => false;
+      identity.authorizeResidencyRefresh = async () => identity.residencyBackgroundIdentity(clientId);
       const newOwner = () => new ResidencyProviderSyncService(identity, repo, viva);
+      const buyerRefresh = (id = clientSubscriptionId) => newOwner().refresh('Bearer synthetic', 'synthetic', { clientSubscriptionId: id });
       const newWorker = () => new ResidencyPublicPaymentWorker(viva, newOwner());
       const scan = (worker = newWorker(), activate = true) => worker.runCycle({
         studios: 1, studioId: 'studio:synthetic', graceMinutes: 5, activate
@@ -250,6 +253,11 @@ async function main() {
 
       subscriptions.push({ ...subscriptions[0], subscriptionId: 'eeeeeeee-1111-4111-8111-eeeeeeeeeeee' });
       assert.equal((await scan()).unverified, 1);
+      await assert.rejects(buyerRefresh());
+      await assert.rejects(buyerRefresh(String(subscriptions[1].subscriptionId)));
+      assert.equal(await db.collection(RESIDENCY_OBSERVATION_COLLECTION).countDocuments(), 0);
+      assert.equal(await mappingRevision(), 1);
+      cases++;
       subscriptions.pop();
       tx.client.id = 'another-client';
       subscriptions[0].clientId = clientId;
@@ -296,6 +304,20 @@ async function main() {
       assert.equal(Date.parse(saved.facts.activeTo!), Date.parse(tx.paymentDate) + 30 * 86400000);
       assert.equal(saved.binding.policyVersion, 2); cases++;
 
+      const refreshed = await buyerRefresh();
+      assert.equal(refreshed.context.evidence.publicationId, saved.binding.publicationId);
+      assert.equal(refreshed.context.evidence.instanceRevision, saved.revision);
+      assert.deepEqual(await repo.read(actor.tenantId, clientSubscriptionId, Date.now() + 5000), saved);
+      assert.equal(await mappingRevision(), 2); cases++;
+
+      const alternateId = 'eeeeeeee-1111-4111-8111-eeeeeeeeeeee';
+      subscriptions[0].subscriptionId = alternateId;
+      await assert.rejects(buyerRefresh(alternateId),
+        (error: any) => error.getResponse?.().code === 'RESIDENCY_SYNC_ACTIVATION_TRANSACTION_ALREADY_BOUND');
+      subscriptions[0].subscriptionId = clientSubscriptionId;
+      assert.equal(await db.collection(RESIDENCY_OBSERVATION_COLLECTION).countDocuments(), 1);
+      assert.equal(await mappingRevision(), 2); cases++;
+
       await repo.onModuleDestroy();
       repo = new ResidencyObservationRepository();
       const restarted = await scan();
@@ -312,9 +334,11 @@ async function main() {
       assert.equal(competing.competingClients, 1); cases++;
 
       includeSecond = false;
-      for (const reversal of [{ processingStatus: 'CANCELLED' }, { transactionRefunds: [{ status: 'PENDING' }] }]) {
+      for (const reversal of [{ processingStatus: 'CANCELLED' }, { transactionRefunds: [{ status: 'PENDING' }] },
+        { refundSum: 79_000 }]) {
         Object.assign(tx, reversal);
         assert.equal((await scan()).confirmedPayments, 0);
+        await assert.rejects(buyerRefresh());
         Object.keys(reversal).forEach(key => delete tx[key]);
       }
       assert.equal(await mappingRevision(), 2); cases++;
