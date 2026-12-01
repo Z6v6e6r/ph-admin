@@ -3,6 +3,7 @@ import type { CreatePolicyVersionDto } from './dto/create-policy-version.dto';
 import type { SubscriptionRuntimeCompatibility, SubscriptionRuntimeProjectionSnapshot } from './subscriptions.types';
 
 export const RESIDENCY_PRODUCT_ID = '4037a3a3-e551-4f9a-a9db-1410e46b8635';
+const RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES = ['viva:direction:7291:type:839'] as const;
 export const RESIDENCY_FPR_EVENT_TYPES = ['viva:direction:5278:type:839', 'viva:direction:5280:type:1013'] as const;
 export const LK_NODE_RED_RESIDENCY_BOOKING_V1 = 'LK_NODE_RED_RESIDENCY_BOOKING_V1' as const;
 export const LK_NODE_RED_RESIDENCY_BOOKING_V2 = 'LK_NODE_RED_RESIDENCY_BOOKING_V2' as const;
@@ -67,7 +68,9 @@ export function residencyBookingPolicyBlockers(p: SubscriptionRuntimeProjectionS
   const game = rules.find(r => r.category === 'GAME');
   const training = rules.find(r => r.category === 'GROUP_TRAINING');
   const tournament = rules.find(r => r.category === 'TOURNAMENT');
-  if (p.policyVersion === 3 && (!tournament || !equal(tournament.externalEventTypeIds, RESIDENCY_FPR_EVENT_TYPES))) {
+  if (p.policyVersion === 3 && (!tournament
+    || (!equal(tournament.externalEventTypeIds, RESIDENCY_FPR_EVENT_TYPES)
+      && !equal(tournament.externalEventTypeIds, RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES)))) {
     errors.push('FPR_SCOPE_UNSUPPORTED');
   }
   if (rules.length !== (tournament ? 3 : 2) || !game || !training

@@ -13,7 +13,7 @@ import {compileSubscriptionRuntimeProjection} from '../src/subscriptions/subscri
 import {computeSubscriptionRuntimeProjectionDigest} from '../src/subscriptions/subscription-runtime-contracts';
 import {evaluateSubscriptionShadowQuote} from '../src/subscriptions/subscription-shadow-quote';
 
-const OUT_DIR = process.env.ECP2_OUT || '/Users/zver/Desktop/project-fixed 6/outputs/ecp-residency-20261201/variant-b';
+const OUT_DIR = process.env.ECP2_OUT;
 const effectiveAt = '2026-12-01T11:30:00.000Z';
 const result: any = {candidateAt: new Date().toISOString(), repository: 'Z6v6e6r/ph-admin', ref: 'origin/main@f7745be1e07c2784bc2d28e5fc26d992efd6b0bc',
   variant: 'B', productId: RESIDENCY_PRODUCT_ID, productScope: {types: [839, 2572], directions: [7291], entry: '/sub_hab'},
@@ -21,6 +21,7 @@ const result: any = {candidateAt: new Date().toISOString(), repository: 'Z6v6e6r
 const check = (name: string, fn: () => void) => { try { fn(); result.checks.push({name, pass: true}); } catch (e: any) { result.checks.push({name, pass: false, error: String(e && e.message || e)}); } };
 
 async function main() {
+  if (!OUT_DIR) throw new Error('ECP2_OUT_REQUIRED');
   const dto = buildResidencyPolicyCandidate({effectiveAt,
     gameEventTypeIds: ['viva:direction:4588:type:1613'],
     groupTrainingEventTypeIds: ['viva:direction:6307:type:2349'],
@@ -52,7 +53,7 @@ async function main() {
     idempotency: {actorId: 'admin:candidate', key: 'ecp2-variant-b-candidate', requestHash: 'b'.repeat(64), correlationId: 'corr:ecp2-variant-b'}};
   result.compatibility = {expected: RESIDENCY_TOURNAMENT_COMPATIBILITY, matches: residencyBookingCompatibilityMatches(projection, publication.runtimeCompatibility),
     adapterV2: publicationAdapterRuntimeCompatibility(LK_NODE_RED_RESIDENCY_BOOKING_V2)};
-  assertPolicySupportedByPublicationAdapter(LK_NODE_RED_RESIDENCY_BOOKING_V2, {...normalized, providerBinding: dto.providerBinding} as any);
+  assertPolicySupportedByPublicationAdapter(LK_NODE_RED_RESIDENCY_BOOKING_V2, {...normalized, subscriptionTypeId: 'type:residency', version: 3, providerBinding: dto.providerBinding} as any);
   result.checks.push({name: 'publication adapter V2 accepts policy', pass: true});
 
   const instance: any = {subscriptionInstanceId: 'instance:ecp2-candidate', subscriptionTypeId: 'type:residency', policyVersion: 3, state: 'ACTIVE', activeFrom: effectiveAt, activeTo: '2026-12-31T00:00:00.000Z'};

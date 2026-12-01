@@ -54,11 +54,14 @@ assert.deepEqual(residencyPublicationBlockers({ providerProductId: RESIDENCY_PRO
 assert.deepEqual(residencyPublicationBlockers({ providerProductId: RESIDENCY_PRODUCT_ID, policyVersion: 3, effectiveAt: '2026-12-09T21:00:00.000Z', now: Date.parse('2026-12-08T00:00:00.000Z') }), []);
 assert.deepEqual(residencyPublicationBlockers({ providerProductId: 'other', policyVersion: 3, effectiveAt: '2026-12-07T21:00:00.000Z', now: Date.parse('2026-12-08T00:00:00.000Z') }), []);
 
-for (const selector of ['viva:direction:7291:type:839', 'viva:direction:5279:type:839', 'viva:direction:5278:type:1013']) {
+for (const selector of ['viva:direction:5279:type:839', 'viva:direction:5278:type:1013']) {
   const invalid = structuredClone(candidate.runtimeProjection);
   invalid.benefitRules[2].externalEventTypeIds = [selector];
   assert.ok(residencyBookingPolicyBlockers(invalid).includes('FPR_SCOPE_UNSUPPORTED'), selector);
 }
+const mixedScope = structuredClone(candidate.runtimeProjection);
+mixedScope.benefitRules[2].externalEventTypeIds.push('viva:direction:7291:type:839');
+assert.ok(residencyBookingPolicyBlockers(mixedScope).includes('FPR_SCOPE_UNSUPPORTED'));
 const noTournament = structuredClone(candidate.runtimeProjection);
 noTournament.benefitRules = noTournament.benefitRules.filter((rule: any) => rule.category !== 'TOURNAMENT');
 assert.ok(residencyBookingPolicyBlockers(noTournament).includes('FPR_SCOPE_UNSUPPORTED'));
@@ -74,13 +77,15 @@ assert.equal(benefit?.publicationId, 'publication:v3-fixture');
 assert.deepEqual(benefit?.externalEventTypeIds, [...RESIDENCY_FPR_EVENT_TYPES]);
 assert.equal(existingFprBenefit(snapshot(current) as any, source, { ...observation, facts: { purchasedAt: '2026-12-08T00:00:00.000Z' } }, now), undefined);
 assert.equal(existingFprBenefit(snapshot(current) as any, { ...source, policyVersion: 3 }, observation, now), undefined);
+const variantB = publication();
+variantB.runtimeProjection.benefitRules[2].externalEventTypeIds = ['viva:direction:7291:type:839'];
+variantB.policyDigest = computeSubscriptionRuntimeProjectionDigest(variantB.runtimeProjection);
+assert.deepEqual(residencyBookingPolicyBlockers(variantB.runtimeProjection), []);
+assert.equal(existingFprBenefit(snapshot(variantB) as any, source, observation, now), undefined);
 assert.equal(existingFprBenefit(snapshot(current) as any, source, observation, Date.parse('2026-12-07T00:00:00.000Z')), undefined);
 process.env.SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED = 'false';
 assert.equal(existingFprBenefit(snapshot(current) as any, source, observation, now), undefined);
 if (previous === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED;
 else process.env.SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED = previous;
 
-const mismatched = publication();
-mismatched.runtimeProjection.benefitRules[2].externalEventTypeIds = ['viva:direction:7291:type:839'];
-assert.equal(existingFprBenefit(snapshot(mismatched) as any, source, observation, now), undefined);
 console.log('Residency FPR D0/D1 contract checks passed');
