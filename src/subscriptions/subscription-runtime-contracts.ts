@@ -84,6 +84,13 @@ const PROVIDER_OPERATION_KINDS = new Set([
 const PROVIDER_IN_FLIGHT_STATES = new Set(['PROVIDER_SENT', 'PROVIDER_PENDING']);
 const TERMINAL_OPERATION_STATES = new Set(['CONFIRMED', 'COMPENSATED', 'FAILED']);
 
+/**
+ * One code for the terminal compare-and-swap conflict. The repository throws it and the
+ * service compares against it; a second literal previously drifted ("SUBSCRIPTIONS_..." vs
+ * "SUBSCRIPTION_...") and turned an exact replay into a hard failure (Hermes #1/7319350308).
+ */
+export const SUBSCRIPTION_INSTANCE_TERMINAL_CAS_CONFLICT = 'SUBSCRIPTION_INSTANCE_TERMINAL_CAS_CONFLICT';
+
 export class SubscriptionRuntimeContractError extends Error {
   constructor(
     readonly code: string,

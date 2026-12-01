@@ -7,7 +7,10 @@ import {
   subscriptionInstanceTerminalOperationId
 } from './subscription-instance-terminal';
 import { subscriptionInstanceProjectionTargetFingerprint } from './subscription-provider-instance-projector.service';
-import { SubscriptionRuntimeContractError } from './subscription-runtime-contracts';
+import {
+  SUBSCRIPTION_INSTANCE_TERMINAL_CAS_CONFLICT,
+  SubscriptionRuntimeContractError
+} from './subscription-runtime-contracts';
 import { SubscriptionsRepository } from './subscriptions.repository';
 
 export interface SubscriptionInstanceTerminalResult {
@@ -112,7 +115,7 @@ export class SubscriptionInstanceTerminalService {
         return this.sanitized(plan, persisted.replayed ? 'EXACT_REPLAY' : 'APPLIED', !persisted.replayed);
       } catch (error) {
         if (!(error instanceof SubscriptionRuntimeContractError)
-          || error.code !== 'SUBSCRIPTIONS_INSTANCE_TERMINAL_CAS_CONFLICT') throw error;
+          || error.code !== SUBSCRIPTION_INSTANCE_TERMINAL_CAS_CONFLICT) throw error;
         plan = await this.plan(command);
         if (plan.status === 'EXACT_REPLAY') return this.sanitized(plan, 'EXACT_REPLAY', false);
       }
