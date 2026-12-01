@@ -1,7 +1,7 @@
 name: Residency booking contracts
 on:
   pull_request:
-    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', '.github/workflows/residency-booking.yml']
+    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'test/*residency*', 'test/ecp2-variant-b-candidate.ts', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', '.github/workflows/residency-booking.yml']
 permissions:
   contents: read
 jobs:
@@ -10,6 +10,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22.13.1'
@@ -17,6 +20,12 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node --test test/subscriptions-benefit-editor.test.mjs
       - run: npx ts-node test/residency-booking-policy.test.ts
+      - name: Validate Variant B candidate and source commit
+        env:
+          EXPECT_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha }}
+        run: npx ts-node test/ecp2-variant-b-candidate.ts
+      - name: Validate the FPR D0/D1 publication and historical boundary
+        run: npx ts-node test/residency-fpr-d1.test.ts
       - run: npx ts-node test/residency-provider-sync.test.ts
       - run: npx ts-node test/residency-financial-window.test.ts
       - run: npx ts-node test/residency-viva-reader.test.ts
