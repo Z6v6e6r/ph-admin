@@ -431,6 +431,20 @@ export class SubscriptionTrustedShadowController {
     return this.runtimeContext.resolve(authorization, integrationToken, dto);
   }
 
+  @Post('residency-status')
+  @SkipAdminMutationAudit()
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @Header('Referrer-Policy', 'no-referrer')
+  residencyStatus(
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-subscriptions-integration-token') integrationToken: string | undefined,
+    @Body() dto: SubscriptionRuntimeContextDto
+  ) {
+    if (!this.residencySync) throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_DISABLED' });
+    return this.residencySync.readStatus(authorization, integrationToken, dto);
+  }
+
   @Post('residency-booking-context')
   @SkipAdminMutationAudit()
   @HttpCode(HttpStatus.OK)
