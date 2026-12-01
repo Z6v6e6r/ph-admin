@@ -342,8 +342,8 @@ async function testExactPublicPaymentGuard() {
     const [snapshot, observation, , paidOrder, publicPayment] = exact.calls[0];
     assert.ok(snapshot); assert.equal(observation.facts.purchaseAmountMinor, 79000);
     assert.equal(observation.facts.eligible, true);
-    // The buyer path stays the ordinary writer: no paid-order flag and no projector fence.
-    assert.equal(paidOrder, false); assert.equal(publicPayment, false);
+    // The confirmed payment reuses the paid-order replay rules without the projector fence.
+    assert.equal(paidOrder, true); assert.equal(publicPayment, false);
     // Strict admission also requires the transaction to be linked to exactly one owned
     // subscription; the default-off read stays byte-identical to the installed request.
     assert.equal(exact.reads[0].requireUniqueTransaction, true);
@@ -404,7 +404,8 @@ async function testExactPublicPaymentGuard() {
       assert.equal(refunded.code, 'RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND');
       assert.equal(refunded.result, null);
       assert.equal(refunded.calls.length, 1);
-      assert.equal(refunded.calls[0][1].facts.eligible, false); cases += 1;
+      assert.equal(refunded.calls[0][1].facts.eligible, false);
+      assert.equal(refunded.calls[0][3], false); cases += 1;
     }
 
     // Other currencies and a missing method are not the confirmed public tuple.

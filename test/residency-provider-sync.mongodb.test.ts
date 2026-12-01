@@ -178,7 +178,8 @@ async function main() {
       SUBSCRIPTIONS_RUNTIME_TENANT_ID: actor.tenantId,
       SUBSCRIPTIONS_RUNTIME_HASH_PEPPER: 'p'.repeat(64),
       SUBSCRIPTIONS_RUNTIME_CONTEXT_MAX_STALENESS_SECONDS: '60',
-      SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE: 'activate'
+      SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE: 'activate',
+      SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT: 'true'
     };
     const oldSettings = Object.fromEntries(Object.keys(keys).map(key => [key, process.env[key]]));
     Object.assign(process.env, keys);
@@ -318,6 +319,39 @@ async function main() {
         Object.keys(reversal).forEach(key => delete tx[key]);
       }
       assert.equal(await mappingRevision(), 2); cases++;
+
+      await seed();
+      identity.authorizeResidencyRefresh = async () => identity.residencyBackgroundIdentity(clientId);
+      const buyerRefresh = () => newOwner().refresh('Bearer synthetic', 'synthetic', { clientSubscriptionId });
+      const firstBuyerRefresh = await buyerRefresh();
+      const buyerObservation = await repo.read(actor.tenantId, clientSubscriptionId, Date.now() + 5000);
+      assert.ok(buyerObservation);
+      assert.equal(buyerObservation.facts.purchaseAmountMinor, 79_000);
+      assert.equal(firstBuyerRefresh.context.evidence.publicationId, buyerObservation.binding.publicationId);
+      assert.equal(await mappingRevision(), 2);
+      cases++;
+
+      const repeatedBuyerRefresh = await buyerRefresh();
+      assert.ok(Date.parse(repeatedBuyerRefresh.observedAt) > Date.parse(firstBuyerRefresh.observedAt));
+      assert.equal(repeatedBuyerRefresh.context.evidence.instanceRevision, buyerObservation.revision);
+      assert.equal(repeatedBuyerRefresh.context.evidence.publicationId, buyerObservation.binding.publicationId);
+      assert.deepEqual(await repo.read(actor.tenantId, clientSubscriptionId, Date.now() + 5000), buyerObservation);
+      assert.equal(await db.collection(RESIDENCY_OBSERVATION_COLLECTION).countDocuments(), 1);
+      assert.equal(await mappingRevision(), 2);
+      cases++;
+
+      Object.assign(tx, { refundSum: 79_000 });
+      await assert.rejects(buyerRefresh(),
+        (error: any) => error.getResponse?.().code === 'RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND');
+      const reversedBuyerObservation = await repo.read(actor.tenantId, clientSubscriptionId, Date.now() + 5000);
+      assert.ok(reversedBuyerObservation);
+      assert.equal(reversedBuyerObservation.facts.eligible, false);
+      assert.equal(reversedBuyerObservation.facts.transactionId, buyerObservation.facts.transactionId);
+      assert.equal(reversedBuyerObservation.providerClientId, buyerObservation.providerClientId);
+      assert.deepEqual(reversedBuyerObservation.binding, buyerObservation.binding);
+      assert.equal(await mappingRevision(), 3);
+      Reflect.deleteProperty(tx, 'refundSum');
+      cases++;
 
       // A budget split resumes the confirmed cohort before starting another provider list scan.
       const resumeViva = {

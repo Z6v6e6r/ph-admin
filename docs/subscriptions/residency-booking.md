@@ -191,11 +191,12 @@ refunded, foreign-owner and non-tuple evidence keep the existing
 `RESIDENCY_SYNC_*` denials. With the flag off, the provider request, the stored
 observation and the envelope are unchanged.
 
-The guard changes admission only. The buyer refresh remains the ordinary
-observation writer: it does not set the paid-order path, does not evaluate the
-public projector fence, does not require a projector checkpoint, and performs no
-backfill or instance projection. Exact paid-order activation keeps its own
-790 RUB check and error contract.
+The buyer refresh uses the existing observation writer. A repeat read of the
+same eligible payment returns the original purchase binding and observation
+revision, with freshness evaluated from the new provider read. Confirmed refund
+evidence follows the denial write path. This flow requires no projector
+checkpoint, backfill, or instance projection. Exact paid-order activation keeps
+its own 790 RUB check and error contract.
 
 Enable the flag only together with evidence that every `PAID` transaction on the
 enabled route reports 79000, a payment method and RUB. Enabling it without that
