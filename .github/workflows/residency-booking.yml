@@ -27,6 +27,8 @@ jobs:
       - name: Validate the FPR D0/D1 publication and historical boundary
         run: npx ts-node test/residency-fpr-d1.test.ts
       - run: npx ts-node test/residency-provider-sync.test.ts
+      - name: Validate instance terminal CAS reconciliation
+        run: npx ts-node test/subscriptions-instance-terminal.cas.test.ts
       - run: npx ts-node test/residency-financial-window.test.ts
       - run: npx ts-node test/residency-viva-reader.test.ts
       - run: node --test test/managed-subscriptions-backup.test.mjs test/managed-subscriptions-indexes.test.mjs
