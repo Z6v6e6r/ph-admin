@@ -12,6 +12,7 @@ import {
 import { existingFprBenefit } from '../src/subscriptions/residency-provider-sync.service';
 import { buildSubscriptionProjectionFence } from '../src/subscriptions/subscription-projection-fence';
 import { computeSubscriptionRuntimeProjectionDigest } from '../src/subscriptions/subscription-runtime-contracts';
+import { resolveSubscriptionSalePeriod } from '../src/subscriptions/subscription-sale-period-resolver';
 
 const service: any = Object.create(SubscriptionsService.prototype);
 const subscriptionTypeId = 'type:residency-d1-fixture';
@@ -103,10 +104,26 @@ assert.deepEqual(benefit?.externalEventTypeIds, [...RESIDENCY_FPR_EVENT_TYPES]);
 assert.equal(existingFprBenefit(snapshot(current) as any, source, { ...observation, facts: { purchasedAt: '2026-12-08T00:00:00.000Z' } }, now), undefined);
 assert.equal(existingFprBenefit(snapshot(current) as any, { ...source, policyVersion: 3 }, observation, now), undefined);
 const variantB = publication();
+variantB.publishedAt = '2026-12-07T20:00:00.000Z';
 variantB.runtimeProjection.benefitRules[2].externalEventTypeIds = ['viva:direction:7291:type:839'];
 variantB.policyDigest = computeSubscriptionRuntimeProjectionDigest(variantB.runtimeProjection);
 assert.deepEqual(residencyBookingPolicyBlockers(variantB.runtimeProjection), []);
+for (const policyVersion of [1, 2, 4]) {
+  const invalidVariantB = { ...variantB.runtimeProjection, policyVersion };
+  assert.ok(residencyBookingPolicyBlockers(invalidVariantB).includes('FPR_SCOPE_UNSUPPORTED'), `B v${policyVersion}`);
+}
+assert.ok(residencyBookingPolicyBlockers({ ...mixedScope, policyVersion: 2 }).includes('FPR_SCOPE_UNSUPPORTED'));
 assert.equal(existingFprBenefit(snapshot(variantB) as any, source, observation, now), undefined);
+
+const priorPublication = { ...source, state: 'SUPERSEDED', effectiveAt: '2026-11-01T00:00:00.000Z',
+  supersededAt: variantB.publishedAt, supersededBy: variantB.publicationId };
+const publications = [priorPublication, variantB];
+const cutoff = Date.parse(variantB.effectiveAt);
+for (const [offset, expected] of [[-1, priorPublication], [0, variantB], [1, variantB]] as const) {
+  const result = resolveSubscriptionSalePeriod({ purchasedAt: new Date(cutoff + offset).toISOString(), publications });
+  assert.equal(result.kind, 'MATCH');
+  if (result.kind === 'MATCH') assert.equal(result.publication, expected);
+}
 assert.equal(existingFprBenefit(snapshot(current) as any, source, observation, Date.parse('2026-12-07T00:00:00.000Z')), undefined);
 process.env.SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED = 'false';
 assert.equal(existingFprBenefit(snapshot(current) as any, source, observation, now), undefined);

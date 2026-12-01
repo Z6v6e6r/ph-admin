@@ -68,9 +68,11 @@ export function residencyBookingPolicyBlockers(p: SubscriptionRuntimeProjectionS
   const game = rules.find(r => r.category === 'GAME');
   const training = rules.find(r => r.category === 'GROUP_TRAINING');
   const tournament = rules.find(r => r.category === 'TOURNAMENT');
-  if (p.policyVersion === 3 && (!tournament
-    || (!equal(tournament.externalEventTypeIds, RESIDENCY_FPR_EVENT_TYPES)
-      && !equal(tournament.externalEventTypeIds, RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES)))) {
+  const tournamentSelectors = tournament?.externalEventTypeIds ?? [];
+  const containsVariantB = RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES.some(selector => tournamentSelectors.includes(selector));
+  if (containsVariantB
+    ? p.policyVersion !== 3 || !equal(tournamentSelectors, RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES)
+    : p.policyVersion === 3 && !equal(tournamentSelectors, RESIDENCY_FPR_EVENT_TYPES)) {
     errors.push('FPR_SCOPE_UNSUPPORTED');
   }
   if (rules.length !== (tournament ? 3 : 2) || !game || !training
