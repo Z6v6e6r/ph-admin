@@ -76,12 +76,16 @@ async function main() {
     quotes.push({action, eligible: quote.eligible, blockers: quote.blockers, finalPriceMinor: quote.benefit && quote.benefit.finalPriceMinor, usageUnits: quote.usageUnits});
   }
   result.quotes = quotes;
-  const tournament = quotes.find(q => q.action === 'BOOK_TOURNAMENT');
-  result.checks.push({name: 'BOOK_TOURNAMENT 50% priced', pass: Boolean(tournament && tournament.eligible && tournament.finalPriceMinor === 50000 && tournament.usageUnits === 0), tournament});
-  const group = quotes.find(q => q.action === 'BOOK_GROUP_TRAINING');
-  result.checks.push({name: 'BOOK_GROUP_TRAINING 50% unchanged', pass: Boolean(group && group.finalPriceMinor === 50000)});
-  const game = quotes.find(q => q.action === 'CREATE_GAME');
-  result.checks.push({name: 'CREATE_GAME 30% unchanged', pass: Boolean(game && game.finalPriceMinor === 70000)});
+  result.checks.push({ name: 'compiled B policy matches adapter V2', pass: result.compatibility.matches });
+  const expectedPrices: Record<string, number> = {
+    CREATE_GAME: 70000, JOIN_GAME: 70000, BOOK_GROUP_TRAINING: 50000, BOOK_TOURNAMENT: 50000,
+  };
+  for (const quote of quotes) {
+    result.checks.push({
+      name: quote.action + ' applies the expected price without consuming a visit',
+      pass: quote.eligible === true && quote.finalPriceMinor === expectedPrices[quote.action] && quote.usageUnits === 0,
+    });
+  }
 
   if (OUT_DIR) {
     fs.mkdirSync(OUT_DIR, {recursive: true});
