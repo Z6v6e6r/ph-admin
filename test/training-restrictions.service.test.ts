@@ -294,6 +294,34 @@ async function main(): Promise<void> {
     const orphan = orphaned.types.find((type) => type.typeId === 605);
     assert.equal(orphan?.restricted, true, 'a rule stays visible when the Viva type leaves the catalog');
     assert.equal(orphan?.deleted, true);
+    await assert.rejects(
+      () => h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' }),
+      (error: any) => error?.getStatus?.() === 404,
+      'a rule for a type that left the catalog never admits a booking'
+    );
+
+    h.setTypes([
+      { typeId: 605, name: 'Падел групповая тренировка', format: 'GROUP', deleted: false, showToUser: true, directionCount: 24 },
+      { typeId: 599, name: 'Игра в падел', format: 'PERSONAL', deleted: false, showToUser: true, directionCount: 0 },
+      { typeId: 491, name: 'Футбольная Академия', format: 'GROUP', deleted: true, showToUser: true, directionCount: 3 }
+    ]);
+    await h.service.refreshCatalog();
+
+    await assert.rejects(
+      () => h.service.evaluate({ vivaTypeId: 999, clientId: 'client-1' }),
+      (error: any) => error?.getStatus?.() === 404,
+      'an unknown Viva type is not treated as unrestricted'
+    );
+    await assert.rejects(
+      () => h.service.evaluate({ vivaTypeId: 599, clientId: 'client-1' }),
+      (error: any) => error?.getStatus?.() === 400,
+      'a personal-format type never uses training restrictions'
+    );
+    await assert.rejects(
+      () => h.service.evaluate({ vivaTypeId: 491, clientId: 'client-1' }),
+      (error: any) => error?.getStatus?.() === 409,
+      'a deleted Viva type fails closed'
+    );
 
     const eventsPage = await h.service.listEvents({ typeId: 605, limit: 2 });
     assert.equal(eventsPage.items.length, 2);
@@ -319,6 +347,25 @@ async function main(): Promise<void> {
     assert.equal(identity.code, 'LEVEL_IDENTITY_CONFLICT');
     assert.equal(identity.retryable, false);
     (h.service as any).playerRatings.resolveCanonicalLevelByIdentity = originalResolve;
+
+    const originalCatalog = (h.service as any).catalog.getCatalog;
+    (h.service as any).catalog.getCatalog = async () => ({
+      view: {
+        source: 'UNAVAILABLE',
+        tenantId: 'iSkq6G',
+        observedAt: null,
+        fetchedAt: null,
+        stale: true,
+        errorCode: 'VIVA_UNAVAILABLE'
+      },
+      types: [],
+      snapshot: null
+    });
+    const catalogDown = await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(catalogDown.decision, 'DENY');
+    assert.equal(catalogDown.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(catalogDown.retryable, true, 'an unavailable catalog is retryable, not unrestricted');
+    (h.service as any).catalog.getCatalog = originalCatalog;
   });
 
   await withEnv({ TRAINING_LEVEL_GUARD_ENABLED: undefined, TRAINING_LEVEL_GUARD_SHADOW: 'true' }, async () => {

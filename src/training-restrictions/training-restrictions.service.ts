@@ -379,6 +379,29 @@ export class TrainingRestrictionsService implements OnModuleInit {
       });
     }
 
+    // Resolve the server-owned Viva target before treating a missing rule as
+    // unrestricted. A stale/absent catalog or an unknown/deleted type must fail
+    // closed, never become an implicit ALLOW.
+    try {
+      await this.catalog.requireGroupType(typeId);
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) {
+        return this.result({
+          typeId,
+          directionId,
+          requestId,
+          decision: 'DENY',
+          code: 'SOURCE_UNAVAILABLE',
+          retryable: true,
+          enforced: flags.guardEnabled && !flags.shadow,
+          rule: null,
+          level: null,
+          flags
+        });
+      }
+      throw error;
+    }
+
     let rule: TrainingLevelRuleDocument | null;
     try {
       rule = await this.call(() => this.repository.ruleByTypeId(typeId));

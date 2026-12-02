@@ -37,21 +37,24 @@
 Изменение правила выполняется транзакцией: проверка `expectedRevision`, вставка события, upsert/delete
 правила и инкремент ревизии — атомарно. Конкурентное изменение возвращает `409`.
 
-### Подготовка индексов (production — verify-only)
+### Миграция индексов (production — verify-only)
 
-В production runtime не создаёт индексы, а проверяет их наличие. Перед включением флагов оператор
-создаёт коллекции/индексы отдельным проверенным скриптом:
+В production runtime не создаёт индексы, а проверяет их наличие. Перед включением флагов
+оператор выполняет идемпотентную проверку/миграцию:
 
-```js
-db.training_level_rule.createIndex({ typeId: 1 }, { unique: true, name: 'training_level_rule_type_uq' })
-db.training_level_rule_event.createIndex({ idempotencyKey: 1 }, { unique: true, name: 'training_level_rule_event_idem_uq' })
-db.training_level_rule_event.createIndex({ occurredAt: -1, id: -1 }, { name: 'training_level_rule_event_time_id' })
-db.training_level_rule_event.createIndex({ typeId: 1, occurredAt: -1, id: -1 }, { name: 'training_level_rule_event_type_time_id' })
-db.training_type_catalog.createIndex({ tenantId: 1 }, { unique: true, name: 'training_type_catalog_tenant_uq' })
+```sh
+# Только проверка (ничего не создаёт), безопасно для production:
+TRAINING_RESTRICTIONS_MONGODB_URI=... npm run training-restrictions:indexes:check
+
+# Создание/доведение индексов; требует явного подтверждения:
+TRAINING_RESTRICTIONS_MONGODB_URI=... TRAINING_RESTRICTIONS_INDEX_APPLY=CONFIRM \
+  npm run training-restrictions:indexes:apply
 ```
 
-Backfill не требуется: пустой набор правил означает «ограничений нет» и совпадает с текущим
-поведением. Повторный запуск скрипта идемпотентен; проверка после рестарта должна показать те же имена.
+Скрипт `scripts/training-restrictions-indexes.mjs` создаёт только индексы, не меняет данные,
+проверяет дубликаты перед unique-индексами и печатает JSON по коллекциям. Backfill не требуется:
+пустой набор правил означает «ограничений нет» и совпадает с текущим поведением. Повторный
+запуск идемпотентен; проверка после рестарта должна показать те же имена.
 
 ## 3. Конфигурация
 
@@ -170,7 +173,9 @@ Base: `/api/admin/training-restrictions`.
 
 ### `POST /api/admin/training-restrictions/catalog/refresh`
 
-Принудительно перечитывает каталог Viva и возвращает overview. Viva только читается.
+Принудительно перечитывает каталог Viva и возвращает `200` + overview. Viva только читается
+(`GET /api/v1/exercises/types?page=0&size=500`), snapshot сохраняется в ЦУП; при недоступности
+Viva возвращается `CACHED`/`UNAVAILABLE`, а не пустой список.
 
 ## 6. Интеграционный API для ЛК1/ЛК2 (server guard)
 
@@ -231,6 +236,12 @@ x-cup-training-eligibility-token: <TRAINING_ELIGIBILITY_INTEGRATION_TOKEN>
 | `SOURCE_UNAVAILABLE` | DENY | хранилище правил/уровней недоступно; `retryable=true` |
 | `GUARD_DISABLED` | ALLOW | флаг выключен; `enforced=false` |
 
+Перед чтением правила guard разрешает target по каталогу: тип должен существовать,
+быть `GROUP` и не `deleted`. Иначе возвращается `404 TRAINING_TYPE_NOT_FOUND`,
+`400 TRAINING_TYPE_NOT_GROUP` или `409 TRAINING_TYPE_DELETED`; при `UNAVAILABLE` каталоге —
+`SOURCE_UNAVAILABLE` с `retryable=true`. `UNRESTRICTED` допустим только после успешного
+разрешения типа: новый GROUP-тип без правила — да, неизвестный/устаревший target — нет.
+
 Правила для клиента:
 
 1. Блокировать необратимое действие (бронь, покупка права, списание) при `decision=DENY && enforced=true`.
@@ -273,7 +284,12 @@ x-cup-training-eligibility-token: <TRAINING_ELIGIBILITY_INTEGRATION_TOKEN>
 
 ## 9. Включение и откат
 
-1. Создать индексы (раздел 2) при выключенных флагах; проверить имена после рестарта.
+0. При наличии доверенного read-only доступа проверить каталог Viva:
+   `node scripts/training-catalog-readonly-check.mjs --live` (см. раздел 11). Без доступа
+   зафиксировать зависимость и использовать сохранённый снимок; не считать каталог live-истиной.
+1. Создать индексы (раздел 2) при выключенных флагах: `training-restrictions:indexes:check`, затем
+   `training-restrictions:indexes:apply` с `TRAINING_RESTRICTIONS_INDEX_APPLY=CONFIRM`; проверить
+   имена после рестарта. Скрипт не меняет данные и идемпотентен.
 2. Задать `TRAINING_ELIGIBILITY_INTEGRATION_TOKEN` (новый секрет, ≥32 символа; не переиспользовать
    старые/скомпрометированные значения).
 3. Включить `TRAINING_RESTRICTIONS_ADMIN_ENABLED=true` (+ существующий `PLAYER_RATING_ADMIN_ENABLED=true`)
@@ -282,28 +298,78 @@ x-cup-training-eligibility-token: <TRAINING_ELIGIBILITY_INTEGRATION_TOKEN>
    распределение `code` в логах ЛК1/ЛК2.
 5. Включить `TRAINING_LEVEL_GUARD_ENABLED=true`, снять shadow после согласования.
 6. Откат: выключить `TRAINING_LEVEL_GUARD_ENABLED`/`SHADOW` (мгновенно, без миграции), при
-   необходимости скрыть страницу `TRAINING_RESTRICTIONS_ADMIN_ENABLED=false`. Данные правил и журнал
-   сохраняются; Viva не затрагивается. Независимо от игр и R3.
+   необходимости скрыть страницу `TRAINING_RESTRICTIONS_ADMIN_ENABLED=false` и отозвать
+   `TRAINING_ELIGIBILITY_INTEGRATION_TOKEN`. Данные правил, журнал и индексы сохраняются; Viva не
+   затрагивается. Независимо от игр и R3. Удаление индексов/коллекций — только отдельным
+   подтверждённым действием владельца после остановки guard; обычный откат этого не требует.
 
 ## 10. Проверки
 
 ```sh
 npx tsc -p tsconfig.build.json --noEmit --incremental false
-npx ts-node test/training-restrictions.service.test.ts
-npx ts-node test/training-type-catalog.service.test.ts
-node --check client-sdk/phab-training-restrictions-admin.js
+npm run test:training-restrictions     # catalog + service + admin UI contract
+npm run test:training-restrictions:mongo
 ```
 
-Покрыто тестами: границы включительно (2/4 — allow, 1.99/4.01 — deny), отсутствие правила,
-неизвестный уровень, конфликт идентичности, недоступность источников, disabled/shadow, валидация
-диапазона, снятие, ревизионный конфликт, идемпотентный повтор, переименование, удаление типа,
-сиротские правила, курсор журнала, токен интеграции, источник каталога LIVE/CACHED/UNAVAILABLE.
+`test:training-restrictions:mongo` требует одноразовый Mongo replica set и явные переменные:
 
-## 11. Остаточные риски
+```sh
+docker run --detach --name phab-training-mongo --publish 127.0.0.1:27020:27017 \
+  mongo:7 --replSet rs0 --bind_ip_all
+docker exec phab-training-mongo mongosh --quiet --eval \
+  'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
 
-- Прямые записи через Viva вне ЛК/ЦУП не покрываются (см. раздел 6) — это ограничение канала, не кода.
-- Эндпоинт guard защищён серверным токеном, но не имеет отдельного per-caller rate limit; при публикации за пределами приватной сети нужен ingress-лимит и мониторинг.
-- Модель правил односторонне-тенантная: `tenantId` фиксируется в ответах и снимке каталога, но правила не разделены по тенантам. Для нескольких организаций потребуется ключ `(tenantId, typeId)`.
-- Live-каталог Viva и Mongo-транзакции проверены unit-тестами и локальным boot smoke, но не на стенде с доверенным доступом; UI не проверялся в браузере.
-- В репозитории пока нет вызывающего кода для guard: end-to-end enforcement появится в LEVEL-04 вместе с решением о прямом канале Viva.
+TRAINING_RESTRICTIONS_TEST_MONGODB_URI='mongodb://127.0.0.1:27020/?replicaSet=rs0&directConnection=true' \
+TRAINING_RESTRICTIONS_TEST_MONGODB_DB="phab_training_ci_$$_$(openssl rand -hex 16)" \
+  npm run test:training-restrictions:mongo
+```
+
+Интеграционный тест поднимает реальный Nest HTTP app и реальный Mongo, подменяет только Viva и
+canonical level reader. Покрыто: live/cached/unavailable каталог, запись правила и индексы,
+ревизия/идемпотентность/конфликт, снятие диапазона, переименование, новый тип, границы
+включительно (2/4 — allow, 1.99/4.01 — deny), отсутствие правила без чтения уровня, неизвестный
+уровень, конфликт идентичности, disabled/shadow, 401/404/409/503, отдача admin UI script.
+UI-тест проверяет точные endpoint-ы, permission gating, состояния loading/error/empty,
+CACHED/UNAVAILABLE, мобильную раскладку, отсутствие inline handlers и совпадение отображаемых
+грейдов с canonical шкалой.
+
+## 11. Остаточные риски и зависимости
+
+- Прямые записи через Viva вне ЛК/ЦУП не покрываются (см. раздел 6) — это ограничение канала,
+  не кода. По решению владельца LEVEL-D01 внешние интерфейсы Viva вне scope релиза; для
+  ЛК-инициированных прямых вызовов Viva серверная проверка до необратимого действия остаётся
+  внутренним требованием #69/#68.
+- Эндпоинт guard защищён серверным токеном, но не имеет отдельного per-caller rate limit; при
+  публикации за пределами приватной сети нужен ingress-лимит и мониторинг.
+- Модель правил односторонне-тенантная: `tenantId` фиксируется в ответах и снимке каталога, но
+  правила не разделены по тенантам. Для нескольких организаций потребуется ключ
+  `(tenantId, typeId)`.
+- **Свежесть каталога Viva:** последнее подтверждённое наблюдение — 2026-11-10 (22 типа).
+  Live-перечитывание использует существующий доверенный `VivaAdminService.listExerciseTypes()`
+  (GET-only). Проверка подготовлена:
+  `node scripts/training-catalog-readonly-check.mjs --live` (требует `MONGODB_URI`,
+  `TRAINING_CATALOG_READONLY=CONFIRM` и собранный `dist`), либо offline:
+  `--fixture <provider-json> --baseline <snapshot-json>`. В этом сеансе live-чтение **не
+  выполнялось**: нет подтверждённого доступа к доверенному стенду/секретам Viva, а production
+  reads не разрешены. Конкретная зависимость: оператор с trusted Viva admin token и доступом к
+  MongoDB-настройкам ЦУП запускает проверку и сравнивает `diff` (added/removed/renamed).
+  До этого каталог ЦУП считается «снимок + обновление по кнопке».
+- Mongo-транзакции, HTTP API и UI проверены локальным интеграционным тестом на synthetic
+  данных; на стенде с доверенным доступом и в браузере не проверялись.
+- В репозитории пока нет вызывающего кода для guard: end-to-end enforcement появится в
+  LEVEL-04/#69 вместе с решением о прямом канале Viva.
+
+## 12. Совместимость с LEVEL-00 v1.1 (#65)
+
+- Шкала, включительные границы, numeric `1…7`, precision 5 — совпадают; второй шкалы нет.
+- Endpoint, header, DTO и коды `ELIGIBLE/UNRESTRICTED/OUT_OF_RANGE/LEVEL_UNKNOWN/
+  LEVEL_IDENTITY_CONFLICT/SOURCE_UNAVAILABLE/GUARD_DISABLED` сохранены без переименования.
+- `requestId` — correlation, не capability. Binding к actor+exact target+исходной operation
+  выполняет существующий writer (#66/#69); отдельный ledger не требуется.
+- `UNRESTRICTED` выдаётся только после успешного разрешения target по каталогу; неизвестный
+  тип/deleted/PERSONAL/недоступный каталог — fail closed.
+- Флаги OFF/SHADOW/ENFORCE независимы от игр и R3; default OFF.
+- `ruleRevision`/`sourceRevision` не обязательны для MVP; правило и журнал уже несут
+  ревизию набора, а recovery привязан к original operation.
+- Точный контракт для Codex: `docs/level-03-training-eligibility-api-contract.md`.
 

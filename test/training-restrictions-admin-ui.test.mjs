@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+const source = readFileSync(new URL('../client-sdk/phab-training-restrictions-admin.js', import.meta.url), 'utf8');
+const serverTypes = readFileSync(new URL('../src/training-restrictions/training-restrictions.types.ts', import.meta.url), 'utf8');
+const controller = readFileSync(new URL('../src/training-restrictions/training-restrictions.controller.ts', import.meta.url), 'utf8');
+const eligibilityController = readFileSync(new URL('../src/training-restrictions/training-eligibility.controller.ts', import.meta.url), 'utf8');
+const uiController = readFileSync(new URL('../src/ui/ui.controller.ts', import.meta.url), 'utf8');
+const clientScript = readFileSync(new URL('../src/client-script/client-script.controller.ts', import.meta.url), 'utf8');
+const releaseMaintenance = readFileSync(new URL('../src/common/release-maintenance.ts', import.meta.url), 'utf8');
+const copyScript = readFileSync(new URL('../scripts/copy-client-sdk.mjs', import.meta.url), 'utf8');
+
+function bands(text) {
+  return [...text.matchAll(/\{ grade: '([^']+)', below: (null|\d+(?:\.\d+)?) \}/g)]
+    .map((match) => [match[1], match[2] === 'null' ? null : Number(match[2])]);
+}
+
+test('UI mounts only when the admin flag and read permission allow it', () => {
+  assert.match(source, /trainingRestrictionsAdminEnabled/);
+  assert.match(source, /if \(!canRead\) return;/);
+  assert.match(source, /training-restrictions:read/);
+  assert.match(source, /training-restrictions:write/);
+  assert.match(source, /roles\.indexOf\('SUPER_ADMIN'\)/);
+  assert.match(source, /.phab-admin-player-ratings-section/);
+  assert.match(source, /data-tr-view="restrictions"/);
+});
+
+test('display grade bands stay identical to the canonical CUP scale', () => {
+  const ui = bands(source);
+  const canonical = bands(serverTypes);
+  assert.deepEqual(ui, canonical, 'the browser preview must not invent a second grade scale');
+  assert.deepEqual(canonical, [
+    ['D', 2], ['D+', 3], ['C', 3.5], ['C+', 4], ['B', 4.7], ['B+', 5.5], ['A', null]
+  ]);
+});
+
+test('UI talks to the documented admin endpoints and never invents an API', () => {
+  for (const marker of [
+    "'/admin/training-restrictions'",
+    "'/admin/training-restrictions/events'",
+    "'/admin/training-restrictions/catalog/refresh'",
+    "'/admin/training-restrictions/' + state.editor.typeId",
+    "'/admin/training-restrictions/' + typeId"
+  ]) assert.ok(source.includes(marker), marker);
+  assert.match(source, /method: 'PUT'/);
+  assert.match(source, /method: 'DELETE'/);
+  assert.match(source, /method: 'POST', body: \{\}/);
+  assert.match(controller, /@Get\(\)/);
+  assert.match(controller, /@Get\('events'\)/);
+  assert.match(controller, /@Post\('catalog\/refresh'\)/);
+  assert.match(controller, /@Put\(':typeId'\)/);
+  assert.match(controller, /@Delete\(':typeId'\)/);
+  assert.match(eligibilityController, /@Post\('evaluate'\)/);
+});
+
+test('writes send numeric bounds, revision and idempotency key; never the actor', () => {
+  assert.match(source, /minLevel: Number\(state\.editor\.min\)/);
+  assert.match(source, /maxLevel: Number\(state\.editor\.max\)/);
+  assert.match(source, /expectedRevision: overview \? Number\(overview\.revision\) : 0/);
+  assert.match(source, /idempotencyKey: randomKey\(\)/);
+  assert.match(source, /crypto\.randomUUID/);
+  assert.doesNotMatch(source, /actor\s*:/);
+  assert.doesNotMatch(source, /x-user-id'\s*:\s*state\./);
+});
+
+test('admin failures are surfaced and revision conflicts force a reload', () => {
+  assert.match(source, /error\.status === 409 && error\.code === 'TRAINING_RULE_REVISION_CONFLICT'/);
+  assert.ok(source.includes('Правила изменились параллельно'));
+  assert.ok(source.includes('Не удалось сохранить ограничение'));
+  assert.ok(source.includes('Не удалось снять ограничение'));
+  assert.ok(source.includes('Не удалось загрузить ограничения'));
+});
+
+test('loading, empty, stale and unavailable catalogue states are explicit', () => {
+  for (const marker of [
+    'Загружаем типы и правила Viva…',
+    'Ничего не найдено',
+    'Каталог Viva недоступен',
+    'Каталог типов Viva не обновлён',
+    'CACHED',
+    'UNAVAILABLE',
+    'stale'
+  ]) assert.ok(source.includes(marker), marker);
+  assert.match(source, /state\.overview\.catalog\.source === 'UNAVAILABLE'/);
+  assert.match(source, /overview\.catalog\.source !== 'LIVE'/);
+});
+
+test('the editor previews grades but submits only the canonical numeric range', () => {
+  assert.match(source, /Диапазон: ' \+ gradeFor\(minValue\) \+ ' — ' \+ gradeFor\(maxValue\)/);
+  assert.match(source, /minValue < 1 \|\| minValue > 7 \|\| maxValue < 1 \|\| maxValue > 7/);
+  assert.match(source, /minValue > maxValue/);
+  assert.ok(source.includes('Обе границы обязательны'));
+  assert.match(source, /reason\.trim\(\)\.length < 10/);
+});
+
+test('keyboard, modal and mobile behaviour follow the existing admin patterns', () => {
+  assert.match(source, /role="dialog" aria-modal="true"/);
+  assert.match(source, /event\.key === 'Escape'/);
+  assert.match(source, /first\.focus\(\)/);
+  assert.match(source, /lastFocus\.focus\(\)/);
+  assert.match(source, /aria-current/);
+  assert.match(source, /@media\(max-width:820px\)/);
+  assert.match(source, /\.phab-tr-table thead\{display:none\}/);
+  assert.doesNotMatch(source, /\son[a-z]+\s*=\s*['"]/i);
+  assert.doesNotMatch(source, /javascript:/i);
+});
+
+test('write actions are disabled without training-restrictions:write', () => {
+  assert.match(source, /canWrite \? '' : ' disabled'/);
+  assert.match(source, /data-tr-refresh-catalog' \+ \(canWrite \? '' : ' disabled'\)/);
+  assert.match(source, /if \(!canWrite\) return;/);
+});
+
+test('the admin panel, client-script route and release fence serve the new UI', () => {
+  assert.match(uiController, /trainingRestrictionsAdminEnabled/);
+  assert.match(uiController, /TRAINING_RESTRICTIONS_ADMIN_ENABLED/);
+  assert.ok(uiController.includes('<script src="/api/client-script/training-restrictions-admin.js"></script>'));
+  assert.match(clientScript, /@Get\('training-restrictions-admin\.js'\)/);
+  assert.match(clientScript, /phab-training-restrictions-admin\.js/);
+  assert.match(copyScript, /'phab-training-restrictions-admin\.js'/);
+  assert.match(releaseMaintenance, /'\/api\/client-script\/training-restrictions-admin\.js'/);
+});

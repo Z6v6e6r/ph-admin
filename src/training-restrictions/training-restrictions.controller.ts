@@ -3,6 +3,8 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Post,
   Put,
@@ -48,6 +50,7 @@ export class TrainingRestrictionsController {
   }
 
   @Post('catalog/refresh')
+  @HttpCode(HttpStatus.OK)
   @Permissions('training-restrictions:write')
   refreshCatalog(): Promise<TrainingRestrictionsOverview> {
     return this.service.refreshCatalog();
