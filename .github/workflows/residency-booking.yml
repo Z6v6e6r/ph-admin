@@ -1,7 +1,7 @@
 name: Residency booking contracts
 on:
   pull_request:
-    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', '.github/workflows/residency-booking.yml']
+    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'src/tournaments/tournament-checkout.service.ts', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', '.github/workflows/residency-booking.yml']
 permissions:
   contents: read
 jobs:
@@ -21,6 +21,8 @@ jobs:
       - run: npx ts-node test/residency-financial-window.test.ts
       - run: npx ts-node test/residency-viva-reader.test.ts
       - run: npx ts-node test/residency-7291-viva-reader.test.ts
+      - run: npx ts-node test/residency-7291-pilot.test.ts
+      - run: npx ts-node test/residency-7291-booking-review.test.ts
       - run: node --test test/managed-subscriptions-backup.test.mjs test/managed-subscriptions-indexes.test.mjs
       - name: Start isolated MongoDB replica set
         run: |

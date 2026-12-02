@@ -1,11 +1,12 @@
 import * as assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { MongoClient } from 'mongodb';
 import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { RESIDENCY_ENTRY_INDEXES, ResidencyIncludedEntry, type ResidencyBookingRefusal, type ResidencyEntryCommand,
   type ResidencyEntryDocument, type ResidencyZeroEvidence } from '../src/tournaments/residency-included-entry';
 import { settleResidency7291, type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
+import { captureBookingDispatchSnapshot } from '../src/tournaments/residency-7291-booking-review';
 import type { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 
 const uri = process.env.TEST_MONGODB_URI;
@@ -85,6 +86,8 @@ test('real Mongo holds one included entry across events, dispatch loss and owner
       assert.equal((await durable.reserve(next, now)).kind, 'INCLUDED');
       assert.equal(await durable.claimBookingDispatch(next, now), true);
       assert.equal(await durable.recordBooking(next, 'booking'), true);
+      assert.equal(await store.readRecordedBookingAck(next), 'booking');
+      assert.equal(await store.readRecordedBookingAck(winner), undefined);
       assert.equal(await durable.claimPaymentDispatch(next, 'foreign'), false);
       const paymentDispatch = await Promise.all([store.claimPaymentDispatch(next, 'booking'),
         durable.claimPaymentDispatch(next, 'booking')]);
@@ -168,13 +171,14 @@ test('real Mongo holds one included entry across events, dispatch loss and owner
         attempts: db.collection<Residency7291Attempt>('attempts'), newDispatchEnabled: true, expectedAmountMinor: 0,
         provider: { createExerciseBooking: noDispatch, readResidency7291Studio: async () =>
           ({ organizationId: 'fixture-org', onlinePaymentEnabled: true }) } as unknown as VivaAdminService,
-        formAdmission: noDispatch, claimAdmissionDispatch: noDispatch
+        formAdmission: noDispatch, claimAdmissionDispatch: noDispatch, canContinueDispatch: noDispatch
       });
       assert.deepEqual(result, { state: 'QUOTE_CHANGED' });
       for (const [index, refusal] of [
         new ConflictException({ code: 'TOURNAMENT_RULE_OR_CAPACITY_CHANGED' }),
         new ForbiddenException({ code: 'LEVEL_NOT_ALLOWED' }),
-        new ForbiddenException({ code: 'GENDER_NOT_ALLOWED' })
+        new ForbiddenException({ code: 'GENDER_NOT_ALLOWED' }),
+        new ConflictException({ code: 'RESIDENCY_7291_ADMISSION_REFUSED' })
       ].entries()) {
         const rejected = {
           ...usedToday, clientSubscriptionId: `00000000-0000-4000-8000-00000000004${index}`,
@@ -186,7 +190,7 @@ test('real Mongo holds one included entry across events, dispatch loss and owner
           attempts: db.collection<Residency7291Attempt>('attempts'), newDispatchEnabled: true, expectedAmountMinor: 0,
           provider: { createExerciseBooking: noDispatch, readResidency7291Studio: async () =>
             ({ organizationId: 'fixture-org', onlinePaymentEnabled: true }) } as unknown as VivaAdminService,
-          claimAdmissionDispatch: noDispatch, releaseAdmissionBeforeDispatch: async () => true
+          claimAdmissionDispatch: noDispatch, canContinueDispatch: noDispatch, releaseAdmissionBeforeDispatch: async () => true
         };
         let admissions = 0;
         const requests = await Promise.allSettled([1, 2].map(() => settleResidency7291({
@@ -207,7 +211,7 @@ test('real Mongo holds one included entry across events, dispatch loss and owner
         attempts: db.collection<Residency7291Attempt>('attempts'), newDispatchEnabled: true, expectedAmountMinor: 0,
         provider: { createExerciseBooking: noDispatch, readResidency7291Studio: async () =>
           ({ organizationId: 'fixture-org', onlinePaymentEnabled: true }) } as unknown as VivaAdminService,
-        claimAdmissionDispatch: noDispatch
+        claimAdmissionDispatch: noDispatch, canContinueDispatch: noDispatch
       };
       await assert.rejects(() => settleResidency7291({ ...releaseOptions,
         formAdmission: async () => { throw new ConflictException({ code: 'TOURNAMENT_RULE_OR_CAPACITY_CHANGED' }); },
@@ -223,5 +227,56 @@ test('real Mongo holds one included entry across events, dispatch loss and owner
   } finally {
     await db.dropDatabase();
     await Promise.all([client.close(), peer.close()]);
+  }
+});
+
+test('real Mongo allows one evidence reader across recovery owners for the same lost ACK', async () => {
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri), 'requires disposable loopback Mongo');
+  const [first, second] = await Promise.all([MongoClient.connect(uri), MongoClient.connect(uri)]);
+  const db = first.db('residency_7291_review_test_' + randomUUID().replaceAll('-', ''));
+  const local = db.collection<Residency7291Attempt>('attempts');
+  const peer = second.db(db.databaseName).collection<Residency7291Attempt>('attempts');
+  try {
+    const observed = Date.now();
+    const selected = { ...command, activeFrom: observed - 300_000, activeTo: observed + 86_400_000,
+      target: { ...command.target, startsAt: observed + 600_000, endsAt: observed + 1_200_000 } };
+    const _id = createHash('sha256').update(JSON.stringify([selected.tenantId, selected.clientId, selected.requestOperationId])).digest('hex');
+    const saved = captureBookingDispatchSnapshot(selected, [], observed - 121_000)!;
+    await local.insertOne({ _id, command: selected, amountMinor: 79_000, visitsBefore: 30,
+      stage: 'BOOKING_DISPATCHED', organizationId: 'fixture-org', bookingDispatch: saved },
+    { writeConcern: { w: 'majority', j: true } });
+    const booking = {
+      id: 'booking-fixture', client: { id: selected.clientId }, exerciseId: selected.target.exerciseId,
+      studio: { id: selected.target.studioId }, exerciseDirection: { id: 7291 }, exerciseType: { id: 839 },
+      createdAt: new Date(observed - 1_000).toISOString(),
+      paymentType: 'ON_PLACE', cost: 0, clientSubscriptionId: null, freeVisitId: null, isCancelled: false
+    };
+    let reads = 0;
+    const forbidden = async (): Promise<never> => assert.fail('Readback attempted a commercial effect');
+    const provider = {
+      readResidency7291BookingHistory: async () => {
+        reads += 1;
+        return new Map([[booking.id, booking]]);
+      },
+      readResidency7291Studio: forbidden,
+      createExerciseBooking: forbidden, createBookingPaymentCheckout: forbidden
+    } as unknown as VivaAdminService;
+    const replay = (attempts: typeof local) => settleResidency7291({
+      command: selected, attempts, provider, phone: ['+7', '0000000000'].join(''),
+      quota: {} as ResidencyIncludedEntry, visitsNow: undefined, newDispatchEnabled: false,
+      bookingDispatchReviewEnabled: true, formAdmission: forbidden, claimAdmissionDispatch: forbidden, canContinueDispatch: forbidden
+    });
+    const results = await Promise.all([local, peer, local, peer].map(replay));
+    assert(results.every(result => result.state === 'PENDING_CONFIRMATION'));
+    assert.equal(reads, 1);
+    const retained = await peer.findOne({ _id }, { readConcern: { level: 'majority' } });
+    assert.equal(retained?.bookingDispatch?.preDigest, saved.preDigest);
+    assert.deepEqual(retained?.bookingDispatch?.review?.candidateIds, [booking.id]);
+    assert.equal(retained?.stage, 'BOOKING_DISPATCHED');
+    assert.equal(retained?.bookingId, undefined);
+    assert.equal(retained?.transactionId, undefined);
+  } finally {
+    await db.dropDatabase();
+    await Promise.all([first.close(), second.close()]);
   }
 });
