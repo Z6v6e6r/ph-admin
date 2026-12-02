@@ -174,8 +174,9 @@ entitlement reserve, создания exercise/booking, покупки прав�
 - `idempotencyKey` уникален; повтор возвращает `replayed=true` без второго события.
 - Rule = `{ typeId, minLevel, maxLevel, revision, schemaVersion, updatedAt, updatedBy, lastEventId }`.
   Персональные данные и телефоны не хранятся.
-- Каталог: `LIVE` → `CACHED` (stale) → `UNAVAILABLE`. Правила по сохранённым ID
-  действуют при CACHED; при UNAVAILABLE admin write отклоняется, evaluate fail closed.
+- Каталог: `LIVE` → `CACHED` (stale) → `UNAVAILABLE`. Для допуска подходит только
+  `LIVE` в пределах `TRAINING_TYPE_CATALOG_TTL_MS`. `CACHED` доступен в админке.
+  Если каталог для допуска недостоверен, `evaluate` возвращает `SOURCE_UNAVAILABLE`.
 - Каталог читается существующим `VivaAdminService.listExerciseTypes()` — только
   `GET /api/v1/exercises/types?page=0&size=500`; Viva не изменяется.
 - Тип без правила = unrestricted только если тип найден в каталоге, не deleted и GROUP.

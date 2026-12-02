@@ -56,9 +56,13 @@ export class TrainingTypeCatalogService {
     return pending;
   }
 
-  async requireGroupType(typeId: number): Promise<TrainingTypeCatalogEntry> {
+  async requireGroupType(typeId: number, options?: { forAdmission: boolean }): Promise<TrainingTypeCatalogEntry> {
     const result = await this.getCatalog(false);
-    if (result.view.source === 'UNAVAILABLE') {
+    const observed = Date.parse(result.view.observedAt ?? '');
+    const age = Date.now() - observed;
+    if (result.view.source === 'UNAVAILABLE'
+      || (options?.forAdmission && (result.view.source !== 'LIVE' || result.view.stale
+        || result.view.tenantId !== this.tenantId || !Number.isFinite(age) || age < 0 || age > this.ttlMs))) {
       throw new ServiceUnavailableException({
         code: 'TRAINING_TYPE_CATALOG_UNAVAILABLE',
         message: 'Viva exercise type catalog is unavailable'

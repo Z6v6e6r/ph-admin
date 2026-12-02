@@ -66,7 +66,7 @@ TRAINING_RESTRICTIONS_MONGODB_URI=... TRAINING_RESTRICTIONS_INDEX_APPLY=CONFIRM 
 | `TRAINING_ELIGIBILITY_INTEGRATION_TOKEN` | серверный токен ЛК→ЦУП, минимум 32 символа | не задан → 503 |
 | `TRAINING_RESTRICTIONS_MONGODB_URI` | переопределение БД правил | `PLAYER_RATINGS_MONGODB_URI` → `MONGODB_URI` |
 | `TRAINING_RESTRICTIONS_MONGODB_DB` | имя БД | `PLAYER_RATINGS_MONGODB_DB` → `GAMES_MONGODB_DB` → `games` |
-| `TRAINING_TYPE_CATALOG_TTL_MS` | TTL кэша каталога Viva | `600000` |
+| `TRAINING_TYPE_CATALOG_TTL_MS` | TTL кэша каталога Viva и предельный возраст снимка для допуска | `600000` |
 | `VIVA_TENANT_ID` | ключ тенанта Viva | `iSkq6G` |
 
 Флаги принимают `1/true/yes/on` и `0/false/no/off`; непустое нераспознанное значение останавливает старт приложения, чтобы не выключить проверку молча. Флаги тренировок независимы от игр и от R3. Токен — только серверный; никогда не попадает в
@@ -236,11 +236,13 @@ x-cup-training-eligibility-token: <TRAINING_ELIGIBILITY_INTEGRATION_TOKEN>
 | `SOURCE_UNAVAILABLE` | DENY | хранилище правил/уровней недоступно; `retryable=true` |
 | `GUARD_DISABLED` | ALLOW | флаг выключен; `enforced=false` |
 
-Перед чтением правила guard разрешает target по каталогу: тип должен существовать,
-быть `GROUP` и не `deleted`. Иначе возвращается `404 TRAINING_TYPE_NOT_FOUND`,
-`400 TRAINING_TYPE_NOT_GROUP` или `409 TRAINING_TYPE_DELETED`; при `UNAVAILABLE` каталоге —
-`SOURCE_UNAVAILABLE` с `retryable=true`. `UNRESTRICTED` допустим только после успешного
-разрешения типа: новый GROUP-тип без правила — да, неизвестный/устаревший target — нет.
+Перед чтением правила guard разрешает тип по свежему `LIVE`-каталогу своего tenant.
+Для допуска нужен существующий активный тип `GROUP`. В enforce ошибки типа сохраняют
+статусы `404 TRAINING_TYPE_NOT_FOUND`, `400 TRAINING_TYPE_NOT_GROUP` и `409 TRAINING_TYPE_DELETED`.
+В shadow эти ответы возвращаются как `SOURCE_UNAVAILABLE` с `enforced=false`, чтобы
+writer мог продолжить и наблюдать исход. Устаревший или недоступный каталог даёт
+`SOURCE_UNAVAILABLE` с `retryable=true`. Для нового активного GROUP-типа без правила
+свежий каталог позволяет вернуть `UNRESTRICTED`.
 
 Правила для клиента:
 

@@ -71,6 +71,21 @@ async function main(): Promise<void> {
     assert.equal(cached.view.errorCode, 'VIVA_HTTP_503');
     assert.equal(cached.view.observedAt, '2026-11-10T10:55:22.157Z');
     assert.equal(cached.types.length, 3);
+    await assert.rejects(
+      () => new TrainingTypeCatalogService(repository, viva).requireGroupType(605, { forAdmission: true }),
+      (error: any) => error?.getStatus?.() === 503
+    );
+  }
+
+  {
+    const { repository, viva } = makeHarness();
+    const catalog = new TrainingTypeCatalogService(repository, viva);
+    await assert.rejects(() => catalog.requireGroupType(605, { forAdmission: true }),
+      (error: any) => error?.getStatus?.() === 503);
+    const list = viva.listExerciseTypes;
+    viva.listExerciseTypes = async () => ({ ...await list(), observedAt: new Date().toISOString() });
+    await catalog.getCatalog(true);
+    assert.equal((await catalog.requireGroupType(605, { forAdmission: true })).typeId, 605);
   }
 
   {

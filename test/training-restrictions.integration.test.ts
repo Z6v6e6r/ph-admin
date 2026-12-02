@@ -343,6 +343,11 @@ async function main(): Promise<void> {
     assert.equal(cachedRefresh.json.catalog.source, 'CACHED');
     assert.equal(cachedRefresh.json.catalog.stale, true);
     assert.equal(cachedRefresh.json.catalog.errorCode, 'VIVA_HTTP_503');
+    const cachedDecision = await evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(cachedDecision.status, 200);
+    assert.equal(cachedDecision.json.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(cachedDecision.json.enforced, true);
+    assert.equal(cachedDecision.json.retryable, true);
 
     await collections().collection('training_type_catalog').deleteMany({});
     const unavailableRefresh = await request('/admin/training-restrictions/catalog/refresh', {

@@ -104,7 +104,7 @@ function makeHarness(): Harness {
 
   const viva: any = {
     listExerciseTypes: async () => ({
-      observedAt: '2026-11-10T10:55:22.157Z',
+      observedAt: new Date().toISOString(),
       request: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=500' },
       types
     })
@@ -379,6 +379,20 @@ async function main(): Promise<void> {
     assert.equal(shadowed.code, 'OUT_OF_RANGE');
     assert.equal(shadowed.enforced, false, 'shadow mode never enforces');
     assert.equal(shadowed.shadow, true);
+    const deletedTarget = await h.service.evaluate({ vivaTypeId: 491, clientId: 'client-1' });
+    assert.equal(deletedTarget.decision, 'DENY');
+    assert.equal(deletedTarget.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(deletedTarget.enforced, false);
+    assert.equal(deletedTarget.shadow, true);
+    const stored = h.rules.get(605)!;
+    for (const invalid of [{ minLevel: '2' }, { maxLevel: 3.123456 }, { schemaVersion: 2 }, { typeId: 599 }]) {
+      h.rules.set(605, { ...stored, ...invalid } as typeof stored);
+      const outcome = await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+      assert.equal(outcome.code, 'SOURCE_UNAVAILABLE');
+      assert.equal(outcome.enforced, false);
+      assert.equal(outcome.retryable, true);
+    }
+    h.rules.set(605, stored);
   });
 
   await withEnv({ TRAINING_ELIGIBILITY_INTEGRATION_TOKEN: undefined }, async () => {

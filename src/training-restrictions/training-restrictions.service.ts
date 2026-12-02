@@ -383,9 +383,11 @@ export class TrainingRestrictionsService implements OnModuleInit {
     // unrestricted. A stale/absent catalog or an unknown/deleted type must fail
     // closed, never become an implicit ALLOW.
     try {
-      await this.catalog.requireGroupType(typeId);
+      await this.catalog.requireGroupType(typeId, { forAdmission: true });
     } catch (error) {
-      if (error instanceof ServiceUnavailableException) {
+      if (error instanceof ServiceUnavailableException || (flags.shadow && (
+        error instanceof NotFoundException || error instanceof ConflictException || error instanceof BadRequestException
+      ))) {
         return this.result({
           typeId,
           directionId,
@@ -405,6 +407,12 @@ export class TrainingRestrictionsService implements OnModuleInit {
     let rule: TrainingLevelRuleDocument | null;
     try {
       rule = await this.call(() => this.repository.ruleByTypeId(typeId));
+      if (rule !== null && (rule.typeId !== typeId || rule.schemaVersion !== TRAINING_RESTRICTIONS_SCHEMA_VERSION
+        || typeof rule.minLevel !== 'number' || typeof rule.maxLevel !== 'number'
+        || rule.minLevel !== normalizeTrainingLevel(rule.minLevel)
+        || rule.maxLevel !== normalizeTrainingLevel(rule.maxLevel) || rule.minLevel > rule.maxLevel)) {
+        throw new ServiceUnavailableException({ code: 'TRAINING_RULE_INVALID' });
+      }
     } catch (error) {
       this.logger.warn(`Training eligibility rule read failed: ${this.summarizeError(error)}`);
       return this.result({
