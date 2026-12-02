@@ -22,9 +22,9 @@ export const MEDIA_RECOVERY_SOURCES = Object.freeze([
 const modules = MEDIA_RECOVERY_SOURCES.filter(p => p.startsWith('src/')).map(p => p.slice(4, -3));
 const sdk = ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js'];
 // The media recovery deliberately retains its reviewed historical SDK. Main also
-// contains the independently released FPR artwork UI; neither arbitrary SDK drift
-// nor server-module differences qualify for this exact compatibility pair.
-export const MEDIA_RECOVERY_SDK_SHA256 = 'e67b6151067caffe5ee111c444ebe01d01e20274b681ee6b6ee566ff3f6609bb';
+// contains independently reviewed UI changes. The dialog CSV correction applies
+// to both SDKs. Only the exact reviewed SDKs may be paired with the recovery SDK.
+export const MEDIA_RECOVERY_SDK_SHA256 = '649fa97a3b42cee1422e25aec35bfad0ea7d0cdaf113886ec68b7a88e75e5a83';
 export const MEDIA_FPR_CANDIDATE_SDK_SHA256 = '3eec0814027643f0c26e15ad68d2f0e9d530eb5688b37ce2b39562eecbed9a65';
 // Source #119 adds canonical level controls. The support recovery SDK remains byte-for-byte historical.
 export const MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256 = 'a8b2ed6c78ebd1c71c53b7e1a70e9dff959d408632a05e13f4afadbd8e329542';
@@ -39,12 +39,18 @@ const MEDIA_CUP_147_MECHANICS_ROSTER_SDK_SHA256 = '10ab675d206af455ec0e91bae1fe5
 // Viva selection opens the current CUP rating in the candidate SDK.
 const MEDIA_CUP_VIVA_RATING_CARD_SDK_SHA256 = '8608e0052bbadd80b40825b1a907e57525e1e78c7298906134a3f135eadedae3';
 const MEDIA_LOCATION_COURTS_147_SDK_SHA256 = 'a80b3f3af64e1cc211f0f774310575ab9be35a2acb5bcd5f691ce3fe8b492663';
+export const MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256 = '51282022b440ac642a397b930cda2fac9b094f3dc743516014412d90290c5df8';
+export const MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256 = '4766b09de2c2171a5554840d23911f28727b7de55babb069a63126a1168fac2f';
+export const MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256 = 'e111fd00a67e8f67590b9e4ea850526a5537f7c324cdbd3608c1637192be63ee';
 const digest = body => createHash('sha256').update(body).digest('hex');
 
 export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recoverySha256) {
   if (sdk.includes(name)) {
     assert.equal(recoverySha256, MEDIA_RECOVERY_SDK_SHA256, 'Media recovery SDK drift');
     assert.ok([MEDIA_RECOVERY_SDK_SHA256, MEDIA_FPR_CANDIDATE_SDK_SHA256,
+      MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256,
+      MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256,
+      MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256,
       MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256,
       MEDIA_CUP_LEVEL_STATION_CANDIDATE_SDK_SHA256,
       MEDIA_CUP_MECHANICS_ROSTER_CANDIDATE_SDK_SHA256,
