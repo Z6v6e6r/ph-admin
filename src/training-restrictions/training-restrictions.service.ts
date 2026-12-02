@@ -382,8 +382,9 @@ export class TrainingRestrictionsService implements OnModuleInit {
     // Resolve the server-owned Viva target before treating a missing rule as
     // unrestricted. A stale/absent catalog or an unknown/deleted type must fail
     // closed, never become an implicit ALLOW.
+    const enforced = flags.guardEnabled && !flags.shadow;
     try {
-      await this.catalog.requireGroupType(typeId);
+      await this.catalog.requireAdmissionGroupType(typeId);
     } catch (error) {
       if (error instanceof ServiceUnavailableException) {
         return this.result({
@@ -393,7 +394,27 @@ export class TrainingRestrictionsService implements OnModuleInit {
           decision: 'DENY',
           code: 'SOURCE_UNAVAILABLE',
           retryable: true,
-          enforced: flags.guardEnabled && !flags.shadow,
+          enforced,
+          rule: null,
+          level: null,
+          flags
+        });
+      }
+      if (!enforced) {
+        // Shadow/observation must stay non-blocking: a rejected target must not
+        // surface as a transport error, because documented consumers fail closed
+        // on non-200 and the booking would be blocked without an enforcing decision.
+        this.logger.warn(
+          `Training eligibility target rejected in shadow mode: ${this.summarizeError(error)}`
+        );
+        return this.result({
+          typeId,
+          directionId,
+          requestId,
+          decision: 'DENY',
+          code: 'SOURCE_UNAVAILABLE',
+          retryable: false,
+          enforced: false,
           rule: null,
           level: null,
           flags

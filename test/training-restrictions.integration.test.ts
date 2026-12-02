@@ -334,6 +334,16 @@ async function main(): Promise<void> {
     });
     assert.equal(unauthorized.status, 401);
 
+    // 10b. Shadow target rejection stays HTTP 200 and non-enforcing (F3/C08).
+    process.env.TRAINING_LEVEL_GUARD_SHADOW = 'true';
+    const shadowDeleted = await evaluate({ vivaTypeId: 491, clientId: 'client-1' });
+    assert.equal(shadowDeleted.status, 200, shadowDeleted.text);
+    assert.equal(shadowDeleted.json.decision, 'DENY');
+    assert.equal(shadowDeleted.json.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(shadowDeleted.json.enforced, false);
+    assert.equal(shadowDeleted.json.shadow, true);
+    process.env.TRAINING_LEVEL_GUARD_SHADOW = 'false';
+
     // 11. Cached and unavailable catalog behavior.
     viva.fail = true;
     const cachedRefresh = await request('/admin/training-restrictions/catalog/refresh', {
@@ -343,6 +353,19 @@ async function main(): Promise<void> {
     assert.equal(cachedRefresh.json.catalog.source, 'CACHED');
     assert.equal(cachedRefresh.json.catalog.stale, true);
     assert.equal(cachedRefresh.json.catalog.errorCode, 'VIVA_HTTP_503');
+
+    // 11b. A cached snapshot older than the admission bound fails closed (F1/C06).
+    await collections().collection('training_type_catalog').updateMany({}, {
+      $set: { observedAt: '2000-01-01T00:00:00.000Z', fetchedAt: '2000-01-01T00:00:00.000Z' }
+    });
+    await request('/admin/training-restrictions/catalog/refresh', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}'
+    });
+    const staleDecision = await evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(staleDecision.status, 200, staleDecision.text);
+    assert.equal(staleDecision.json.decision, 'DENY');
+    assert.equal(staleDecision.json.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(staleDecision.json.retryable, true);
 
     await collections().collection('training_type_catalog').deleteMany({});
     const unavailableRefresh = await request('/admin/training-restrictions/catalog/refresh', {

@@ -379,6 +379,19 @@ async function main(): Promise<void> {
     assert.equal(shadowed.code, 'OUT_OF_RANGE');
     assert.equal(shadowed.enforced, false, 'shadow mode never enforces');
     assert.equal(shadowed.shadow, true);
+
+    h.setLevel(3);
+    const shadowEligible = await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(shadowEligible.code, 'ELIGIBLE');
+    assert.equal(shadowEligible.enforced, false);
+
+    // F3/C08: a rejected target must stay non-blocking in shadow instead of a 4xx.
+    const shadowDeleted = await h.service.evaluate({ vivaTypeId: 491, clientId: 'client-1' });
+    assert.equal(shadowDeleted.decision, 'DENY');
+    assert.equal(shadowDeleted.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(shadowDeleted.enforced, false);
+    assert.equal(shadowDeleted.shadow, true);
+    assert.equal(shadowDeleted.retryable, false, 'a deleted target is not retryable');
   });
 
   await withEnv({ TRAINING_ELIGIBILITY_INTEGRATION_TOKEN: undefined }, async () => {
