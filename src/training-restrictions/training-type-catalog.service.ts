@@ -7,7 +7,11 @@ import {
   Optional,
   ServiceUnavailableException
 } from '@nestjs/common';
-import { VivaAdminService } from '../integrations/viva/viva-admin.service';
+import {
+  VivaAdminService,
+  VivaExerciseTypeCatalog,
+  VivaExerciseTypeCatalogError
+} from '../integrations/viva/viva-admin.service';
 import { TrainingRestrictionsRepository } from './training-restrictions.repository';
 import {
   TrainingTypeCatalogEntry,
@@ -161,13 +165,21 @@ export class TrainingTypeCatalogService {
     if (this.vivaAdminService) {
       try {
         const live = await this.vivaAdminService.listExerciseTypes();
+        this.assertUsableLiveCatalog(live);
+        const deduped = this.dedupeTypes(live.types);
+        if (deduped.length === 0) {
+          throw new VivaExerciseTypeCatalogError(
+            'VIVA_CATALOG_EMPTY',
+            'the live catalogue has no unambiguous exercise types'
+          );
+        }
         const snapshot: TrainingTypeCatalogSnapshotDocument = {
           tenantId: this.tenantId,
           observedAt: live.observedAt,
           fetchedAt: new Date().toISOString(),
           source: 'VIVA',
           providerRequest: live.request,
-          types: this.dedupeTypes(live.types)
+          types: deduped
         };
         await this.repository.saveCatalog(snapshot).catch((error) => {
           this.logger.warn(
@@ -227,6 +239,52 @@ export class TrainingTypeCatalogService {
     return this.unavailable('VIVA_NOT_CONFIGURED');
   }
 
+  /**
+   * LEVEL-02: a provider answer is admitted as LIVE only when it is complete, GET-only,
+   * well-formed and stamped with a usable observation time. A partial or malformed page
+   * must never be shown as a successful refresh.
+   */
+  private assertUsableLiveCatalog(live: VivaExerciseTypeCatalog): void {
+    if (!live || !Array.isArray(live.types)) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INVALID',
+        'the live catalogue is not a types array'
+      );
+    }
+    if (live.request?.method !== 'GET') {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INVALID',
+        'the catalogue read was not GET-only'
+      );
+    }
+    if (live.types.length === 0) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_EMPTY',
+        'the live catalogue has no exercise types'
+      );
+    }
+    if (!Number.isFinite(Date.parse(String(live.observedAt ?? '')))) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INVALID',
+        'the live catalogue has no usable observedAt'
+      );
+    }
+    for (const type of live.types) {
+      if (
+        !type ||
+        !Number.isInteger(type.typeId) ||
+        type.typeId <= 0 ||
+        typeof type.name !== 'string' ||
+        !type.name.trim()
+      ) {
+        throw new VivaExerciseTypeCatalogError(
+          'VIVA_CATALOG_INVALID',
+          'the live catalogue contains a malformed exercise type'
+        );
+      }
+    }
+  }
+
   private unavailable(errorCode: string): TrainingTypeCatalogResult {
     return this.remember({
       view: {
@@ -252,6 +310,12 @@ export class TrainingTypeCatalogService {
       ?? (error as { providerStatus?: unknown })?.providerStatus;
     if (typeof status === 'number' && Number.isFinite(status)) {
       return `VIVA_HTTP_${status}`;
+    }
+    // A catalogue that is empty, truncated or malformed is reported as such: it is not
+    // "Viva is down" and it is definitely not a successful LIVE refresh.
+    const code = (error as { code?: unknown })?.code;
+    if (typeof code === 'string' && code.startsWith('VIVA_CATALOG_')) {
+      return code;
     }
     const message = error instanceof Error ? error.message : '';
     if (/token|credential|not configured/i.test(message)) return 'VIVA_NOT_CONFIGURED';

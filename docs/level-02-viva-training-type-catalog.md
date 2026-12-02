@@ -130,9 +130,11 @@ content[]: { id, name, format: GROUP | PERSONAL, description, capacity, color,
   Для admission authority — только LIVE; CACHED/UNAVAILABLE и возраст LIVE старше
   `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` (default 24 часа) дают `SOURCE_UNAVAILABLE`, а не
   «нет правила».
-  Подготовлена read-only проверка через существующий `VivaAdminService.listExerciseTypes()`
-  (GET-only): `node scripts/training-catalog-readonly-check.mjs --live` (требует `MONGODB_URI`,
-  `TRAINING_CATALOG_READONLY=CONFIRM`, собранный `dist`). Offline-режим:
+  Read-only проверка использует существующий `VivaAdminService.listExerciseTypes()`
+  (GET-only, постранично, с проверкой полноты и формы ответа):
+  `node scripts/training-catalog-readonly-check.mjs --live` (требует `MONGODB_URI`,
+  `TRAINING_CATALOG_READONLY=CONFIRM`, собранный `dist`). Читатель принимает и сырой
+  `id`, и нормализованный `typeId`; пустой/битый ответ — ошибка, а не LIVE. Offline-режим:
   `--fixture <provider-json> --baseline <snapshot-json>`. Live-чтение в этом сеансе **не
   выполнялось**: нет подтверждённого доступа к доверенному стенду/секретам Viva, production
   reads не разрешены. Конкретная зависимость — trusted Viva admin token + MongoDB-настройки

@@ -304,7 +304,11 @@ async function main(): Promise<void> {
     assert.equal(renamedType?.name, 'Падел групповая тренировка (новое имя)');
     assert.equal(renamedType?.restricted, true, 'renaming keeps the rule bound to the type id');
 
-    h.setTypes([]);
+    h.setTypes([
+      { typeId: 847, name: 'Игра+Тренер', format: 'GROUP', deleted: false, showToUser: true, directionCount: 10 },
+      { typeId: 599, name: 'Игра в падел', format: 'PERSONAL', deleted: false, showToUser: true, directionCount: 0 },
+      { typeId: 491, name: 'Футбольная Академия', format: 'GROUP', deleted: true, showToUser: true, directionCount: 3 }
+    ]);
     const orphaned = await h.service.refreshCatalog();
     const orphan = orphaned.types.find((type) => type.typeId === 605);
     assert.equal(orphan?.restricted, true, 'a rule stays visible when the Viva type leaves the catalog');
@@ -314,6 +318,19 @@ async function main(): Promise<void> {
       (error: any) => error?.getStatus?.() === 404,
       'a rule for a type that left the catalog never admits a booking'
     );
+
+    // LEVEL-02: an empty provider answer is an invalid catalogue, not a catalogue in
+    // which every type was deleted. It must never become a LIVE snapshot and it must
+    // not erase the last accepted snapshot (which keeps the visible rules intact).
+    h.setTypes([]);
+    const emptyRefresh = await h.catalog.getCatalog(true);
+    assert.notEqual(emptyRefresh.view.source, 'LIVE');
+    assert.equal(emptyRefresh.view.errorCode, 'VIVA_CATALOG_EMPTY');
+    assert.ok(
+      emptyRefresh.types.some((type) => type.typeId === 847),
+      'the last accepted snapshot survives an empty provider answer'
+    );
+    assert.equal(h.rules.size, 1, 'an empty provider answer does not touch stored ranges');
 
     h.setTypes([
       { typeId: 605, name: 'Падел групповая тренировка', format: 'GROUP', deleted: false, showToUser: true, directionCount: 24 },

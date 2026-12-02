@@ -15,8 +15,10 @@ on:
       - 'scripts/copy-client-sdk.mjs'
       - 'scripts/training-restrictions-indexes.mjs'
       - 'scripts/training-catalog-readonly-check.mjs'
+      - 'scripts/training-catalog-readonly-core.mjs'
       - 'test/training-restrictions*'
       - 'test/training-type-catalog*'
+      - 'test/training-catalog*'
       - 'docs/level-02-viva-training-type-catalog.md'
       - 'docs/level-03-training-eligibility-api-contract.md'
       - 'docs/training-restrictions.md'
@@ -45,6 +47,12 @@ jobs:
           npx ts-node test/training-type-catalog.service.test.ts
           npx ts-node test/training-restrictions.service.test.ts
           node --test test/training-restrictions-admin-ui.test.mjs
+      - name: Build runtime for the adapter to reader to catalogue chain
+        run: npx tsc -p tsconfig.build.json
+      - name: Viva catalogue transport, pagination and standalone reader
+        run: |
+          node --test test/training-catalog-chain.test.mjs
+          node --test test/training-catalog-readonly-check.test.mjs
       - name: Start disposable Mongo replica set
         run: |
           docker run --detach --name phab-training-mongo --publish 127.0.0.1:27020:27017 mongo:7 --replSet rs0 --bind_ip_all

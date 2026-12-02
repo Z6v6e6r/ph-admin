@@ -198,6 +198,94 @@ async function main(): Promise<void> {
     }
   }
 
+  {
+    // LEVEL-02: an empty provider answer is not a successful LIVE refresh.
+    const { repository } = makeHarness();
+    const emptyViva: any = {
+      listExerciseTypes: async () => ({
+        observedAt: new Date().toISOString(),
+        request: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=500' },
+        types: []
+      })
+    };
+    const service = new TrainingTypeCatalogService(repository, emptyViva);
+    const result = await service.getCatalog(false);
+    assert.equal(result.view.source, 'UNAVAILABLE');
+    assert.equal(result.view.errorCode, 'VIVA_CATALOG_EMPTY');
+    assert.equal(result.types.length, 0);
+  }
+
+  {
+    // A malformed provider record must not be dropped into a smaller LIVE catalogue.
+    const { repository } = makeHarness();
+    const malformedViva: any = {
+      listExerciseTypes: async () => ({
+        observedAt: new Date().toISOString(),
+        request: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=500' },
+        types: [
+          ...types,
+          { typeId: Number.NaN, name: 'Битый тип', format: 'GROUP', deleted: false, showToUser: true, directionCount: 0 }
+        ]
+      })
+    };
+    const service = new TrainingTypeCatalogService(repository, malformedViva);
+    const result = await service.getCatalog(false);
+    assert.notEqual(result.view.source, 'LIVE');
+    assert.equal(result.view.errorCode, 'VIVA_CATALOG_INVALID');
+  }
+
+  {
+    // The catalogue read is GET-only (LEVEL-D03); another verb is not a catalogue.
+    const { repository } = makeHarness();
+    const postViva: any = {
+      listExerciseTypes: async () => ({
+        observedAt: new Date().toISOString(),
+        request: { method: 'POST', path: '/api/v1/exercises/types', query: '?page=0&size=500' },
+        types
+      })
+    };
+    const service = new TrainingTypeCatalogService(repository, postViva);
+    const result = await service.getCatalog(false);
+    assert.notEqual(result.view.source, 'LIVE');
+    assert.equal(result.view.errorCode, 'VIVA_CATALOG_INVALID');
+  }
+
+  {
+    // A LIVE claim without a usable observation time is not admissible evidence.
+    const { repository } = makeHarness();
+    const unstampedViva: any = {
+      listExerciseTypes: async () => ({
+        observedAt: 'not-a-timestamp',
+        request: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=500' },
+        types
+      })
+    };
+    const service = new TrainingTypeCatalogService(repository, unstampedViva);
+    const result = await service.getCatalog(false);
+    assert.notEqual(result.view.source, 'LIVE');
+    assert.equal(result.view.errorCode, 'VIVA_CATALOG_INVALID');
+  }
+
+  {
+    // A broken answer with a stored snapshot falls back to CACHED, never to LIVE.
+    const { repository } = makeHarness();
+    const warm = new TrainingTypeCatalogService(repository, makeHarness().viva);
+    await warm.getCatalog(false);
+    const emptyViva: any = {
+      listExerciseTypes: async () => ({
+        observedAt: new Date().toISOString(),
+        request: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=500' },
+        types: []
+      })
+    };
+    const service = new TrainingTypeCatalogService(repository, emptyViva);
+    const result = await service.getCatalog(true);
+    assert.equal(result.view.source, 'CACHED');
+    assert.equal(result.view.stale, true);
+    assert.equal(result.view.errorCode, 'VIVA_CATALOG_EMPTY');
+    assert.equal(result.types.length, 3, 'the last accepted snapshot is preserved');
+  }
+
   console.log('Training type catalog service test passed');
 }
 
