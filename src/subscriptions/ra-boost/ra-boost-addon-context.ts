@@ -5,8 +5,9 @@ import {
 import { evaluateRaBoostRepeatPurchase, type RaBoostRightFacts, type Rb05Verdict } from './ra-boost-repeat-purchase';
 import {
   resolveRaBoostActivityReturn, resolveRaBoostLifecycle,
-  type RaBoostActivityRef, type RaBoostBookingKind, type RaBoostInstanceState,
-  type RaBoostLifecycle, type RaBoostPurchaseIntent, type RaBoostReturnRecord, type RaBoostReturnVerdict
+  type RaBoostAnchorProvenance, type RaBoostInstanceState, type RaBoostLifecycle,
+  type RaBoostPurchaseIntent, type RaBoostReturnRecord, type RaBoostReturnRequest,
+  type RaBoostReturnVerdict
 } from './ra-boost-sequential-purchase';
 
 /**
@@ -25,13 +26,17 @@ export interface RaBoostAddOnContextInput {
     purchasedAt: string;
     activeFrom: string | null;
     activeTo: string | null;
+    /** Provenance of activeFrom/activeTo; only a provider read-back is trusted. */
+    anchorProvenance: RaBoostAnchorProvenance | null;
+    /** Reference of the read-back the anchors came from. */
+    anchorEvidenceRef: string | null;
     visitsTotal: number;
     visitsConsumed: number;
   };
   existingRights: readonly RaBoostRightFacts[];
   repeatPurchaseOption?: Parameters<typeof evaluateRaBoostRepeatPurchase>[0]['option'];
   intent: RaBoostPurchaseIntent | null;
-  request: (RaBoostActivityRef & { bookingKind: RaBoostBookingKind }) | null;
+  request: RaBoostReturnRequest | null;
   returns?: readonly RaBoostReturnRecord[];
 }
 
@@ -66,11 +71,12 @@ export function buildRaBoostAddOnContext(input: RaBoostAddOnContextInput): RaBoo
     now: input.now,
     instanceState: input.instance.state,
     visitsTotal: input.instance.visitsTotal,
-    visitsConsumed: input.instance.visitsConsumed
+    visitsConsumed: input.instance.visitsConsumed,
+    activeFrom: input.instance.activeFrom,
+    activeTo: input.instance.activeTo,
+    anchorProvenance: input.instance.anchorProvenance,
+    anchorEvidenceRef: input.instance.anchorEvidenceRef
   });
-  if (input.instance.activeTo && lifecycle.expiresAt !== new Date(input.instance.activeTo).toISOString()) {
-    throw new Error('RA_BOOST_CONTEXT_VALIDITY_MISMATCH');
-  }
   const activityReturn = input.intent && input.request
     ? resolveRaBoostActivityReturn({
       intent: input.intent, lifecycle, request: input.request, returns: input.returns

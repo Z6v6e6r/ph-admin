@@ -22,6 +22,29 @@ and creates no live type, mapping, publication or instance.
 8 800 ₽ is the price of the **product**. The price of the activity is a separate
 quote and is never folded into the product amount.
 
+## Repair deltas F1–F3 (round 2)
+
+This successor answers Hermes' targeted review of `c7d6d536`. It changes only the
+isolated `src/subscriptions/ra-boost/` domain, its tests, this document and a new
+dedicated CI workflow. No Codex runtime file, route, persistence, policy publication
+or flag is touched.
+
+- **F1** — `resolveRaBoostLifecycle` consumes only confirmed provider/instance
+  `activeFrom`/`activeTo` with provenance and evidence. Missing, half-present,
+  untrusted, pre-purchase, inverted or shifted anchors fail closed; a future
+  `activeFrom` on `ACTIVE` is refused as pending; `now >= activeTo` is expired. The
+  `purchasedAt + activationDays + validityDays` interval and the synthetic
+  `PENDING_ACTIVATION_EXPIRED` state are removed. `activationDays` stays only as an
+  informational product term.
+- **F2** — `visitsTotal` must be exactly 7; `visitsConsumed` must be a safe integer
+  in `[0, 7]`; no `Math.max`/NaN fallback and no artificial remainder.
+- **F3** — the request must match the immutable original activity before replay; any
+  stored row with a different tenant/client/target is
+  `RA_BOOST_RETURN_RECORD_CONFLICT`; only the exact `operationId` replays with
+  `usageUnits 0`, including after expiry.
+- **RB-05** — unchanged and still closed: `UNRESOLVED`, only R0 executable, R1/R2
+  return `RB05_DECISION_NOT_APPROVED`. No repeat-purchase path is opened.
+
 ## What this patch adds
 
 `src/subscriptions/ra-boost/` is a self-contained, framework-free domain module:
@@ -85,28 +108,58 @@ Approving R1 or R2 is an owner decision and a separate change.
 
 ## Sequential purchase contract
 
-Anchors: activation starts `activationDays` (1) after the confirmed payment; validity
-runs 7 days from activation. Both instants are returned so the caller can show the
-exact deadline.
+Anchors: only a confirmed provider/instance `activeFrom`/`activeTo` pair with
+`anchorProvenance: 'PROVIDER_INSTANCE_READBACK'` and a non-empty
+`anchorEvidenceRef` is accepted. `activationDays` (1) stays a provider product
+attribute in `terms`; it is **not** turned into a trusted waiting period, because
+the provider semantics of that number is not evidenced. No interval is computed
+from `purchasedAt`.
+
+The current instance resolver exposes no confirmed activation deadline, so
+`activationDeadline` stays `null` and a pending instance never auto-expires in
+this domain. Pending simply has no right and every return is refused.
+
+| Check | Behaviour |
+| --- | --- |
+| Missing `activeFrom`/`activeTo` on `ACTIVE` | refused `RA_BOOST_ACTIVE_ANCHORS_REQUIRED` |
+| Only one anchor | refused `RA_BOOST_ANCHORS_INCOMPLETE` |
+| No/untrusted provenance | refused `RA_BOOST_ANCHORS_UNTRUSTED` |
+| No read-back evidence | refused `RA_BOOST_ANCHORS_EVIDENCE_MISSING` |
+| `activeTo <= activeFrom` | refused `RA_BOOST_ANCHORS_INVALID` |
+| `activeFrom < purchasedAt` | refused `RA_BOOST_ANCHORS_BEFORE_PURCHASE` |
+| Span not exactly 7 days | refused `RA_BOOST_ANCHORS_VALIDITY_MISMATCH` |
+| Anchors on `PENDING_ACTIVATION` | refused `RA_BOOST_ANCHORS_UNEXPECTED_FOR_PENDING` |
+| `ACTIVE` with `now < activeFrom` | `PENDING_ACTIVATION`, return denied |
+| `now >= activeTo` (boundary inclusive) | `EXPIRED`, return denied |
+| `activeFrom <= now < activeTo` | `ACTIVE` |
+
+A seven-day span is accepted either exclusively (`start + 7d`) or inclusively of
+the last millisecond (`start + 7d - 1`). Any other span is a validity shift and is
+refused, never widened. The expiry boundary is fail-closed: at exactly `activeTo`
+the right is already gone, so an inclusive provider instant is not extended.
 
 | State | Return to the original activity |
 | --- | --- |
 | `PAYMENT_PENDING` | denied `RA_BOOST_PAYMENT_PENDING` |
 | `PENDING_ACTIVATION` | denied `RA_BOOST_ACTIVATION_PENDING` (safe refusal, not a UI defect) |
-| `PENDING_ACTIVATION_EXPIRED` | denied `RA_BOOST_ACTIVATION_DEADLINE_PASSED` |
 | `ACTIVE` | allowed: same activity, `productChargeMinor 0`, one usage unit, no second payment, no second visit |
 | `FROZEN`, `EXPIRED`, `REFUNDED`, `CANCELLED`, `REVOKED` | denied `RA_BOOST_NOT_ACTIVE` |
 
-The context projection refuses an instance whose `activeTo` differs from
-`purchasedAt + activationDays + validityDays` (`RA_BOOST_CONTEXT_VALIDITY_MISMATCH`),
-so a provider-side validity shift cannot silently widen the add-on.
+Visit counters are validated before any positive verdict: `visitsTotal` must be
+exactly 7, `visitsConsumed` must be a safe integer in `[0, 7]`, and
+`visitsRemaining` is exactly `7 - consumed`. `NaN`, non-integers, negative or
+out-of-range values are refused (`RA_BOOST_VISITS_TOTAL_INVALID`,
+`RA_BOOST_VISITS_CONSUMED_INVALID`) instead of producing an artificial balance.
 
-Additional guards: a foreign tenant or provider client is rejected before anything
-else; a different `exerciseId`, `startsAt` or booking kind is
-`RA_BOOST_ACTIVITY_MISMATCH`; zero remaining visits is `RA_BOOST_VISITS_EXHAUSTED`.
-A repeated return for the same purchase and activity is `RA_BOOST_RETURN_REPLAYED`
-with `usageUnits 0`, so a lost acknowledgement never becomes a second visit.
-`resolveRaBoostPurchaseReplay` does the same for the purchase itself.
+Replay identity is checked in this order: foreign tenant/client ->
+`RA_BOOST_FOREIGN_OWNER`; request activity differs from the immutable original ->
+`RA_BOOST_ACTIVITY_MISMATCH`; any stored row of the same purchase with a different
+tenant/client/target -> `RA_BOOST_RETURN_RECORD_CONFLICT` (reconcile, do not
+replay); exact `operationId` of a previously successful return ->
+`RA_BOOST_RETURN_REPLAYED` with `usageUnits 0`, even after expiry. A different
+operation is a normal new return, not a replay, and follows the lifecycle checks.
+A repeated return never becomes a second visit; `resolveRaBoostPurchaseReplay`
+does the same for the purchase itself.
 
 ## Integration points for Codex (#13)
 
@@ -118,14 +171,20 @@ This patch deliberately does **not** touch files Codex is editing
 1. **Persistence** — store the purchase intent
    `{intentId, purchaseKey, tenantId, providerClientId, activity, purchasedAt,
    providerProductId, productAmountMinor}` and the return records
-   `{purchaseKey, returnKey, exerciseId, startsAt, bookingKind, recordedAt}`, with a
-   unique index on `(tenantId, purchaseKey)` and `(purchaseKey, returnKey)`.
-   Suggested collection: `subscription_ra_boost_intents`.
+   `{purchaseKey, returnKey, tenantId, providerClientId, exerciseId, startsAt,
+   bookingKind, operationId, recordedAt}`, with a unique index on
+   `(tenantId, purchaseKey)` and `(purchaseKey, returnKey)`, plus a
+   tenant-scoped unique semantic operation id. The server owns these identifiers;
+   they are never accepted on trust from the client. Suggested collection:
+   `subscription_ra_boost_intents`.
 2. **Route** — `POST trusted-shadows/ra-boost-addon-context` in
    `SubscriptionTrustedShadowController`, behind the existing integration token plus a
    new flag `SUBSCRIPTIONS_RA_BOOST_ADDON_CONTEXT_ENABLED`. Resolve the instance with
-   the existing runtime context service, then call `buildRaBoostAddOnContext` and return
-   its value unchanged.
+   the existing runtime context service and pass its confirmed
+   `activeFrom`/`activeTo`, `anchorProvenance` and `anchorEvidenceRef`; then call
+   `buildRaBoostAddOnContext` and return its value unchanged. The route is a
+   projection, not an admission: the consumer must still re-check target time,
+   selector, scope and price before any write.
 3. **Purchase gate** — before creating a RA Boost checkout, call
    `evaluateRaBoostRepeatPurchase` with the client's existing rights and deny on
    `allowed:false`. Do not enable R1/R2.
@@ -139,10 +198,18 @@ and it proves no provider state by itself.
 
 ## Verification
 
-- `./node_modules/.bin/ts-node test/ra-boost-addon.test.ts` → `54 checks passed`
-  (provider terms, DTO-valid draft policy, policy widening, one-card rules, the whole
-  RB-05 matrix, lifecycle anchors, return guards, replay, context projection).
-- `./node_modules/.bin/tsc -p tsconfig.build.json --noEmit --incremental false` → clean.
+- `npx ts-node test/ra-boost-addon.test.ts` → named contract suite: provider terms,
+  DTO-valid draft policy, policy widening, one-card rules, the whole RB-05 matrix,
+  confirmed-anchor lifecycle, boundary expiry, return guards, replay, context projection.
+- `npx ts-node test/ra-boost-addon-regressions.test.ts` → 38 targeted checks for
+  F1 (anchors, future start, boundary, no synthetic deadline), F2 (canonical 7,
+  0..7 consumed, NaN/out-of-range) and F3 (immutable target and operation id before
+  replay, conflict refusal, usage 0 after expiry), plus RB-05 still fail-closed.
+- `npx tsc -p tsconfig.build.json --noEmit --incremental false` → clean.
+- CI: `.github/workflows/ra-boost-addon.yml` runs exactly these two named suites on
+  the exact PR head, with path triggers for `src/subscriptions/ra-boost/**`,
+  `test/ra-boost-addon*.test.ts` and this document. It is a dedicated workflow, not
+  an edit of the shared subscriptions workflow owned by Codex.
 
 Not run: MongoDB tests, CUP build with `dist/` emission, production quote, real payment,
 activation and any provider write.

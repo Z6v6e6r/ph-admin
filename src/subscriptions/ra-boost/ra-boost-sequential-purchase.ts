@@ -1,4 +1,4 @@
-import { RA_BOOST_ACTIVATION_DAYS, RA_BOOST_AMOUNT_MINOR, RA_BOOST_PRODUCT_ID, RA_BOOST_VALIDITY_DAYS, RA_BOOST_VISITS } from './ra-boost-addon-binding';
+import { RA_BOOST_AMOUNT_MINOR, RA_BOOST_PRODUCT_ID, RA_BOOST_VALIDITY_DAYS, RA_BOOST_VISITS } from './ra-boost-addon-binding';
 
 /**
  * Sequential purchase of the RA Boost add-on:
@@ -19,8 +19,7 @@ export const RA_BOOST_RETURN_CONTRACT = Object.freeze({
   requiresSameActivity: true,
   productAmountMinor: RA_BOOST_AMOUNT_MINOR,
   visits: RA_BOOST_VISITS,
-  validityDays: RA_BOOST_VALIDITY_DAYS,
-  activationDays: RA_BOOST_ACTIVATION_DAYS
+  validityDays: RA_BOOST_VALIDITY_DAYS
 });
 
 export type RaBoostInstanceState =
@@ -33,10 +32,14 @@ export type RaBoostInstanceState =
   | 'CANCELLED'
   | 'REVOKED';
 
+/**
+ * No synthetic PENDING_ACTIVATION_EXPIRED is produced any more: without a
+ * provider-confirmed activation deadline there is nothing trustworthy to expire.
+ * A pending instance simply has no right and every return stays refused.
+ */
 export type RaBoostLifecycleState =
   | 'PAYMENT_PENDING'
   | 'PENDING_ACTIVATION'
-  | 'PENDING_ACTIVATION_EXPIRED'
   | 'ACTIVE'
   | 'FROZEN'
   | 'EXPIRED'
@@ -44,12 +47,22 @@ export type RaBoostLifecycleState =
   | 'CANCELLED'
   | 'REVOKED';
 
+/** Only a read-back of the provider instance is accepted as anchor provenance. */
+export type RaBoostAnchorProvenance = 'PROVIDER_INSTANCE_READBACK';
+
 export interface RaBoostLifecycle {
   state: RaBoostLifecycleState;
   purchasedAt: string;
-  activatesAt: string;
-  activationDeadline: string;
-  expiresAt: string;
+  /** Provider/instance start of the right; null while no trusted anchor exists. */
+  activatesAt: string | null;
+  /** Provider/instance end of the right; null while no trusted anchor exists. */
+  expiresAt: string | null;
+  /**
+   * Deadline by which activation must happen. The current resolver exposes no
+   * confirmed deadline, so it stays null instead of being derived from
+   * `activationDays`. A null deadline never produces a synthetic expiry.
+   */
+  activationDeadline: string | null;
   visitsTotal: number;
   visitsRemaining: number;
   blockers: readonly string[];
@@ -63,8 +76,12 @@ export interface RaBoostLifecycleInput {
   visitsTotal: number;
   visitsConsumed: number;
   refundPending?: boolean;
-  activationDays?: number;
-  validityDays?: number;
+  /** Confirmed provider/instance anchor. Both anchors or neither. */
+  activeFrom?: string | null;
+  activeTo?: string | null;
+  anchorProvenance?: RaBoostAnchorProvenance | null;
+  /** Reference of the provider instance read-back that produced the anchors. */
+  anchorEvidenceRef?: string | null;
 }
 
 const instant = (value: string, code: string): number => {
@@ -73,27 +90,81 @@ const instant = (value: string, code: string): number => {
   return parsed;
 };
 
+interface ConfirmedAnchors {
+  from: number;
+  to: number;
+}
+
 /**
- * Activation starts after the provider activation delay, validity runs from
- * activation. Both anchors are recorded so the caller can show the exact deadline.
+ * Accepts only a complete pair of provider/instance anchors with provenance and
+ * evidence. Missing, half-present, untrusted or inconsistent anchors are refused
+ * instead of being replaced by a computed interval.
+ */
+const readConfirmedAnchors = (input: RaBoostLifecycleInput): ConfirmedAnchors | null => {
+  const activeFrom = input.activeFrom;
+  const activeTo = input.activeTo;
+  if ((activeFrom === undefined || activeFrom === null)
+    && (activeTo === undefined || activeTo === null)) return null;
+  if (activeFrom === undefined || activeFrom === null
+    || activeTo === undefined || activeTo === null) {
+    throw new Error('RA_BOOST_ANCHORS_INCOMPLETE');
+  }
+  if (input.anchorProvenance !== 'PROVIDER_INSTANCE_READBACK') {
+    throw new Error('RA_BOOST_ANCHORS_UNTRUSTED');
+  }
+  if (typeof input.anchorEvidenceRef !== 'string' || input.anchorEvidenceRef.trim().length === 0) {
+    throw new Error('RA_BOOST_ANCHORS_EVIDENCE_MISSING');
+  }
+  const from = instant(activeFrom, 'RA_BOOST_ACTIVE_FROM_INVALID');
+  const to = instant(activeTo, 'RA_BOOST_ACTIVE_TO_INVALID');
+  if (to <= from) throw new Error('RA_BOOST_ANCHORS_INVALID');
+  const purchasedAt = instant(input.purchasedAt, 'RA_BOOST_PURCHASED_AT_INVALID');
+  if (from < purchasedAt) throw new Error('RA_BOOST_ANCHORS_BEFORE_PURCHASE');
+  const span = to - from;
+  // Providers express a seven-day right either exclusively (start + 7d) or
+  // inclusively of the last millisecond (start + 7d - 1). Anything else is a
+  // validity shift, never a silent extension.
+  if (span !== RA_BOOST_VALIDITY_DAYS * DAY_MS && span !== RA_BOOST_VALIDITY_DAYS * DAY_MS - 1) {
+    throw new Error('RA_BOOST_ANCHORS_VALIDITY_MISMATCH');
+  }
+  return { from, to };
+};
+
+const readVisitCounters = (input: RaBoostLifecycleInput): { total: number; remaining: number } => {
+  if (!Number.isSafeInteger(input.visitsTotal) || input.visitsTotal !== RA_BOOST_VISITS) {
+    throw new Error('RA_BOOST_VISITS_TOTAL_INVALID');
+  }
+  if (!Number.isSafeInteger(input.visitsConsumed)
+    || input.visitsConsumed < 0
+    || input.visitsConsumed > input.visitsTotal) {
+    throw new Error('RA_BOOST_VISITS_CONSUMED_INVALID');
+  }
+  return { total: input.visitsTotal, remaining: input.visitsTotal - input.visitsConsumed };
+};
+
+/**
+ * Lifecycle of the add-on. The term is taken only from confirmed provider
+ * anchors; `activationDays` from the product terms is not turned into a trusted
+ * waiting period because its provider semantics is not evidenced.
  */
 export function resolveRaBoostLifecycle(input: RaBoostLifecycleInput): RaBoostLifecycle {
   const purchasedAt = instant(input.purchasedAt, 'RA_BOOST_PURCHASED_AT_INVALID');
   const now = instant(input.now, 'RA_BOOST_NOW_INVALID');
-  const activationDays = input.activationDays ?? RA_BOOST_ACTIVATION_DAYS;
-  const validityDays = input.validityDays ?? RA_BOOST_VALIDITY_DAYS;
-  const activatesAt = purchasedAt + activationDays * DAY_MS;
-  const expiresAt = activatesAt + validityDays * DAY_MS;
-  const visitsTotal = Number.isSafeInteger(input.visitsTotal) ? input.visitsTotal : RA_BOOST_VISITS;
-  const visitsRemaining = Math.max(0, visitsTotal - Math.max(0, input.visitsConsumed));
+  const anchors = readConfirmedAnchors(input);
+  const visits = readVisitCounters(input);
+  const pendingState = input.instanceState === 'PENDING_ACTIVATION'
+    || input.instanceState === 'CANCELLED_PRE_ACTIVATION';
+  if (pendingState && anchors) throw new Error('RA_BOOST_ANCHORS_UNEXPECTED_FOR_PENDING');
+
   const base = {
     purchasedAt: new Date(purchasedAt).toISOString(),
-    activatesAt: new Date(activatesAt).toISOString(),
-    activationDeadline: new Date(activatesAt).toISOString(),
-    expiresAt: new Date(expiresAt).toISOString(),
-    visitsTotal,
-    visitsRemaining
+    activatesAt: anchors ? new Date(anchors.from).toISOString() : null,
+    expiresAt: anchors ? new Date(anchors.to).toISOString() : null,
+    activationDeadline: null,
+    visitsTotal: visits.total,
+    visitsRemaining: visits.remaining
   };
+
   if (!input.paymentConfirmed) {
     return { ...base, state: 'PAYMENT_PENDING', blockers: ['RA_BOOST_PAYMENT_PENDING'] };
   }
@@ -113,13 +184,21 @@ export function resolveRaBoostLifecycle(input: RaBoostLifecycleInput): RaBoostLi
     case 'EXPIRED':
       return { ...base, state: 'EXPIRED', blockers: ['RA_BOOST_EXPIRED'] };
     case 'PENDING_ACTIVATION':
-      return now < activatesAt
-        ? { ...base, state: 'PENDING_ACTIVATION', blockers: ['RA_BOOST_ACTIVATION_PENDING'] }
-        : { ...base, state: 'PENDING_ACTIVATION_EXPIRED', blockers: ['RA_BOOST_ACTIVATION_DEADLINE_PASSED'] };
-    case 'ACTIVE':
-      if (now < activatesAt) return { ...base, state: 'PENDING_ACTIVATION', blockers: ['RA_BOOST_ACTIVATION_PENDING'] };
-      if (now >= expiresAt) return { ...base, state: 'EXPIRED', blockers: ['RA_BOOST_EXPIRED'] };
+      return { ...base, state: 'PENDING_ACTIVATION', blockers: ['RA_BOOST_ACTIVATION_PENDING'] };
+    case 'ACTIVE': {
+      if (!anchors) throw new Error('RA_BOOST_ACTIVE_ANCHORS_REQUIRED');
+      // A provider ACTIVE state with a future start is inconsistent: refuse the
+      // return as pending instead of treating the future instant as active.
+      if (now < anchors.from) {
+        return { ...base, state: 'PENDING_ACTIVATION', blockers: ['RA_BOOST_ACTIVATION_PENDING'] };
+      }
+      // Boundary is fail-closed: at exactly activeTo the right is already gone,
+      // so a provider-inclusive last instant is never silently widened.
+      if (now >= anchors.to) {
+        return { ...base, state: 'EXPIRED', blockers: ['RA_BOOST_EXPIRED'] };
+      }
       return { ...base, state: 'ACTIVE', blockers: [] };
+    }
   }
 }
 
@@ -142,21 +221,39 @@ export interface RaBoostPurchaseIntent {
   activity: RaBoostActivityRef;
 }
 
+/**
+ * Immutable record of one successful return. Tenant, client, purchase, original
+ * target and the semantic operation id are stored together so a replay can be
+ * checked against the original operation instead of the caller's new request.
+ */
 export interface RaBoostReturnRecord {
   purchaseKey: string;
   returnKey: string;
+  tenantId: string;
+  providerClientId: string;
   exerciseId: string;
   startsAt: string;
   bookingKind: RaBoostBookingKind;
+  operationId: string;
   recordedAt: string;
+}
+
+export interface RaBoostReturnRequest {
+  tenantId: string;
+  providerClientId: string;
+  exerciseId: string;
+  startsAt: string;
+  bookingKind: RaBoostBookingKind;
+  /** Stable id of the semantic return operation; a retry keeps the same id. */
+  operationId: string;
 }
 
 export type RaBoostReturnCode =
   | 'RA_BOOST_RETURN_ALLOWED'
   | 'RA_BOOST_RETURN_REPLAYED'
+  | 'RA_BOOST_RETURN_RECORD_CONFLICT'
   | 'RA_BOOST_PAYMENT_PENDING'
   | 'RA_BOOST_ACTIVATION_PENDING'
-  | 'RA_BOOST_ACTIVATION_DEADLINE_PASSED'
   | 'RA_BOOST_NOT_ACTIVE'
   | 'RA_BOOST_FOREIGN_OWNER'
   | 'RA_BOOST_ACTIVITY_MISMATCH'
@@ -194,11 +291,19 @@ const denied = (
   replayed: false
 });
 
+const requiredIdentity = (value: string, code: string): void => {
+  if (typeof value !== 'string' || value.trim().length === 0) throw new Error(code);
+};
+
 /** The purchase intent must carry the exact canonical product and activity. */
 export function assertRaBoostPurchaseIntent(intent: RaBoostPurchaseIntent): void {
   if (intent.providerProductId !== RA_BOOST_PRODUCT_ID) throw new Error('RA_BOOST_INTENT_PRODUCT_MISMATCH');
   if (intent.productAmountMinor !== RA_BOOST_AMOUNT_MINOR) throw new Error('RA_BOOST_INTENT_AMOUNT_MISMATCH');
-  if (!intent.purchaseKey) throw new Error('RA_BOOST_INTENT_KEY_REQUIRED');
+  requiredIdentity(intent.intentId, 'RA_BOOST_INTENT_ID_REQUIRED');
+  requiredIdentity(intent.purchaseKey, 'RA_BOOST_INTENT_KEY_REQUIRED');
+  requiredIdentity(intent.activity.tenantId, 'RA_BOOST_INTENT_TENANT_REQUIRED');
+  requiredIdentity(intent.activity.providerClientId, 'RA_BOOST_INTENT_CLIENT_REQUIRED');
+  requiredIdentity(intent.activity.exerciseId, 'RA_BOOST_INTENT_ACTIVITY_REQUIRED');
   if (!Number.isFinite(Date.parse(intent.purchasedAt))) throw new Error('RA_BOOST_INTENT_PURCHASED_AT_INVALID');
   if (!Number.isFinite(Date.parse(intent.activity.startsAt))) throw new Error('RA_BOOST_INTENT_ACTIVITY_INVALID');
 }
@@ -217,44 +322,77 @@ export function resolveRaBoostPurchaseReplay(input: {
     : { replayed: false, intentId: input.purchaseKey, purchaseKey: input.purchaseKey };
 }
 
+const sameActivity = (
+  left: Pick<RaBoostActivityRef, 'tenantId' | 'providerClientId' | 'exerciseId' | 'startsAt' | 'bookingKind'>,
+  right: Pick<RaBoostActivityRef, 'tenantId' | 'providerClientId' | 'exerciseId' | 'startsAt' | 'bookingKind'>
+): boolean => left.tenantId === right.tenantId
+  && left.providerClientId === right.providerClientId
+  && left.exerciseId === right.exerciseId
+  && left.startsAt === right.startsAt
+  && left.bookingKind === right.bookingKind;
+
+/**
+ * Return to the original activity.
+ *
+ * Order is deliberate: the immutable original target and every stored record of
+ * this purchase are checked before the replay shortcut, and counters are
+ * validated before any positive verdict. Only an exact replay of a previously
+ * successful operation returns usage 0 after expiry.
+ */
 export function resolveRaBoostActivityReturn(input: {
   intent: RaBoostPurchaseIntent;
   lifecycle: RaBoostLifecycle;
-  request: {
-    tenantId: string;
-    providerClientId: string;
-    exerciseId: string;
-    startsAt: string;
-    bookingKind: RaBoostBookingKind;
-  };
+  request: RaBoostReturnRequest;
   returns?: readonly RaBoostReturnRecord[];
 }): RaBoostReturnVerdict {
   const { intent, lifecycle, request } = input;
   assertRaBoostPurchaseIntent(intent);
+  requiredIdentity(request.operationId, 'RA_BOOST_RETURN_OPERATION_REQUIRED');
 
   if (request.tenantId !== intent.activity.tenantId
     || request.providerClientId !== intent.activity.providerClientId) {
     return denied('RA_BOOST_FOREIGN_OWNER', intent.purchaseKey);
   }
-
-  const replay = (input.returns ?? []).find(row => row.purchaseKey === intent.purchaseKey
-    && row.exerciseId === request.exerciseId && row.startsAt === request.startsAt
-    && row.bookingKind === request.bookingKind);
-  if (replay) {
-    return { ...denied('RA_BOOST_RETURN_REPLAYED', intent.purchaseKey, intent.activity), allowed: true, replayed: true };
-  }
-
   if (request.exerciseId !== intent.activity.exerciseId
     || request.startsAt !== intent.activity.startsAt
     || request.bookingKind !== intent.activity.bookingKind) {
     return denied('RA_BOOST_ACTIVITY_MISMATCH', intent.purchaseKey);
   }
+  if (!Number.isSafeInteger(lifecycle.visitsTotal)
+    || lifecycle.visitsTotal !== RA_BOOST_VISITS
+    || !Number.isSafeInteger(lifecycle.visitsRemaining)
+    || lifecycle.visitsRemaining < 0
+    || lifecycle.visitsRemaining > RA_BOOST_VISITS) {
+    throw new Error('RA_BOOST_VISITS_COUNTER_INVALID');
+  }
+  if (lifecycle.state === 'ACTIVE'
+    && (!Number.isFinite(Date.parse(String(lifecycle.activatesAt)))
+      || !Number.isFinite(Date.parse(String(lifecycle.expiresAt))))) {
+    throw new Error('RA_BOOST_ACTIVE_ANCHORS_REQUIRED');
+  }
+
+  const stored = (input.returns ?? []).filter(row => row.purchaseKey === intent.purchaseKey);
+  for (const row of stored) {
+    // A stored row that disagrees with the immutable original cannot be used as
+    // a replay proof. Refuse it and require reconciliation instead.
+    if (row.tenantId !== intent.activity.tenantId
+      || row.providerClientId !== intent.activity.providerClientId
+      || row.exerciseId !== intent.activity.exerciseId
+      || row.startsAt !== intent.activity.startsAt
+      || row.bookingKind !== intent.activity.bookingKind) {
+      return denied('RA_BOOST_RETURN_RECORD_CONFLICT', intent.purchaseKey, intent.activity);
+    }
+  }
+
+  // Exact readback of the same semantic operation: no admission, no new debit,
+  // even when the right has already expired.
+  const replay = stored.find(row => row.operationId === request.operationId);
+  if (replay) {
+    return { ...denied('RA_BOOST_RETURN_REPLAYED', intent.purchaseKey, intent.activity), allowed: true, replayed: true };
+  }
 
   if (lifecycle.state === 'PAYMENT_PENDING') return denied('RA_BOOST_PAYMENT_PENDING', intent.purchaseKey);
   if (lifecycle.state === 'PENDING_ACTIVATION') return denied('RA_BOOST_ACTIVATION_PENDING', intent.purchaseKey);
-  if (lifecycle.state === 'PENDING_ACTIVATION_EXPIRED') {
-    return denied('RA_BOOST_ACTIVATION_DEADLINE_PASSED', intent.purchaseKey);
-  }
   if (lifecycle.state !== 'ACTIVE') return denied('RA_BOOST_NOT_ACTIVE', intent.purchaseKey);
   if (lifecycle.visitsRemaining < RA_BOOST_RETURN_CONTRACT.usageUnitsPerReturn) {
     return denied('RA_BOOST_VISITS_EXHAUSTED', intent.purchaseKey);
