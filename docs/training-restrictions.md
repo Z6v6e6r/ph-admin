@@ -286,8 +286,8 @@ x-cup-training-eligibility-token: <TRAINING_ELIGIBILITY_INTEGRATION_TOKEN>
 
 ```sh
 npx tsc -p tsconfig.build.json --noEmit --incremental false
-npm run test:training-restrictions
-npm run test:training-type-catalog
+npx ts-node test/training-restrictions.service.test.ts
+npx ts-node test/training-type-catalog.service.test.ts
 node --check client-sdk/phab-training-restrictions-admin.js
 ```
 
