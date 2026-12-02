@@ -27,7 +27,7 @@ test('delta: corroborated released RB-05 states stay closed even beside a valid 
     const facts = status === 'REFUNDED' ? { refunded: true } : { cancelled: true };
     const released = { ...expired, id: 'released-instance', transactionId: releasedPurchase.id, status, ...facts };
     const purchase = status === 'REFUNDED' ? { ...releasedPurchase, ...facts } : releasedPurchase;
-    const blocked = { allowed: false, code: 'RB05_STATE_NOT_APPROVED' };
+    const blocked = { allowed: false, code: 'RB05_BLOCKED_RELEASED_RIGHT' };
     assert.deepEqual(assessRaBoostRepeat(view([released], [purchase]), buyer, now), blocked);
     assert.deepEqual(assessRaBoostRepeat(view([released, expired], [purchase, transaction]), buyer, now), blocked);
   }

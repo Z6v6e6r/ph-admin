@@ -41,7 +41,9 @@ buyer and requested Friendship SKU is accepted. Viva dates keep their original
 precision, including a date-only value. The response is an observation. Ordinary
 LK status/quote wiring and a native purchase-to-instance trace remain pending.
 
-RB-05 imports DeepSeek's domain at `6c630ecb454d3c64f250d29be7150feac73a3b65`.
+RB-05 imports DeepSeek's corrected domain at `e24ab2bb1201ff5321239d527d41d433d501f36b`.
+Released rights block repeat purchases, including when another right has a
+confirmed expiry. The v1 policy still permits repeat only after confirmed expiry.
 `SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED` enables an internal eligibility read and
 the pre-dispatch check in the CUP writer. The check uses complete Viva rights
 and transaction pages, and corroborates previous local dispatches against the

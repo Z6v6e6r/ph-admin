@@ -546,6 +546,7 @@ export class TournamentCheckoutService {
           await expireBookingDispatch(attempts, attempt);
         } else {
           await observeBookingDispatch(attempt.command, attempt.bookingDispatch, attemptId, this.vivaAdmin, attempts, true);
+          if (Date.now() >= attempt.command.target.startsAt) await expireBookingDispatch(attempts, attempt);
         }
       }
     }

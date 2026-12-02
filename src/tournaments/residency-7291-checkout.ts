@@ -6,7 +6,7 @@ import { readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from './resi
 import { BOOKING_REVIEW_BACKOFF_MS, bookingDispatchReviewSlot, captureBookingDispatchSnapshot, classifyBookingDispatch, reviewBookingDispatch,
   type BookingDispatchSnapshot } from './residency-7291-booking-review';
 import { BOOKING_EXPIRED, bookingLinkConflicts, expireBookingDispatch, linkBookingAcknowledgement, readBookingResolutionAttempt,
-  requireBookingBindingIndex, retainLateBookingAck, retainLateBookingObservation } from './residency-7291-booking-resolution';
+  requireBookingBindingIndex, retainLateBookingAck, retainLateBookingReview } from './residency-7291-booking-resolution';
 
 type Stage = 'UNPRICED' | 'ADMISSION_PREPARED' | 'ADMISSION_DISPATCHED' | 'REFUSED' | 'PREPARED' | 'BOOKING_DISPATCHED' | 'BOOKING_LINKED' | typeof BOOKING_EXPIRED | 'PAYMENT_DISPATCHED' | 'PAYMENT_LINKED' | 'ZERO_CONFIRM_DISPATCHED';
 export type Residency7291Attempt = { _id: string; command: ResidencyEntryCommand; amountMinor?: number; visitsBefore: number;
@@ -89,6 +89,11 @@ export async function settleResidency7291(input: {
     }
     if (expectedAmountMinor !== undefined && expectedAmountMinor !== amountMinor) return { state: 'QUOTE_CHANGED' };
     await observeBookingDispatch(command, attempt.bookingDispatch, _id, provider, attempts, recoveryV2);
+    if (recoveryV2 && Date.now() >= command.target.startsAt) await expireBookingDispatch(attempts, attempt);
+    if (recoveryV2 && (await readBookingResolutionAttempt(attempts, _id))?.stage === BOOKING_EXPIRED) {
+      if (amountMinor === 0) await quota.expireUnverifiedBooking(command);
+      return { state: 'PENDING_CONFIRMATION', bookingState: BOOKING_EXPIRED };
+    }
     return pending;
   }
   const canDispatch = studio?.organizationId === organizationId && visitsBefore === visitsNow;
@@ -317,11 +322,10 @@ export async function observeBookingDispatch(command: ResidencyEntryCommand, sna
   if (claimed.modifiedCount !== 1) return;
   const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
   const checkedAt = Date.now();
-  if (recoveryV2 && history && checkedAt >= command.target.startsAt) {
-    const late = classifyBookingDispatch(command, snapshot, [...history.values()], checkedAt);
-    if (late.state === 'CANDIDATE') await retainLateBookingObservation(attempts,
-      { _id, stage: 'BOOKING_DISPATCHED', command, bookingDispatch: snapshot },
-      late.candidateIds[0], checkedAt, late.candidateSetDigest);
+  if (recoveryV2 && checkedAt >= command.target.startsAt) {
+    const attempt = { _id, stage: 'BOOKING_DISPATCHED' as const, command, bookingDispatch: snapshot };
+    if (history) await retainLateBookingReview(attempts, attempt, classifyBookingDispatch(command, snapshot, [...history.values()], checkedAt));
+    else await expireBookingDispatch(attempts, attempt);
     return;
   }
   const review = history && checkedAt < lease

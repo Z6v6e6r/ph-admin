@@ -2,12 +2,13 @@ import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import { MongoClient } from 'mongodb';
 import type { RequestUser } from '../src/common/rbac/request-user.interface';
 import {
   adoptBookingDispatch, bookingReviewer, BOOKING_BINDING_INDEX, BOOKING_EXPIRED, BOOKING_LINK_PERMISSION,
   expireBookingDispatch, linkBookingAcknowledgement, parseBookingLinkRequest, readBookingResolutionAttempt,
-  requireBookingBindingIndex, retainLateBookingAck
+  requireBookingBindingIndex, retainLateBookingAck, retainLateBookingReview
 } from '../src/tournaments/residency-7291-booking-resolution';
 import { captureBookingDispatchSnapshot, classifyBookingDispatch } from '../src/tournaments/residency-7291-booking-review';
 import { settleResidency7291, type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
@@ -91,6 +92,72 @@ test('delta: Mongo rejects a replaced review digest and terminal v2 linkage with
   await attempts.updateOne({ _id: row._id }, { $unset: { bookingId: '' } });
   assert.deepEqual(await settle(), { state: 'PENDING_CONFIRMATION', bookingState: 'BOOKING_CONFLICT' });
   assert.equal((await readBookingResolutionAttempt(attempts, row._id))?.stage, 'BOOKING_LINKED');
+});
+
+test('delta: late Viva booking reads retain their exact verdict and expire across owner and operator paths', async (t) => {
+  const uri = process.env.BOOKING_RECOVERY_TEST_MONGO_URI;
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri));
+  const client = await MongoClient.connect(uri);
+  const db = client.db('booking_v2_late_' + randomUUID().replaceAll('-', ''));
+  t.after(async () => { try { await db.dropDatabase(); } finally { await client.close(); } });
+  const attempts = db.collection<Residency7291Attempt>('attempts');
+  await attempts.createIndexes([BOOKING_BINDING_INDEX]);
+  const startsAt = Date.now() + 1500;
+  const cases = [
+    { key: 'cancelled', state: 'CANDIDATE_CANCELLED', rows: (row: Residency7291Attempt) => [candidate(row, { isCancelled: true })] },
+    { key: 'conflict', state: 'CONFLICT', rows: (row: Residency7291Attempt) => [candidate(row), candidate(row, { id: 'second-booking' })] },
+    { key: 'absent', state: 'ABSENT_SUSPECTED', rows: () => [] },
+    { key: 'found', state: 'CANDIDATE', rows: (row: Residency7291Attempt) => [candidate(row)] },
+    { key: 'operator-cancelled', state: 'CANDIDATE_CANCELLED', rows: (row: Residency7291Attempt) => [candidate(row, { isCancelled: true })] },
+  ];
+  await Promise.all(cases.map(async ({ key, state, rows }) => {
+    const row = attempt(key, startsAt);
+    row._id = createHash('sha256').update(JSON.stringify([row.command.tenantId, row.command.clientId,
+      row.command.requestOperationId])).digest('hex');
+    const snapshot = row.bookingDispatch!;
+    snapshot.recoveryVersion = 2;
+    snapshot.unknownHistory = [{ state: 'ABSENT_SUSPECTED', checkedAt: new Date(now - 30_000) }];
+    const operator = key === 'operator-cancelled';
+    const prior = classifyBookingDispatch(row.command, snapshot, [candidate(row)], now - 10_000);
+    if (operator) snapshot.review = prior;
+    await attempts.insertOne(row);
+    const candidates = rows(row);
+    const provider = { readResidency7291BookingHistory: async () => {
+      assert.ok(Date.now() < startsAt);
+      await wait(Math.max(0, startsAt - Date.now() + 30));
+      return new Map(candidates.map(value => [value.id, value]));
+    } };
+    const outcome = await (operator ? adoptBookingDispatch(attempts, row, provider, 'staff-reviewer',
+      { candidateId: 'booking-fixture', reason: 'checked source', evidenceDigest: prior.candidateSetDigest })
+      : settleResidency7291({ command: row.command, phone: '', visitsNow: row.visitsBefore,
+        provider: provider as unknown as Parameters<typeof settleResidency7291>[0]['provider'], quota: undefined!, attempts,
+        formAdmission: async () => assert.fail('unexpected admission'),
+        claimAdmissionDispatch: async () => assert.fail('unexpected dispatch'),
+        newDispatchEnabled: false, bookingDispatchReviewEnabled: true, bookingRecoveryV2: true }));
+    assert.deepEqual(outcome, operator ? false : { state: 'PENDING_CONFIRMATION', bookingState: BOOKING_EXPIRED });
+    const current = await readBookingResolutionAttempt(attempts, row._id);
+    assert.equal(current?.stage, BOOKING_EXPIRED);
+    assert.equal(current?.bookingId, undefined);
+    assert.equal(current?.transactionId, undefined);
+    assert.equal(current?.bookingDispatch?.resolution, undefined);
+    const history = current?.bookingDispatch?.unknownHistory;
+    assert.deepEqual(history?.map(entry => entry.state), ['ABSENT_SUSPECTED', BOOKING_EXPIRED, 'LATE_RESULT_UNLINKED']);
+    const entry = history![2];
+    assert.ok(entry.checkedAt.getTime() >= startsAt);
+    assert.equal(entry.classification, state);
+    assert.deepEqual(entry.candidateIds, candidates.map(value => value.id).sort());
+    assert.equal(entry.readDigest, classifyBookingDispatch(row.command, snapshot, candidates, entry.checkedAt.getTime()).candidateSetDigest);
+    assert.equal(await expireBookingDispatch(attempts, row), false);
+    assert.deepEqual(await readBookingResolutionAttempt(attempts, row._id), current);
+    if (key === 'absent') {
+      // Older expired rows may have a null history. A late read still belongs to the same attempt.
+      await attempts.updateOne({ _id: row._id }, { $set: { 'bookingDispatch.unknownHistory': null } });
+      const late = classifyBookingDispatch(row.command, snapshot, candidates, entry.checkedAt.getTime());
+      await Promise.all([retainLateBookingReview(attempts, row, late), retainLateBookingReview(attempts, row, late)]);
+      const retained = await readBookingResolutionAttempt(attempts, row._id);
+      assert.deepEqual(retained?.bookingDispatch?.unknownHistory, [entry]);
+    }
+  }));
 });
 
 test('recovery requires explicit staff bearer, exact scoped grant and separate Viva reviewer identity', () => {

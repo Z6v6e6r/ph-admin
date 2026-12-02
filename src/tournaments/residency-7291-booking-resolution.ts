@@ -24,7 +24,8 @@ type RecoveryAttempt = Pick<Residency7291Attempt, '_id' | 'command' | 'stage' | 
 export type BookingLinkRequest = { candidateId: string; reason: string; evidenceDigest: string };
 export type BookingResolution = { source: 'ACK' | 'OPERATOR'; reviewerId?: string; evidenceDigest?: string; reason?: string; readDigest?: string };
 export type BookingObservation = { state: typeof BOOKING_EXPIRED | 'LATE_RESULT_UNLINKED' | BookingDispatchReview['state'];
-  checkedAt: Date; bookingId?: string; readDigest?: string; reason?: string };
+  checkedAt: Date; bookingId?: string; readDigest?: string; reason?: string;
+  classification?: BookingDispatchReview['state']; candidateIds?: string[] };
 
 // CUP staff IDs and Viva client IDs belong to different namespaces. The server
 // configuration must explicitly bind each reviewer to a Viva identity and scope.
@@ -87,7 +88,7 @@ function resolutionGuard(attempt: RecoveryAttempt): Filter<Residency7291Attempt>
     'bookingDispatch.resolution': { $exists: false }, 'bookingDispatch.expiredAt': { $exists: false } };
 }
 
-export async function expireBookingDispatch(attempts: Attempts, attempt: RecoveryAttempt) {
+export async function expireBookingDispatch(attempts: Attempts, attempt: RecoveryAttempt, late?: BookingObservation) {
   if (attempt.stage !== 'BOOKING_DISPATCHED' || !attempt.bookingDispatch) return false;
   const reason = 'slot_started_without_link';
   const result = await attempts.updateOne({ ...resolutionGuard(attempt),
@@ -96,7 +97,7 @@ export async function expireBookingDispatch(attempts: Attempts, attempt: Recover
     'bookingDispatch.expiryReason': reason,
     'bookingDispatch.unknownHistory': { $concatArrays: [
       { $ifNull: ['$bookingDispatch.unknownHistory', []] },
-      [{ state: BOOKING_EXPIRED, checkedAt: '$$NOW', reason }]
+      [{ state: BOOKING_EXPIRED, checkedAt: '$$NOW', reason }, ...(late ? [{ $literal: late }] : [])]
     ] }
   } }], { writeConcern });
   return result.modifiedCount === 1;
@@ -105,20 +106,30 @@ export async function expireBookingDispatch(attempts: Attempts, attempt: Recover
 export async function retainLateBookingAck(attempts: Attempts, attempt: Residency7291Attempt, bookingId: string, checkedAt: number) {
   if (!id(bookingId) || !attempt.bookingDispatch || attempt.bookingDispatch.preBookingIds.includes(bookingId)) return;
   if (checkedAt < attempt.command.target.startsAt) return expireBookingDispatch(attempts, attempt);
-  return retainLateBookingObservation(attempts, attempt, bookingId, checkedAt,
-    digest([attempt.bookingDispatch.preDigest, 'CREATED', bookingId]));
+  return recordLateBookingObservation(attempts, attempt, {
+    state: 'LATE_RESULT_UNLINKED', bookingId, checkedAt: new Date(checkedAt),
+    readDigest: digest([attempt.bookingDispatch.preDigest, 'CREATED', bookingId])
+  }, { bookingId });
 }
 
-export async function retainLateBookingObservation(attempts: Attempts, attempt: RecoveryAttempt,
-  bookingId: string, checkedAt: number, readDigest: string) {
-  if (!id(bookingId) || !attempt.bookingDispatch || checkedAt < attempt.command.target.startsAt) return;
-  await expireBookingDispatch(attempts, attempt);
+export function retainLateBookingReview(attempts: Attempts, attempt: RecoveryAttempt, review: BookingDispatchReview) {
+  const { state, checkedAt, candidateIds, candidateSetDigest } = review;
+  return recordLateBookingObservation(attempts, attempt, {
+    state: 'LATE_RESULT_UNLINKED', checkedAt: new Date(checkedAt), classification: state, candidateIds,
+    ...(state === 'CANDIDATE' ? { bookingId: candidateIds[0] } : {}), readDigest: candidateSetDigest
+  }, { readDigest: candidateSetDigest });
+}
+
+async function recordLateBookingObservation(attempts: Attempts, attempt: RecoveryAttempt,
+  late: BookingObservation, identity: Pick<BookingObservation, 'bookingId' | 'readDigest'>) {
+  if (!attempt.bookingDispatch || !(late.checkedAt.getTime() >= attempt.command.target.startsAt)) return;
+  if (await expireBookingDispatch(attempts, attempt, late)) return;
+  // A concurrent expiry may have won. Retain the completed evidence exactly once.
   await attempts.updateOne({ _id: attempt._id, stage: BOOKING_EXPIRED,
     'bookingDispatch.preDigest': attempt.bookingDispatch.preDigest,
-    'bookingDispatch.unknownHistory': { $not: { $elemMatch: { state: 'LATE_RESULT_UNLINKED', bookingId } } }
+    'bookingDispatch.unknownHistory': { $not: { $elemMatch: { state: late.state, ...identity } } }
   }, [{ $set: { 'bookingDispatch.unknownHistory': { $concatArrays: [
-    { $ifNull: ['$bookingDispatch.unknownHistory', []] },
-    [{ state: 'LATE_RESULT_UNLINKED', bookingId: { $literal: bookingId }, checkedAt: new Date(checkedAt), readDigest }]
+    { $ifNull: ['$bookingDispatch.unknownHistory', []] }, [{ $literal: late }]
   ] } } }], { writeConcern });
 }
 
@@ -155,13 +166,13 @@ export async function adoptBookingDispatch(attempts: Attempts, attempt: Residenc
     || prior.candidateIds[0] !== request.candidateId || !id(reviewerId)) return false;
   const rows = await provider.readResidency7291BookingHistory(attempt.command.clientId).catch(() => undefined);
   const checkedAt = Date.now();
-  if (!rows) return false;
-  const fresh = classifyBookingDispatch(attempt.command, snapshot, [...rows.values()], checkedAt);
-  if (fresh.state !== 'CANDIDATE' || fresh.candidateIds[0] !== request.candidateId) return false;
+  const fresh = rows && classifyBookingDispatch(attempt.command, snapshot, [...rows.values()], checkedAt);
   if (checkedAt >= attempt.command.target.startsAt) {
-    await retainLateBookingObservation(attempts, attempt, request.candidateId, checkedAt, fresh.candidateSetDigest);
+    if (fresh) await retainLateBookingReview(attempts, attempt, fresh);
+    else await expireBookingDispatch(attempts, attempt);
     return false;
   }
+  if (fresh?.state !== 'CANDIDATE' || fresh.candidateIds[0] !== request.candidateId) return false;
   const reviewFilter: Filter<Residency7291Attempt> = { [`bookingDispatch.${slot}.candidateSetDigest`]: prior.candidateSetDigest };
   if (slot === 'review') reviewFilter['bookingDispatch.followupReview'] = { $exists: false };
   return linkBooking(attempts, attempt, request.candidateId, {

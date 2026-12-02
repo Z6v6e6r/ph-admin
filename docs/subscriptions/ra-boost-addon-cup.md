@@ -102,11 +102,12 @@ reproducible decision.
 
 | Verdict code | When |
 | --- | --- |
-| `RB05_ALLOWED_NEW_PURCHASE` | No right, or only released terminal rights (`REFUNDED`, `CANCELLED`, `CANCELLED_PRE_ACTIVATION`, `REVOKED`) |
+| `RB05_ALLOWED_NEW_PURCHASE` | No right exists |
 | `RB05_ALLOWED_REPEAT_AFTER_EXPIRY` | At least one `EXPIRED` right with a confirmed `activeTo <= now`, any number of unused visits |
 | `RB05_BLOCKED_ACTIVE` / `_PENDING_ACTIVATION` / `_FROZEN` / `_REFUND_PENDING` | A running right exists; an exhausted `ACTIVE` right still blocks |
 | `RB05_BLOCKED_UNKNOWN_STATE` | `UNKNOWN` or an unrecognized state string |
 | `RB05_BLOCKED_EXPIRY_UNCONFIRMED` | `EXPIRED` without a confirmed past `activeTo` |
+| `RB05_BLOCKED_RELEASED_RIGHT` | `REFUNDED`, `CANCELLED`, `CANCELLED_PRE_ACTIVATION` or `REVOKED` exists: released states have no separate approval, so they fail closed |
 | `RB05_BLOCKED_RIGHT_CONFLICT` | Two or more live rights (stacking already present) |
 | `RB05_BLOCKED_INVALID_RIGHT_FACTS` | Missing/invalid id, visits outside `[0,7]`, malformed `activeTo`, duplicate id |
 | `RB05_DECISION_NOT_APPROVED` | Any option other than v1 (`R1_ALLOW_AFTER_EXHAUSTION`, `R2_ALLOW_STACKING`) |
