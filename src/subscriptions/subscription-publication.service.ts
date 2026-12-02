@@ -1,3 +1,4 @@
+import { residencyPublicationBlockers } from './residency-booking-policy';
 import { parseQuarterDescriptor, quarterDescriptorDigest, quarterDictionaryRevision, quarterDictionaryEvidence, assertQuarterPolicy, CreateQuarterDescriptor } from './subscription-create-quarter-contract';
 import {
   BadRequestException,
@@ -142,6 +143,23 @@ export class SubscriptionPublicationService {
     }
 
     const now = new Date().toISOString();
+    const publicationBlockers = residencyPublicationBlockers({
+      providerProductId: plan.preview.providerProductId,
+      policyVersion: input.policyVersion,
+      effectiveAt: plan.preview.runtimeProjection.effectiveAt,
+      now: Date.parse(now),
+      tournamentEventTypeIds: plan.preview.runtimeProjection.benefitRules.find(rule => rule.enabled
+        && rule.category === 'TOURNAMENT')?.externalEventTypeIds ?? [],
+      existingFprEnabled: process.env.SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED === 'true'
+    });
+    if (publicationBlockers.length) {
+      throw new UnprocessableEntityException({
+        code: publicationBlockers[0],
+        message: publicationBlockers[0] === 'RESIDENCY_VARIANT_B_REQUIRES_FPR_SEPARATION'
+          ? 'Variant B publication requires independent preservation of the historical FPR benefit'
+          : 'Residency v3 must take effect after publication to preserve historical purchases'
+      });
+    }
     const mappingId = plan.mapping?.mappingId ?? `mapping:${randomUUID()}`;
     const publicationId = `publication:${randomUUID()}`;
     const approvalAuditRef = `audit:subscription-publication:${randomUUID()}`;
@@ -901,6 +919,13 @@ export class SubscriptionPublicationService {
       if (error instanceof HttpException) throw error;
       if (this.repository.isDuplicateKey(error)) throw error;
       if (error instanceof SubscriptionRuntimeContractError) {
+        if (error.code === 'RESIDENCY_V3_EFFECTIVE_AT_MUST_BE_FUTURE'
+          || error.code === 'RESIDENCY_VARIANT_B_REQUIRES_FPR_SEPARATION') {
+          throw new UnprocessableEntityException({
+            code: error.code,
+            message: 'Residency publication is no longer admissible'
+          });
+        }
         if ([
           'SUBSCRIPTION_PUBLICATION_SOURCE_CONFLICT',
           'SUBSCRIPTION_PUBLICATION_CAS_CONFLICT'

@@ -14,6 +14,7 @@ import { ensureMongoIndex } from '../common/mongo-index.guard';
 import type { SubscriptionInstanceProjectionPlan } from './subscription-provider-instance-projector.service';
 import { subscriptionPublicationHistoryMatchesResolution } from './subscription-instance-policy-resolution';
 import { subscriptionProviderScopeMatchesProjection } from './subscription-provider-scope';
+import { residencyPublicationBlockers } from './residency-booking-policy';
 import {
   assertSubscriptionLegacyBindingPromotionPlanExact,
   rebuildSubscriptionLegacyBindingPromotionPlan
@@ -1674,6 +1675,20 @@ export class SubscriptionsRepository {
       throw new SubscriptionRuntimeContractError('SUBSCRIPTION_PUBLICATION_LINK_MISMATCH');
     }
 
+    const assertPublicationWindow = () => {
+      const projection = input.publication.runtimeProjection;
+      const [blocker] = residencyPublicationBlockers({
+        providerProductId: input.mapping.providerProductId,
+        policyVersion: input.publication.policyVersion,
+        effectiveAt: input.publication.effectiveAt,
+        now: Date.now(),
+        tournamentEventTypeIds: projection.benefitRules.find(rule => rule.enabled
+          && rule.category === 'TOURNAMENT')?.externalEventTypeIds ?? [],
+        existingFprEnabled: process.env.SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED === 'true'
+      });
+      if (blocker) throw new SubscriptionRuntimeContractError(blocker);
+    };
+
     const session = this.requireClient().startSession();
     try {
       await session.withTransaction(async () => {
@@ -1820,6 +1835,7 @@ export class SubscriptionsRepository {
           previous: persistedFence
         });
         validateStoredSubscriptionProjectionFence(nextFence);
+        assertPublicationWindow();
 
         let mappingUpdate = { modifiedCount: input.insertMapping ? 1 : 0 };
         if (input.insertMapping) {
@@ -1935,6 +1951,7 @@ export class SubscriptionsRepository {
           || fenceUpdate.modifiedCount !== 1) {
           throw new SubscriptionRuntimeContractError('SUBSCRIPTION_PUBLICATION_CAS_CONFLICT');
         }
+        assertPublicationWindow();
       }, SUBSCRIPTION_FENCED_TRANSACTION_OPTIONS);
     } finally {
       await session.endSession();
