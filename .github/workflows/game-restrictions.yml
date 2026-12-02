@@ -11,6 +11,7 @@ on:
       - 'src/common/rbac/permissions.ts'
       - 'client-sdk/phab-training-restrictions-admin.js'
       - 'scripts/game-restrictions-indexes.mjs'
+      - 'scripts/check-installable-tree.mjs'
       - 'test/game-restrictions*'
       - 'test/game-corridor*'
       - 'test/game-level-eligibility*'
@@ -34,6 +35,8 @@ jobs:
         with:
           node-version: '22'
           cache: npm
+      - name: Installable tree gate (no external node_modules)
+        run: node scripts/check-installable-tree.mjs
       - run: npm ci --ignore-scripts
       - name: Typecheck
         run: npx tsc -p tsconfig.build.json --noEmit --incremental false

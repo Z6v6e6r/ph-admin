@@ -15,6 +15,7 @@ on:
       - 'client-sdk/phab-training-restrictions-admin.js'
       - 'scripts/copy-client-sdk.mjs'
       - 'scripts/training-restrictions-indexes.mjs'
+      - 'scripts/check-installable-tree.mjs'
       - 'scripts/training-catalog-readonly-check.mjs'
       - 'scripts/training-catalog-readonly-core.mjs'
       - 'test/training-restrictions*'
@@ -40,6 +41,8 @@ jobs:
         with:
           node-version: '22'
           cache: npm
+      - name: Installable tree gate (no external node_modules)
+        run: node scripts/check-installable-tree.mjs
       - run: npm ci --ignore-scripts
       - name: Typecheck
         run: npx tsc -p tsconfig.build.json --noEmit --incremental false

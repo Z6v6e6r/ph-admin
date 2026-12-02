@@ -1,0 +1,261 @@
+#!/usr/bin/env node
+/**
+ * LEVEL-07 portable ЦУП package builder.
+ *
+ * The earlier candidate was only installable on a machine that already had a dependency
+ * tree at `../ph-admin-184/node_modules`, because a symlink to it was committed. This
+ * builder produces a package that carries its own production dependency tree:
+ *
+ *   npm ci (locked) -> npm run build -> npm ci --omit=dev inside the package
+ *
+ * Layout of the produced package (extracted from the tarball):
+ *
+ *   MANIFEST.json      candidate SHA, build environment, pins, digest summary
+ *   SHA256SUMS         digest of every packaged file
+ *   install.sh         atomic release install with previous-release rollback
+ *   rollback.sh        return to the previous (or a named) release
+ *   dist/              compiled NestJS runtime plus served client-sdk assets
+ *   package.json       runtime manifest
+ *   package-lock.json  exact dependency lock used for the packaged node_modules
+ *   node_modules/      production dependencies only, no external link
+ *   deploy/            operator assets shipped with the release
+ *
+ * Usage:
+ *   node scripts/build-portable-cup-package.mjs --out dist-release \
+ *     [--sha <git sha>] [--cache <npm cache dir>] [--pin name=sha]... \
+ *     [--skip-install] [--skip-build] [--keep-stage]
+ */
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs';
+import { join, relative, resolve, sep } from 'node:path';
+
+const rootDir = resolve(process.cwd());
+const args = process.argv.slice(2);
+
+function readFlag(name, fallback = null) {
+  const index = args.indexOf(name);
+  return index >= 0 && args[index + 1] ? args[index + 1] : fallback;
+}
+
+const outDir = resolve(readFlag('--out') ?? '');
+if (!readFlag('--out')) {
+  console.error('missing required --out <dir>');
+  process.exit(2);
+}
+const skipInstall = args.includes('--skip-install');
+const skipBuild = args.includes('--skip-build');
+const keepStage = args.includes('--keep-stage');
+const npmCache = readFlag('--cache');
+const pins = {};
+for (let index = 0; index < args.length; index += 1) {
+  if (args[index] !== '--pin') continue;
+  const raw = args[index + 1] ?? '';
+  const split = raw.indexOf('=');
+  if (split < 1) {
+    console.error(`invalid --pin ${raw}; expected name=sha`);
+    process.exit(2);
+  }
+  pins[raw.slice(0, split)] = raw.slice(split + 1);
+}
+
+const run = (command, commandArgs, options = {}) => {
+  return execFileSync(command, commandArgs, {
+    cwd: options.cwd ?? rootDir,
+    encoding: 'utf8',
+    stdio: options.capture === false ? 'inherit' : ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 256 * 1024 * 1024,
+    env: { ...process.env, ...(options.env ?? {}) }
+  });
+};
+
+const step = (message) => process.stderr.write(`[portable] ${message}\n`);
+const sha256File = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+
+// --- Preconditions -------------------------------------------------------------------
+const headSha = run('git', ['rev-parse', 'HEAD']).trim();
+const expectedSha = readFlag('--sha', headSha);
+if (headSha !== expectedSha) {
+  console.error(`HEAD ${headSha} does not match the expected candidate ${expectedSha}`);
+  process.exit(3);
+}
+const dirty = run('git', ['status', '--porcelain']).trim();
+if (dirty) {
+  console.error(`refusing to package a dirty tree:\n${dirty}`);
+  process.exit(3);
+}
+step(`candidate ${headSha}`);
+
+// The installability gate must pass before anything is installed or built.
+run('node', ['scripts/check-installable-tree.mjs'], { capture: false });
+
+// --- Build from the locked dependency set --------------------------------------------
+const npmCacheArgs = npmCache ? ['--cache', resolve(npmCache)] : [];
+if (!skipInstall) {
+  step('npm ci (locked)');
+  run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', ...npmCacheArgs], { capture: false });
+}
+if (!skipBuild) {
+  step('npm run build');
+  run('npm', ['run', 'build'], { capture: false });
+}
+
+const distMain = join(rootDir, 'dist', 'main.js');
+const distSdk = join(rootDir, 'dist', 'client-sdk', 'phab-training-restrictions-admin.js');
+for (const required of [distMain, distSdk]) {
+  if (!existsSync(required)) {
+    console.error(`build output missing: ${relative(rootDir, required)}`);
+    process.exit(4);
+  }
+}
+
+// --- Stage the package ---------------------------------------------------------------
+const buildDate = new Date();
+const stamp = buildDate.toISOString().slice(0, 10).replace(/-/g, '');
+const packageDirName = `ph-admin-${headSha.slice(0, 12)}-${stamp}`;
+const stageRoot = join(outDir, '.stage');
+const stageDir = join(stageRoot, packageDirName);
+mkdirSync(stageDir, { recursive: true });
+
+step(`staging ${packageDirName}`);
+cpSync(join(rootDir, 'dist'), join(stageDir, 'dist'), { recursive: true });
+cpSync(join(rootDir, 'package.json'), join(stageDir, 'package.json'));
+cpSync(join(rootDir, 'package-lock.json'), join(stageDir, 'package-lock.json'));
+for (const relativePath of ['deploy/server-147/env.147.example', 'deploy/server-147/README.md']) {
+  const source = join(rootDir, relativePath);
+  if (!existsSync(source)) continue;
+  const destination = join(stageDir, relativePath);
+  mkdirSync(join(destination, '..'), { recursive: true });
+  cpSync(source, destination);
+}
+
+step('npm ci --omit=dev inside the package');
+run(
+  'npm',
+  ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', ...npmCacheArgs],
+  { cwd: stageDir, capture: false }
+);
+
+const portableDir = join(rootDir, 'deploy', 'portable');
+for (const script of ['install.sh', 'rollback.sh']) {
+  const source = join(portableDir, script);
+  if (!existsSync(source)) {
+    console.error(`missing operator script: deploy/portable/${script}`);
+    process.exit(5);
+  }
+  cpSync(source, join(stageDir, script));
+  execFileSync('chmod', ['755', join(stageDir, script)]);
+}
+
+// --- Digests -------------------------------------------------------------------------
+function listFiles(dir, skip = new Set()) {
+  const result = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const absolute = join(dir, entry.name);
+    const relativePath = relative(stageDir, absolute).split(sep).join('/');
+    if (skip.has(relativePath)) continue;
+    if (entry.isDirectory()) {
+      result.push(...listFiles(absolute, skip));
+    } else {
+      result.push(relativePath);
+    }
+  }
+  return result;
+}
+
+const lockfileSha = sha256File(join(stageDir, 'package-lock.json'));
+const manifest = {
+  schemaVersion: 1,
+  kind: 'ph-admin-portable-release',
+  project: 'level-restrictions',
+  component: 'cup',
+  package: {
+    name: JSON.parse(readFileSync(join(stageDir, 'package.json'), 'utf8')).name,
+    version: JSON.parse(readFileSync(join(stageDir, 'package.json'), 'utf8')).version,
+    directory: packageDirName
+  },
+  candidate: {
+    sha: headSha,
+    ref: (() => {
+      try {
+        return run('git', ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+      } catch {
+        return 'detached';
+      }
+    })(),
+    parent: run('git', ['rev-parse', 'HEAD^']).trim()
+  },
+  build: {
+    builtAt: buildDate.toISOString(),
+    node: process.version,
+    npm: (() => {
+      try {
+        return run('npm', ['--version']).trim();
+      } catch {
+        return 'unknown';
+      }
+    })(),
+    platform: `${process.platform}/${process.arch}`,
+    installation: 'npm ci --ignore-scripts (lockfile pinned), npm run build, npm ci --omit=dev in package',
+    externalNodeModulesRequired: false
+  },
+  lockfile: {
+    path: 'package-lock.json',
+    sha256: lockfileSha,
+    lockfileVersion: JSON.parse(readFileSync(join(stageDir, 'package-lock.json'), 'utf8')).lockfileVersion
+  },
+  pins,
+  files: { count: 0, aggregateSha256: null }
+};
+writeFileSync(join(stageDir, 'MANIFEST.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+
+const files = listFiles(stageDir, new Set(['SHA256SUMS'])).sort();
+const sums = [];
+for (const relativePath of files) {
+  sums.push(`${sha256File(join(stageDir, relativePath))}  ${relativePath}`);
+}
+writeFileSync(join(stageDir, 'SHA256SUMS'), `${sums.join('\n')}\n`);
+
+manifest.files.count = files.length;
+manifest.files.aggregateSha256 = createHash('sha256').update(sums.join('\n')).digest('hex');
+writeFileSync(join(stageDir, 'MANIFEST.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+// MANIFEST.json is written last, so refresh its own line in SHA256SUMS to keep `sha256sum -c` exact.
+const manifestLine = `${sha256File(join(stageDir, 'MANIFEST.json'))}  MANIFEST.json`;
+const refreshed = sums.filter((line) => !line.endsWith('  MANIFEST.json'));
+refreshed.push(manifestLine);
+writeFileSync(join(stageDir, 'SHA256SUMS'), `${refreshed.sort().join('\n')}\n`);
+
+// --- Archive -------------------------------------------------------------------------
+mkdirSync(outDir, { recursive: true });
+const tarball = join(outDir, `${packageDirName}.tar.gz`);
+rmSync(tarball, { force: true });
+run('tar', ['-czf', tarball, '-C', stageRoot, packageDirName], { capture: false });
+const tarballSha = sha256File(tarball);
+writeFileSync(`${tarball}.sha256`, `${tarballSha}  ${packageDirName}.tar.gz\n`);
+
+const record = {
+  schemaVersion: 1,
+  candidate: headSha,
+  packageDir: packageDirName,
+  tarball: `${packageDirName}.tar.gz`,
+  tarballSha256: tarballSha,
+  tarballBytes: statSync(tarball).size,
+  filesSha256: sha256File(join(stageDir, 'SHA256SUMS')),
+  manifestSha256: sha256File(join(stageDir, 'MANIFEST.json')),
+  builtAt: buildDate.toISOString(),
+  pins
+};
+writeFileSync(join(outDir, `${packageDirName}.manifest.json`), `${JSON.stringify(record, null, 2)}\n`);
+
+if (!keepStage) rmSync(stageRoot, { recursive: true, force: true });
+
+process.stdout.write(`${JSON.stringify(record, null, 2)}\n`);
