@@ -42,8 +42,10 @@ or flag is touched.
   stored row with a different tenant/client/target is
   `RA_BOOST_RETURN_RECORD_CONFLICT`; only the exact `operationId` replays with
   `usageUnits 0`, including after expiry.
-- **RB-05** — unchanged and still closed: `UNRESOLVED`, only R0 executable, R1/R2
-  return `RB05_DECISION_NOT_APPROVED`. No repeat-purchase path is opened.
+- **RB-05** — v1 is approved by the owner: no two concurrently active rights, no
+  stacking, repeat purchase only after the previous right expires (even with unused
+  visits), pending/UNKNOWN and unconfirmed terminal states fail closed. R1/R2 remain
+  `RB05_DECISION_NOT_APPROVED`.
 
 ## What this patch adds
 
@@ -82,29 +84,42 @@ runtime contract requires `productTypeIds` for an enabled add-on rule, and the R
 Viva product type id is not evidenced. The add-on purchase is therefore authorized by
 the provider sale binding, not by a CUP discount rule. Do not invent a product type id.
 
-## RB-05 — repeat purchase
+## RB-05 — repeat purchase (v1, approved)
 
-The accepted fact for ECP #6 is that **no repeat-purchase rule exists**. CUP holds no
-rule keyed by the RA Boost product id, and the shipped storefront only checks provider
-terms, not an existing right. Today's effective behaviour is an unrestricted new
-purchase while an earlier right may still exist. Provider-side duplicate-purchase
-enforcement is unproven.
+The owner approved RB-05 on 02.12.2026 14:54 MSK (ECP #74 comment 7344571573):
 
-| Option | Meaning | Approved |
-| --- | --- | --- |
-| `R0_DENY_WHILE_RIGHT_EXISTS` | No second Boost while a paid right exists | no (recommended default) |
-| `R1_ALLOW_AFTER_EXHAUSTION` | Renewal once every visit is used | no |
-| `R2_ALLOW_STACKING` | A second Boost may run in parallel | no |
+- two concurrently active RA Boost subscriptions are not allowed;
+- once the previous right has expired, a new purchase is allowed **even when unused
+  visits remain** — the term end, not visit exhaustion, is the boundary;
+- stacking is not allowed; an exhausted but still running right never opens a repeat
+  purchase;
+- a pending/UNKNOWN right does not open a repeat purchase until the result is
+  established, and any terminal state that is not confirmed stays closed.
 
-`evaluateRaBoostRepeatPurchase` is fail-closed: only R0 is executable, and any other
-option returns `RB05_DECISION_NOT_APPROVED` instead of a purchase path.
+`evaluateRaBoostRepeatPurchase({rights, now})` is fail-closed and returns a verdict,
+not a purchase path. `now` defaults to the wall clock; a caller can pin it for a
+reproducible decision.
 
-Under R0 a new purchase is blocked while any right is `PENDING_ACTIVATION`, `ACTIVE`,
-`FROZEN`, `REFUND_PENDING`, or `EXPIRED` with unused visits. It is allowed when the
-right is gone: `EXPIRED` with zero visits, `REFUNDED`, `CANCELLED`,
-`CANCELLED_PRE_ACTIVATION`, `REVOKED`. That is a new purchase, not a repeat one.
+| Verdict code | When |
+| --- | --- |
+| `RB05_ALLOWED_NEW_PURCHASE` | No right, or only released terminal rights (`REFUNDED`, `CANCELLED`, `CANCELLED_PRE_ACTIVATION`, `REVOKED`) |
+| `RB05_ALLOWED_REPEAT_AFTER_EXPIRY` | At least one `EXPIRED` right with a confirmed `activeTo <= now`, any number of unused visits |
+| `RB05_BLOCKED_ACTIVE` / `_PENDING_ACTIVATION` / `_FROZEN` / `_REFUND_PENDING` | A running right exists; an exhausted `ACTIVE` right still blocks |
+| `RB05_BLOCKED_UNKNOWN_STATE` | `UNKNOWN` or an unrecognized state string |
+| `RB05_BLOCKED_EXPIRY_UNCONFIRMED` | `EXPIRED` without a confirmed past `activeTo` |
+| `RB05_BLOCKED_RIGHT_CONFLICT` | Two or more live rights (stacking already present) |
+| `RB05_BLOCKED_INVALID_RIGHT_FACTS` | Missing/invalid id, visits outside `[0,7]`, malformed `activeTo`, duplicate id |
+| `RB05_DECISION_NOT_APPROVED` | Any option other than v1 (`R1_ALLOW_AFTER_EXHAUSTION`, `R2_ALLOW_STACKING`) |
 
-Approving R1 or R2 is an owner decision and a separate change.
+Boundaries: `activeTo === now` is already expired; one millisecond before `activeTo` is
+not. An `EXPIRED` right without a confirmed past `activeTo` is an unconfirmed terminal
+state and fails closed. Invalid counters or identifiers never become an allow.
+
+The live systems still hold no rule: `cupRule` and `storefrontRule` stay `ABSENT`,
+`providerEnforcement` stays `UNPROVEN` and `effectiveBehaviour` stays
+`UNRESTRICTED_NEW_PURCHASE`. Wiring the gate into checkout is Codex work; until then
+this module is a domain contract, not a production restriction.
+
 
 ## Sequential purchase contract
 
@@ -186,8 +201,9 @@ This patch deliberately does **not** touch files Codex is editing
    projection, not an admission: the consumer must still re-check target time,
    selector, scope and price before any write.
 3. **Purchase gate** — before creating a RA Boost checkout, call
-   `evaluateRaBoostRepeatPurchase` with the client's existing rights and deny on
-   `allowed:false`. Do not enable R1/R2.
+   `evaluateRaBoostRepeatPurchase` with the client's existing rights and the same
+   `now` used for admission, then deny on `allowed:false`. Pass the persisted
+   `activeTo` of any `EXPIRED` right; do not synthesize it. Do not enable R1/R2.
 4. **Publication stays closed** — do not set
    `SUBSCRIPTIONS_PUBLICATION_ENFORCEMENT_ADAPTER_VERSION` to any RA Boost adapter, and
    do not publish the draft policy. The preview-only adapter from #157 remains
@@ -204,12 +220,18 @@ and it proves no provider state by itself.
 - `npx ts-node test/ra-boost-addon-regressions.test.ts` → 38 targeted checks for
   F1 (anchors, future start, boundary, no synthetic deadline), F2 (canonical 7,
   0..7 consumed, NaN/out-of-range) and F3 (immutable target and operation id before
-  replay, conflict refusal, usage 0 after expiry), plus RB-05 still fail-closed.
+  replay, conflict refusal, usage 0 after expiry), plus RB-05 approval state.
+- `npx ts-node test/ra-boost-rb05-boundary.test.ts` → 24 boundary checks for v1:
+  expired with unused visits, exact expiry boundary, one millisecond before it,
+  unconfirmed expiry, exhausted-but-active, pending/UNKNOWN, unrecognized state,
+  two live rights, released terminal states, invalid counters/ids and unapproved
+  options.
 - `npx tsc -p tsconfig.build.json --noEmit --incremental false` → clean.
-- CI: `.github/workflows/ra-boost-addon.yml` runs exactly these two named suites on
-  the exact PR head, with path triggers for `src/subscriptions/ra-boost/**`,
-  `test/ra-boost-addon*.test.ts` and this document. It is a dedicated workflow, not
-  an edit of the shared subscriptions workflow owned by Codex.
+- CI: `.github/workflows/ra-boost-addon.yml` runs these three named suites on the
+  exact PR head, with path triggers for `src/subscriptions/ra-boost/**`,
+  `test/ra-boost-addon*.test.ts`, `test/ra-boost-rb05-boundary.test.ts` and this
+  document. It is a dedicated workflow, not an edit of the shared subscriptions
+  workflow owned by Codex.
 
 Not run: MongoDB tests, CUP build with `dist/` emission, production quote, real payment,
 activation and any provider write.

@@ -100,7 +100,7 @@ export function buildRaBoostAddOnContext(input: RaBoostAddOnContextInput): RaBoo
     },
     lifecycle,
     repeatPurchase: evaluateRaBoostRepeatPurchase({
-      rights: input.existingRights, option: input.repeatPurchaseOption
+      rights: input.existingRights, now: input.now, option: input.repeatPurchaseOption
     }),
     activityReturn
   };
