@@ -225,7 +225,9 @@ async function main(): Promise<void> {
     [],
     `Production Mongo index guard bypassed by: ${offenders.join(', ')}`
   );
-  assert.equal(guardedCalls, 84, 'all existing runtime Mongo index requests stay guarded');
+  // 84 pre-existing requests + 5 training restriction requests (rules, three
+  // event indexes including the audit cursor tiebreaker, catalog snapshot).
+  assert.equal(guardedCalls, 89, 'all existing runtime Mongo index requests stay guarded');
 
   const referralSource = fs.readFileSync(
     path.join(sourceRoot, 'referral-links/referral-links.repository.ts'),
