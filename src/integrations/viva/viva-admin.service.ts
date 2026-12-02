@@ -1061,6 +1061,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     clientId: string;
     phone: string;
     forbidRedirect?: boolean;
+    dispatchBeforeMs?: number;
   }): Promise<
     | { outcome: 'CREATED'; bookingId: string }
     | { outcome: 'REJECTED'; reasonCode: string }
@@ -1073,6 +1074,10 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const token = await this.resolveAccessToken();
     if (!token) return { outcome: 'REJECTED', reasonCode: 'VIVA_ADMIN_TOKEN_NOT_CONFIGURED' };
     const resolved = await this.getResolvedSettings();
+    if (input.dispatchBeforeMs !== undefined
+      && (!Number.isSafeInteger(input.dispatchBeforeMs) || Date.now() >= input.dispatchBeforeMs)) {
+      return { outcome: 'UNKNOWN', reasonCode: 'BOOKING_DISPATCH_WINDOW_CLOSED' };
+    }
     let payload: unknown;
     try {
       payload = await this.fetchAdminJsonWithBody(
@@ -1913,9 +1918,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }): Promise<Record<string, unknown> | undefined> {
     const { clientId, exerciseId, bookingId } = input;
     [clientId, exerciseId, bookingId].forEach(value => exactProviderId([value]));
-    const read = await this.residencyAdminReader(Date.now() + 8000);
-    const rows = await this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/bookings`,
-      { includeCanceled: 'true' }, 100, 25, row => exactProviderId([row.id, row.bookingId]));
+    const rows = await this.readResidency7291BookingHistory(clientId);
     const booking = rows.get(bookingId);
     if (!booking || booking.id !== bookingId) return undefined;
     const client = this.isRecord(booking.client) ? booking.client : undefined;
@@ -1925,6 +1928,13 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const direction = this.isRecord(booking.exerciseDirection) ? booking.exerciseDirection : undefined;
     const type = this.isRecord(booking.exerciseType) ? booking.exerciseType : undefined;
     return direction?.id === 7291 && type?.id === 839 ? booking : undefined;
+  }
+
+  async readResidency7291BookingHistory(clientId: string): Promise<Map<string, Record<string, unknown>>> {
+    exactProviderId([clientId]);
+    const read = await this.residencyAdminReader(Date.now() + 8000);
+    return this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/bookings`,
+      { includeCanceled: 'true' }, 100, 25, row => exactProviderId([row.id, row.bookingId]));
   }
 
   async findResidency7291Transaction(input: {

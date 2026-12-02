@@ -3,10 +3,12 @@ import { Collection, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { ResidencyEntryCommand, ResidencyIncludedEntry } from './residency-included-entry';
 import { readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
+import { BOOKING_REVIEW_BACKOFF_MS, bookingDispatchReviewSlot, captureBookingDispatchSnapshot, reviewBookingDispatch,
+  type BookingDispatchSnapshot } from './residency-7291-booking-review';
 
 type Stage = 'UNPRICED' | 'ADMISSION_PREPARED' | 'ADMISSION_DISPATCHED' | 'REFUSED' | 'PREPARED' | 'BOOKING_DISPATCHED' | 'BOOKING_LINKED' | 'PAYMENT_DISPATCHED' | 'PAYMENT_LINKED' | 'ZERO_CONFIRM_DISPATCHED';
 export type Residency7291Attempt = { _id: string; command: ResidencyEntryCommand; amountMinor?: number; visitsBefore: number;
-  stage: Stage; organizationId: string; bookingId?: string; transactionId?: string };
+  stage: Stage; organizationId: string; bookingId?: string; transactionId?: string; bookingDispatch?: BookingDispatchSnapshot };
 type Result = { state: 'PENDING_CONFIRMATION' } | { state: 'QUOTE_CHANGED' } | { state: 'ADMISSION_REFUSED' }
   | { state: 'PAYMENT_REQUIRED' | 'CONFIRMED'; bookingId: string; transactionId: string; amountMinor: number; paymentUrl?: string };
 type Row = Record<string, any>;
@@ -35,12 +37,14 @@ export async function settleResidency7291(input: {
   claimAdmissionDispatch: () => Promise<boolean>;
   releaseAdmissionBeforeDispatch?: () => Promise<boolean>;
   newDispatchEnabled: boolean;
+  bookingDispatchReviewEnabled?: boolean;
+  bookingDispatchReviewOnly?: boolean;
   expectedAmountMinor?: number;
 }): Promise<Result> {
   const { command, provider, attempts, quota, visitsNow, expectedAmountMinor } = input;
   const _id = attemptId(command.tenantId, command.clientId, command.requestOperationId);
   let attempt = await attempts.findOne({ _id }, readOptions);
-  const studio = input.newDispatchEnabled
+  const studio = input.newDispatchEnabled && !input.bookingDispatchReviewOnly
     ? await provider.readResidency7291Studio(command.target.studioId).catch(() => undefined) : undefined;
   if (!attempt) {
     if (!studio || visitsNow === undefined || (expectedAmountMinor && !studio.onlinePaymentEnabled)) return pending;
@@ -57,6 +61,14 @@ export async function settleResidency7291(input: {
   if (!attempt || typeof attempt.organizationId !== 'string' || JSON.stringify(attempt.command) !== JSON.stringify(command)) return pending;
   const { visitsBefore, organizationId } = attempt;
   let { amountMinor, stage, bookingId, transactionId } = attempt;
+  if (input.bookingDispatchReviewOnly
+    || (input.bookingDispatchReviewEnabled && stage === 'BOOKING_DISPATCHED' && attempt.bookingDispatch)) {
+    if (!input.bookingDispatchReviewEnabled || stage !== 'BOOKING_DISPATCHED' || bookingId
+      || amountMinor === undefined || !attempt.bookingDispatch) return pending;
+    if (expectedAmountMinor !== undefined && expectedAmountMinor !== amountMinor) return { state: 'QUOTE_CHANGED' };
+    await observeBookingDispatch(command, attempt.bookingDispatch, _id, provider, attempts);
+    return pending;
+  }
   const canDispatch = studio?.organizationId === organizationId && visitsBefore === visitsNow;
   const advance = async (stage: Stage, next: Stage, fields: Partial<Residency7291Attempt> = {}) => {
     const result = await attempts.updateOne({ _id, stage }, { $set: { stage: next, ...fields } }, { writeConcern });
@@ -125,6 +137,12 @@ export async function settleResidency7291(input: {
   }
   if (stage === 'PREPARED') {
     if (!canDispatch || (!included && !studio?.onlinePaymentEnabled) || !await quota.mayStart(command)) return pending;
+    let bookingDispatch: BookingDispatchSnapshot | undefined;
+    if (input.bookingDispatchReviewEnabled) {
+      const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
+      bookingDispatch = history && captureBookingDispatchSnapshot(command, [...history.values()], Date.now());
+      if (!bookingDispatch) return pending;
+    }
     try {
       if (!await input.claimAdmissionDispatch()) return pending;
     } catch (failure) {
@@ -132,10 +150,14 @@ export async function settleResidency7291(input: {
       throw failure;
     }
     if (included && !await quota.ensureBookingDispatchClaim(command)) return pending;
-    if (!await advance(stage, 'BOOKING_DISPATCHED')) return pending;
+    const dispatchBeforeMs = bookingDispatch && Math.min(bookingDispatch.leaseUntil, command.target.startsAt);
+    const dispatchWindowOpen = () => dispatchBeforeMs === undefined || Date.now() < dispatchBeforeMs;
+    if (!dispatchWindowOpen() || !await advance(stage, 'BOOKING_DISPATCHED', bookingDispatch && { bookingDispatch })) return pending;
+    if (!dispatchWindowOpen()) return pending;
     const booking = await provider.createExerciseBooking({ exerciseId: command.target.exerciseId,
-      clientId: command.clientId, phone: input.phone, forbidRedirect: true });
-    if (booking.outcome !== 'CREATED') return pending;
+      clientId: command.clientId, phone: input.phone, forbidRedirect: true,
+      ...(dispatchBeforeMs !== undefined ? { dispatchBeforeMs } : {}) });
+    if (booking.outcome !== 'CREATED' || !dispatchWindowOpen()) return pending;
     bookingId = booking.bookingId;
     if (included && !await quota.recordBooking(command, bookingId)) return pending;
     if (!await advance('BOOKING_DISPATCHED', 'BOOKING_LINKED', { bookingId })) return pending;
@@ -218,6 +240,31 @@ export async function settleResidency7291(input: {
   return decision.kind === 'INCLUDED' && decision.attempt.phase === 'CONSUMED'
     && decision.attempt.bookingId === bookingId && decision.attempt.transactionId === transactionId
     ? { state: 'CONFIRMED', ...receipt } : pending;
+}
+
+async function observeBookingDispatch(command: ResidencyEntryCommand, snapshot: BookingDispatchSnapshot,
+  _id: string, provider: VivaAdminService, attempts: Collection<Residency7291Attempt>) {
+  const now = Date.now();
+  const slot = bookingDispatchReviewSlot(command, snapshot, now);
+  if (!slot) return;
+  const field = `bookingDispatch.${slot}`;
+  const guard = { _id, stage: 'BOOKING_DISPATCHED' as const, bookingId: { $exists: false },
+    'bookingDispatch.preDigest': snapshot.preDigest, [field]: { $exists: false },
+    ...(slot === 'followupReview' ? { 'bookingDispatch.review.checkedAt': snapshot.review?.checkedAt,
+      'bookingDispatch.review.state': 'ABSENT_SUSPECTED' } : {})
+  };
+  const lease = now + BOOKING_REVIEW_BACKOFF_MS;
+  const claimed = await attempts.updateOne({ ...guard, $or: [
+    { 'bookingDispatch.reviewLeaseUntil': { $exists: false } },
+    { 'bookingDispatch.reviewLeaseUntil': { $lte: now } }
+  ] }, { $set: { 'bookingDispatch.reviewLeaseUntil': lease } }, { writeConcern });
+  if (claimed.modifiedCount !== 1) return;
+  const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
+  const checkedAt = Date.now();
+  const review = history && checkedAt < lease
+    && reviewBookingDispatch(command, snapshot, [...history.values()], checkedAt);
+  if (review) await attempts.updateOne({ ...guard, 'bookingDispatch.reviewLeaseUntil': lease },
+    { $set: { [field]: review } }, { writeConcern });
 }
 
 function isAuthoritativeAdmissionRefusal(failure: unknown): boolean {
