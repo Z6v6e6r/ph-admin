@@ -95,6 +95,9 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
     { name: 'zero WAITING with promotion instead of manual discount', amountMinor: 0, discountSource: 'PROMO' },
     { name: 'paid card control', amountMinor: 79000, state: 'CONFIRMED' },
     { name: 'paid 790 Viva CARD_ONLINE and amountKopecks shape', amountMinor: 79000, state: 'CONFIRMED', liveShape: true },
+    { name: 'Viva CARD_ONLINE with rejected acquiring is not paid', amountMinor: 79000, liveShape: true, cardStatus: 'REJECTED' },
+    { name: 'Viva CARD_ONLINE with pending acquiring is not paid', amountMinor: 79000, liveShape: true, cardStatus: 'PENDING' },
+    { name: 'Viva CARD_ONLINE without acquiring readback is not paid', amountMinor: 79000, liveShape: true, missingCard: true },
     { name: 'explicit foreign currency in Viva receipt fails closed', amountMinor: 79000, wrongCurrency: true },
     { name: 'paid card readback after expiry', amountMinor: 79000, state: 'CONFIRMED', noDispatch: true },
     { name: '790 ₽ opens the correctly bound payment link', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true },
@@ -132,7 +135,8 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
         paymentLegs: amount ? scenario.liveShape ? [{ source: 'CARD_ONLINE', amountKopecks: amount }]
           : [{ type: scenario.paymentType ?? 'CARD', status: 'PAID', amount: scenario.legAmount ?? amount }] : [],
         cardPaymentInfo: scenario.payable ? { status: 'PENDING', paymentUrl: scenario.wrongHost
-          ? 'https://other.invalid/example' : 'https://pay.vivacrm.ru/fixture' } : undefined,
+          ? 'https://other.invalid/example' : 'https://pay.vivacrm.ru/fixture' }
+          : amount && scenario.liveShape && !scenario.missingCard ? { status: scenario.cardStatus ?? 'CONFIRMED' } : undefined,
         paymentDueDate: scenario.payable ? new Date(Date.now() + 60_000).toISOString() : undefined,
         purchasedServices: amount && !scenario.missingPurchase && !scenario.payable ? [{ ...transaction.purchasedServices[0], cost: amount,
           bookingId: scenario.wrongPurchaseBooking ? 'another-booking' : bookingId,
