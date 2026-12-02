@@ -62,12 +62,14 @@ export function readResidency7291ZeroEvidence(input: {
     || line.cost !== basePriceMinor || line.discount !== basePriceMinor
     || discount.source !== 'MANUAL' || discount.amount !== basePriceMinor
     || !Array.isArray(line.paymentBookingIds) || line.paymentBookingIds.length !== 1
-    || line.paymentBookingIds[0] !== bookingId || line.clientBookingId !== bookingId
+    || line.paymentBookingIds[0] !== bookingId || (line.clientBookingId !== undefined && line.clientBookingId !== bookingId)
+    || (line.linkedExerciseId != null && line.linkedExerciseId !== exerciseId)
     || record(service.product)?.id !== VIVA_RESIDENT_DAY_SERVICE || service.bookingId !== bookingId
-    || service.transactionFormat !== 'BOOKING_PAYMENT_SERVICE' || service.cost !== 0
+    || (service.transactionFormat !== undefined && service.transactionFormat !== 'BOOKING_PAYMENT_SERVICE') || service.cost !== 0
     || booking.id !== bookingId || booking.transactionId !== transactionId
     || booking.exerciseId !== exerciseId || record(booking.studio)?.id !== studioId
     || record(booking.client)?.id !== clientId || record(booking.exerciseDirection)?.id !== 7291
+    || record(booking.exerciseType)?.id !== 839
     || booking.paymentType !== 'ONE_TIME' || booking.cost !== 0
     || booking.clientSubscriptionId !== null || booking.freeVisitId !== null
     || (transaction.appliedSubscriptionIds !== undefined

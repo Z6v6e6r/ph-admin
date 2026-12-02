@@ -1895,6 +1895,38 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  async readResidency7291Studio(studioId: string): Promise<{ organizationId: string; onlinePaymentEnabled: boolean }> {
+    exactProviderId([studioId]);
+    const read = await this.residencyAdminReader(Date.now() + 8000);
+    const studio = await read(`/api/v1/studios/${encodeURIComponent(studioId)}`);
+    exactProviderId([studio.id], studioId);
+    const organization = providerObject(studio.organization);
+    const organizationId = exactProviderId([organization.id]);
+    if (organization.currency !== 'RUB' || typeof organization.onlinePaymentEnabled !== 'boolean') {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_7291_STUDIO_UNVERIFIED' });
+    }
+    return { organizationId, onlinePaymentEnabled: organization.onlinePaymentEnabled };
+  }
+
+  async readResidency7291Booking(input: {
+    clientId: string; exerciseId: string; bookingId: string;
+  }): Promise<Record<string, unknown> | undefined> {
+    const { clientId, exerciseId, bookingId } = input;
+    [clientId, exerciseId, bookingId].forEach(value => exactProviderId([value]));
+    const read = await this.residencyAdminReader(Date.now() + 8000);
+    const rows = await this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/bookings`,
+      { includeCanceled: 'true' }, 100, 25, row => exactProviderId([row.id, row.bookingId]));
+    const booking = rows.get(bookingId);
+    if (!booking || booking.id !== bookingId) return undefined;
+    const client = this.isRecord(booking.client) ? booking.client : undefined;
+    const exercise = this.isRecord(booking.exercise) ? booking.exercise : undefined;
+    exactProviderId([client?.id, booking.clientId], clientId);
+    exactProviderId([exercise?.id, booking.exerciseId], exerciseId);
+    const direction = this.isRecord(booking.exerciseDirection) ? booking.exerciseDirection : undefined;
+    const type = this.isRecord(booking.exerciseType) ? booking.exerciseType : undefined;
+    return direction?.id === 7291 && type?.id === 839 ? booking : undefined;
+  }
+
   async findResidency7291Transaction(input: {
     clientId: string; studioId: string; bookingId: string; discountReason: string; zero: boolean;
   }): Promise<string | undefined> {
@@ -1924,7 +1956,9 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         if (row.discountReason !== input.discountReason) continue;
         if (this.unwrapRecord(row.client)?.id !== input.clientId || row.paymentMethod !== paymentMethod) return undefined;
         const line = Array.isArray(row.products) && row.products.length === 1 ? this.unwrapRecord(row.products[0]) : undefined;
-        if (line?.id !== VIVA_RESIDENT_DAY_SERVICE || line.clientBookingId !== input.bookingId) return undefined;
+        if (line?.id !== VIVA_RESIDENT_DAY_SERVICE || !Array.isArray(line.paymentBookingIds)
+          || line.paymentBookingIds.length !== 1 || line.paymentBookingIds[0] !== input.bookingId
+          || (line.clientBookingId !== undefined && line.clientBookingId !== input.bookingId)) return undefined;
         matches.add(rowId);
       }
       if (page + 1 >= pages) return seen.size === total && matches.size === 1 ? [...matches][0] : undefined;

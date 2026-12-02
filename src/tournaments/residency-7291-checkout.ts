@@ -6,7 +6,7 @@ import { readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from './resi
 
 type Stage = 'UNPRICED' | 'ADMISSION_PREPARED' | 'ADMISSION_DISPATCHED' | 'REFUSED' | 'PREPARED' | 'BOOKING_DISPATCHED' | 'BOOKING_LINKED' | 'PAYMENT_DISPATCHED' | 'PAYMENT_LINKED' | 'ZERO_CONFIRM_DISPATCHED';
 export type Residency7291Attempt = { _id: string; command: ResidencyEntryCommand; amountMinor?: number; visitsBefore: number;
-  stage: Stage; bookingId?: string; transactionId?: string };
+  stage: Stage; organizationId: string; bookingId?: string; transactionId?: string };
 type Result = { state: 'PENDING_CONFIRMATION' } | { state: 'QUOTE_CHANGED' } | { state: 'ADMISSION_REFUSED' }
   | { state: 'PAYMENT_REQUIRED' | 'CONFIRMED'; bookingId: string; transactionId: string; amountMinor: number; paymentUrl?: string };
 type Row = Record<string, any>;
@@ -40,9 +40,12 @@ export async function settleResidency7291(input: {
   const { command, provider, attempts, quota, visitsNow, expectedAmountMinor } = input;
   const _id = attemptId(command.tenantId, command.clientId, command.requestOperationId);
   let attempt = await attempts.findOne({ _id }, readOptions);
+  const studio = input.newDispatchEnabled
+    ? await provider.readResidency7291Studio(command.target.studioId).catch(() => undefined) : undefined;
   if (!attempt) {
-    if (!input.newDispatchEnabled || visitsNow === undefined) return pending;
-    const candidate: Residency7291Attempt = { _id, command, visitsBefore: visitsNow, stage: 'UNPRICED' };
+    if (!studio || visitsNow === undefined || (expectedAmountMinor && !studio.onlinePaymentEnabled)) return pending;
+    const candidate: Residency7291Attempt = { _id, command, organizationId: studio.organizationId,
+      visitsBefore: visitsNow, stage: 'UNPRICED' };
     try {
       await attempts.insertOne(candidate, { writeConcern });
       attempt = candidate;
@@ -51,10 +54,10 @@ export async function settleResidency7291(input: {
       attempt = await attempts.findOne({ _id }, readOptions);
     }
   }
-  if (!attempt || JSON.stringify(attempt.command) !== JSON.stringify(command)) return pending;
-  const { visitsBefore } = attempt;
+  if (!attempt || typeof attempt.organizationId !== 'string' || JSON.stringify(attempt.command) !== JSON.stringify(command)) return pending;
+  const { visitsBefore, organizationId } = attempt;
   let { amountMinor, stage, bookingId, transactionId } = attempt;
-  const canDispatch = input.newDispatchEnabled && visitsBefore === visitsNow;
+  const canDispatch = studio?.organizationId === organizationId && visitsBefore === visitsNow;
   const advance = async (stage: Stage, next: Stage, fields: Partial<Residency7291Attempt> = {}) => {
     const result = await attempts.updateOne({ _id, stage }, { $set: { stage: next, ...fields } }, { writeConcern });
     return result.modifiedCount === 1;
@@ -121,7 +124,7 @@ export async function settleResidency7291(input: {
     }
   }
   if (stage === 'PREPARED') {
-    if (!canDispatch || !await quota.mayStart(command)) return pending;
+    if (!canDispatch || (!included && !studio?.onlinePaymentEnabled) || !await quota.mayStart(command)) return pending;
     try {
       if (!await input.claimAdmissionDispatch()) return pending;
     } catch (failure) {
@@ -139,7 +142,8 @@ export async function settleResidency7291(input: {
     stage = 'BOOKING_LINKED';
   }
   if (stage === 'BOOKING_LINKED' && bookingId) {
-    if (!canDispatch || (included && !await quota.ensurePaymentDispatchClaim(command, bookingId))
+    if (!canDispatch || (!included && !studio?.onlinePaymentEnabled)
+      || (included && !await quota.ensurePaymentDispatchClaim(command, bookingId))
       || !await advance(stage, 'PAYMENT_DISPATCHED')) return pending;
     const checkout = await provider.createBookingPaymentCheckout({ clientId: command.clientId, clientPhone: input.phone,
       studioId: command.target.studioId, bookingIds: [bookingId], paymentMethod: included ? 'NO_PAYMENT' : 'SMS',
@@ -156,10 +160,10 @@ export async function settleResidency7291(input: {
       studioId: command.target.studioId, bookingId, discountReason, zero: included }).catch(() => undefined);
     if (!candidate) return pending;
     const observed = await provider.readTournamentCopayTransaction(candidate).catch(() => undefined);
-    const roster = await provider.readActiveExerciseBookings(command.target.exerciseId).catch(() => []);
-    const rows = roster.filter(row => row.id === bookingId);
-    if (rows.length !== 1 || !record(observed)
-      || !matchesWire(command, { bookingId, transactionId: candidate, amountMinor }, observed, rows[0], included)
+    const booking = await provider.readResidency7291Booking({ clientId: command.clientId, exerciseId: command.target.exerciseId, bookingId })
+      .catch(() => undefined);
+    if (!booking || !record(observed)
+      || !matchesWire(command, { bookingId, transactionId: candidate, amountMinor, organizationId }, observed, booking, included)
       || !['WAITING', 'UNPAID', 'PAID'].includes(observed.status)) return pending;
     if (included && !await quota.recordPayment(command, bookingId, candidate)) return pending;
     if (!await advance(stage, 'PAYMENT_LINKED', { transactionId: candidate })) return pending;
@@ -167,24 +171,25 @@ export async function settleResidency7291(input: {
     stage = 'PAYMENT_LINKED';
   }
   if (!bookingId || !transactionId || (stage !== 'PAYMENT_LINKED' && stage !== 'ZERO_CONFIRM_DISPATCHED')) return pending;
-  const linked = { bookingId, transactionId, amountMinor };
+  const receipt = { bookingId, transactionId, amountMinor };
+  const linked = { ...receipt, organizationId };
   const read = async () => {
-    const [transaction, roster] = await Promise.all([
-      provider.readTournamentCopayTransaction(linked.transactionId), provider.readActiveExerciseBookings(command.target.exerciseId)
+    const [transaction, booking] = await Promise.all([
+      provider.readTournamentCopayTransaction(linked.transactionId),
+      provider.readResidency7291Booking({ clientId: command.clientId, exerciseId: command.target.exerciseId, bookingId: linked.bookingId })
     ]);
-    const owned = roster.filter(row => row.id === linked.bookingId);
-    return { transaction, booking: owned.length === 1 ? owned[0] : undefined };
+    return { transaction, booking };
   };
   let observed = await read().catch(() => undefined);
   if (!observed || !record(observed.transaction) || !record(observed.booking)) return pending;
   if (!included) {
     const { transaction, booking } = observed;
-    if (isResidency7291Paid(command, linked, transaction, booking)) return { state: 'CONFIRMED', ...linked };
+    if (isResidency7291Paid(command, linked, transaction, booking)) return { state: 'CONFIRMED', ...receipt };
     if (!matchesWire(command, linked, transaction, booking, false)) return pending;
     const paymentUrl = safePaymentUrl(transaction.cardPaymentInfo?.paymentUrl);
     return paymentUrl && transaction.cardPaymentInfo?.status === 'PENDING'
       && Date.parse(transaction.paymentDueDate) > Date.now() && ['WAITING', 'UNPAID'].includes(transaction.status)
-      ? { state: 'PAYMENT_REQUIRED', ...linked, paymentUrl } : pending;
+      ? { state: 'PAYMENT_REQUIRED', ...receipt, paymentUrl } : pending;
   }
   if (observed.transaction.status === 'WAITING' && stage === 'PAYMENT_LINKED' && canDispatch
     && matchesWire(command, linked, observed.transaction, observed.booking, true)
@@ -192,7 +197,8 @@ export async function settleResidency7291(input: {
     try { await provider.confirmResidencyZeroTransaction(transactionId); } catch { return pending; }
     observed = await read().catch(() => undefined);
   }
-  if (!observed) return pending;
+  if (!observed || !record(observed.transaction) || !record(observed.booking)
+    || !matchesWire(command, linked, observed.transaction, observed.booking, true)) return pending;
   // Read the exact visit count again after the provider mutation, never substitute the earlier count.
   const fresh = await provider.readResidencySubscriptionEvidence({ clientId: command.clientId,
     clientSubscriptionId: command.clientSubscriptionId, studioId: command.target.studioId }).catch(() => undefined);
@@ -202,11 +208,11 @@ export async function settleResidency7291(input: {
     currency: 'RUB', ...observed, visitsBefore: { subscriptionId: command.clientSubscriptionId, visitsLeft: visitsBefore },
     visitsAfter: { subscriptionId: command.clientSubscriptionId, visitsLeft: after } });
   if (!proof) return pending;
-  if (await quota.consume(command, bookingId, transactionId, proof)) return { state: 'CONFIRMED', ...linked };
+  if (await quota.consume(command, bookingId, transactionId, proof)) return { state: 'CONFIRMED', ...receipt };
   const decision = await quota.reserve(command);
   return decision.kind === 'INCLUDED' && decision.attempt.phase === 'CONSUMED'
     && decision.attempt.bookingId === bookingId && decision.attempt.transactionId === transactionId
-    ? { state: 'CONFIRMED', ...linked } : pending;
+    ? { state: 'CONFIRMED', ...receipt } : pending;
 }
 
 function isAuthoritativeAdmissionRefusal(failure: unknown): boolean {
@@ -219,7 +225,7 @@ function isAuthoritativeAdmissionRefusal(failure: unknown): boolean {
   ].includes(response.code);
 }
 
-type LinkedPayment = { bookingId: string; transactionId: string; amountMinor: number };
+type LinkedPayment = { bookingId: string; transactionId: string; amountMinor: number; organizationId: string };
 type WireTarget = Pick<ResidencyEntryCommand, 'tenantId' | 'clientId' | 'requestOperationId'>
   & { target: Pick<ResidencyEntryCommand['target'], 'studioId' | 'exerciseId' | 'basePriceMinor'> };
 
@@ -228,20 +234,31 @@ export function isResidency7291Paid(command: WireTarget, linked: LinkedPayment, 
   return transaction.status === 'PAID' && booking.transactionId === linked.transactionId && booking.settled === true
     && booking.paymentType === 'ONE_TIME' && booking.cost === linked.amountMinor
     && Array.isArray(transaction.paymentLegs) && transaction.paymentLegs.length === 1
-    && transaction.paymentLegs[0]?.type === 'CARD' && transaction.paymentLegs[0]?.status === 'PAID'
-    && transaction.paymentLegs[0]?.amount === linked.amountMinor
+    && exactCardLeg(transaction.paymentLegs[0], linked.amountMinor)
     && record(booking.bookingSettlement) && booking.bookingSettlement.status === 'PAID' && booking.bookingSettlement.outstanding === 0;
+}
+
+function exactCardLeg(leg: unknown, amount: number): boolean {
+  if (!record(leg) || (leg.type !== undefined && leg.type !== 'CARD')
+    || (leg.status !== undefined && leg.status !== 'PAID')
+    || (leg.amount !== undefined && leg.amount !== amount)
+    || (leg.amountKopecks !== undefined && leg.amountKopecks !== amount)) return false;
+  return leg.source === undefined ? leg.type === 'CARD' && leg.status === 'PAID' && leg.amount === amount
+    : leg.source === 'CARD_ONLINE' && leg.amountKopecks === amount;
 }
 
 function matchesWire(command: WireTarget, linked: LinkedPayment,
   tx: Row, booking: Row, zero: boolean): boolean {
   const { target, tenantId, clientId, requestOperationId } = command;
-  const { bookingId, transactionId, amountMinor } = linked;
+  const { bookingId, transactionId, amountMinor, organizationId } = linked;
   const line = tx.products?.[0];
   const discount = target.basePriceMinor - amountMinor;
   const discountParts = line?.discountParts;
+  const unsettledCard = !zero && ['WAITING', 'UNPAID'].includes(tx.status);
   return tx.id === transactionId && tx.client?.id === clientId && tx.paymentStudio?.id === target.studioId
-    && tx.paymentMethod === (zero ? 'NO_PAYMENT' : 'SMS') && tx.currency === 'RUB'
+    && tx.organization?.id === organizationId && (tx.currency === undefined || tx.currency === 'RUB')
+    && (tx.organization?.currency === undefined || tx.organization.currency === 'RUB')
+    && tx.paymentMethod === (zero ? 'NO_PAYMENT' : 'SMS')
     && tx.discountReason === `Residency 7291 ${attemptId(tenantId, clientId, requestOperationId)}`
     && tx.sum === target.basePriceMinor && tx.discount === discount && tx.toPay === amountMinor && tx.deposit === 0
     && (!zero || tx.status === 'PAID' || booking.settled === false)
@@ -252,16 +269,19 @@ function matchesWire(command: WireTarget, linked: LinkedPayment,
     && line.type === 'SERVICE' && line.count === 1 && line.cost === target.basePriceMinor && line.discount === discount
     && Array.isArray(discountParts) && discountParts.length === 1
     && discountParts[0]?.source === 'MANUAL' && discountParts[0]?.amount === discount
-    && line.refunded === false && line.refundStatus === 'NONE'
+    && (line.refunded === false || (unsettledCard && line.refunded === null))
+    && (line.refundStatus === 'NONE' || (unsettledCard && line.refundStatus === null))
     && Array.isArray(line.paymentBookingIds) && line.paymentBookingIds.length === 1 && line.paymentBookingIds[0] === bookingId
-    && line.clientBookingId === bookingId
+    && (line.clientBookingId === undefined || line.clientBookingId === bookingId)
+    && (line.linkedExerciseId == null || line.linkedExerciseId === target.exerciseId)
     && (booking.transactionId == null || booking.transactionId === transactionId)
     && (!zero || tx.status === 'PAID' || booking.paymentType === 'ON_PLACE')
     && (!zero || (Array.isArray(tx.paymentLegs) && tx.paymentLegs.length === 0
       && tx.acquiringRrnCode == null && tx.acquiringAuthCode == null))
     && matchesPurchasedService(tx, booking, linked)
     && booking.id === bookingId && booking.exerciseId === target.exerciseId && booking.studio?.id === target.studioId
-    && booking.client?.id === clientId && booking.exerciseDirection?.id === 7291 && booking.isCancelled === false
+    && booking.client?.id === clientId && booking.exerciseDirection?.id === 7291 && booking.exerciseType?.id === 839
+    && booking.isCancelled === false
     && booking.cancelled !== true && booking.canceled !== true
     && booking.clientSubscriptionId === null && booking.freeVisitId === null;
 }
@@ -272,7 +292,8 @@ function matchesPurchasedService(tx: Row, booking: Row, linked: LinkedPayment): 
   if (!Array.isArray(services) || services.length !== 1) return false;
   const [service] = services;
   return record(service) && service.product?.id === VIVA_RESIDENT_DAY_SERVICE
-    && service.bookingId === linked.bookingId && service.transactionFormat === 'BOOKING_PAYMENT_SERVICE'
+    && service.bookingId === linked.bookingId
+    && (service.transactionFormat === undefined || service.transactionFormat === 'BOOKING_PAYMENT_SERVICE')
     && service.cost === linked.amountMinor && typeof service.oneTimeId === 'string' && service.oneTimeId.length > 0
     && (booking.clientOneTimeId === service.oneTimeId || (tx.status !== 'PAID' && booking.clientOneTimeId == null));
 }
