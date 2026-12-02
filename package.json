@@ -8,8 +8,6 @@
     "test:community-event-registrations": "ts-node test/event-registrations-export.test.ts",
     "build": "tsc -p tsconfig.build.json && npm run build:client-sdk",
     "build:client-sdk": "node scripts/copy-client-sdk.mjs",
-    "verify:installable-tree": "node scripts/check-installable-tree.mjs",
-    "release:portable:build": "node scripts/build-portable-cup-package.mjs",
     "backend:release-attestation:build": "node scripts/build-backend-release-attestation.mjs",
     "subscriptions:dev-release:verify": "node scripts/verify-subscriptions-dev-release.mjs",
     "subscriptions:dev-system-evidence:check": "node scripts/subscriptions-dev-host-contract.mjs",

@@ -28,7 +28,7 @@ node_modules -> ../ph-admin-184/node_modules
 - ссылка удалена из индекса, в рабочем дереве её нет;
 - `.gitignore` содержит `node_modules` (без косой черты), шаблон совпадает и с каталогом, и
   со ссылкой;
-- добавлен гейт `scripts/check-installable-tree.mjs` (`npm run verify:installable-tree`),
+- добавлен гейт `scripts/check-installable-tree.mjs` (`node scripts/check-installable-tree.mjs`),
   который падает, если в индексе появится дерево зависимостей, внешняя или висячая ссылка,
   либо рассинхронизированный `package-lock.json`;
 - гейт выполняется в CI до `npm ci` в рабочих процессах `game-restrictions`,
@@ -55,7 +55,7 @@ npm ci --ignore-scripts --cache ./.npm-cache
 ## 3. Сборка переносимого пакета
 
 ```bash
-npm run release:portable:build -- \
+node scripts/build-portable-cup-package.mjs \
   --out outputs/level-83-installable-20261202/release \
   --sha <candidate-sha> \
   --cache ./.npm-cache \
