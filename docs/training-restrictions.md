@@ -44,11 +44,11 @@
 
 ```sh
 # Только проверка (ничего не создаёт), безопасно для production:
-TRAINING_RESTRICTIONS_MONGODB_URI=... npm run training-restrictions:indexes:check
+TRAINING_RESTRICTIONS_MONGODB_URI=... node scripts/training-restrictions-indexes.mjs --check
 
 # Создание/доведение индексов; требует явного подтверждения:
 TRAINING_RESTRICTIONS_MONGODB_URI=... TRAINING_RESTRICTIONS_INDEX_APPLY=CONFIRM \
-  npm run training-restrictions:indexes:apply
+  node scripts/training-restrictions-indexes.mjs --apply
 ```
 
 Скрипт `scripts/training-restrictions-indexes.mjs` создаёт только индексы, не меняет данные,
@@ -287,9 +287,9 @@ x-cup-training-eligibility-token: <TRAINING_ELIGIBILITY_INTEGRATION_TOKEN>
 0. При наличии доверенного read-only доступа проверить каталог Viva:
    `node scripts/training-catalog-readonly-check.mjs --live` (см. раздел 11). Без доступа
    зафиксировать зависимость и использовать сохранённый снимок; не считать каталог live-истиной.
-1. Создать индексы (раздел 2) при выключенных флагах: `training-restrictions:indexes:check`, затем
-   `training-restrictions:indexes:apply` с `TRAINING_RESTRICTIONS_INDEX_APPLY=CONFIRM`; проверить
-   имена после рестарта. Скрипт не меняет данные и идемпотентен.
+1. Создать индексы (раздел 2) при выключенных флагах: `node scripts/training-restrictions-indexes.mjs --check`,
+   затем `node scripts/training-restrictions-indexes.mjs --apply` с `TRAINING_RESTRICTIONS_INDEX_APPLY=CONFIRM`;
+   проверить имена после рестарта. Скрипт не меняет данные и идемпотентен.
 2. Задать `TRAINING_ELIGIBILITY_INTEGRATION_TOKEN` (новый секрет, ≥32 символа; не переиспользовать
    старые/скомпрометированные значения).
 3. Включить `TRAINING_RESTRICTIONS_ADMIN_ENABLED=true` (+ существующий `PLAYER_RATING_ADMIN_ENABLED=true`)
@@ -307,11 +307,13 @@ x-cup-training-eligibility-token: <TRAINING_ELIGIBILITY_INTEGRATION_TOKEN>
 
 ```sh
 npx tsc -p tsconfig.build.json --noEmit --incremental false
-npm run test:training-restrictions     # catalog + service + admin UI contract
-npm run test:training-restrictions:mongo
+npx ts-node test/training-type-catalog.service.test.ts && \
+  npx ts-node test/training-restrictions.service.test.ts && \
+  node --test test/training-restrictions-admin-ui.test.mjs
+npx ts-node test/training-restrictions.integration.test.ts
 ```
 
-`test:training-restrictions:mongo` требует одноразовый Mongo replica set и явные переменные:
+`npx ts-node test/training-restrictions.integration.test.ts` требует одноразовый Mongo replica set и явные переменные:
 
 ```sh
 docker run --detach --name phab-training-mongo --publish 127.0.0.1:27020:27017 \
@@ -321,7 +323,7 @@ docker exec phab-training-mongo mongosh --quiet --eval \
 
 TRAINING_RESTRICTIONS_TEST_MONGODB_URI='mongodb://127.0.0.1:27020/?replicaSet=rs0&directConnection=true' \
 TRAINING_RESTRICTIONS_TEST_MONGODB_DB="phab_training_ci_$$_$(openssl rand -hex 16)" \
-  npm run test:training-restrictions:mongo
+  npx ts-node test/training-restrictions.integration.test.ts
 ```
 
 Интеграционный тест поднимает реальный Nest HTTP app и реальный Mongo, подменяет только Viva и
@@ -372,4 +374,3 @@ CACHED/UNAVAILABLE, мобильную раскладку, отсутствие 
 - `ruleRevision`/`sourceRevision` не обязательны для MVP; правило и журнал уже несут
   ревизию набора, а recovery привязан к original operation.
 - Точный контракт для Codex: `docs/level-03-training-eligibility-api-contract.md`.
-

@@ -44,7 +44,10 @@ jobs:
       - name: Typecheck
         run: npx tsc -p tsconfig.build.json --noEmit --incremental false
       - name: Catalog, rules, guard and admin UI contract
-        run: npm run test:training-restrictions
+        run: |
+          npx ts-node test/training-type-catalog.service.test.ts
+          npx ts-node test/training-restrictions.service.test.ts
+          node --test test/training-restrictions-admin-ui.test.mjs
       - name: Start disposable Mongo replica set
         run: |
           docker run --detach --name phab-training-mongo --publish 127.0.0.1:27020:27017 mongo:7 --replSet rs0 --bind_ip_all
@@ -62,7 +65,7 @@ jobs:
         run: |
           export TRAINING_RESTRICTIONS_TEST_MONGODB_URI='mongodb://127.0.0.1:27020/?replicaSet=rs0&directConnection=true'
           export TRAINING_RESTRICTIONS_TEST_MONGODB_DB="phab_training_ci_$$_$(openssl rand -hex 16)"
-          npm run test:training-restrictions:mongo
+          npx ts-node test/training-restrictions.integration.test.ts
       - name: Stop disposable Mongo
         if: always()
         run: docker rm --force --volumes phab-training-mongo || true

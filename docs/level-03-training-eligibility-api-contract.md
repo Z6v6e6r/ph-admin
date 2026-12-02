@@ -291,8 +291,10 @@ SHADOW (would deny, not enforced):
 ## 10. Проверки кандидата
 
 ```sh
-npm run test:training-restrictions        # catalog + service + admin UI
-npm run test:training-restrictions:mongo  # real Mongo + Nest HTTP integration
+npx ts-node test/training-type-catalog.service.test.ts
+npx ts-node test/training-restrictions.service.test.ts
+node --test test/training-restrictions-admin-ui.test.mjs
+npx ts-node test/training-restrictions.integration.test.ts  # real Mongo + Nest HTTP integration
 npx tsc -p tsconfig.build.json --noEmit --incremental false
 ```
 
