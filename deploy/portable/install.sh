@@ -145,14 +145,33 @@ if ! restart_and_check; then
   exit 6
 fi
 
+# Retention must never break the documented rollback: the release recorded in
+# `previous` stays available whatever its age, exactly like the active release.
+# Only the newest KEEP unprotected releases are kept; --keep 0 disables pruning.
 if [ "$KEEP" -gt 0 ]; then
   ACTIVE_RELEASE="$(basename "$(readlink "$TARGET/current")")"
-  ls -1t "$RELEASES_DIR" | tail -n +"$((KEEP + 1))" | while IFS= read -r release; do
+  PREVIOUS_RELEASE=""
+  if [ -L "$TARGET/previous" ]; then
+    PREVIOUS_RELEASE="$(basename "$(readlink "$TARGET/previous")")"
+  fi
+  RETENTION_LIST="$TARGET/.retention.list"
+  ls -1t "$RELEASES_DIR" > "$RETENTION_LIST"
+  kept=0
+  while IFS= read -r release; do
     [ -n "$release" ] || continue
+    if [ -n "$PREVIOUS_RELEASE" ] && [ "$release" = "$PREVIOUS_RELEASE" ]; then
+      log "retaining previous release $release"
+      continue
+    fi
     [ "$release" = "$ACTIVE_RELEASE" ] && continue
+    kept=$((kept + 1))
+    if [ "$kept" -le "$KEEP" ]; then
+      continue
+    fi
     log "pruning old release $release"
     rm -rf "${RELEASES_DIR:?}/$release"
-  done
+  done < "$RETENTION_LIST"
+  rm -f "$RETENTION_LIST"
 fi
 
 log "installed $RELEASE_ID from candidate $CANDIDATE"
