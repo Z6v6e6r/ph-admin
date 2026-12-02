@@ -33,6 +33,7 @@ export async function settleResidency7291(input: {
   formAdmission: () => Promise<void>;
   readAdmission?: () => Promise<boolean>;
   claimAdmissionDispatch: () => Promise<boolean>;
+  canContinueDispatch: () => Promise<boolean>;
   releaseAdmissionBeforeDispatch?: () => Promise<boolean>;
   newDispatchEnabled: boolean;
   expectedAmountMinor?: number;
@@ -142,7 +143,7 @@ export async function settleResidency7291(input: {
     stage = 'BOOKING_LINKED';
   }
   if (stage === 'BOOKING_LINKED' && bookingId) {
-    if (!canDispatch || (!included && !studio?.onlinePaymentEnabled)
+    if (!canDispatch || (!included && !studio?.onlinePaymentEnabled) || !await input.canContinueDispatch()
       || (included && !await quota.ensurePaymentDispatchClaim(command, bookingId))
       || !await advance(stage, 'PAYMENT_DISPATCHED')) return pending;
     const checkout = await provider.createBookingPaymentCheckout({ clientId: command.clientId, clientPhone: input.phone,
@@ -198,6 +199,7 @@ export async function settleResidency7291(input: {
   }
   if (observed.transaction.status === 'WAITING' && stage === 'PAYMENT_LINKED' && canDispatch
     && matchesWire(command, linked, observed.transaction, observed.booking, true)
+    && await input.canContinueDispatch()
     && await advance('PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED')) {
     try { await provider.confirmResidencyZeroTransaction(transactionId); } catch { return pending; }
     observed = await read().catch(() => undefined);
@@ -224,6 +226,7 @@ function isAuthoritativeAdmissionRefusal(failure: unknown): boolean {
   if (!(failure instanceof Error) || !('getResponse' in failure) || typeof failure.getResponse !== 'function') return false;
   const response: unknown = failure.getResponse();
   return record(response) && [
+    'RESIDENCY_7291_ADMISSION_REFUSED',
     'TOURNAMENT_RULE_OR_CAPACITY_CHANGED', 'TOURNAMENT_OPERATION_ALREADY_STARTED', 'TOURNAMENT_RULE_CHANGED',
     'LEVEL_NOT_ALLOWED', 'PLAYER_LEVEL_REQUIRED', 'PLAYER_LEVEL_UNKNOWN', 'ACTIVITY_LEVEL_INVALID',
     'PLAYER_GENDER_REQUIRED', 'GENDER_NOT_ALLOWED'

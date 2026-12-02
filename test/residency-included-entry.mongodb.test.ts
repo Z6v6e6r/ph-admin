@@ -168,13 +168,14 @@ test('real Mongo holds one included entry across events, dispatch loss and owner
         attempts: db.collection<Residency7291Attempt>('attempts'), newDispatchEnabled: true, expectedAmountMinor: 0,
         provider: { createExerciseBooking: noDispatch, readResidency7291Studio: async () =>
           ({ organizationId: 'fixture-org', onlinePaymentEnabled: true }) } as unknown as VivaAdminService,
-        formAdmission: noDispatch, claimAdmissionDispatch: noDispatch
+        formAdmission: noDispatch, claimAdmissionDispatch: noDispatch, canContinueDispatch: noDispatch
       });
       assert.deepEqual(result, { state: 'QUOTE_CHANGED' });
       for (const [index, refusal] of [
         new ConflictException({ code: 'TOURNAMENT_RULE_OR_CAPACITY_CHANGED' }),
         new ForbiddenException({ code: 'LEVEL_NOT_ALLOWED' }),
-        new ForbiddenException({ code: 'GENDER_NOT_ALLOWED' })
+        new ForbiddenException({ code: 'GENDER_NOT_ALLOWED' }),
+        new ConflictException({ code: 'RESIDENCY_7291_ADMISSION_REFUSED' })
       ].entries()) {
         const rejected = {
           ...usedToday, clientSubscriptionId: `00000000-0000-4000-8000-00000000004${index}`,
@@ -186,7 +187,7 @@ test('real Mongo holds one included entry across events, dispatch loss and owner
           attempts: db.collection<Residency7291Attempt>('attempts'), newDispatchEnabled: true, expectedAmountMinor: 0,
           provider: { createExerciseBooking: noDispatch, readResidency7291Studio: async () =>
             ({ organizationId: 'fixture-org', onlinePaymentEnabled: true }) } as unknown as VivaAdminService,
-          claimAdmissionDispatch: noDispatch, releaseAdmissionBeforeDispatch: async () => true
+          claimAdmissionDispatch: noDispatch, canContinueDispatch: noDispatch, releaseAdmissionBeforeDispatch: async () => true
         };
         let admissions = 0;
         const requests = await Promise.allSettled([1, 2].map(() => settleResidency7291({
@@ -207,7 +208,7 @@ test('real Mongo holds one included entry across events, dispatch loss and owner
         attempts: db.collection<Residency7291Attempt>('attempts'), newDispatchEnabled: true, expectedAmountMinor: 0,
         provider: { createExerciseBooking: noDispatch, readResidency7291Studio: async () =>
           ({ organizationId: 'fixture-org', onlinePaymentEnabled: true }) } as unknown as VivaAdminService,
-        claimAdmissionDispatch: noDispatch
+        claimAdmissionDispatch: noDispatch, canContinueDispatch: noDispatch
       };
       await assert.rejects(() => settleResidency7291({ ...releaseOptions,
         formAdmission: async () => { throw new ConflictException({ code: 'TOURNAMENT_RULE_OR_CAPACITY_CHANGED' }); },
