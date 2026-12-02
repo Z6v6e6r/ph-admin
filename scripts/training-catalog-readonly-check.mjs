@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -9,6 +9,7 @@ function arg(name) {
 }
 const fixturePath = arg('--fixture');
 const baselinePath = arg('--baseline');
+const outPath = arg('--out');
 const live = process.argv.includes('--live');
 const maxAgeHours = Number(arg('--max-age-hours') || process.env.TRAINING_CATALOG_MAX_AGE_HOURS || 24);
 if (!Number.isFinite(maxAgeHours) || maxAgeHours <= 0) {
@@ -17,6 +18,7 @@ if (!Number.isFinite(maxAgeHours) || maxAgeHours <= 0) {
 }
 if (!fixturePath && !live) {
   console.error('Use --fixture <provider-json> for an offline check or --live for the existing trusted read-only path');
+  console.error('Optional: --baseline <snapshot-json> to diff, --out <file> to keep an evidence artifact');
   process.exit(2);
 }
 if (live && process.env.TRAINING_CATALOG_READONLY !== 'CONFIRM') {
@@ -161,6 +163,10 @@ async function main() {
     )
   };
   console.log(JSON.stringify(result, null, 2));
+  if (outPath) {
+    // Evidence only: writes a local JSON artifact, never the provider or ЦУП storage.
+    await writeFile(outPath, JSON.stringify(result, null, 2) + '\n', { encoding: 'utf8', flag: 'wx' });
+  }
   if (result.stale && baseline) process.exitCode = 1;
 }
 

@@ -6,7 +6,8 @@ Codex использует в серверных точках записи. Он
 
 - Репозиторий: `Z6v6e6r/ph-admin`
 - Ветка: `agent/level-03-training-restrictions`
-- Исходный кандидат: `387141b6` (PR #184); итоговый head — в PR #184 после CI-правок.
+- Исходный кандидат: `72ce6930` (PR #184, 9/9 CI PASS); итоговый head с bounded
+  исправлениями F1/C06 и F3/C08 — в PR #184 (точный SHA в handoff ECP #68).
 - Шкала: CUP canonical numeric `1…7`, precision 5, `padel-rating-grade-v1`.
 - Флаги: `TRAINING_LEVEL_GUARD_ENABLED`, `TRAINING_LEVEL_GUARD_SHADOW` (default OFF).
 - Секрет: `TRAINING_ELIGIBILITY_INTEGRATION_TOKEN` (≥ 32 символа, только server-to-server).
@@ -91,7 +92,13 @@ response, логи, URL или клиентский конфиг. В CORS allowl
 | `OUT_OF_RANGE` | DENY | false | уровень ниже/выше диапазона |
 | `LEVEL_UNKNOWN` | DENY | false | canonical read успешен, уровня нет |
 | `LEVEL_IDENTITY_CONFLICT` | DENY | false | противоречивая идентичность/состояние |
-| `SOURCE_UNAVAILABLE` | DENY | true | правило/уровень/каталог недостоверны |
+| `SOURCE_UNAVAILABLE` | DENY | true* | правило/уровень/каталог недостоверны |
+
+\* `retryable=true` для сбоя каталога/хранилища. В SHADOW отказ разрешения target
+(неизвестный/deleted/PERSONAL тип, устаревший admission-снимок каталога) отдаётся как
+HTTP 200 `SOURCE_UNAVAILABLE`, `retryable=false`, `enforced=false`, `shadow=true`:
+наблюдение не должно блокировать запись через non-200. В ENFORCE те же случаи остаются
+`404/400/409/200 SOURCE_UNAVAILABLE` по таблице §2.3.
 | `GUARD_DISABLED` | ALLOW | false | OFF; не доказательство допуска |
 
 Инварианты:
@@ -115,6 +122,7 @@ response, логи, URL или клиентский конфиг. В CORS allowl
 | 404 | `TRAINING_TYPE_NOT_FOUND` | типа нет в актуальном/сохранённом каталоге |
 | 409 | `TRAINING_TYPE_DELETED` | тип помечен deleted |
 | 200 | `SOURCE_UNAVAILABLE` | каталог UNAVAILABLE; retryable=true |
+| 200 | `SOURCE_UNAVAILABLE` | SHADOW: target отклонён или snapshot каталога старше admission-bound; retryable=false, enforced=false |
 
 Для Codex: любой non-200, таймаут или невалидный JSON — **fail closed** для новой записи.
 `SOURCE_UNAVAILABLE` можно повторить с backoff; `LEVEL_UNKNOWN` и `OUT_OF_RANGE` — нет.
@@ -127,6 +135,11 @@ response, логи, URL или клиентский конфиг. В CORS allowl
 | SHADOW | false | true | считается решение, `enforced=false`, запись продолжается |
 | ENFORCE | true | false | `DENY` блокирует новую запись |
 | ENFORCE+shadow | true | true | считается решение, `enforced=false` (наблюдение) |
+
+В SHADOW любой отказ разрешения target (404/400/409) и устаревший admission-снимок
+каталога возвращаются как 200 `SOURCE_UNAVAILABLE` с `enforced=false`; `decision=DENY`
+остаётся вычисленным решением, но не блокирует. В ENFORCE target-ошибки сохраняют
+4xx/200-семантику §2.3, а stale-снимок даёт `SOURCE_UNAVAILABLE` retryable.
 
 Codex обязан логировать `code`, `enforced`, `shadow`, `requestId` и exact target. Нельзя
 превращать `enforced=false` в отказ и нельзя превращать `DENY` при HTTP 200 в allow.
@@ -176,6 +189,11 @@ entitlement reserve, создания exercise/booking, покупки прав�
   Персональные данные и телефоны не хранятся.
 - Каталог: `LIVE` → `CACHED` (stale) → `UNAVAILABLE`. Правила по сохранённым ID
   действуют при CACHED; при UNAVAILABLE admin write отклоняется, evaluate fail closed.
+- Admission freshness: CACHED-снимок старше `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS`
+  (default 86400000; возраст считается по самому старому из `observedAt`/`fetchedAt`,
+  неизвестный возраст = stale) не является authority для evaluate: guard возвращает
+  `SOURCE_UNAVAILABLE` (retryable) и не выводит отсутствие правила. Админский просмотр
+  и admin write сохраняют CACHED-fallback; это display/ops путь, не admission.
 - Каталог читается существующим `VivaAdminService.listExerciseTypes()` — только
   `GET /api/v1/exercises/types?page=0&size=500`; Viva не изменяется.
 - Тип без правила = unrestricted только если тип найден в каталоге, не deleted и GROUP.
@@ -277,7 +295,8 @@ SHADOW (would deny, not enforced):
 - [ ] Реализовать публичный error mapping из §4 без изменения цен/скидок/прав/резидентства.
 - [ ] Логировать code/enforced/shadow/requestId без токена и персональных данных.
 - [ ] Покрыть negative/compatibility/recovery тестами: deny → zero new effects; shadow →
-      запись продолжается; source outage → fail closed; paid/confirmed → не отменяется.
+      запись продолжается (включая target rejection и stale snapshot — оба HTTP 200,
+      enforced=false); source outage → fail closed; paid/confirmed → не отменяется.
 - [ ] Не включать ENFORCE в production этим PR; флаги остаются OFF.
 
 ## 9. Что не входит
@@ -302,3 +321,6 @@ npx tsc -p tsconfig.build.json --noEmit --incremental false
 подменяет только Viva и canonical level reader, и проверяет: live/cached/unavailable
 каталог, запись правила, индексы, ревизию, идемпотентность, снятие диапазона,
 переименование, новый тип, границы, shadow/OFF, 401/404/409/503 и отдачу admin UI script.
+Целевые контроли F1/C06 и F3/C08: stale CACHED → `SOURCE_UNAVAILABLE` на HTTP evaluate;
+свежий CACHED → `UNRESTRICTED`/правило работает; SHADOW + deleted target → HTTP 200,
+`enforced=false`; ENFORCE + deleted target → 409.
