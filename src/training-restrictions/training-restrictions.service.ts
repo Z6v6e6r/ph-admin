@@ -131,8 +131,13 @@ export class TrainingRestrictionsService implements OnModuleInit {
     };
   }
 
+  /**
+   * LEVEL-02 RC-AUTH: «Обновить» is an explicit operator action, so it is the only
+   * catalogue entry point that may acquire a Viva credential. Reads and the admission
+   * guard stay strict and use only authorization the process already holds.
+   */
   async refreshCatalog(): Promise<TrainingRestrictionsOverview> {
-    await this.catalog.getCatalog(true);
+    await this.catalog.getCatalog(true, { allowCredentialIssue: true });
     return this.overview();
   }
 

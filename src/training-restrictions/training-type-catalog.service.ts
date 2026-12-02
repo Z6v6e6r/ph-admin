@@ -50,7 +50,16 @@ export class TrainingTypeCatalogService {
     @Optional() private readonly vivaAdminService?: VivaAdminService
   ) {}
 
-  async getCatalog(forceRefresh = false): Promise<TrainingTypeCatalogResult> {
+  /**
+   * LEVEL-02 RC-AUTH: the default catalogue refresh is a read, so it only uses existing
+   * Viva authorization and refuses before issuing a credential. An explicit operator
+   * refresh passes allowCredentialIssue, because that action is a deliberate, authorized
+   * request rather than a passive read.
+   */
+  async getCatalog(
+    forceRefresh = false,
+    options: { allowCredentialIssue?: boolean } = {}
+  ): Promise<TrainingTypeCatalogResult> {
     const now = Date.now();
     if (!forceRefresh && this.cached && this.cached.expiresAt > now) {
       return this.cached.result;
@@ -58,7 +67,7 @@ export class TrainingTypeCatalogService {
     if (!forceRefresh && this.inflight) {
       return this.inflight;
     }
-    const pending = this.resolveCatalog(forceRefresh).finally(() => {
+    const pending = this.resolveCatalog(forceRefresh, options).finally(() => {
       if (this.inflight === pending) this.inflight = null;
     });
     this.inflight = pending;
@@ -155,7 +164,10 @@ export class TrainingTypeCatalogService {
     });
   }
 
-  private async resolveCatalog(forceRefresh: boolean): Promise<TrainingTypeCatalogResult> {
+  private async resolveCatalog(
+    forceRefresh: boolean,
+    options: { allowCredentialIssue?: boolean } = {}
+  ): Promise<TrainingTypeCatalogResult> {
     try {
       await this.repository.connect();
     } catch (error) {
@@ -164,7 +176,9 @@ export class TrainingTypeCatalogService {
 
     if (this.vivaAdminService) {
       try {
-        const live = await this.vivaAdminService.listExerciseTypes();
+        const live = await this.vivaAdminService.listExerciseTypes({
+          allowCredentialIssue: options.allowCredentialIssue === true
+        });
         this.assertUsableLiveCatalog(live);
         const deduped = this.dedupeTypes(live.types);
         if (deduped.length === 0) {
