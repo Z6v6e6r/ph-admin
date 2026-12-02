@@ -407,7 +407,7 @@ export class UiController {
       playerRatingAdminEnabled:
         String(process.env.PLAYER_RATING_ADMIN_ENABLED ?? '').trim().toLowerCase() === 'true',
       trainingRestrictionsAdminEnabled:
-        ['1', 'true', 'yes'].includes(
+        ['1', 'true', 'yes', 'on'].includes(
           String(process.env.TRAINING_RESTRICTIONS_ADMIN_ENABLED ?? '').trim().toLowerCase()
         ),
       subscriptionAdminEnabled:
