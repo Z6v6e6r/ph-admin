@@ -198,10 +198,17 @@ evidence follows the denial write path. This flow requires no projector
 checkpoint, backfill, or instance projection. Exact paid-order activation keeps
 its own 790 RUB check and error contract.
 
-Enable the flag only together with evidence that every `PAID` transaction on the
-enabled route reports 79000, a payment method and RUB. Enabling it without that
-evidence can deny a genuine earlier purchase, because the buyer path fails
-closed instead of granting a non-standard amount.
+Before enabling the exact amount flag, verify the existing paid cohort against
+the 79000 amount, payment method and provider currency contract.
+
+`SUBSCRIPTIONS_RESIDENCY_LEGACY_ZERO_BINDINGS` optionally supplies up to two
+comma-separated `sha256:` digests. Each is the canonical residency digest of
+`{ tenantId, providerClientId, clientSubscriptionId, transactionId,
+acquisitionInstantNs, activeTo, binding }` from one approved existing observation.
+Keep the digests in deployment configuration. A matching, currently eligible
+`NO_PAYMENT` purchase with the same original binding and expiry can read its
+existing right. The zero-price path uses fresh Viva evidence and performs no
+observation write. Expired, reversed, unlisted, or missing rights fail closed.
 
 The agreed PURCHASE rule grants monetary discounts immediately for 30 days from
 confirmed issuance. Its authority is the linked PAID transaction's `paymentDate`,
