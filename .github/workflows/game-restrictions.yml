@@ -58,7 +58,7 @@ jobs:
       - name: Physical Mongo settings, journal and internal API integration
         run: |
           export GAME_RESTRICTIONS_TEST_MONGODB_URI='mongodb://127.0.0.1:27021/?replicaSet=rs0&directConnection=true'
-          export GAME_RESTRICTIONS_TEST_MONGODB_DB="phab_game_restrictions_ci_$$_$(openssl rand -hex 16)"
+          export GAME_RESTRICTIONS_TEST_MONGODB_DB="phab_game_ci_$$_$(openssl rand -hex 16)"
           npx ts-node test/game-restrictions.integration.test.ts
       - name: Stop disposable Mongo
         if: always()

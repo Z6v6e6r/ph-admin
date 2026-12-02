@@ -11,7 +11,9 @@ import { GameRestrictionsService } from '../src/game-restrictions/game-restricti
 
 const TEST_URI_KEY = 'GAME_RESTRICTIONS_TEST_MONGODB_URI';
 const TEST_DB_KEY = 'GAME_RESTRICTIONS_TEST_MONGODB_DB';
-const DB_PATTERN = /^phab_game_restrictions_ci_[1-9][0-9]*_[a-f0-9]{32}$/;
+// MongoDB caps database names at 63 characters; keep the disposable prefix short enough
+// for a five-digit pid plus a 32-character random suffix.
+const DB_PATTERN = /^phab_game_ci_[1-9][0-9]*_[a-f0-9]{32}$/;
 const INTEGRATION_TOKEN = 'game-restrictions-integration-token-0123456789';
 const ACTOR = {
   id: 'it-game-admin-1',
@@ -148,7 +150,11 @@ async function main(): Promise<void> {
     assert.equal(rules.json.mode, 'SHADOW');
     assert.equal(rules.json.enforced, false);
     assert.equal(rules.json.shadow, true);
-    assert.equal(rules.json.corridorApplied, false);
+    // LEVEL-D04: the configured corridor participates in the decision even in SHADOW;
+    // it vetoes only under ENFORCE.
+    assert.equal(rules.json.corridorApplied, true);
+    assert.equal(rules.json.corridorEnforced, false);
+    assert.equal(rules.json.networkScope, 'ALL_STATIONS');
     assert.deepEqual(rules.json.corridor, { lowerOffset: 0.5, upperOffset: 0.5 });
     assert.deepEqual(rules.json.effectiveRange, {
       organizerLevel: 4,
@@ -210,6 +216,17 @@ async function main(): Promise<void> {
       reason: 'Невалидный режим должен быть отклонён'
     }));
     assert.equal(invalid.status, 400);
+    // LEVEL-D04: ENFORCE without the network corridor is a silent bypass and is rejected.
+    const enforceWithoutCorridor = await request('/admin/game-restrictions', jsonInit('PUT', {
+      mode: 'ENFORCE',
+      corridor: null,
+      expectedRevision: 1,
+      idempotencyKey: 'itest-game-restrictions-0006',
+      reason: 'ENFORCE без сетевого коридора должен быть отклонён'
+    }));
+    assert.equal(enforceWithoutCorridor.status, 400);
+    assert.equal(enforceWithoutCorridor.json.code, 'GAME_CORRIDOR_REQUIRED_FOR_ENFORCE');
+    assert.equal(await collections().collection('game_restrictions_event').countDocuments(), 1);
     const off = await request('/admin/game-restrictions', jsonInit('PUT', {
       mode: 'OFF',
       corridor: null,
