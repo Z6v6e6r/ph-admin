@@ -1,0 +1,399 @@
+import * as assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import { MongoClient } from 'mongodb';
+import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
+import {
+  RESIDENCY_ENTRY_INDEXES, ResidencyIncludedEntry,
+  type ResidencyEntryCommand, type ResidencyEntryDocument
+} from '../src/tournaments/residency-included-entry';
+import { readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from '../src/tournaments/residency-7291-viva-evidence';
+import { settleResidency7291, type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
+import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
+
+const uri = process.env.TEST_MONGODB_URI;
+const now = Date.parse('2026-11-30T02:00:00Z');
+const day = 86_400_000;
+const bookingId = 'synthetic-booking';
+const transactionId = 'synthetic-transaction';
+const oneTimeId = 'synthetic-one-time';
+const phone = '70000000000';
+const organizationId = 'synthetic-organization';
+const studioAuthority = { organizationId, onlinePaymentEnabled: true };
+const manual: ResidencyEntryCommand = {
+  tenantId: 'isolated-tenant', clientId: 'synthetic-client',
+  clientSubscriptionId: '00000000-0000-4000-8000-000000000101',
+  activeFrom: now - day, activeTo: now + 29 * day,
+  requestOperationId: 'manual-request', ownerOperationId: 'manual-owner',
+  target: { studioId: 'synthetic-studio', exerciseId: 'control-exercise', directionId: '7291', category: 'TOURNAMENT',
+    startsAt: now + 5 * day, endsAt: now + 5 * day + 5_400_000, basePriceMinor: 158000 }
+};
+
+function later(command: ResidencyEntryCommand): ResidencyEntryCommand {
+  return { ...command, ownerOperationId: 'later-owner', requestOperationId: 'later-request',
+    target: { ...command.target, exerciseId: 'another-7291-event' } };
+}
+
+function providerReadback(command: ResidencyEntryCommand) {
+  const { studioId, exerciseId, basePriceMinor } = command.target;
+  const client = { id: command.clientId };
+  const studio = { id: studioId };
+  const visits = { subscriptionId: command.clientSubscriptionId, visitsLeft: 30 };
+  return { command, bookingId, transactionId, currency: 'RUB' as const, evidenceRef: 'synthetic-authoritative-proof',
+    visitsBefore: visits, visitsAfter: visits,
+    transaction: { id: transactionId, client, paymentStudio: studio, organization: { id: organizationId }, status: 'PAID', paymentMethod: 'NO_PAYMENT',
+      paymentDate: new Date(now).toISOString(), refundedAt: null, transactionRefunds: [] as unknown[],
+      acquiringRrnCode: null, acquiringAuthCode: null,
+      sum: basePriceMinor, toPay: 0, discount: basePriceMinor, deposit: 0, paymentLegs: [] as unknown[], refundSum: null,
+      products: [{ id: VIVA_RESIDENT_DAY_SERVICE, type: 'SERVICE', cost: basePriceMinor, discount: basePriceMinor,
+        refundStatus: 'NONE', refunded: false, paymentBookingIds: [bookingId], clientBookingId: bookingId,
+        discountParts: [{ source: 'MANUAL', amount: basePriceMinor }] }],
+      purchasedServices: [{ oneTimeId, transactionFormat: 'BOOKING_PAYMENT_SERVICE', bookingId, cost: 0,
+        product: { id: VIVA_RESIDENT_DAY_SERVICE } }] },
+    booking: { id: bookingId, client, studio, exerciseId, exerciseDirection: { id: 7291 }, exerciseType: { id: 839 }, paymentType: 'ONE_TIME',
+      createdAt: new Date(now - 1000).toISOString(),
+      cost: 0, transactionId, clientSubscriptionId: null, freeVisitId: null, clientOneTimeId: oneTimeId,
+      isCancelled: false, settled: true, bookingSettlement: { status: 'PAID', outstanding: 0 } }
+  };
+}
+
+test('reject incomplete, mismatched or nonzero Viva evidence before consuming 7291', () => {
+  const input = providerReadback(manual);
+  assert.ok(readResidency7291ZeroEvidence(input));
+  for (const changed of [
+    { transaction: { ...input.transaction, toPay: undefined } },
+    { transaction: { ...input.transaction, deposit: 1 } },
+    { transaction: { ...input.transaction, paymentDate: new Date(manual.activeFrom - 1).toISOString() } },
+    { transaction: { ...input.transaction, paymentDate: new Date(now).toISOString().replace('Z', '') } },
+    { transaction: { ...input.transaction, appliedSubscriptionIds: [manual.clientSubscriptionId] } },
+    { transaction: { ...input.transaction, transactionRefunds: [{ amount: 1 }] } },
+    { transaction: { ...input.transaction, paymentLegs: [{ method: 'BONUS', amount: 1 }] } },
+    { transaction: { ...input.transaction, acquiringRrnCode: 'synthetic-bank-reference' } },
+    { transaction: { ...input.transaction, acquiringAuthCode: 'synthetic-bank-authorization' } },
+    { transaction: { ...input.transaction, products: [{ ...input.transaction.products[0], id: 'substitute' }] } },
+    { transaction: { ...input.transaction, products: [{ ...input.transaction.products[0], paymentBookingIds: ['other'] }] } },
+    { booking: { ...input.booking, clientSubscriptionId: manual.clientSubscriptionId } },
+    { booking: { ...input.booking, bookingSettlement: { status: 'PAID', outstanding: 1 } } },
+    { booking: { ...input.booking, isCancelled: true } },
+    { visitsAfter: { ...input.visitsAfter, visitsLeft: 29 } },
+    { visitsAfter: { ...input.visitsAfter, subscriptionId: 'different-instance' } }
+  ]) assert.equal(readResidency7291ZeroEvidence({ ...input, ...changed }), undefined);
+});
+
+test('7291 validates the linked receipt before confirm or accepting a cash settlement', async (t) => {
+  type Input = Parameters<typeof settleResidency7291>[0];
+  const command = later(manual);
+  const _id = createHash('sha256').update(JSON.stringify([command.tenantId, command.clientId, command.requestOperationId])).digest('hex');
+  const cases = [
+    { name: 'zero WAITING control', amountMinor: 0, confirms: 1 },
+    { name: 'Viva zero without DTO currency uses the exact verified studio organization', amountMinor: 0, confirms: 1, liveShape: true },
+    { name: 'zero for another organization is not confirmed', amountMinor: 0, liveShape: true, foreignOrg: true },
+    { name: 'zero WAITING with RRN', amountMinor: 0, rrn: 'fixture-rrn' },
+    { name: 'zero WAITING with Auth', amountMinor: 0, auth: 'fixture-auth' },
+    { name: 'zero WAITING with RRN and Auth', amountMinor: 0, rrn: 'fixture-rrn', auth: 'fixture-auth' },
+    { name: 'zero WAITING with another booking transaction', amountMinor: 0, wrongBookingTransaction: true },
+    { name: 'zero WAITING with promotion instead of manual discount', amountMinor: 0, discountSource: 'PROMO' },
+    { name: 'paid card control', amountMinor: 79000, state: 'CONFIRMED' },
+    { name: 'paid 790 Viva CARD_ONLINE and amountKopecks shape', amountMinor: 79000, state: 'CONFIRMED', liveShape: true },
+    { name: 'Viva CARD_ONLINE with rejected acquiring is not paid', amountMinor: 79000, liveShape: true, cardStatus: 'REJECTED' },
+    { name: 'Viva CARD_ONLINE with pending acquiring is not paid', amountMinor: 79000, liveShape: true, cardStatus: 'PENDING' },
+    { name: 'Viva CARD_ONLINE without acquiring readback is not paid', amountMinor: 79000, liveShape: true, missingCard: true },
+    { name: 'explicit foreign currency in Viva receipt fails closed', amountMinor: 79000, wrongCurrency: true },
+    { name: 'paid card readback after expiry', amountMinor: 79000, state: 'CONFIRMED', noDispatch: true },
+    { name: '790 ₽ opens the correctly bound payment link', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true },
+    { name: '790 ₽ link accepts Viva WAITING/NEW with a future due date', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true, cardStatus: 'NEW', refundPlaceholders: true },
+    { name: '790 ₽ link rejects Viva WAITING/NEW after its due date', amountMinor: 79000, payable: true, cardStatus: 'NEW', expired: true },
+    { name: '790 ₽ link rejects an inconsistent Viva UNPAID/NEW combination', amountMinor: 79000, payable: true, cardStatus: 'NEW', unpaid: true },
+    { name: '790 ₽ link rejects a booking already marked settled', amountMinor: 79000, payable: true, cardStatus: 'NEW', alreadySettled: true },
+    { name: '790 ₽ link rejects a booking with a contradictory paid settlement', amountMinor: 79000, payable: true, cardStatus: 'NEW', alreadyPaid: true },
+    { name: '790 ₽ link rejects Viva WAITING/REJECTED', amountMinor: 79000, payable: true, cardStatus: 'REJECTED' },
+    { name: '790 ₽ link accepts Viva UNPAID refund placeholders', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true, unpaid: true, refundPlaceholders: true },
+    { name: '790 ₽ link rejects an unsettled refunded line', amountMinor: 79000, payable: true, refunded: true },
+    { name: 'paid card requires explicit no-refund fields', amountMinor: 79000, refundPlaceholders: true },
+    { name: '790 ₽ rejects an unrelated payment host', amountMinor: 79000, payable: true, wrongHost: true },
+    { name: 'paid BONUS instead of CARD', amountMinor: 79000, paymentType: 'BONUS' },
+    { name: 'paid wrong leg amount', amountMinor: 79000, legAmount: 1 },
+    { name: 'paid purchase for another booking', amountMinor: 79000, wrongPurchaseBooking: true },
+    { name: 'paid receipt for another operation', amountMinor: 79000, wrongReason: true },
+    { name: 'paid purchase for another booking and operation', amountMinor: 79000, wrongPurchaseBooking: true, wrongReason: true },
+    { name: 'paid purchase with another one-time ID', amountMinor: 79000, wrongOneTimeId: true },
+    { name: 'paid receipt without purchase evidence', amountMinor: 79000, missingPurchase: true },
+    { name: 'paid promotion instead of manual discount', amountMinor: 79000, discountSource: 'PROMO' }
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async () => {
+      const { transaction, booking } = providerReadback(command);
+      const amount = scenario.amountMinor;
+      const discount = command.target.basePriceMinor - amount;
+      const reason = scenario.wrongReason ? 'another-operation' : `Residency 7291 ${_id}`;
+      const providerTransaction = {
+        ...transaction, currency: scenario.wrongCurrency ? 'USD' : scenario.liveShape ? undefined : 'RUB',
+        organization: { id: scenario.foreignOrg ? 'other-organization' : organizationId },
+        status: amount && !scenario.payable ? 'PAID' : scenario.unpaid ? 'UNPAID' : 'WAITING',
+        paymentMethod: amount ? 'SMS' : 'NO_PAYMENT', discountReason: reason,
+        acquiringRrnCode: scenario.rrn ?? null, acquiringAuthCode: scenario.auth ?? null,
+        discount, toPay: amount,
+        products: [{ ...transaction.products[0], count: 1, discount,
+          refunded: scenario.refunded ? true : scenario.refundPlaceholders ? null : false,
+          refundStatus: scenario.refundPlaceholders ? null : 'NONE',
+          clientBookingId: scenario.liveShape ? undefined : bookingId,
+          discountParts: [{ source: scenario.discountSource ?? 'MANUAL', amount: discount }] }],
+        paymentLegs: amount ? scenario.liveShape ? [{ source: 'CARD_ONLINE', amountKopecks: amount }]
+          : [{ type: scenario.paymentType ?? 'CARD', status: 'PAID', amount: scenario.legAmount ?? amount }] : [],
+        cardPaymentInfo: scenario.payable ? { status: scenario.cardStatus ?? 'PENDING', paymentUrl: scenario.wrongHost
+          ? 'https://other.invalid/example' : 'https://pay.vivacrm.ru/fixture' }
+          : amount && scenario.liveShape && !scenario.missingCard ? { status: scenario.cardStatus ?? 'CONFIRMED' } : undefined,
+        paymentDueDate: scenario.payable ? new Date(Date.now() + (scenario.expired ? -60_000 : 60_000)).toISOString() : undefined,
+        purchasedServices: amount && !scenario.missingPurchase && !scenario.payable ? [{ ...transaction.purchasedServices[0], cost: amount,
+          bookingId: scenario.wrongPurchaseBooking ? 'another-booking' : bookingId,
+          oneTimeId: scenario.wrongOneTimeId ? 'another-one-time-id' : oneTimeId,
+          transactionFormat: scenario.liveShape ? undefined : 'BOOKING_PAYMENT_SERVICE' }] : []
+      };
+      const providerBooking = {
+        ...booking, paymentType: amount ? 'ONE_TIME' : 'ON_PLACE',
+        settled: scenario.alreadySettled || !!amount && !scenario.payable, cost: amount,
+        bookingSettlement: scenario.payable && !scenario.alreadyPaid ? { status: 'UNPAID', outstanding: amount } : booking.bookingSettlement,
+        transactionId: scenario.wrongBookingTransaction ? 'another-transaction' : transactionId
+      };
+      const attempt: Residency7291Attempt = { _id, command, organizationId, stage: 'PAYMENT_LINKED', visitsBefore: 30,
+        amountMinor: amount, bookingId, transactionId };
+      const confirms: string[] = [];
+      const result = await settleResidency7291({
+        command, phone, visitsNow: scenario.noDispatch ? undefined : 30, newDispatchEnabled: !scenario.noDispatch,
+        attempts: {
+          findOne: async () => ({ ...attempt }),
+          updateOne: async (query: { stage: string }, update: { $set: Partial<Residency7291Attempt> }) => {
+            assert.equal(attempt.stage, query.stage);
+            Object.assign(attempt, update.$set);
+            return { modifiedCount: 1 };
+          }
+        } as unknown as Input['attempts'],
+        provider: {
+          readTournamentCopayTransaction: async () => providerTransaction,
+          readResidency7291Studio: async () => studioAuthority,
+          readResidency7291Booking: async () => providerBooking,
+          readResidencySubscriptionEvidence: async () => ({ subscription: { visitsLeft: 30 } }),
+          confirmResidencyZeroTransaction: async (id: string) => {
+            confirms.push(id);
+            throw new Error('Synthetic provider stopped before confirm');
+          }
+        } as unknown as Input['provider'],
+        quota: { consume: async () => assert.fail('No terminal zero proof in this fixture') } as unknown as Input['quota'],
+        formAdmission: async () => assert.fail('Unexpected admission'),
+        claimAdmissionDispatch: async () => assert.fail('Unexpected dispatch')
+      });
+      assert.deepEqual(confirms, scenario.confirms ? [transactionId] : []);
+      assert.equal(attempt.stage, scenario.confirms ? 'ZERO_CONFIRM_DISPATCHED' : 'PAYMENT_LINKED');
+      assert.equal(result.state, scenario.state ?? 'PENDING_CONFIRMATION');
+      if (result.state === 'PAYMENT_REQUIRED') assert.equal(result.paymentUrl, 'https://pay.vivacrm.ru/fixture');
+    });
+  }
+});
+
+test('ordinary 7291 return checks the original owned zero booking without a new provider dispatch', async () => {
+  const command = manual;
+  const proof = providerReadback(command);
+  const actor = { clientId: command.clientId, phoneNorm: phone };
+  const context = { tournament: { id: 'fixture-tournament' }, actor, exerciseId: command.target.exerciseId,
+    studioId: command.target.studioId, tenantKey: command.tenantId };
+  const operation = { state: 'PROVIDER_CREATE_PENDING', clientId: actor.clientId, phone,
+    exerciseId: context.exerciseId, studioId: context.studioId, widgetId: context.tenantKey,
+    ownerCommand: { kind: 'SUBSCRIPTION', version: 1, residency7291: true,
+      requestOperationId: command.requestOperationId, clientSubscriptionId: command.clientSubscriptionId } };
+  const _id = createHash('sha256').update(JSON.stringify([command.tenantId, command.clientId, command.requestOperationId])).digest('hex');
+  const providerTransaction = { ...proof.transaction, discountReason: `Residency 7291 ${_id}`,
+    products: [{ ...proof.transaction.products[0], count: 1 }] };
+  const attempt = { _id, command, organizationId, stage: 'ZERO_CONFIRM_DISPATCHED', visitsBefore: 30, amountMinor: 0, bookingId, transactionId };
+  let completions = 0;
+  const service = new TournamentCheckoutService({
+    resolveCheckoutIdentity: async (ref: string, auth: string) => {
+      assert.equal(ref, context.exerciseId);
+      assert.equal(auth, 'Bearer fixture');
+      return context;
+    }
+  } as any, {
+    readTournamentCheckoutOperation: async () => operation,
+    residency7291Collections: async () => ({
+      attempts: { findOne: async (query: { _id: string }) => query._id === _id ? attempt : null },
+      quota: {
+        listIndexes: () => ({ toArray: async () => RESIDENCY_ENTRY_INDEXES }),
+        updateOne: async () => ({ modifiedCount: 1 })
+      }
+    }),
+    completeTournamentCheckout: async (_id: string, saved: unknown, chosen: string) => {
+      assert.equal(saved, operation);
+      assert.equal(chosen, bookingId);
+      completions += 1;
+      return true;
+    }
+  } as any, {
+    readTournamentCopayTransaction: async () => providerTransaction,
+    readResidency7291Booking: async () => proof.booking,
+    readResidencySubscriptionEvidence: async () => ({ subscription: { visitsLeft: 30 } }),
+    confirmResidencyZeroTransaction: async () => assert.fail('Readback must not confirm again'),
+    createExerciseBooking: async () => assert.fail('Readback must not book again'),
+    createBookingPaymentCheckout: async () => assert.fail('Readback must not start another payment')
+  } as unknown as VivaAdminService);
+  const reconcile = (target: string) => service.reconcileResidency7291(context.exerciseId, 'Bearer fixture', target);
+  assert.deepEqual(await reconcile('someone-elses-booking'), { state: 'NOT_TRACKED' });
+  assert.equal(completions, 0);
+  assert.deepEqual(await reconcile(bookingId), { state: 'COMPLETED', residency7291: true, bookingId, transactionId,
+    requestOperationId: command.requestOperationId });
+  assert.equal(completions, 1);
+});
+
+test('bind the manual zero receipt in real Mongo, then quote 790 ₽ without a provider write', async () => {
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri), 'requires disposable loopback Mongo');
+  const mongo = await MongoClient.connect(uri);
+  const db = mongo.db('residency_7291_zero_test_' + randomUUID().replaceAll('-', ''));
+  const entries = db.collection<ResidencyEntryDocument>('residency_included_entries');
+  const originalFetch = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = async () => { requests.push('unexpected provider request'); throw new Error('network disabled'); };
+  try {
+    assert.equal((await mongo.db('admin').command({ hello: 1 })).setName, process.env.TEST_MONGODB_REPLICA_SET ?? 'residency7291lab');
+    await entries.createIndexes(RESIDENCY_ENTRY_INDEXES);
+    const store = await ResidencyIncludedEntry.connect(entries);
+    const verified = readResidency7291ZeroEvidence(providerReadback(manual));
+    assert.ok(verified);
+    assert.equal(await store.recordHistoricalSettlement({ ...manual, tenantId: 'other-tenant' }, verified), false);
+    assert.equal(await store.recordHistoricalSettlement({ ...manual, activeTo: manual.activeTo - 1 }, verified), false);
+    assert.equal(await store.recordHistoricalSettlement({ ...manual, clientSubscriptionId:
+      '00000000-0000-4000-8000-000000000102' }, verified), false);
+    assert.equal(await entries.countDocuments({}), 0);
+    await store.registerHistory(manual, { status: 'UNUSED', evidenceRef: 'synthetic-unused-history' });
+    assert.deepEqual(await Promise.all([
+      store.recordHistoricalSettlement(manual, verified), store.recordHistoricalSettlement(manual, verified)
+    ]), [true, true]);
+    assert.equal(await entries.countDocuments({}), 1);
+    assert.equal(await store.recordHistoricalSettlement(later(manual), verified), false);
+    const before = await entries.findOne({});
+    assert.equal(before?.history.status, 'USED');
+    assert.equal(before?.entry?.bookingId, bookingId);
+    assert.equal(before?.entry?.transactionId, transactionId);
+    assert.equal(await store.claimBookingDispatch(manual, now), false);
+    const secondMongo = await MongoClient.connect(uri);
+    try {
+      const restarted = await ResidencyIncludedEntry.connect(secondMongo.db(db.databaseName).collection(entries.collectionName));
+      const sameEventWithNewKeys = { ...later(manual), target: manual.target };
+      assert.equal(await restarted.mayStart(sameEventWithNewKeys, now), false);
+      assert.deepEqual(await restarted.reserve(sameEventWithNewKeys, now), { kind: 'ALREADY_SETTLED' });
+      assert.equal((await restarted.reserve(manual, now)).kind, 'INCLUDED');
+      assert.deepEqual(await restarted.reserve(later(manual), now), { kind: 'HALF_PRICE', amountMinor: 79000 });
+      for (const directionId of ['5278', '5280']) {
+        const fpr = later(manual);
+        assert.deepEqual(await restarted.reserve({ ...fpr, target: { ...fpr.target, directionId } }, now),
+          { kind: 'NOT_APPLICABLE' });
+      }
+      assert.deepEqual(await entries.findOne({}), before);
+      assert.deepEqual(requests, []);
+      const empty = { ...manual, tenantId: 'new-isolated-tenant' };
+      const emptyProof = readResidency7291ZeroEvidence(providerReadback(empty));
+      assert.ok(emptyProof);
+      assert.equal(await restarted.recordHistoricalSettlement(empty, emptyProof), true);
+      assert.equal((await entries.findOne({ tenantId: empty.tenantId }))?.history.status, 'USED');
+      const inFlight = { ...manual, tenantId: 'pending-isolated-tenant' };
+      const inFlightProof = readResidency7291ZeroEvidence(providerReadback(inFlight));
+      assert.ok(inFlightProof);
+      await restarted.registerHistory(inFlight, { status: 'UNUSED', evidenceRef: 'synthetic-unused-history' });
+      assert.equal((await restarted.reserve(inFlight, now)).kind, 'INCLUDED');
+      assert.equal(await restarted.claimBookingDispatch(inFlight, now), true);
+      assert.equal(await restarted.recordHistoricalSettlement(inFlight, inFlightProof), false);
+      assert.equal((await restarted.reserve(later(inFlight), now)).kind, 'ENTRY_PENDING');
+    } finally {
+      await secondMongo.close();
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    await db.dropDatabase();
+    await mongo.close();
+  }
+});
+
+test('the zero checkout requests exactly one matched SERVICE with NO_PAYMENT and awaits independent reads', async () => {
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri), 'requires disposable loopback Mongo');
+  const mongo = await MongoClient.connect(uri);
+  const db = mongo.db('residency_7291_dispatch_test_' + randomUUID().replaceAll('-', ''));
+  const entries = db.collection<ResidencyEntryDocument>('residency_included_entries');
+  const originalFetch = globalThis.fetch;
+  process.env.VIVA_ADMIN_API_BASE_URL = 'https://api.vivacrm.ru';
+  process.env.VIVA_ADMIN_API_TOKEN = 'fixture-only';
+  const proof = providerReadback(manual);
+  const viva = new VivaAdminService();
+  const { studioId, basePriceMinor } = manual.target;
+  let available = 'same-price-substitute';
+  let availabilityBookingId = bookingId;
+  let returnedPhone = phone;
+  const creates: unknown[] = [];
+  globalThis.fetch = async (address, init = {}) => {
+    const url = new URL(String(address));
+    assert.equal(url.origin, 'https://api.vivacrm.ru');
+    if (url.pathname === '/api/v2/search/clients') return Response.json({ content: [{ id: manual.clientId, phone: returnedPhone }] });
+    if (url.pathname === '/api/v1/products/available/by-booking') {
+      return Response.json([{ id: available, productType: 'SERVICE', cost: basePriceMinor,
+        pricingDetails: [{ clientBookingId: availabilityBookingId }], unrelatedMetadata: bookingId }]);
+    }
+    if (url.pathname === '/api/v1/contracts/clients/' + manual.clientId) return Response.json([]);
+    if (url.pathname === '/api/v1/transactions' && init.method === 'POST') {
+      assert.equal(init.redirect, 'error', 'a redirect must never replay the provider write');
+      creates.push(JSON.parse(String(init.body)));
+      return Response.json({ id: transactionId, status: 'PAID' }, { status: 201 });
+    }
+    if (url.pathname === '/api/v1/transactions/' + transactionId) return Response.json(proof.transaction);
+    throw new Error('Unexpected fixture endpoint ' + url.pathname);
+  };
+  const checkout = {
+    clientPhone: phone, clientId: manual.clientId, studioId, bookingIds: [bookingId],
+    paymentMethod: 'NO_PAYMENT' as const, amountMinor: 0, baseAmountMinor: basePriceMinor,
+    discountAmountMinor: basePriceMinor, discountReason: 'Fixture only', productId: VIVA_RESIDENT_DAY_SERVICE
+  };
+  try {
+    assert.equal((await mongo.db('admin').command({ hello: 1 })).setName, process.env.TEST_MONGODB_REPLICA_SET ?? 'residency7291lab');
+    await entries.createIndexes(RESIDENCY_ENTRY_INDEXES);
+    const store = await ResidencyIncludedEntry.connect(entries);
+    await assert.rejects(viva.createBookingPaymentCheckout(checkout), /payment product was not found/);
+    assert.deepEqual(creates, []);
+    available = VIVA_RESIDENT_DAY_SERVICE;
+    availabilityBookingId = 'another-booking';
+    await assert.rejects(viva.createBookingPaymentCheckout(checkout), /payment product was not found/);
+    assert.deepEqual(creates, []);
+    availabilityBookingId = bookingId;
+    returnedPhone = '79999999999';
+    await assert.rejects(viva.createBookingPaymentCheckout(checkout), /client was not found/);
+    assert.deepEqual(creates, []);
+    returnedPhone = phone;
+    await store.registerHistory(manual, { status: 'UNUSED', evidenceRef: 'synthetic-unused-history' });
+    assert.equal((await store.reserve(manual, now)).kind, 'INCLUDED');
+    assert.equal(await store.claimBookingDispatch(manual, now), true);
+    assert.equal(await store.recordBooking(manual, bookingId), true);
+    assert.equal(await store.claimPaymentDispatch(manual, bookingId), true);
+    assert.equal(await store.claimPaymentDispatch(manual, bookingId), false);
+    const created = await viva.createBookingPaymentCheckout(checkout);
+    assert.equal(created.transactionId, transactionId);
+    assert.equal(created.paid, undefined);
+    assert.equal(created.toPayMinor, undefined);
+    assert.equal(created.paymentUrl, undefined);
+    assert.equal(creates.length, 1);
+    assert.deepEqual((creates[0] as { products: unknown }).products,
+      [{ id: VIVA_RESIDENT_DAY_SERVICE, count: 1, customAmount: null, type: 'SERVICE',
+        discount: 158000, bookingIds: [bookingId] }]);
+    assert.equal((creates[0] as { paymentMethod: string }).paymentMethod, 'NO_PAYMENT');
+    assert.equal((creates[0] as { clientId: string }).clientId, manual.clientId);
+    assert.equal((creates[0] as { deposit: number }).deposit, 0);
+    assert.equal(await store.recordPayment(manual, bookingId, transactionId), true);
+    assert.equal((await store.reserve(later(manual), now)).kind, 'ENTRY_PENDING');
+    assert.equal(await store.claimPaymentDispatch(manual, bookingId), false);
+    const actual = await viva.readTournamentCopayTransaction(transactionId);
+    const confirmed = readResidency7291ZeroEvidence({ ...proof, transaction: actual });
+    assert.ok(confirmed);
+    assert.equal(await store.consume(manual, bookingId, transactionId, confirmed), true);
+    assert.deepEqual(await store.reserve(later(manual), now), { kind: 'HALF_PRICE', amountMinor: 79000 });
+    assert.equal(creates.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete process.env.VIVA_ADMIN_API_BASE_URL;
+    delete process.env.VIVA_ADMIN_API_TOKEN;
+    await db.dropDatabase();
+    await mongo.close();
+  }
+});

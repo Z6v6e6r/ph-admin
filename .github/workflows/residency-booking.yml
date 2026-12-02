@@ -20,6 +20,7 @@ jobs:
       - run: npx ts-node test/residency-provider-sync.test.ts
       - run: npx ts-node test/residency-financial-window.test.ts
       - run: npx ts-node test/residency-viva-reader.test.ts
+      - run: npx ts-node test/residency-7291-viva-reader.test.ts
       - run: node --test test/managed-subscriptions-backup.test.mjs test/managed-subscriptions-indexes.test.mjs
       - name: Start isolated MongoDB replica set
         run: |
@@ -40,6 +41,12 @@ jobs:
       - run: node --test test/residency-index-maintenance.test.mjs
         env:
           RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
+      - run: |
+          npx ts-node test/residency-7291-viva-evidence.test.ts
+          npx ts-node test/residency-included-entry.mongodb.test.ts
+        env:
+          TEST_MONGODB_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
+          TEST_MONGODB_REPLICA_SET: residency_test
       - name: Stop isolated MongoDB
         if: always()
         run: docker rm -f residency-test || true

@@ -15,6 +15,7 @@ import { RESIDENCY_PRODUCT_ID } from '../../subscriptions/residency-booking-poli
 import { exactProviderId, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
   residencyFailure, residencyTransactionAliases, validateResidencyPublicPayment } from '../../subscriptions/residency-provider-observation';
 import type { TournamentMechanicsParticipant } from '../../tournaments/tournaments.types';
+import { VIVA_RESIDENT_DAY_SERVICE } from '../../tournaments/residency-7291-viva-evidence';
 
 type ResidencyAdminReader = (path: string) => Promise<Record<string, unknown>>;
 
@@ -138,7 +139,8 @@ export interface VivaAdminBookingPaymentCheckoutInput {
   clientId?: string;
   studioId: string;
   bookingIds: string[];
-  paymentMethod: 'SMS';
+  paymentMethod: 'SMS' | 'NO_PAYMENT';
+  exactResidencyService?: boolean;
   amountMinor: number;
   baseAmountMinor: number;
   discountAmountMinor: number;
@@ -1058,6 +1060,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     exerciseId: string;
     clientId: string;
     phone: string;
+    forbidRedirect?: boolean;
   }): Promise<
     | { outcome: 'CREATED'; bookingId: string }
     | { outcome: 'REJECTED'; reasonCode: string }
@@ -1076,7 +1079,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         `/api/v1/exercises/${encodeURIComponent(exerciseId)}/bookings`,
         token,
         resolved.config.baseUrl,
-        { phone: phone.replace(/\D/g, ''), clientId, paymentType: 'ON_PLACE' }
+        { phone: phone.replace(/\D/g, ''), clientId, paymentType: 'ON_PLACE' },
+        input.forbidRedirect ? 'error' : undefined
       );
     } catch (error) {
       if (error instanceof VivaAdminRequestRejectedError) {
@@ -1129,6 +1133,20 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Booking payment discount does not match checkout amount');
     }
 
+    const zeroResidencyCheckout = input.paymentMethod === 'NO_PAYMENT';
+    const exactResidencyCheckout = zeroResidencyCheckout || input.exactResidencyService === true;
+    if (input.exactResidencyService && (input.productId !== VIVA_RESIDENT_DAY_SERVICE || !input.clientId
+      || input.bookingIds.length !== 1 || !Number.isSafeInteger(input.amountMinor)
+      || !Number.isSafeInteger(input.baseAmountMinor) || !Number.isSafeInteger(input.discountAmountMinor)
+      || (!zeroResidencyCheckout && discountAmountMinor !== Math.floor(baseAmountMinor / 2)))) {
+      throw new BadRequestException('Invalid exact Residency checkout');
+    }
+    if (zeroResidencyCheckout && (input.amountMinor !== 0 || !Number.isSafeInteger(input.baseAmountMinor)
+      || input.discountAmountMinor !== input.baseAmountMinor || input.productId !== VIVA_RESIDENT_DAY_SERVICE
+      || !this.normalizeOptional(input.clientId) || bookingIds.length !== 1 || input.bookingIds.length !== 1)) {
+      throw new BadRequestException('No-payment checkout requires one exact Residency booking and full discount');
+    }
+
     const token = await this.resolveAccessToken();
     if (!token) {
       throw new InternalServerErrorException('Viva admin API token is not configured');
@@ -1139,9 +1157,10 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       token,
       baseUrl: resolved.config.baseUrl,
       phone: clientPhone,
-      clientId: this.normalizeOptional(input.clientId)
+      clientId: this.normalizeOptional(input.clientId),
+      requireExactOwner: exactResidencyCheckout
     });
-    if (!client) {
+    if (!client || (exactResidencyCheckout && client.id !== input.clientId)) {
       throw new BadRequestException('Viva client was not found by checkout phone');
     }
 
@@ -1152,19 +1171,17 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       clientId: client.id,
       bookingIds,
       productId: input.productId,
-      productName: input.productName
+      productName: input.productName,
+      requireExactId: exactResidencyCheckout
     });
     if (!product) {
       throw new BadRequestException('Viva booking payment product was not found');
     }
-    if (
-      product.costMinor !== undefined &&
-      product.costMinor !== baseAmountMinor
-    ) {
+    if ((exactResidencyCheckout || product.costMinor !== undefined) && product.costMinor !== baseAmountMinor) {
       throw new BadRequestException('Viva booking product cost does not match checkout base amount');
     }
 
-    const productType = (product.type ?? 'SERVICE').toUpperCase();
+    const productType = (product.type ?? (exactResidencyCheckout ? '' : 'SERVICE')).toUpperCase();
     if (productType !== 'SERVICE') {
       throw new BadRequestException('Viva booking payment product must be SERVICE');
     }
@@ -1181,6 +1198,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
     const payload = {
       clientPhone: this.formatPhoneForViva(clientPhone),
+      ...(exactResidencyCheckout ? { clientId: client.id } : {}),
       paymentMethod: input.paymentMethod,
       products: [
         {
@@ -1202,8 +1220,17 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       '/api/v1/transactions',
       token,
       resolved.config.baseUrl,
-      payload
+      payload,
+      exactResidencyCheckout ? 'error' : undefined
     );
+    if (zeroResidencyCheckout) {
+      // A create response identifies the attempt. Only independent booking, transaction
+      // and visit readbacks may settle the included-entry journal.
+      const transactionId = this.pickString(this.unwrapRecord(responsePayload)?.id);
+      if (!transactionId) throw new ServiceUnavailableException('Viva no-payment transaction outcome is unknown');
+      return { clientId: client.id, productId: product.id, bookingIds, transactionId, raw: responsePayload };
+    }
+
     const parsed = this.parseAdminTransactionResponse(responsePayload);
     const toPayMinor = parsed.paid === true ? 0 : parsed.toPayMinor ?? amountMinor;
     if (toPayMinor > 0 && !parsed.paymentUrl && parsed.paid !== true) {
@@ -1390,6 +1417,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     baseUrl: string;
     phone: string;
     clientId?: string;
+    requireExactOwner?: boolean;
   }): Promise<VivaAdminClientResolution | null> {
     const expectedPhone = this.normalizePhone(input.phone);
     if (!expectedPhone) {
@@ -1416,6 +1444,11 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       if (records.length > 0) {
         break;
       }
+    }
+    if (input.requireExactOwner) {
+      const matches = records.filter(record => this.extractClientId(record) === expectedId
+        && this.extractClientPhone(record) === expectedPhone);
+      return expectedId && matches.length === 1 ? { id: expectedId, phone: expectedPhone, raw: matches[0] } : null;
     }
     const selected =
       (expectedId
@@ -1538,6 +1571,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     bookingIds: string[];
     productId?: string;
     productName?: string;
+    requireExactId?: boolean;
   }): Promise<VivaAdminProductResolution | null> {
     const payload = await this.fetchAdminJsonWithBody(
       '/api/v1/products/available/by-booking',
@@ -1547,10 +1581,20 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         bookingIds: input.bookingIds,
         clientId: input.clientId,
         studioId: input.studioId
-      }
+      },
+      input.requireExactId ? 'error' : undefined
     );
     const records = this.unwrapRecords(payload);
     const expectedProductId = this.normalizeOptional(input.productId);
+    if (input.requireExactId) {
+      const matches = records.filter(record => this.pickString(record.id) === expectedProductId);
+      const match = matches[0];
+      const details: unknown = match?.pricingDetails;
+      const linked = Array.isArray(details) && details.length === 1
+        && this.unwrapRecord(details[0])?.clientBookingId === input.bookingIds[0];
+      return matches.length === 1 && linked && typeof match.cost === 'number' && Number.isSafeInteger(match.cost)
+        ? this.toAdminProductResolution(match) : null;
+    }
     const configuredIds = this.parseCsvList(process.env.VIVA_BOOKING_PAYMENT_PRODUCT_IDS);
     const expectedName =
       this.normalizeOptional(input.productName) ??
@@ -1851,6 +1895,89 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  async readResidency7291Studio(studioId: string): Promise<{ organizationId: string; onlinePaymentEnabled: boolean }> {
+    exactProviderId([studioId]);
+    const read = await this.residencyAdminReader(Date.now() + 8000);
+    const studio = await read(`/api/v1/studios/${encodeURIComponent(studioId)}`);
+    exactProviderId([studio.id], studioId);
+    const organization = providerObject(studio.organization);
+    const organizationId = exactProviderId([organization.id]);
+    if (organization.currency !== 'RUB' || typeof organization.onlinePaymentEnabled !== 'boolean') {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_7291_STUDIO_UNVERIFIED' });
+    }
+    return { organizationId, onlinePaymentEnabled: organization.onlinePaymentEnabled };
+  }
+
+  async readResidency7291Booking(input: {
+    clientId: string; exerciseId: string; bookingId: string;
+  }): Promise<Record<string, unknown> | undefined> {
+    const { clientId, exerciseId, bookingId } = input;
+    [clientId, exerciseId, bookingId].forEach(value => exactProviderId([value]));
+    const read = await this.residencyAdminReader(Date.now() + 8000);
+    const rows = await this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/bookings`,
+      { includeCanceled: 'true' }, 100, 25, row => exactProviderId([row.id, row.bookingId]));
+    const booking = rows.get(bookingId);
+    if (!booking || booking.id !== bookingId) return undefined;
+    const client = this.isRecord(booking.client) ? booking.client : undefined;
+    const exercise = this.isRecord(booking.exercise) ? booking.exercise : undefined;
+    exactProviderId([client?.id, booking.clientId], clientId);
+    exactProviderId([exercise?.id, booking.exerciseId], exerciseId);
+    const direction = this.isRecord(booking.exerciseDirection) ? booking.exerciseDirection : undefined;
+    const type = this.isRecord(booking.exerciseType) ? booking.exerciseType : undefined;
+    return direction?.id === 7291 && type?.id === 839 ? booking : undefined;
+  }
+
+  async findResidency7291Transaction(input: {
+    clientId: string; studioId: string; bookingId: string; discountReason: string; zero: boolean;
+  }): Promise<string | undefined> {
+    const { config } = await this.getResolvedSettings();
+    if (new URL(config.baseUrl).origin !== 'https://api.vivacrm.ru') return undefined;
+    const token = await this.requireAccessToken();
+    const matches = new Set<string>();
+    const seen = new Set<string>();
+    const paymentMethod = input.zero ? 'NO_PAYMENT' : 'SMS';
+    const query = new URLSearchParams({ studioId: input.studioId, clientIds: input.clientId,
+      productIds: VIVA_RESIDENT_DAY_SERVICE, paymentMethod, size: '100', sort: 'createDate,DESC' });
+    let pages: number | undefined;
+    let total: number | undefined;
+    for (let page = 0; page < 5; page++) {
+      query.set('page', String(page));
+      const raw = this.unwrapRecord(await this.fetchAdminJson(`/api/v1/transactions?${query}`, token, config.baseUrl));
+      if (!raw || !Array.isArray(raw.content) || raw.number !== page || !Number.isSafeInteger(raw.totalPages)
+        || !Number.isSafeInteger(raw.totalElements) || Number(raw.totalPages) < 0 || Number(raw.totalPages) > 5
+        || raw.content.length > 100 || (page !== 0 && (pages !== raw.totalPages || total !== raw.totalElements))) return undefined;
+      pages = Number(raw.totalPages);
+      total = Number(raw.totalElements);
+      for (const value of raw.content) {
+        const row = this.unwrapRecord(value);
+        const rowId = this.pickString(row?.id);
+        if (!row || !rowId || !/^[A-Za-z0-9._:-]{1,200}$/.test(rowId) || seen.has(rowId)) return undefined;
+        seen.add(rowId);
+        if (row.discountReason !== input.discountReason) continue;
+        if (this.unwrapRecord(row.client)?.id !== input.clientId || row.paymentMethod !== paymentMethod) return undefined;
+        const line = Array.isArray(row.products) && row.products.length === 1 ? this.unwrapRecord(row.products[0]) : undefined;
+        if (line?.id !== VIVA_RESIDENT_DAY_SERVICE || !Array.isArray(line.paymentBookingIds)
+          || line.paymentBookingIds.length !== 1 || line.paymentBookingIds[0] !== input.bookingId
+          || (line.clientBookingId !== undefined && line.clientBookingId !== input.bookingId)) return undefined;
+        matches.add(rowId);
+      }
+      if (page + 1 >= pages) return seen.size === total && matches.size === 1 ? [...matches][0] : undefined;
+    }
+    return undefined;
+  }
+
+  async confirmResidencyZeroTransaction(transactionId: string): Promise<void> {
+    const { config } = await this.getResolvedSettings();
+    if (process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED !== 'true'
+      || !/^[A-Za-z0-9._:-]{1,200}$/.test(transactionId)
+      || new URL(config.baseUrl).origin !== 'https://api.vivacrm.ru') {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_7291_CONFIRM_UNAVAILABLE' });
+    }
+    const token = await this.requireAccessToken();
+    await this.fetchAdminJsonWithBody(`/api/v2/transactions/${encodeURIComponent(transactionId)}/confirm-payment`,
+      token, config.baseUrl, { kkmCommandResponses: [] }, 'error');
+  }
+
   async readTournamentCopayTransaction(transactionId: string): Promise<unknown> {
     const { config } = await this.getResolvedSettings();
     if (new URL(config.baseUrl).origin !== 'https://api.vivacrm.ru') {
@@ -1892,11 +2019,13 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     path: string,
     token: string,
     baseUrl: string,
-    payload: unknown
+    payload: unknown,
+    redirect?: RequestRedirect
   ): Promise<unknown> {
     const cleanPath = String(path || '').replace(/^\/+/, '');
     const response = await fetch(new URL(`/${cleanPath}`, `${baseUrl}/`).toString(), {
       method: 'POST',
+      redirect,
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',

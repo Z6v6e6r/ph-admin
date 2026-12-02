@@ -213,6 +213,16 @@ export class SubscriptionRuntimeContextService {
 
   private async verifiedIdentity(authorizationHeader?: string, integrationToken?: string, allowResidencyProfile = false): Promise<SubscriptionRuntimeIdentity> {
     this.assertIntegrationToken(integrationToken);
+    return this.verifiedBearerIdentity(authorizationHeader, allowResidencyProfile);
+  }
+
+  /** Used with the tournament owner's independently verified target and actor. */
+  async authorizeResidencyTournamentRead(authorizationHeader?: string): Promise<SubscriptionRuntimeIdentity> {
+    this.assertEnabled();
+    return this.verifiedBearerIdentity(authorizationHeader, true);
+  }
+
+  private async verifiedBearerIdentity(authorizationHeader?: string, allowResidencyProfile = false): Promise<SubscriptionRuntimeIdentity> {
     const tenantId = this.requireConfiguredId('SUBSCRIPTIONS_RUNTIME_TENANT_ID');
     const pepper = String(process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER ?? '');
     if (Buffer.byteLength(pepper, 'utf8') < 32) {
