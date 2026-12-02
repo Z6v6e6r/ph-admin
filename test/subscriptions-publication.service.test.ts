@@ -413,6 +413,7 @@ async function verifyRepositoryTransaction(
   let mappings: StoredSubscriptionProviderMapping[] = [];
   let publications: StoredSubscriptionPolicyPublication[] = [];
   let fences: StoredSubscriptionProjectionFence[] = [];
+  let afterFenceInsert = () => {};
   const session = { marker: 'publication-session' };
   repository.client = {
     startSession: () => ({
@@ -482,6 +483,7 @@ async function verifyRepositoryTransaction(
     insertOne: async (row: StoredSubscriptionProjectionFence, options: { session?: unknown }) => {
       assert.ok(options.session);
       fences.push(structuredClone(row));
+      afterFenceInsert();
     }
   });
 
@@ -525,6 +527,31 @@ async function verifyRepositoryTransaction(
   );
   assert.equal(mappings.length, 0);
   assert.equal(publications.length, 0);
+  assert.equal(type.state, 'DRAFT');
+  assert.equal(policy.status, 'DRAFT');
+
+  const residencyMapping = { ...mapping, providerProductId: RESIDENCY_PRODUCT_ID };
+  const delayed = structuredClone(publication);
+  delayed.policyVersion = 3;
+  delayed.runtimeProjection.policyVersion = 3;
+  delayed.policyDigest = computeSubscriptionRuntimeProjectionDigest(delayed.runtimeProjection);
+  policy.version = 3;
+  const boundary = Date.parse(delayed.effectiveAt);
+  let syntheticClock = boundary - 1;
+  afterFenceInsert = () => { syntheticClock = boundary; };
+  const realNow = Date.now;
+  Date.now = () => syntheticClock;
+  try {
+    await assert.rejects(repository.publishRuntimePolicy({
+      mapping: residencyMapping, insertMapping: true, expectedMappingRevision: null,
+      publication: delayed, expectedTypeRevision: 1, expectedPolicyRevision: 1,
+      previousPublicationId: null, previousPolicyVersion: null, expectedPreviousPolicyRevision: null
+    }), (error: unknown) => error instanceof SubscriptionRuntimeContractError
+      && error.code === 'RESIDENCY_V3_EFFECTIVE_AT_MUST_BE_FUTURE');
+  } finally { Date.now = realNow; }
+  assert.equal(mappings.length, 0);
+  assert.equal(publications.length, 0);
+  assert.equal(fences.length, 0);
   assert.equal(type.state, 'DRAFT');
   assert.equal(policy.status, 'DRAFT');
 }

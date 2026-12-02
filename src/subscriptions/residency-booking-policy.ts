@@ -3,6 +3,8 @@ import type { CreatePolicyVersionDto } from './dto/create-policy-version.dto';
 import type { SubscriptionRuntimeCompatibility, SubscriptionRuntimeProjectionSnapshot } from './subscriptions.types';
 
 export const RESIDENCY_PRODUCT_ID = '4037a3a3-e551-4f9a-a9db-1410e46b8635';
+const RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES = ['viva:direction:7291:type:839'] as const;
+const RESIDENCY_FPR_EVENT_TYPES = ['viva:direction:5278:type:839', 'viva:direction:5280:type:1013'] as const;
 export const LK_NODE_RED_RESIDENCY_BOOKING_V1 = 'LK_NODE_RED_RESIDENCY_BOOKING_V1' as const;
 export const LK_NODE_RED_RESIDENCY_BOOKING_V2 = 'LK_NODE_RED_RESIDENCY_BOOKING_V2' as const;
 // Keep this manifest identical to the Node-RED consumer. Dictionary selectors are
@@ -35,6 +37,19 @@ export const RESIDENCY_TOURNAMENT_COMPATIBILITY = Object.freeze({
 const equal = (a: readonly unknown[], b: readonly unknown[]): boolean =>
   a.length === b.length && [...a].sort().every((v, i) => v === [...b].sort()[i]);
 
+export function residencyPublicationBlockers(input: {
+  providerProductId: string; policyVersion: number; effectiveAt: string; now: number;
+  tournamentEventTypeIds: readonly string[]; existingFprEnabled: boolean;
+}): string[] {
+  if (input.providerProductId !== RESIDENCY_PRODUCT_ID || input.policyVersion !== 3) return [];
+  if (!(Date.parse(input.effectiveAt) > input.now)) return ['RESIDENCY_V3_EFFECTIVE_AT_MUST_BE_FUTURE'];
+  // Switching the shared publication fence would hide the historical supplement.
+  if (input.existingFprEnabled && equal(input.tournamentEventTypeIds, RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES)) {
+    return ['RESIDENCY_VARIANT_B_REQUIRES_FPR_SEPARATION'];
+  }
+  return [];
+}
+
 /** Exact monetary profile. An annual/free-visit policy cannot attest as residency. */
 export function residencyBookingPolicyBlockers(p: SubscriptionRuntimeProjectionSnapshot): string[] {
   const errors: string[] = [];
@@ -58,6 +73,13 @@ export function residencyBookingPolicyBlockers(p: SubscriptionRuntimeProjectionS
   const game = rules.find(r => r.category === 'GAME');
   const training = rules.find(r => r.category === 'GROUP_TRAINING');
   const tournament = rules.find(r => r.category === 'TOURNAMENT');
+  const tournamentSelectors = tournament?.externalEventTypeIds ?? [];
+  const containsVariantB = RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES.some(selector => tournamentSelectors.includes(selector));
+  if (containsVariantB
+    ? p.policyVersion !== 3 || !equal(tournamentSelectors, RESIDENCY_VARIANT_B_TOURNAMENT_EVENT_TYPES)
+    : p.policyVersion === 3 && !equal(tournamentSelectors, RESIDENCY_FPR_EVENT_TYPES)) {
+    errors.push('FPR_SCOPE_UNSUPPORTED');
+  }
   if (rules.length !== (tournament ? 3 : 2) || !game || !training
     || (tournament && (!equal(tournament.actions, ['BOOK_TOURNAMENT']) || tournament.percentage !== 50
       || tournament.allStations !== true || tournament.stationIds.length !== 0))
