@@ -6,7 +6,7 @@ import { readResidency7291Attempt, settleResidency7291 } from './residency-7291-
 import { ResidencyProviderSyncService } from '../subscriptions/residency-provider-sync.service';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID } from '../subscriptions/residency-booking-policy';
-import { trustedResidencyAdmissionOpen } from '../subscriptions/residency-admission-control';
+import { residentDayEventAdmissionOpen } from '../subscriptions/residency-admission-control';
 import { TournamentsService } from './tournaments.service';
 import { TournamentsPersistenceService, type VivaTennisCheckoutAttempt } from './tournaments-persistence.service';
 
@@ -31,7 +31,10 @@ async function residency7291AdmissionDeadline(
   const control = process.env.SUBSCRIPTIONS_RESIDENCY_7291_PUBLIC_CONTROL_FILE;
   if (control !== undefined) {
     // In public mode the event start supplies the write cutoff.
-    return await trustedResidencyAdmissionOpen(control) ? Number.MAX_SAFE_INTEGER : undefined;
+    return await residentDayEventAdmissionOpen(control, {
+      tenantKey: context.tenantKey, tournamentId: context.tournament.id,
+      exerciseId: context.exerciseId, studioId: context.studioId
+    }) ? Number.MAX_SAFE_INTEGER : undefined;
   }
   return residency7291PilotDeadline(context, clientSubscriptionId, basePriceMinor);
 }

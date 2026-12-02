@@ -327,6 +327,11 @@ test('registration readback identifies a resident-day copay independently of Viv
   assert.equal((await service.getPublicRegistrationByTournamentRef(pilot.exerciseId, operation.phone)).residentDayCheckout, undefined);
 });
 
+function publicOpen(scope: Record<string, unknown> = {}) {
+  const { tenantKey, tournamentId, exerciseId, studioId } = pilot;
+  return JSON.stringify({ version: 1, mode: 'open', tenantKey, tournamentId, exerciseId, studioId, ...scope });
+}
+
 async function publicControl(t: TestContext) {
   const name = 'SUBSCRIPTIONS_RESIDENCY_7291_PUBLIC_CONTROL_FILE';
   const original = process.env[name];
@@ -348,14 +353,19 @@ test('public 7291 requires a trusted OPEN file and supports an eligible owner ou
   // A stale pilot tuple cannot accidentally override a separately configured public STOP.
   assert.equal((await f.quote()).state, 'PENDING_CONFIRMATION');
   const alternate = join(control.directory, 'other');
-  await writeFile(alternate, 'open', { mode: 0o600 });
+  await writeFile(alternate, publicOpen(), { mode: 0o600 });
   await symlink(alternate, control.path);
   assert.equal((await f.quote()).state, 'PENDING_CONFIRMATION');
   await rm(control.path);
   await control.write('open');
+  assert.equal((await f.quote()).state, 'PENDING_CONFIRMATION');
+  await control.write(publicOpen());
   await chmod(control.path, 0o666);
   assert.equal((await f.quote()).state, 'PENDING_CONFIRMATION');
   await chmod(control.path, 0o600);
+  await control.write(publicOpen({ exerciseId: 'other-exercise' }));
+  assert.equal((await f.quote()).state, 'PENDING_CONFIRMATION');
+  await control.write(publicOpen());
   process.env[pilotKey] = JSON.stringify({ ...oldPilot, clientId: 'other-owner' });
   assert.deepEqual(await f.quote(), { state: 'READY', amountMinor: 79000, included: false });
   assert.equal((await f.start()).paymentUrl, paymentUrl);
@@ -370,7 +380,7 @@ test('public 7291 requires a trusted OPEN file and supports an eligible owner ou
 test('public 7291 checks the exact Viva type before resolving a right or creating a booking', async t => {
   const f = fixture(t, { otherType: true });
   const control = await publicControl(t);
-  await control.write('open');
+  await control.write(publicOpen());
   await assert.rejects(() => f.quote(), error => (error as { getResponse(): { code: string } }).getResponse().code
     === 'RESIDENCY_7291_TARGET_UNVERIFIED');
   await assert.rejects(() => f.start(), error => (error as { getResponse(): { code: string } }).getResponse().code
@@ -382,7 +392,7 @@ test('public 7291 checks the exact Viva type before resolving a right or creatin
 test('public 7291 gives the included price for unused quota and rejects a stale discounted request', async t => {
   const f = fixture(t, { used: false });
   const control = await publicControl(t);
-  await control.write('open');
+  await control.write(publicOpen());
   delete process.env[pilotKey];
   assert.deepEqual(await f.quote(), { state: 'READY', amountMinor: 0, included: true });
   await assert.rejects(() => f.start(), error => (error as { getResponse(): { code: string } }).getResponse().code
@@ -394,7 +404,7 @@ test('public 7291 gives the included price for unused quota and rejects a stale 
 test('a provider adapter STOP before any booking POST records a proven refusal and cannot be replayed', async t => {
   const control = await publicControl(t);
   const f = fixture(t, { stopBeforePost: () => control.write('stop') });
-  await control.write('open');
+  await control.write(publicOpen());
   const refused = (error: unknown) => (error as { getResponse(): { code: string } }).getResponse().code
     === 'RESIDENCY_7291_ADMISSION_REFUSED';
   await assert.rejects(() => f.start(), refused);
