@@ -4,6 +4,7 @@ import { RESIDENCY_ENTRY_INDEXES } from '../src/tournaments/residency-included-e
 import { VIVA_RESIDENT_DAY_SERVICE } from '../src/tournaments/residency-7291-viva-evidence';
 import { type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
+import { TournamentsService } from '../src/tournaments/tournaments.service';
 
 const pilotKey = 'SUBSCRIPTIONS_RESIDENCY_7291_PILOT';
 const pilot = {
@@ -22,12 +23,16 @@ const transactionId = 'fixture-transaction';
 const organizationId = 'fixture-organization';
 const paymentUrl = 'https://pay.vivacrm.ru/fixture';
 
-function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: number; linkedBooking?: boolean } = {}) {
+function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: number; linkedBooking?: boolean; cancelled?: boolean; expiresAfterBooking?: boolean; hasHistory?: boolean } = {}) {
   const now = Date.now();
+  let timeShift = 0;
+  t.mock.method(Date, 'now', () => now + timeShift);
   const activeFrom = now - 86_400_000;
   const right = { activeFrom, activeTo: activeFrom + 30 * 86_400_000, visits: 30 };
   const settings = {
-    [pilotKey]: JSON.stringify(pilot),
+    [pilotKey]: JSON.stringify({ ...pilot,
+      opensAt: new Date(now - 1000).toISOString(), expiresAt: new Date(now + 600_000).toISOString(), basePriceMinor: 158000 }),
+    SUBSCRIPTIONS_RESIDENCY_7291_BOOKING_REVIEW_ENABLED: 'true',
     SUBSCRIPTIONS_RESIDENCY_7291_CHECKOUT_ENABLED: 'true',
     SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED: 'true',
     SUBSCRIPTIONS_RESIDENCY_7291_EFFECTIVE_AT: new Date(activeFrom - 1).toISOString(),
@@ -50,7 +55,7 @@ function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: num
     id: pilot.exerciseId, studio: { id: pilot.studioId }, direction: { id: 7291 }, type: { id: 839 },
     timeFrom: new Date(now + 3_600_000).toISOString(), timeTo: new Date(now + 9_000_000).toISOString()
   };
-  const effects = { providerReads: 0, rightReads: 0, ledgerReads: 0, attemptWrites: 0, admissions: 0, claims: 0, bookings: 0, payments: 0 };
+  const effects = { providerReads: 0, rightReads: 0, ledgerReads: 0, attemptWrites: 0, admissions: 0, claims: 0, bookings: 0, payments: 0, historyReads: 0 };
   let attempt: Residency7291Attempt | undefined;
   let operation: Record<string, unknown> | null = null;
   let refreshes = 0;
@@ -104,7 +109,13 @@ function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: num
           assert.equal(attempt?._id, query._id);
           assert.equal(attempt?.stage, query.stage);
           effects.attemptWrites++;
-          Object.assign(attempt!, update.$set);
+          for (const [field, value] of Object.entries(update.$set)) {
+            if (field.startsWith('bookingDispatch.')) {
+              Object.assign(attempt!.bookingDispatch!, { [field.slice('bookingDispatch.'.length)]: value });
+            } else {
+              Object.assign(attempt!, { [field]: value });
+            }
+          }
           return { modifiedCount: 1 };
         }
       }
@@ -114,21 +125,30 @@ function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: num
       effects.providerReads++;
       return { organizationId, onlinePaymentEnabled: true };
     },
+    readResidency7291BookingHistory: async () => {
+      effects.historyReads++;
+      return options.hasHistory ? new Map([[bookingId, {
+        id: bookingId, exerciseId: pilot.exerciseId, studio: { id: pilot.studioId }, client: { id: pilot.clientId },
+        exerciseDirection: { id: 7291 }, exerciseType: { id: 839 }, isCancelled: false
+      }]]) : new Map();
+    },
     createExerciseBooking: async (input: { exerciseId: string; clientId: string }) => {
       assert.equal(input.exerciseId, pilot.exerciseId);
       assert.equal(input.clientId, pilot.clientId);
       effects.bookings++;
+      if (options.expiresAfterBooking) timeShift = 600_000;
       return options.linkedBooking ? { outcome: 'CREATED', bookingId } : { outcome: 'UNKNOWN' };
     },
-    createBookingPaymentCheckout: async () => {
+    createBookingPaymentCheckout: async (input: { dispatchBeforeMs: number }) => {
+      assert.equal(input.dispatchBeforeMs, now + 600_000);
       assert.equal(options.linkedBooking, true, 'unknown booking must not start a payment');
       effects.payments++;
       return { transactionId };
     },
     readResidency7291Booking: async () => ({
       id: bookingId, exerciseId: pilot.exerciseId, studio: { id: pilot.studioId }, client: { id: pilot.clientId },
-      exerciseDirection: { id: 7291 }, exerciseType: { id: 839 }, isCancelled: false, settled: false,
-      transactionId, clientSubscriptionId: null, freeVisitId: null
+      exerciseDirection: { id: 7291 }, exerciseType: { id: 839 }, isCancelled: options.cancelled ?? false, settled: false,
+      transactionId: effects.payments ? transactionId : null, clientSubscriptionId: null, freeVisitId: null
     }),
     readTournamentCopayTransaction: async () => ({
       id: transactionId, client: { id: pilot.clientId }, paymentStudio: { id: pilot.studioId }, organization: { id: organizationId },
@@ -157,6 +177,8 @@ function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: num
   });
   return {
     effects,
+    moveClock: (offsetMs: number) => { timeShift = offsetMs; },
+    currentAttempt: () => attempt,
     quote: () => service.quoteResidency7291(pilot.exerciseId, pilot.clientSubscriptionId, auth),
     start: (body: object = request) => service.residency7291(pilot.exerciseId, auth, token, body),
     reconcile: () => service.reconcileResidency7291(pilot.exerciseId, auth, bookingId)
@@ -165,9 +187,12 @@ function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: num
 
 test('7291 denies missing, malformed, wildcard and mismatched pilot scope before provider or quota work', async t => {
   const f = fixture(t);
-  const mismatches = Object.keys(pilot).map(key => JSON.stringify({ ...pilot, [key]: 'other-id' }));
+  const current = JSON.parse(process.env[pilotKey]!);
+  const mismatches = Object.keys(pilot).map(key => JSON.stringify({ ...current, [key]: 'other-id' }));
   for (const value of [undefined, '{', JSON.stringify([pilot]), JSON.stringify({ ...pilot, clientId: '*' }),
-    JSON.stringify({ ...pilot, studioId: undefined }), ...mismatches]) {
+    JSON.stringify({ ...current, studioId: undefined }), JSON.stringify({ ...current, expiresAt: current.opensAt }),
+    JSON.stringify({ ...current, opensAt: current.expiresAt }), JSON.stringify({ ...current, opensAt: '2020-01-01T00:00:00.000Z' }),
+    ...mismatches]) {
     if (value === undefined) delete process.env[pilotKey];
     else process.env[pilotKey] = value;
     assert.deepEqual(await f.quote(), { state: 'PENDING_CONFIRMATION' }, value);
@@ -223,4 +248,69 @@ test('7291 preserves the original readback and withholds its payment link when t
   assert.deepEqual(await f.reconcile(), { state: 'PAYMENT_PENDING', residency7291: true, bookingId });
   assert.equal(f.effects.bookings, 1);
   assert.equal(f.effects.payments, 1);
+});
+
+test('7291 rechecks a lost booking after pilot STOP with no repeat booking or checkout', async t => {
+  const f = fixture(t);
+  assert.equal((await f.start()).state, 'PENDING_CONFIRMATION');
+  delete process.env[pilotKey];
+  f.moveClock(121_000);
+  assert.equal((await f.start()).state, 'PENDING_CONFIRMATION');
+  assert.equal(f.currentAttempt()?.bookingDispatch?.review?.state, 'ABSENT_SUSPECTED');
+  assert.equal(f.currentAttempt()?.bookingId, undefined);
+  assert.equal(f.effects.historyReads, 2);
+  assert.equal(f.effects.admissions, 1);
+  assert.equal(f.effects.bookings, 1);
+  assert.equal(f.effects.payments, 0);
+});
+
+test('7291 does not create a transaction if the acknowledged original booking is cancelled', async t => {
+  const f = fixture(t, { linkedBooking: true, cancelled: true });
+  assert.equal((await f.start()).state, 'PENDING_CONFIRMATION');
+  assert.equal((await f.start()).state, 'PENDING_CONFIRMATION');
+  assert.equal(f.currentAttempt()?.stage, 'BOOKING_LINKED');
+  assert.equal(f.effects.bookings, 1);
+  assert.equal(f.effects.payments, 0);
+});
+
+test('7291 closes quote and dispatch at the pilot deadline while a late booking result stays held', async t => {
+  const f = fixture(t, { linkedBooking: true, expiresAfterBooking: true });
+  assert.equal((await f.start()).state, 'PENDING_CONFIRMATION');
+  assert.deepEqual(await f.quote(), { state: 'PENDING_CONFIRMATION' });
+  assert.equal((await f.start()).state, 'PENDING_CONFIRMATION');
+  assert.equal(f.currentAttempt()?.stage, 'BOOKING_DISPATCHED');
+  assert.equal(f.effects.bookings, 1);
+  assert.equal(f.effects.payments, 0);
+});
+
+test('7291 freezes the approved tariff and rejects pre-existing Viva bookings before new provider actions', async t => {
+  const f = fixture(t, { hasHistory: true });
+  const approved = process.env[pilotKey]!;
+  process.env[pilotKey] = JSON.stringify({ ...JSON.parse(approved), basePriceMinor: 160000 });
+  assert.deepEqual(await f.quote(), { state: 'PENDING_CONFIRMATION' });
+  assert.equal((await f.start()).state, 'PENDING_CONFIRMATION');
+  assert.equal(f.effects.admissions, 0);
+  process.env[pilotKey] = approved;
+  assert.equal((await f.start()).state, 'PENDING_CONFIRMATION');
+  assert.equal(f.effects.historyReads, 1);
+  assert.equal(f.effects.claims, 0);
+  assert.equal(f.effects.bookings, 0);
+  assert.equal(f.effects.payments, 0);
+});
+
+test('registration readback identifies a resident-day copay independently of Viva', async () => {
+  const operation = { transactionId, phone: '70000000000', clientId: pilot.clientId,
+    state: 'PROVIDER_CREATE_PENDING', ownerReceipt: { kind: 'COPAY', bookingId },
+    ownerCommand: { kind: 'SUBSCRIPTION', residency7291: true } };
+  const tournament = { participants: [], waitlist: [], details: { booking: { pendingJoinPayments: [operation] } } };
+  const service: TournamentsService = Object.assign(Object.create(TournamentsService.prototype), {
+    ensurePersistenceEnabled: () => undefined,
+    requireCustomByPublicRefReadModel: async () => tournament
+  });
+  const result = await service.getPublicRegistrationByTournamentRef(pilot.exerciseId, operation.phone);
+  assert.equal(result.status, 'PAYMENT_PENDING');
+  assert.equal(result.bookingId, bookingId);
+  assert.equal(result.residentDayCheckout, true);
+  operation.ownerCommand.residency7291 = false;
+  assert.equal((await service.getPublicRegistrationByTournamentRef(pilot.exerciseId, operation.phone)).residentDayCheckout, undefined);
 });

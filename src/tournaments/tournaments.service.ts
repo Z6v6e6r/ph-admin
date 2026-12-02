@@ -187,6 +187,7 @@ interface PendingJoinPayment {
   transactionId: string;
   providerTransactionId?: string;
   ownerSubscription?: boolean;
+  residency7291?: true;
   copayBookingId?: string;
   state?:
     | 'PROVIDER_CREATE_PENDING'
@@ -2286,6 +2287,7 @@ export class TournamentsService {
   ): Promise<{
     status: 'NONE' | 'REGISTERED' | 'WAITLIST' | 'PAYMENT_PENDING';
     bookingId?: string;
+    residentDayCheckout?: true;
     placeNumber?: number;
     waitlistNumber?: number;
     canRegister: boolean;
@@ -2310,6 +2312,7 @@ export class TournamentsService {
       && this.isCapacityHoldingPendingJoinPayment(payment));
     if (pendingCopay) {
       return { status: 'PAYMENT_PENDING', bookingId: pendingCopay.copayBookingId,
+        ...(pendingCopay.residency7291 ? { residentDayCheckout: true as const } : {}),
         canRegister: false, canCancel: true, message: 'Ожидается оплата.' };
     }
 
@@ -7344,7 +7347,10 @@ export class TournamentsService {
       return null;
     }
     // Public profile enrichment normalizes the holds before the display projection reads them again.
-    const ownerSubscription = this.toRecord(record.ownerCommand)?.kind === 'SUBSCRIPTION' || record.ownerSubscription === true;
+    const ownerCommand = this.toRecord(record.ownerCommand);
+    const ownerSubscription = ownerCommand?.kind === 'SUBSCRIPTION' || record.ownerSubscription === true;
+    const residency7291 = ownerCommand?.kind === 'SUBSCRIPTION' ? ownerCommand.residency7291 === true
+      : ownerSubscription && record.residency7291 === true;
     const receipt = this.toRecord(record.ownerReceipt);
     const copayBookingId = ownerSubscription
       ? this.pickString(receipt?.kind === 'COPAY' ? receipt.bookingId : record.copayBookingId)
@@ -7443,6 +7449,7 @@ export class TournamentsService {
       ...(this.toRecord(record.purchaseOptionSnapshot) ? { purchaseOptionSnapshot: record.purchaseOptionSnapshot as TournamentPurchaseOption } : {}),
       transactionId,
       ...(ownerSubscription ? { ownerSubscription: true, copayBookingId } : {}),
+      ...(residency7291 ? { residency7291: true as const } : {}),
       ...(state === 'PROVIDER_CREATE_PENDING'
         || state === 'PROVIDER_RESULT_UNKNOWN'
         || state === 'PENDING_PAYMENT'
