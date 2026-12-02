@@ -166,6 +166,19 @@ export interface VivaExerciseStatusSnapshot {
   courtName?: string;
 }
 
+export interface VivaExerciseTypeCatalog {
+  observedAt: string;
+  request: { method: 'GET'; path: string; query: string };
+  types: Array<{
+    typeId: number;
+    name: string;
+    format: string;
+    deleted: boolean;
+    showToUser: boolean;
+    directionCount: number;
+  }>;
+}
+
 export interface VivaSubscriptionProductEvidence {
   provider: 'VIVA';
   providerProductId: string;
@@ -580,6 +593,45 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       seen.add(key);
       return true;
     });
+  }
+
+  async listExerciseTypes(): Promise<VivaExerciseTypeCatalog> {
+    const token = await this.resolveAccessToken();
+    if (!token) {
+      throw new ServiceUnavailableException('Viva admin API token is not configured');
+    }
+    const resolved = await this.getResolvedSettings();
+    const path = '/api/v1/exercises/types';
+    const query = '?page=0&size=500';
+    const payload = await this.fetchAdminJson(
+      `${path}${query}`,
+      token,
+      resolved.config.baseUrl
+    );
+    const records = this.unwrapRecords(payload);
+    const types = records
+      .map((record) => {
+        const typeId = this.pickFiniteNumber(record.id);
+        const name = this.pickString(record.name);
+        if (typeId === undefined || !name) return null;
+        const directions = Array.isArray(record.directions) ? record.directions : [];
+        return {
+          typeId: Math.trunc(typeId),
+          name,
+          format: (this.pickString(record.format) ?? 'UNKNOWN').toUpperCase(),
+          deleted: record.deleted === true,
+          showToUser: record.showToUser !== false,
+          directionCount: directions.length
+        };
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+      .sort((left, right) => left.typeId - right.typeId);
+
+    return {
+      observedAt: new Date().toISOString(),
+      request: { method: 'GET', path, query },
+      types
+    };
   }
 
   async getExerciseStatus(

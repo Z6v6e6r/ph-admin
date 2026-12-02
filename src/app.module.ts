@@ -22,6 +22,7 @@ import { RolesGuard } from './common/rbac/roles.guard';
 import { PadlhubAdminProxyModule } from './padlhub-admin-proxy/padlhub-admin-proxy.module';
 import { SystemController } from './system/system.controller';
 import { TournamentsModule } from './tournaments/tournaments.module';
+import { TrainingRestrictionsModule } from './training-restrictions/training-restrictions.module';
 import { UiController } from './ui/ui.controller';
 import { WebPushModule } from './web-push/web-push.module';
 import { TrafficModule } from './traffic/traffic.module';
@@ -35,6 +36,7 @@ import { TrafficModule } from './traffic/traffic.module';
     GamesModule,
     LkIdentityModule,
     TournamentsModule,
+    TrainingRestrictionsModule,
     MessengerModule,
     PlayerRatingsModule,
     PadlhubAdminProxyModule,
