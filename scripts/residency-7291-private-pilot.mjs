@@ -21,7 +21,8 @@ const flagKeys = ['SUBSCRIPTIONS_RESIDENCY_7291_CHECKOUT_ENABLED', 'SUBSCRIPTION
 const vivaOrigin = 'https://api.vivacrm.ru';
 const keycloakOrigin = 'https://kc.vivacrm.ru';
 const tokenUrl = keycloakOrigin + '/realms/prod/protocol/openid-connect/token';
-const cupOrigins = ['https://padlhub.ru', 'https://padlhub.su'];
+const cupOwner = 'http://127.0.0.1:3000';
+const cupEdge = 'https://padlhub.su';
 
 export function parsePilot(raw, now) {
   requireThat(keys(raw, 'accounts,authorityTargetsSha256,endsAt,exerciseId,expiresAt,mongoDatabase,mongoTargetSha256,organizationId,schemaVersion,startsAt,studioId,tenantId,tournamentId')
@@ -93,7 +94,7 @@ export function guardPilotFetch(realFetch, pilot, currentDispatch) {
     requireThat(typeof input === 'string' || input instanceof URL, 'REQUEST_URL_INVALID');
     const url = new URL(input);
     const method = (init?.method ?? 'GET').toUpperCase();
-    requireThat([vivaOrigin, keycloakOrigin, ...cupOrigins].includes(url.origin)
+    requireThat([vivaOrigin, keycloakOrigin, cupOwner, cupEdge].includes(url.origin)
       && !url.username && !url.password, 'REQUEST_ORIGIN_DENIED');
     if (method === 'POST' && url.href !== tokenUrl) {
       assertWindow(pilot);
@@ -164,6 +165,24 @@ export function createPilotProvider(Base, pilot, currentDispatch, residentServic
       await super.confirmResidencyZeroTransaction(transactionId);
     }
   };
+}
+
+export async function verifyCupPublicBoundary(slug, read = fetch) {
+  requireThat(identifier(slug), 'PUBLIC_SLUG_INVALID');
+  const base = '/api/tournaments/public';
+  const request = (origin, path) => read(origin + path, { redirect: 'manual',
+    headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
+  const listing = await request(cupEdge, base + '/list?limit=1');
+  requireThat(listing.ok && listing.headers.get('content-type')?.includes('application/json'), 'CUP_PUBLIC_ROUTE_UNVERIFIED');
+  const control = (await listing.json()).items?.[0]?.slug;
+  requireThat(identifier(control) && control !== slug, 'CUP_PUBLIC_ROUTE_UNVERIFIED');
+  // The edge intentionally redirects the public card route to the storefront.
+  // Check card data at its owner and the join route at its public ingress.
+  for (const [origin, suffix] of [[cupOwner, ''], [cupEdge, '/join']]) {
+    const card = key => request(origin, base + '/' + encodeURIComponent(key) + suffix + '?format=json');
+    requireThat((await card(control)).ok, 'CUP_PUBLIC_ROUTE_UNVERIFIED');
+    requireThat([401, 403, 404].includes((await card(slug)).status), 'CUP_PUBLIC_CARD_OR_UNVERIFIED');
+  }
 }
 
 async function privateJson(path, expectedSha) {
@@ -259,23 +278,6 @@ export async function connectPilot(pilot, sessions, report) {
       for (const suffix of ['', '?include=clients,participants,bookings']) {
         const anonymous = await fetch(url + pilot.exerciseId + suffix, { redirect: 'error', signal: AbortSignal.timeout(8000) });
         requireThat([401, 403, 404].includes(anonymous.status), 'PUBLIC_EXERCISE_OR_UNVERIFIED');
-      }
-    }
-  };
-
-  const verifyCupPublicBoundary = async slug => {
-    requireThat(identifier(slug), 'PUBLIC_SLUG_INVALID');
-    for (const host of cupOrigins) {
-      const request = async path => fetch(host + path, { redirect: 'manual', signal: AbortSignal.timeout(8000) });
-      const health = await request('/api/tournaments/public?limit=1');
-      requireThat(health.ok && health.headers.get('content-type')?.includes('application/json'), 'CUP_PUBLIC_ROUTE_UNVERIFIED');
-      const control = (await health.json()).items?.[0]?.slug;
-      requireThat(identifier(control) && control !== slug, 'CUP_PUBLIC_ROUTE_UNVERIFIED');
-      const cardPath = key => '/api/tournaments/public/' + encodeURIComponent(key);
-      requireThat((await request(cardPath(control) + '?format=json')).ok, 'CUP_PUBLIC_ROUTE_UNVERIFIED');
-      for (const path of [cardPath(slug), cardPath(slug) + '/join']) {
-        const card = await request(path + '?format=json');
-        requireThat([401, 403, 404].includes(card.status), 'CUP_PUBLIC_CARD_OR_UNVERIFIED');
       }
     }
   };

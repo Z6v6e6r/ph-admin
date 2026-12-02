@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { connectPilot, createPilotProvider, guardPilotFetch, parsePilot, runPilot } from '../scripts/residency-7291-private-pilot.mjs';
+import { connectPilot, createPilotProvider, guardPilotFetch, parsePilot, runPilot,
+  verifyCupPublicBoundary } from '../scripts/residency-7291-private-pilot.mjs';
 
 function fixture() {
   const now = Date.now();
@@ -120,4 +121,25 @@ test('packaged owner classes can be constructed without bootstrapping a Nest app
   const runtime = await connectPilot(fixture(), ['fixture-one', 'fixture-two'], () => {});
   assert.equal(runtime.getDispatch(), undefined);
   await runtime.close();
+});
+
+test('CUP checks the card owner and public join with positive controls', async () => {
+  const requests = [];
+  let exposed = false;
+  const read = async url => {
+    requests.push(url);
+    if (url.endsWith('/list?limit=1')) return Response.json({ items: [{ slug: 'public' }] });
+    const status = url.includes('/public/public') || exposed ? 200 : 404;
+    return Response.json({}, { status });
+  };
+  await verifyCupPublicBoundary('test-event', read);
+  assert.deepEqual(requests, [
+    'https://padlhub.su/api/tournaments/public/list?limit=1',
+    'http://127.0.0.1:3000/api/tournaments/public/public?format=json',
+    'http://127.0.0.1:3000/api/tournaments/public/test-event?format=json',
+    'https://padlhub.su/api/tournaments/public/public/join?format=json',
+    'https://padlhub.su/api/tournaments/public/test-event/join?format=json'
+  ]);
+  exposed = true;
+  await assert.rejects(verifyCupPublicBoundary('test-event', read), /CUP_PUBLIC_CARD_OR_UNVERIFIED/);
 });
