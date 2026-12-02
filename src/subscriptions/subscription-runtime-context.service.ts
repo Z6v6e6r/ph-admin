@@ -89,6 +89,14 @@ export class SubscriptionRuntimeContextService {
     return (await this.validateOwnedInstance(await this.readOwnedInstance(actor, dto), actor)).context;
   }
 
+  async authorizeFriendshipReadback(authorizationHeader?: string, integrationToken?: string) {
+    if (process.env.SUBSCRIPTIONS_C07_G1_VIVA_READBACK_ENABLED !== 'true') {
+      throw new ServiceUnavailableException({ code: 'C07_G1_READBACK_DISABLED' });
+    }
+    this.assertEnabled();
+    return this.verifiedIdentity(authorizationHeader, integrationToken, true);
+  }
+
   async authorizeRaBoostContext(authorizationHeader?: string, integrationToken?: string) {
     if (!this.flag('SUBSCRIPTIONS_RA_BOOST_ADDON_CONTEXT_ENABLED')) {
       throw new ServiceUnavailableException({ code: 'RA_BOOST_ADDON_CONTEXT_DISABLED' });

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { providerPaymentInstant } from '../subscriptions/residency-provider-observation';
+import type { BookingObservation, BookingResolution } from './residency-7291-booking-resolution';
 import type { ResidencyEntryCommand } from './residency-included-entry';
 
 type ProviderBooking = Record<string, unknown>;
@@ -13,6 +14,7 @@ export type BookingDispatchReview = {
 };
 
 export type BookingDispatchSnapshot = {
+  recoveryVersion?: 2;
   startedAt: number;
   leaseUntil: number;
   preBookingIds: string[];
@@ -20,6 +22,11 @@ export type BookingDispatchSnapshot = {
   review?: BookingDispatchReview;
   followupReview?: BookingDispatchReview;
   reviewLeaseUntil?: number;
+  resolution?: BookingResolution;
+  linkedAt?: Date;
+  expiredAt?: Date;
+  expiryReason?: string;
+  unknownHistory?: BookingObservation[];
 };
 
 const LEASE_MS = 120_000;
@@ -85,6 +92,11 @@ export function bookingDispatchReviewSlot(command: ResidencyEntryCommand,
 export function reviewBookingDispatch(command: ResidencyEntryCommand, snapshot: BookingDispatchSnapshot,
   rows: readonly ProviderBooking[], checkedAt: number): BookingDispatchReview | undefined {
   if (!bookingDispatchReviewSlot(command, snapshot, checkedAt)) return;
+  return classifyBookingDispatch(command, snapshot, rows, checkedAt);
+}
+
+export function classifyBookingDispatch(command: ResidencyEntryCommand, snapshot: BookingDispatchSnapshot,
+  rows: readonly ProviderBooking[], checkedAt: number): BookingDispatchReview {
   const prior = new Set(snapshot.preBookingIds);
   const candidates = new Map<string, boolean>();
   const bookings = targetBookings(command, rows);
@@ -100,7 +112,9 @@ export function reviewBookingDispatch(command: ResidencyEntryCommand, snapshot: 
         || row.paymentType !== 'ON_PLACE' || row.cost !== 0 || row.clientSubscriptionId !== null
         || row.freeVisitId !== null || typeof row.isCancelled !== 'boolean'
         || candidates.has(row.id)) { state = 'CONFLICT'; break; }
-      candidates.set(row.id, row.isCancelled);
+      candidates.set(row.id, row.isCancelled || row.cancelled === true || row.canceled === true
+        || row.isCanceled === true || !!(row.cancelledAt || row.canceledAt || row.cancellationDate)
+        || /CANCEL|VOID|REJECT/.test(String(row.status ?? row.state ?? '').toUpperCase()));
     }
   }
   const candidateIds = [...candidates.keys()].sort();

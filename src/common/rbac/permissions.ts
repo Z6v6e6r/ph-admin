@@ -10,6 +10,7 @@ export const ADMIN_PERMISSION_CATALOG = [
   { key: 'games:write', label: 'Игры: изменения и публикация' },
   { key: 'tournaments:read', label: 'Турниры: чтение' },
   { key: 'tournaments:write', label: 'Турниры: создание и изменения' },
+  { key: 'tournaments:residency:link', label: 'Турниры: сверка записи Дня резидента' },
   { key: 'settings:read', label: 'Настройки: просмотр' },
   { key: 'settings:write', label: 'Настройки: изменение' },
   { key: 'admin-users:read', label: 'Админы и управляющие: просмотр' },

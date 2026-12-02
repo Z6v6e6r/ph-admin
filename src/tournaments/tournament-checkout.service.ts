@@ -1,8 +1,12 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { ResidencyIncludedEntry, type ResidencyEntryCommand } from './residency-included-entry';
 import { VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
-import { readResidency7291Attempt, settleResidency7291 } from './residency-7291-checkout';
+import type { RequestUser } from '../common/rbac/request-user.interface';
+import { BOOKING_EXPIRED, adoptBookingDispatch, bookingReviewer, expireBookingDispatch, parseBookingLinkRequest,
+  readBookingResolutionAttempt, requireBookingBindingIndex } from './residency-7291-booking-resolution';
+import { observeBookingDispatch, readResidency7291Attempt, settleResidency7291 } from './residency-7291-checkout';
 import { ResidencyProviderSyncService } from '../subscriptions/residency-provider-sync.service';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID } from '../subscriptions/residency-booking-policy';
@@ -522,6 +526,39 @@ export class TournamentCheckoutService {
       ? { state: 'PENDING_CONFIRMATION' } : { state: 'READY', amountMinor, included: amountMinor === 0 };
   }
 
+  async reviewResidency7291Booking(attemptId: string, user?: RequestUser, body?: unknown) {
+    if (process.env.SUBSCRIPTIONS_RESIDENCY_7291_BOOKING_RECOVERY_V2_ENABLED !== 'true' || !this.vivaAdmin) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_7291_BOOKING_RECOVERY_DISABLED' });
+    }
+    if (!/^[a-f0-9]{64}$/.test(attemptId)) throw new BadRequestException();
+    const request = body === undefined ? undefined : parseBookingLinkRequest(body);
+    if (body !== undefined && !request) throw new BadRequestException();
+    const { attempts, quota } = await this.persistence.residency7291Collections();
+    const attempt = await readBookingResolutionAttempt(attempts, attemptId);
+    const reviewer = attempt && bookingReviewer(user, attempt, process.env.SUBSCRIPTIONS_RESIDENCY_7291_REVIEW_OPERATORS);
+    if (!attempt || !reviewer) throw new ForbiddenException({ code: 'RESIDENCY_7291_BOOKING_REVIEW_FORBIDDEN' });
+    if (attempt.stage === 'BOOKING_DISPATCHED' && attempt.bookingDispatch) {
+      await expireBookingDispatch(attempts, attempt);
+      if (Date.now() < attempt.command.target.startsAt) {
+        if (request) {
+          await requireBookingBindingIndex(attempts);
+          await adoptBookingDispatch(attempts, attempt, this.vivaAdmin, reviewer, request);
+          await expireBookingDispatch(attempts, attempt);
+        } else {
+          await observeBookingDispatch(attempt.command, attempt.bookingDispatch, attemptId, this.vivaAdmin, attempts, true);
+        }
+      }
+    }
+    const current = await readBookingResolutionAttempt(attempts, attemptId);
+    if (!current) throw new ServiceUnavailableException();
+    if (current.stage === BOOKING_EXPIRED && current.amountMinor === 0) {
+      await (await ResidencyIncludedEntry.connect(quota)).expireUnverifiedBooking(current.command);
+    }
+    if (current.bookingId) return { state: 'BOOKING_LINKED', bookingId: current.bookingId };
+    if (current.stage === BOOKING_EXPIRED) return { state: BOOKING_EXPIRED };
+    return { state: 'PENDING_CONFIRMATION', review: current.bookingDispatch?.followupReview ?? current.bookingDispatch?.review };
+  }
+
   async residency7291(ref: string, auth: string | undefined, token: string | undefined, body: unknown): Promise<Row> {
     const effectiveAt = this.residency7291EffectiveAt();
     const provider = this.vivaAdmin;
@@ -541,12 +578,15 @@ export class TournamentCheckoutService {
       throw new ConflictException({ code: 'RESIDENCY_7291_OPERATION_MISMATCH' });
     }
     const refused = prior?.stage === 'REFUSED';
-    const bookingDispatchReviewEnabled = process.env.SUBSCRIPTIONS_RESIDENCY_7291_BOOKING_REVIEW_ENABLED === 'true';
+    const bookingRecoveryV2 = process.env.SUBSCRIPTIONS_RESIDENCY_7291_BOOKING_RECOVERY_V2_ENABLED === 'true';
+    const bookingDispatchReviewEnabled = bookingRecoveryV2
+      || process.env.SUBSCRIPTIONS_RESIDENCY_7291_BOOKING_REVIEW_ENABLED === 'true';
     const bookingReadbackOnly = bookingDispatchReviewEnabled && prior?.stage === 'BOOKING_DISPATCHED'
       && !!prior.bookingDispatch;
-    const mayReadBack = !!prior && (bookingReadbackOnly || refused
-      || ['PAYMENT_DISPATCHED', 'PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED'].includes(prior.stage));
-    const [verifiedTarget, right] = bookingReadbackOnly ? [undefined, undefined] : await Promise.all([
+    const terminalBooking = prior?.stage === BOOKING_EXPIRED;
+    const mayReadBack = !!prior && (bookingReadbackOnly || refused || terminalBooking
+      || ['BOOKING_LINKED', 'PAYMENT_DISPATCHED', 'PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED'].includes(prior.stage));
+    const [verifiedTarget, right] = bookingReadbackOnly || terminalBooking ? [undefined, undefined] : await Promise.all([
       this.readResidency7291Target(context, auth).catch(error => { if (!mayReadBack) throw error; return undefined; }),
       this.residencySync!.readTournamentRight(auth, { tenantId: tenantKey, clientId: actor.clientId,
         clientSubscriptionId: request.clientSubscriptionId }).catch(error => { if (!mayReadBack) throw error; return undefined; })
@@ -599,6 +639,16 @@ export class TournamentCheckoutService {
     };
     const ledger = await ResidencyIncludedEntry.connect(quota);
     if (newDispatchEnabled && !prior) {
+      if (bookingRecoveryV2) {
+        const expired = await ledger.readExpiredBookingClaim(command, Date.now());
+        if (expired) {
+          const old = await readResidency7291Attempt(attempts, expired.tenantId, expired.clientId, expired.requestOperationId);
+          if (old?.amountMinor === 0 && isDeepStrictEqual(old.command, expired)
+            && (old.stage === BOOKING_EXPIRED || await expireBookingDispatch(attempts, old))) {
+            await ledger.expireUnverifiedBooking(expired);
+          }
+        }
+      }
       const currentPrice = await ledger.quote(command, effectiveAt);
       if (currentPrice === null) return { state: 'PENDING_CONFIRMATION', ...request };
       if (currentPrice !== body.expectedAmountMinor) {
@@ -608,7 +658,7 @@ export class TournamentCheckoutService {
     }
     const result = await settleResidency7291({ command, phone: actor.phoneNorm, visitsNow: right?.visits, provider,
       quota: ledger, attempts, formAdmission, readAdmission, claimAdmissionDispatch, releaseAdmissionBeforeDispatch, newDispatchEnabled,
-      bookingDispatchReviewEnabled, bookingDispatchReviewOnly: bookingReadbackOnly,
+      bookingDispatchReviewEnabled, bookingDispatchReviewOnly: bookingReadbackOnly, bookingRecoveryV2,
       expectedAmountMinor: body.expectedAmountMinor });
     if (result.state === 'QUOTE_CHANGED') throw new ConflictException({ code: 'RESIDENCY_7291_QUOTE_CHANGED' });
     if (result.state === 'ADMISSION_REFUSED') throw new ConflictException({ code: 'RESIDENCY_7291_ADMISSION_REFUSED' });

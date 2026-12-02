@@ -147,6 +147,7 @@ export interface VivaAdminBookingPaymentCheckoutInput {
   discountReason: string;
   productId?: string;
   productName?: string;
+  dispatchBeforeMs?: number;
 }
 
 export interface VivaAdminBookingPaymentCheckoutResult {
@@ -683,9 +684,17 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }
 
   async readRaBoostPaymentInstance(clientId: string, transactionId: string) {
+    return this.readCausalSubscriptionPurchase(clientId, transactionId, 'ra-boost');
+  }
+
+  async readFriendshipPurchase(clientId: string, transactionId: string) {
+    return this.readCausalSubscriptionPurchase(clientId, transactionId, 'friendship');
+  }
+
+  private async readCausalSubscriptionPurchase(clientId: string, transactionId: string, scope: 'ra-boost' | 'friendship') {
     exactProviderId([clientId]);
     exactProviderId([transactionId]);
-    const read = await this.residencyAdminReader(Date.now() + 8000, 'ra-boost');
+    const read = await this.residencyAdminReader(Date.now() + 8000, scope);
     const [transaction, subscriptions] = await Promise.all([
       read(`/api/v1/transactions/${encodeURIComponent(transactionId)}`),
       this.residencyOwnedSubscriptions(read, clientId)
@@ -834,9 +843,10 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return residencyFailure('PAGINATION_LIMIT');
   }
 
-  private async residencyAdminReader(deadline: number, scope: 'residency' | 'ra-boost' = 'residency'): Promise<ResidencyAdminReader> {
+  private async residencyAdminReader(deadline: number, scope: 'residency' | 'ra-boost' | 'friendship' = 'residency'): Promise<ResidencyAdminReader> {
     const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
     const enabled = scope === 'ra-boost' ? process.env.SUBSCRIPTIONS_RA_BOOST_WRITER_ENABLED === 'true'
+      : scope === 'friendship' ? process.env.SUBSCRIPTIONS_C07_G1_VIVA_READBACK_ENABLED === 'true'
       : ['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED ?? '').toLowerCase());
     if (!enabled) return fail();
     const bounded = async <T>(work: () => Promise<T>): Promise<T> => {
@@ -1249,6 +1259,10 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       deposit: 0
     };
 
+    if (input.dispatchBeforeMs !== undefined
+      && (!Number.isSafeInteger(input.dispatchBeforeMs) || Date.now() >= input.dispatchBeforeMs)) {
+      throw new ServiceUnavailableException('Residency booking payment dispatch window closed');
+    }
     const responsePayload = await this.fetchAdminJsonWithBody(
       '/api/v1/transactions',
       token,
