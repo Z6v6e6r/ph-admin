@@ -141,6 +141,8 @@ export interface VivaAdminBookingPaymentCheckoutInput {
   bookingIds: string[];
   paymentMethod: 'SMS' | 'NO_PAYMENT';
   exactResidencyService?: boolean;
+  dispatchBeforeMs?: number;
+  beforeResidencyDispatch?: () => Promise<boolean>;
   amountMinor: number;
   baseAmountMinor: number;
   discountAmountMinor: number;
@@ -1061,6 +1063,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     clientId: string;
     phone: string;
     forbidRedirect?: boolean;
+    dispatchBeforeMs?: number;
+    beforeResidencyDispatch?: () => Promise<boolean>;
   }): Promise<
     | { outcome: 'CREATED'; bookingId: string }
     | { outcome: 'REJECTED'; reasonCode: string }
@@ -1073,6 +1077,13 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const token = await this.resolveAccessToken();
     if (!token) return { outcome: 'REJECTED', reasonCode: 'VIVA_ADMIN_TOKEN_NOT_CONFIGURED' };
     const resolved = await this.getResolvedSettings();
+    if (input.beforeResidencyDispatch && !await input.beforeResidencyDispatch()) {
+      return { outcome: 'REJECTED', reasonCode: 'RESIDENCY_7291_STOP_BEFORE_BOOKING_POST' };
+    }
+    if (input.dispatchBeforeMs !== undefined
+      && (!Number.isSafeInteger(input.dispatchBeforeMs) || Date.now() >= input.dispatchBeforeMs)) {
+      return { outcome: 'UNKNOWN', reasonCode: 'BOOKING_DISPATCH_WINDOW_CLOSED' };
+    }
     let payload: unknown;
     try {
       payload = await this.fetchAdminJsonWithBody(
@@ -1216,6 +1227,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       deposit: 0
     };
 
+    if (input.beforeResidencyDispatch) await this.assertResidency7291Open(input.beforeResidencyDispatch);
+    this.assertResidency7291DispatchWindow(input.dispatchBeforeMs);
     const responsePayload = await this.fetchAdminJsonWithBody(
       '/api/v1/transactions',
       token,
@@ -1913,9 +1926,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }): Promise<Record<string, unknown> | undefined> {
     const { clientId, exerciseId, bookingId } = input;
     [clientId, exerciseId, bookingId].forEach(value => exactProviderId([value]));
-    const read = await this.residencyAdminReader(Date.now() + 8000);
-    const rows = await this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/bookings`,
-      { includeCanceled: 'true' }, 100, 25, row => exactProviderId([row.id, row.bookingId]));
+    const rows = await this.readResidency7291BookingHistory(clientId);
     const booking = rows.get(bookingId);
     if (!booking || booking.id !== bookingId) return undefined;
     const client = this.isRecord(booking.client) ? booking.client : undefined;
@@ -1925,6 +1936,13 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const direction = this.isRecord(booking.exerciseDirection) ? booking.exerciseDirection : undefined;
     const type = this.isRecord(booking.exerciseType) ? booking.exerciseType : undefined;
     return direction?.id === 7291 && type?.id === 839 ? booking : undefined;
+  }
+
+  async readResidency7291BookingHistory(clientId: string): Promise<Map<string, Record<string, unknown>>> {
+    exactProviderId([clientId]);
+    const read = await this.residencyAdminReader(Date.now() + 8000);
+    return this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/bookings`,
+      { includeCanceled: 'true' }, 100, 25, row => exactProviderId([row.id, row.bookingId]));
   }
 
   async findResidency7291Transaction(input: {
@@ -1966,7 +1984,9 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return undefined;
   }
 
-  async confirmResidencyZeroTransaction(transactionId: string): Promise<void> {
+  async confirmResidencyZeroTransaction(
+    transactionId: string, dispatchBeforeMs?: number, beforeResidencyDispatch?: () => Promise<boolean>
+  ): Promise<void> {
     const { config } = await this.getResolvedSettings();
     if (process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED !== 'true'
       || !/^[A-Za-z0-9._:-]{1,200}$/.test(transactionId)
@@ -1974,8 +1994,22 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       throw new ServiceUnavailableException({ code: 'RESIDENCY_7291_CONFIRM_UNAVAILABLE' });
     }
     const token = await this.requireAccessToken();
+    if (beforeResidencyDispatch) await this.assertResidency7291Open(beforeResidencyDispatch);
+    this.assertResidency7291DispatchWindow(dispatchBeforeMs);
     await this.fetchAdminJsonWithBody(`/api/v2/transactions/${encodeURIComponent(transactionId)}/confirm-payment`,
       token, config.baseUrl, { kkmCommandResponses: [] }, 'error');
+  }
+
+  private async assertResidency7291Open(beforeResidencyDispatch: () => Promise<boolean>): Promise<void> {
+    if (!await beforeResidencyDispatch()) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_7291_CHECKOUT_DISABLED' });
+    }
+  }
+
+  private assertResidency7291DispatchWindow(dispatchBeforeMs?: number): void {
+    if (dispatchBeforeMs !== undefined && (!Number.isSafeInteger(dispatchBeforeMs) || Date.now() >= dispatchBeforeMs)) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_7291_PILOT_EXPIRED' });
+    }
   }
 
   async readTournamentCopayTransaction(transactionId: string): Promise<unknown> {

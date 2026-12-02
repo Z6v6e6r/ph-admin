@@ -340,6 +340,13 @@ export class ResidencyIncludedEntry {
     return quoteMatches(classify(await this.entries.findOne({ _id }, readOptions), command)) ?? { kind: 'ENTRY_PENDING' };
   }
 
+  async readRecordedBookingAck(command: ResidencyEntryCommand): Promise<string | undefined> {
+    if (!validCommand(command)) return;
+    const decision = classify(await this.entries.findOne({ _id: instanceKey(command) }, readOptions), command);
+    if (decision?.kind === 'INCLUDED' && decision.attempt.phase === 'BOOKING_LINKED'
+      && validId(decision.attempt.bookingId)) return decision.attempt.bookingId;
+  }
+
   async claimBookingDispatch(command: ResidencyEntryCommand, now = Date.now()): Promise<boolean> {
     return withinWindow(command, now) && this.transition(command, 'RESERVED', 'BOOKING_DISPATCHED');
   }

@@ -3,10 +3,12 @@ import { Collection, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { ResidencyEntryCommand, ResidencyIncludedEntry } from './residency-included-entry';
 import { readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
+import { BOOKING_REVIEW_BACKOFF_MS, bookingDispatchReviewSlot, captureBookingDispatchSnapshot, reviewBookingDispatch,
+  type BookingDispatchSnapshot } from './residency-7291-booking-review';
 
 type Stage = 'UNPRICED' | 'ADMISSION_PREPARED' | 'ADMISSION_DISPATCHED' | 'REFUSED' | 'PREPARED' | 'BOOKING_DISPATCHED' | 'BOOKING_LINKED' | 'PAYMENT_DISPATCHED' | 'PAYMENT_LINKED' | 'ZERO_CONFIRM_DISPATCHED';
 export type Residency7291Attempt = { _id: string; command: ResidencyEntryCommand; amountMinor?: number; visitsBefore: number;
-  stage: Stage; organizationId: string; bookingId?: string; transactionId?: string };
+  stage: Stage; organizationId: string; bookingId?: string; transactionId?: string; bookingDispatch?: BookingDispatchSnapshot };
 type Result = { state: 'PENDING_CONFIRMATION' } | { state: 'QUOTE_CHANGED' } | { state: 'ADMISSION_REFUSED' }
   | { state: 'PAYMENT_REQUIRED' | 'CONFIRMED'; bookingId: string; transactionId: string; amountMinor: number; paymentUrl?: string };
 type Row = Record<string, any>;
@@ -33,14 +35,19 @@ export async function settleResidency7291(input: {
   formAdmission: () => Promise<void>;
   readAdmission?: () => Promise<boolean>;
   claimAdmissionDispatch: () => Promise<boolean>;
+  canContinueDispatch: () => Promise<boolean>;
   releaseAdmissionBeforeDispatch?: () => Promise<boolean>;
   newDispatchEnabled: boolean;
+  dispatchDeadlineMs?: number;
+  beforeProviderDispatch?: () => Promise<boolean>;
+  bookingDispatchReviewEnabled?: boolean;
+  bookingDispatchReviewOnly?: boolean;
   expectedAmountMinor?: number;
 }): Promise<Result> {
   const { command, provider, attempts, quota, visitsNow, expectedAmountMinor } = input;
   const _id = attemptId(command.tenantId, command.clientId, command.requestOperationId);
   let attempt = await attempts.findOne({ _id }, readOptions);
-  const studio = input.newDispatchEnabled
+  const studio = input.newDispatchEnabled && !input.bookingDispatchReviewOnly
     ? await provider.readResidency7291Studio(command.target.studioId).catch(() => undefined) : undefined;
   if (!attempt) {
     if (!studio || visitsNow === undefined || (expectedAmountMinor && !studio.onlinePaymentEnabled)) return pending;
@@ -57,13 +64,38 @@ export async function settleResidency7291(input: {
   if (!attempt || typeof attempt.organizationId !== 'string' || JSON.stringify(attempt.command) !== JSON.stringify(command)) return pending;
   const { visitsBefore, organizationId } = attempt;
   let { amountMinor, stage, bookingId, transactionId } = attempt;
+  if (input.bookingDispatchReviewOnly
+    || (input.bookingDispatchReviewEnabled && stage === 'BOOKING_DISPATCHED' && attempt.bookingDispatch)) {
+    if (!input.bookingDispatchReviewEnabled || stage !== 'BOOKING_DISPATCHED' || bookingId
+      || amountMinor === undefined || !attempt.bookingDispatch) return pending;
+    if (expectedAmountMinor !== undefined && expectedAmountMinor !== amountMinor) return { state: 'QUOTE_CHANGED' };
+    const recordedBookingId = amountMinor === 0 && await quota.readRecordedBookingAck(command);
+    if (recordedBookingId) {
+      await attempts.updateOne({ _id, stage, bookingId: { $exists: false },
+        'bookingDispatch.preDigest': attempt.bookingDispatch.preDigest },
+      { $set: { stage: 'BOOKING_LINKED', bookingId: recordedBookingId } }, { writeConcern });
+    } else {
+      await observeBookingDispatch(command, attempt.bookingDispatch, _id, provider, attempts);
+    }
+    return pending;
+  }
+  const dispatchDeadlineOpen = () => input.dispatchDeadlineMs === undefined || Date.now() < input.dispatchDeadlineMs;
   const canDispatch = studio?.organizationId === organizationId && visitsBefore === visitsNow;
   const advance = async (stage: Stage, next: Stage, fields: Partial<Residency7291Attempt> = {}) => {
     const result = await attempts.updateOne({ _id, stage }, { $set: { stage: next, ...fields } }, { writeConcern });
     return result.modifiedCount === 1;
   };
+  const readBookingSnapshot = async () => {
+    const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
+    const snapshot = history && captureBookingDispatchSnapshot(command, [...history.values()], Date.now());
+    if (!snapshot || (input.dispatchDeadlineMs !== undefined && snapshot.preBookingIds.length)) return undefined;
+    return snapshot;
+  };
+  let bookingDispatch: BookingDispatchSnapshot | undefined;
   if (stage === 'UNPRICED') {
-    if (!canDispatch || !await quota.mayStart(command)) return pending;
+    if (!canDispatch || !dispatchDeadlineOpen() || !await quota.mayStart(command)) return pending;
+    if (input.bookingDispatchReviewEnabled && !(bookingDispatch = await readBookingSnapshot())) return pending;
+    if (!dispatchDeadlineOpen()) return pending;
     const decision = await quota.reserve(command, Date.now(), expectedAmountMinor);
     if (decision.kind === 'QUOTE_CHANGED') return { state: 'QUOTE_CHANGED' };
     if (decision.kind !== 'INCLUDED' && decision.kind !== 'HALF_PRICE') return pending;
@@ -90,12 +122,16 @@ export async function settleResidency7291(input: {
     return { state: 'ADMISSION_REFUSED' };
   }
   if (expectedAmountMinor !== undefined && amountMinor !== expectedAmountMinor) return { state: 'QUOTE_CHANGED' };
+  const refuseWithoutDispatch = async (stage: Stage) => {
+    if (!input.releaseAdmissionBeforeDispatch || !await advance(stage, 'REFUSED')) return false;
+    await releaseRefused();
+    return true;
+  };
   const rejectAdmission = async (stage: Stage, failure: unknown) => {
-    if (input.releaseAdmissionBeforeDispatch && isAuthoritativeAdmissionRefusal(failure)
-      && await advance(stage, 'REFUSED')) await releaseRefused();
+    if (isAuthoritativeAdmissionRefusal(failure)) await refuseWithoutDispatch(stage);
   };
   if (stage === 'ADMISSION_PREPARED') {
-    if (!canDispatch || !await advance(stage, 'ADMISSION_DISPATCHED')) return pending;
+    if (!canDispatch || !dispatchDeadlineOpen() || !await advance(stage, 'ADMISSION_DISPATCHED')) return pending;
     try {
       await input.formAdmission();
     } catch (failure) {
@@ -125,6 +161,14 @@ export async function settleResidency7291(input: {
   }
   if (stage === 'PREPARED') {
     if (!canDispatch || (!included && !studio?.onlinePaymentEnabled) || !await quota.mayStart(command)) return pending;
+    if (input.bookingDispatchReviewEnabled) {
+      if (!bookingDispatch || Date.now() >= bookingDispatch.startedAt + 8_000) {
+        bookingDispatch = await readBookingSnapshot();
+      }
+      if (!bookingDispatch) {
+        return await refuseWithoutDispatch(stage) ? { state: 'ADMISSION_REFUSED' } : pending;
+      }
+    }
     try {
       if (!await input.claimAdmissionDispatch()) return pending;
     } catch (failure) {
@@ -132,23 +176,38 @@ export async function settleResidency7291(input: {
       throw failure;
     }
     if (included && !await quota.ensureBookingDispatchClaim(command)) return pending;
-    if (!await advance(stage, 'BOOKING_DISPATCHED')) return pending;
+    const dispatchBeforeMs = bookingDispatch && Math.min(
+      bookingDispatch.leaseUntil, command.target.startsAt, input.dispatchDeadlineMs ?? Infinity);
+    const dispatchWindowOpen = () => dispatchBeforeMs === undefined || Date.now() < dispatchBeforeMs;
+    if (!dispatchWindowOpen() || !await advance(stage, 'BOOKING_DISPATCHED', bookingDispatch && { bookingDispatch })) return pending;
+    if (!dispatchWindowOpen()) return pending;
     const booking = await provider.createExerciseBooking({ exerciseId: command.target.exerciseId,
-      clientId: command.clientId, phone: input.phone, forbidRedirect: true });
-    if (booking.outcome !== 'CREATED') return pending;
+      clientId: command.clientId, phone: input.phone, forbidRedirect: true,
+      ...(dispatchBeforeMs !== undefined ? { dispatchBeforeMs } : {}),
+      beforeResidencyDispatch: input.beforeProviderDispatch });
+    if (booking.outcome === 'REJECTED' && booking.reasonCode === 'RESIDENCY_7291_STOP_BEFORE_BOOKING_POST') {
+      return await refuseWithoutDispatch('BOOKING_DISPATCHED') ? { state: 'ADMISSION_REFUSED' } : pending;
+    }
+    if (booking.outcome !== 'CREATED' || !dispatchWindowOpen()) return pending;
     bookingId = booking.bookingId;
     if (included && !await quota.recordBooking(command, bookingId)) return pending;
     if (!await advance('BOOKING_DISPATCHED', 'BOOKING_LINKED', { bookingId })) return pending;
     stage = 'BOOKING_LINKED';
   }
   if (stage === 'BOOKING_LINKED' && bookingId) {
-    if (!canDispatch || (!included && !studio?.onlinePaymentEnabled)
+    if (!canDispatch || !dispatchDeadlineOpen() || (!included && !studio?.onlinePaymentEnabled)) return pending;
+    const booking = await provider.readResidency7291Booking({ clientId: command.clientId,
+      exerciseId: command.target.exerciseId, bookingId }).catch(() => undefined);
+    if (!booking || !matchesActiveBooking(command, bookingId, booking)
+      || booking.settled !== false || booking.transactionId != null
+      || !await input.canContinueDispatch()
       || (included && !await quota.ensurePaymentDispatchClaim(command, bookingId))
-      || !await advance(stage, 'PAYMENT_DISPATCHED')) return pending;
+      || !dispatchDeadlineOpen() || !await advance(stage, 'PAYMENT_DISPATCHED') || !dispatchDeadlineOpen()) return pending;
     const checkout = await provider.createBookingPaymentCheckout({ clientId: command.clientId, clientPhone: input.phone,
       studioId: command.target.studioId, bookingIds: [bookingId], paymentMethod: included ? 'NO_PAYMENT' : 'SMS',
       amountMinor, baseAmountMinor: command.target.basePriceMinor, discountAmountMinor: command.target.basePriceMinor - amountMinor,
-      discountReason, productId: VIVA_RESIDENT_DAY_SERVICE, exactResidencyService: true }).catch(() => undefined);
+      discountReason, productId: VIVA_RESIDENT_DAY_SERVICE, exactResidencyService: true,
+      dispatchBeforeMs: input.dispatchDeadlineMs, beforeResidencyDispatch: input.beforeProviderDispatch }).catch(() => undefined);
     if (!checkout?.transactionId) return pending;
     if (included && !await quota.recordPayment(command, bookingId, checkout.transactionId)) return pending;
     if (!await advance('PAYMENT_DISPATCHED', 'PAYMENT_LINKED', { transactionId: checkout.transactionId })) return pending;
@@ -198,8 +257,9 @@ export async function settleResidency7291(input: {
   }
   if (observed.transaction.status === 'WAITING' && stage === 'PAYMENT_LINKED' && canDispatch
     && matchesWire(command, linked, observed.transaction, observed.booking, true)
-    && await advance('PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED')) {
-    try { await provider.confirmResidencyZeroTransaction(transactionId); } catch { return pending; }
+    && await input.canContinueDispatch()
+    && dispatchDeadlineOpen() && await advance('PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED') && dispatchDeadlineOpen()) {
+    try { await provider.confirmResidencyZeroTransaction(transactionId, input.dispatchDeadlineMs, input.beforeProviderDispatch); } catch { return pending; }
     observed = await read().catch(() => undefined);
   }
   if (!observed || !record(observed.transaction) || !record(observed.booking)
@@ -220,10 +280,36 @@ export async function settleResidency7291(input: {
     ? { state: 'CONFIRMED', ...receipt } : pending;
 }
 
+async function observeBookingDispatch(command: ResidencyEntryCommand, snapshot: BookingDispatchSnapshot,
+  _id: string, provider: VivaAdminService, attempts: Collection<Residency7291Attempt>) {
+  const now = Date.now();
+  const slot = bookingDispatchReviewSlot(command, snapshot, now);
+  if (!slot) return;
+  const field = `bookingDispatch.${slot}`;
+  const guard = { _id, stage: 'BOOKING_DISPATCHED' as const, bookingId: { $exists: false },
+    'bookingDispatch.preDigest': snapshot.preDigest, [field]: { $exists: false },
+    ...(slot === 'followupReview' ? { 'bookingDispatch.review.checkedAt': snapshot.review?.checkedAt,
+      'bookingDispatch.review.state': 'ABSENT_SUSPECTED' } : {})
+  };
+  const lease = now + BOOKING_REVIEW_BACKOFF_MS;
+  const claimed = await attempts.updateOne({ ...guard, $or: [
+    { 'bookingDispatch.reviewLeaseUntil': { $exists: false } },
+    { 'bookingDispatch.reviewLeaseUntil': { $lte: now } }
+  ] }, { $set: { 'bookingDispatch.reviewLeaseUntil': lease } }, { writeConcern });
+  if (claimed.modifiedCount !== 1) return;
+  const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
+  const checkedAt = Date.now();
+  const review = history && checkedAt < lease
+    && reviewBookingDispatch(command, snapshot, [...history.values()], checkedAt);
+  if (review) await attempts.updateOne({ ...guard, 'bookingDispatch.reviewLeaseUntil': lease },
+    { $set: { [field]: review } }, { writeConcern });
+}
+
 function isAuthoritativeAdmissionRefusal(failure: unknown): boolean {
   if (!(failure instanceof Error) || !('getResponse' in failure) || typeof failure.getResponse !== 'function') return false;
   const response: unknown = failure.getResponse();
   return record(response) && [
+    'RESIDENCY_7291_ADMISSION_REFUSED',
     'TOURNAMENT_RULE_OR_CAPACITY_CHANGED', 'TOURNAMENT_OPERATION_ALREADY_STARTED', 'TOURNAMENT_RULE_CHANGED',
     'LEVEL_NOT_ALLOWED', 'PLAYER_LEVEL_REQUIRED', 'PLAYER_LEVEL_UNKNOWN', 'ACTIVITY_LEVEL_INVALID',
     'PLAYER_GENDER_REQUIRED', 'GENDER_NOT_ALLOWED'
@@ -285,10 +371,15 @@ function matchesWire(command: WireTarget, linked: LinkedPayment,
     && (!zero || (Array.isArray(tx.paymentLegs) && tx.paymentLegs.length === 0
       && tx.acquiringRrnCode == null && tx.acquiringAuthCode == null))
     && matchesPurchasedService(tx, booking, linked)
-    && booking.id === bookingId && booking.exerciseId === target.exerciseId && booking.studio?.id === target.studioId
+    && matchesActiveBooking(command, bookingId, booking);
+}
+
+function matchesActiveBooking(command: WireTarget, bookingId: string, booking: Row): boolean {
+  const { target, clientId } = command;
+  return booking.id === bookingId && booking.exerciseId === target.exerciseId && booking.studio?.id === target.studioId
     && booking.client?.id === clientId && booking.exerciseDirection?.id === 7291 && booking.exerciseType?.id === 839
-    && booking.isCancelled === false
-    && booking.cancelled !== true && booking.canceled !== true
+    && booking.isCancelled === false && booking.cancelled !== true && booking.canceled !== true
+    && !['CANCELED', 'CANCELLED'].includes(String(booking.status ?? '').toUpperCase())
     && booking.clientSubscriptionId === null && booking.freeVisitId === null;
 }
 

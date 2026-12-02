@@ -43,22 +43,45 @@ function isRecoveryAdmitted(contents: string, fingerprint: string): boolean {
 export async function residencyAdmissionOpen(recoveryFingerprint?: string): Promise<boolean> {
   const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
   if (filename === undefined) return true;
-  if (!isAbsolute(filename)) return false;
+  const control = await readTrustedControl(filename);
+  if (!control) return false;
+  if (control.contents === 'open' || control.contents === 'open\n') return true;
+  if (recoveryFingerprint === undefined || !control.rootOnly) return false;
+  try {
+    return isRecoveryAdmitted(control.contents, recoveryFingerprint);
+  } catch {
+    return false;
+  }
+}
+
+export async function residentDayEventAdmissionOpen(filename: string, scope: {
+  tenantKey: string; tournamentId: string; exerciseId: string; studioId: string;
+}): Promise<boolean> {
+  const control = await readTrustedControl(filename);
+  if (!control) return false;
+  try {
+    const value = JSON.parse(control.contents);
+    return value?.version === 1 && value.mode === 'open' && Object.keys(value).length === 6
+      && Object.entries(scope).every(([key, id]) => typeof id === 'string' && id.length > 0 && value[key] === id);
+  } catch {
+    return false;
+  }
+}
+
+async function readTrustedControl(filename: string): Promise<{ contents: string; rootOnly: boolean } | null> {
+  if (!isAbsolute(filename)) return null;
   const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
-  if (!file) return false;
+  if (!file) return null;
   try {
     const stat = await file.stat();
     if (!stat.isFile() || (stat.uid !== 0 && stat.uid !== process.geteuid?.())
-      || (stat.mode & 0o022) !== 0 || stat.size < 4 || stat.size > maxControlBytes) return false;
+      || (stat.mode & 0o022) !== 0 || stat.size < 4 || stat.size > maxControlBytes) return null;
     const bytes = Buffer.alloc(stat.size + 1);
     const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-    if (bytesRead !== stat.size) return false;
-    const mode = bytes.toString('utf8', 0, bytesRead);
-    if (mode === 'open' || mode === 'open\n') return true;
-    return recoveryFingerprint !== undefined && stat.uid === 0 && (stat.mode & 0o777) === 0o600
-      && isRecoveryAdmitted(mode, recoveryFingerprint);
+    if (bytesRead !== stat.size) return null;
+    return { contents: bytes.toString('utf8', 0, bytesRead), rootOnly: stat.uid === 0 && (stat.mode & 0o777) === 0o600 };
   } catch {
-    return false;
+    return null;
   } finally {
     await file.close().catch(() => undefined);
   }

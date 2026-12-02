@@ -86,6 +86,7 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
   const _id = createHash('sha256').update(JSON.stringify([command.tenantId, command.clientId, command.requestOperationId])).digest('hex');
   const cases = [
     { name: 'zero WAITING control', amountMinor: 0, confirms: 1 },
+    { name: 'zero WAITING is not confirmed once the dispatch continuation is refused', amountMinor: 0, continuationRefused: true },
     { name: 'Viva zero without DTO currency uses the exact verified studio organization', amountMinor: 0, confirms: 1, liveShape: true },
     { name: 'zero for another organization is not confirmed', amountMinor: 0, liveShape: true, foreignOrg: true },
     { name: 'zero WAITING with RRN', amountMinor: 0, rrn: 'fixture-rrn' },
@@ -103,6 +104,7 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
     { name: '790 ₽ opens the correctly bound payment link', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true },
     { name: '790 ₽ link accepts Viva WAITING/NEW with a future due date', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true, cardStatus: 'NEW', refundPlaceholders: true },
     { name: '790 ₽ link rejects Viva WAITING/NEW after its due date', amountMinor: 79000, payable: true, cardStatus: 'NEW', expired: true },
+    { name: '790 ₽ link rejects an otherwise active Viva link for a cancelled booking', amountMinor: 79000, payable: true, cardStatus: 'NEW', cancelled: true },
     { name: '790 ₽ link rejects an inconsistent Viva UNPAID/NEW combination', amountMinor: 79000, payable: true, cardStatus: 'NEW', unpaid: true },
     { name: '790 ₽ link rejects a booking already marked settled', amountMinor: 79000, payable: true, cardStatus: 'NEW', alreadySettled: true },
     { name: '790 ₽ link rejects a booking with a contradictory paid settlement', amountMinor: 79000, payable: true, cardStatus: 'NEW', alreadyPaid: true },
@@ -151,6 +153,7 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
       };
       const providerBooking = {
         ...booking, paymentType: amount ? 'ONE_TIME' : 'ON_PLACE',
+        isCancelled: !!scenario.cancelled,
         settled: scenario.alreadySettled || !!amount && !scenario.payable, cost: amount,
         bookingSettlement: scenario.payable && !scenario.alreadyPaid ? { status: 'UNPAID', outstanding: amount } : booking.bookingSettlement,
         transactionId: scenario.wrongBookingTransaction ? 'another-transaction' : transactionId
@@ -180,6 +183,7 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
         } as unknown as Input['provider'],
         quota: { consume: async () => assert.fail('No terminal zero proof in this fixture') } as unknown as Input['quota'],
         formAdmission: async () => assert.fail('Unexpected admission'),
+        canContinueDispatch: async () => !scenario.continuationRefused,
         claimAdmissionDispatch: async () => assert.fail('Unexpected dispatch')
       });
       assert.deepEqual(confirms, scenario.confirms ? [transactionId] : []);
@@ -368,6 +372,9 @@ test('the zero checkout requests exactly one matched SERVICE with NO_PAYMENT and
     assert.equal(await store.recordBooking(manual, bookingId), true);
     assert.equal(await store.claimPaymentDispatch(manual, bookingId), true);
     assert.equal(await store.claimPaymentDispatch(manual, bookingId), false);
+    await assert.rejects(viva.createBookingPaymentCheckout({ ...checkout, beforeResidencyDispatch: async () => false }),
+      error => (error as { getResponse(): { code: string } }).getResponse().code === 'RESIDENCY_7291_CHECKOUT_DISABLED');
+    assert.deepEqual(creates, []);
     const created = await viva.createBookingPaymentCheckout(checkout);
     assert.equal(created.transactionId, transactionId);
     assert.equal(created.paid, undefined);
