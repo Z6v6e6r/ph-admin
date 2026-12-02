@@ -196,7 +196,12 @@ entitlement reserve, создания exercise/booking, покупки прав�
   самый старый из `observedAt`/`fetchedAt`, неизвестный/будущий возраст) ограничен.
   Админский просмотр и admin write сохраняют CACHED-fallback; это display/ops путь, не admission.
 - Каталог читается существующим `VivaAdminService.listExerciseTypes()` — только
-  `GET /api/v1/exercises/types?page=0&size=500`; Viva не изменяется.
+  `GET /api/v1/exercises/types?page=N&size=500`, страницы до `last`/полного
+  `totalElements`; Viva не изменяется. Неполный, пустой или некорректный ответ даёт
+  `VIVA_CATALOG_INCOMPLETE`/`VIVA_CATALOG_INVALID`/`VIVA_CATALOG_EMPTY` и никогда не `LIVE`.
+  Транспорт дополнительно отказывает на редиректе (`VIVA_CATALOG_REDIRECT`) и при
+  отсутствии действующей авторизации до token POST (`VIVA_CATALOG_AUTH_UNAVAILABLE`);
+  admission-guard и пассивное чтение никогда не выпускают токен Viva.
 - Тип без правила = unrestricted только если тип найден в каталоге, не deleted и GROUP.
 - Переименование типа не меняет правило (ключ typeId). Удалённый тип не переносит правило
   на другой ID; правило остаётся видимым в админке как orphan.

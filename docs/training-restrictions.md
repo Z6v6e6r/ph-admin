@@ -179,8 +179,13 @@ LIVE-наблюдения ограничен `TRAINING_TYPE_CATALOG_MAX_STALENES
 ### `POST /api/admin/training-restrictions/catalog/refresh`
 
 Принудительно перечитывает каталог Viva и возвращает `200` + overview. Viva только читается
-(`GET /api/v1/exercises/types?page=0&size=500`), snapshot сохраняется в ЦУП; при недоступности
-Viva возвращается `CACHED`/`UNAVAILABLE`, а не пустой список.
+(`GET /api/v1/exercises/types?page=N&size=500`, страницы читаются до `last`/полного
+`totalElements`), snapshot сохраняется в ЦУП. Неполный, пустой или некорректный ответ
+**не** становится `LIVE`: возвращается `CACHED`/`UNAVAILABLE` с
+`errorCode=VIVA_CATALOG_INCOMPLETE|VIVA_CATALOG_INVALID|VIVA_CATALOG_EMPTY|VIVA_CATALOG_REDIRECT|VIVA_CATALOG_AUTH_UNAVAILABLE`.
+Редирект провайдера не преследуется (`VIVA_CATALOG_REDIRECT`), номер доставленной страницы
+сверяется с запрошенным, а токен Viva выпускается только этим явным действием оператора:
+пассивное чтение и admission-guard используют лишь уже действующую авторизацию.
 
 ## 6. Интеграционный API для ЛК1/ЛК2 (server guard)
 

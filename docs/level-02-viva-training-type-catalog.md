@@ -130,9 +130,11 @@ content[]: { id, name, format: GROUP | PERSONAL, description, capacity, color,
   Для admission authority — только LIVE; CACHED/UNAVAILABLE и возраст LIVE старше
   `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` (default 24 часа) дают `SOURCE_UNAVAILABLE`, а не
   «нет правила».
-  Подготовлена read-only проверка через существующий `VivaAdminService.listExerciseTypes()`
-  (GET-only): `node scripts/training-catalog-readonly-check.mjs --live` (требует `MONGODB_URI`,
-  `TRAINING_CATALOG_READONLY=CONFIRM`, собранный `dist`). Offline-режим:
+  Read-only проверка использует существующий `VivaAdminService.listExerciseTypes()`
+  (GET-only, постранично, с проверкой полноты и формы ответа):
+  `node scripts/training-catalog-readonly-check.mjs --live` (требует `MONGODB_URI`,
+  `TRAINING_CATALOG_READONLY=CONFIRM`, собранный `dist`). Читатель принимает и сырой
+  `id`, и нормализованный `typeId`; пустой/битый ответ — ошибка, а не LIVE. Offline-режим:
   `--fixture <provider-json> --baseline <snapshot-json>`. Live-чтение в этом сеансе **не
   выполнялось**: нет подтверждённого доступа к доверенному стенду/секретам Viva, production
   reads не разрешены. Конкретная зависимость — trusted Viva admin token + MongoDB-настройки
@@ -162,3 +164,24 @@ content[]: { id, name, format: GROUP | PERSONAL, description, capacity, color,
   [`level-02-catalog-refresh-runbook.md`](./level-02-catalog-refresh-runbook.md).
 - `963`/`1208` не используются как источник истины; клиентский allow-list ЛК согласуется
   в LEVEL-04, а не копируется в ЦУП.
+
+## 10. Транспортные инварианты чтения каталога
+
+Rework после независимой проверки #70 (пять замечаний reader/transport). Инварианты
+реализованы в `VivaAdminService.listExerciseTypes()` и `training-catalog-readonly-core.mjs`,
+покрыты `test/training-catalog-strict-read.test.mjs`.
+
+| Инвариант | Правило | Наблюдаемый отказ |
+| --- | --- | --- |
+| RC-AUTH | Обычное чтение каталога не выпускает креденшл. Используется только статический токен или уже действующий access token процесса; cold/expired state отказывает **до** token POST. | `VIVA_CATALOG_AUTH_UNAVAILABLE` |
+| RC-REDIRECT | `redirect: 'manual'`: ответ 3xx не преследуется, второй запрос не выполняется, путь доставки сверяется с запрошенным. | `VIVA_CATALOG_REDIRECT` |
+| RC-NESTED-PAGING | Метаданные страницы (`last`/`totalPages`/`totalElements`/`number`) читаются из того же объекта, что и массив записей, включая `{result:{content,…}}` / `{data:{content,…}}`. | `VIVA_CATALOG_INCOMPLETE` |
+| RC-REPEATED-PAGE | Номер доставленной страницы обязан совпадать с запрошенным; иначе снимок не заменяется. Дубли записей с разных корректно пронумерованных страниц остаются законными. | `VIVA_CATALOG_INCOMPLETE` |
+| RC-DIRECTION-COUNT | При отсутствии сырого `directions` сохраняется нормализованный `directionCount` (и адаптер, и standalone-reader). | метаданные не обнуляются |
+
+Единственное исключение — явное действие оператора «Обновить» (`refreshCatalog`): это
+авторизованный запрос, которому разрешено получить access token перед чтением
+(`allowCredentialIssue`). Пассивное чтение, TTL-обновление и admission-guard остаются
+строгими и токен не выпускают. Следствие: в конфигурации только с password grant
+(без `VIVA_ADMIN_API_TOKEN`) обновление каталога после истечения токена требует явного
+нажатия «Обновить»; остальные админ-запросы ЦУП обновляют кэш токена штатно.
