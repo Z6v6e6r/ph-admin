@@ -240,6 +240,21 @@ async function main(): Promise<void> {
     assert.equal(h.rules.size, 0);
     assert.equal((await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' })).code, 'UNRESTRICTED');
 
+    h.rules.set(605, {
+      typeId: 605,
+      minLevel: 2,
+      maxLevel: 4,
+      revision: 1,
+      schemaVersion: 99,
+      updatedAt: new Date().toISOString(),
+      updatedBy: { id: 'admin-1' },
+      lastEventId: 'invalid-rule-event'
+    });
+    const invalidRule = await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(invalidRule.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(invalidRule.retryable, true, 'a malformed stored rule is not a valid admission source');
+    h.rules.delete(605);
+
     const resetReplay = await h.service.resetRange(605, {
       expectedRevision: 1,
       idempotencyKey: 'reset-key-0001',
@@ -379,20 +394,43 @@ async function main(): Promise<void> {
     assert.equal(shadowed.code, 'OUT_OF_RANGE');
     assert.equal(shadowed.enforced, false, 'shadow mode never enforces');
     assert.equal(shadowed.shadow, true);
-    const deletedTarget = await h.service.evaluate({ vivaTypeId: 491, clientId: 'client-1' });
-    assert.equal(deletedTarget.decision, 'DENY');
-    assert.equal(deletedTarget.code, 'SOURCE_UNAVAILABLE');
-    assert.equal(deletedTarget.enforced, false);
-    assert.equal(deletedTarget.shadow, true);
-    const stored = h.rules.get(605)!;
-    for (const invalid of [{ minLevel: '2' }, { maxLevel: 3.123456 }, { schemaVersion: 2 }, { typeId: 599 }]) {
-      h.rules.set(605, { ...stored, ...invalid } as typeof stored);
-      const outcome = await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' });
-      assert.equal(outcome.code, 'SOURCE_UNAVAILABLE');
-      assert.equal(outcome.enforced, false);
-      assert.equal(outcome.retryable, true);
-    }
-    h.rules.set(605, stored);
+
+    h.setLevel(3);
+    const shadowEligible = await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(shadowEligible.code, 'ELIGIBLE');
+    assert.equal(shadowEligible.enforced, false);
+
+    // F3/C08: a rejected target must stay non-blocking in shadow instead of a 4xx.
+    const shadowDeleted = await h.service.evaluate({ vivaTypeId: 491, clientId: 'client-1' });
+    assert.equal(shadowDeleted.decision, 'DENY');
+    assert.equal(shadowDeleted.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(shadowDeleted.enforced, false);
+    assert.equal(shadowDeleted.shadow, true);
+    assert.equal(shadowDeleted.retryable, false, 'a deleted target is not retryable');
+
+    // A non-live catalogue source is a transient source outage, so shadow keeps retryable.
+    const originalGetCatalog = (h.service as any).catalog.getCatalog;
+    (h.service as any).catalog.getCatalog = async () => ({
+      view: {
+        source: 'CACHED',
+        tenantId: 'iSkq6G',
+        observedAt: new Date(0).toISOString(),
+        fetchedAt: new Date(0).toISOString(),
+        stale: true,
+        errorCode: 'VIVA_HTTP_503'
+      },
+      types: [
+        { typeId: 605, name: 'Падел групповая тренировка', format: 'GROUP', deleted: false, showToUser: true, directionCount: 24 }
+      ],
+      snapshot: null
+    });
+    const shadowCached = await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(shadowCached.decision, 'DENY');
+    assert.equal(shadowCached.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(shadowCached.enforced, false);
+    assert.equal(shadowCached.shadow, true);
+    assert.equal(shadowCached.retryable, true, 'a cached/outage source is retryable in shadow');
+    (h.service as any).catalog.getCatalog = originalGetCatalog;
   });
 
   await withEnv({ TRAINING_ELIGIBILITY_INTEGRATION_TOKEN: undefined }, async () => {

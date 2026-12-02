@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>LEVEL-02 · Выбор типов тренировок для продуктовой приёмки</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #14181f; --muted: #5a6676;
+    --line: #d9dee6; --accent: #1f6feb; --accent-ink: #ffffff; --warn: #8a5a00;
+    --warn-bg: #fff6e0; --ok: #147a4b; --ok-bg: #e6f6ee; --bad: #a33a3a; --bad-bg: #fdecec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #11151b; --panel: #171d25; --ink: #e8edf4; --muted: #9aa7b7;
+      --line: #2a3341; --accent: #5b9bff; --accent-ink: #06101f; --warn: #ffd27a;
+      --warn-bg: #2c2311; --ok: #7ee2b8; --ok-bg: #12261e; --bad: #ff9c9c; --bad-bg: #2a1414; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }
+  header, main, footer { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+  header { padding-top: 28px; }
+  h1 { font-size: 24px; line-height: 1.25; margin: 0 0 6px; }
+  h2 { font-size: 17px; margin: 0 0 10px; }
+  p { margin: 0 0 10px; }
+  .sub { color: var(--muted); font-size: 13.5px; }
+  .banner { margin: 16px 0 22px; padding: 12px 14px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--warn-bg); color: var(--warn); font-size: 13.5px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  .meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 8px 18px;
+    font-size: 13px; color: var(--muted); }
+  .meta b { color: var(--ink); font-weight: 600; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
+  .toolbar input[type="search"] { flex: 1 1 220px; min-width: 0; }
+  input[type="text"], input[type="search"], textarea {
+    width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--panel); color: var(--ink); font: inherit; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .chip { border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+    border-radius: 999px; padding: 6px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+  .chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .counts { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; }
+  .count { border-radius: 8px; padding: 6px 10px; font-size: 13px; background: var(--bg); border: 1px solid var(--line); }
+  .count.ok { color: var(--ok); background: var(--ok-bg); }
+  .count.bad { color: var(--bad); background: var(--bad-bg); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  td.id { font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+  .name { font-weight: 600; }
+  .tags { margin-top: 3px; display: flex; gap: 6px; flex-wrap: wrap; }
+  .tag { font-size: 11.5px; border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; color: var(--muted); }
+  .choice { display: flex; gap: 14px; flex-wrap: wrap; }
+  .choice label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+    padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 13.5px; }
+  .choice label:has(input:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .choice input { accent-color: var(--accent); }
+  tr[data-decided="yes"] .name::after { content: " ✓"; color: var(--ok); }
+  .empty { padding: 24px; text-align: center; color: var(--muted); }
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
+  button.primary, button.secondary { font: inherit; border-radius: 9px; padding: 10px 14px; cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border: 1px solid var(--accent); font-weight: 600; }
+  button.secondary { background: var(--panel); color: var(--ink); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .status { margin-top: 10px; font-size: 13.5px; color: var(--muted); min-height: 20px; }
+  .status.ok { color: var(--ok); } .status.bad { color: var(--bad); }
+  pre#json-preview { margin: 10px 0 0; padding: 12px; background: var(--bg); border: 1px solid var(--line);
+    border-radius: 8px; overflow: auto; max-height: 320px; font-size: 12px; }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 13px; margin-bottom: 5px; color: var(--muted); }
+  footer { padding: 6px 20px 40px; color: var(--muted); font-size: 12.5px; }
+  @media (max-width: 720px) {
+    thead { display: none; }
+    table, tbody, tr, td { display: block; width: 100%; }
+    tr { border: 1px solid var(--line); border-radius: 10px; margin-bottom: 10px; padding: 10px; background: var(--panel); }
+    td { border: 0; padding: 3px 0; }
+    td.id::before { content: "ID: "; color: var(--muted); font-weight: 400; }
+    td.dirs::before { content: "Направления: "; color: var(--muted); }
+  }
+  @media print {
+    .banner, .toolbar, .chips, .actions, .field, #json-preview, footer { display: none; }
+    body { background: #fff; }
+    .panel { border: 0; padding: 0; }
+  }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>LEVEL-02 · Какие GROUP-типы Viva считать тренировками</h1>
+  <p class="sub">Страница продуктовой приёмки. Решение фиксирует допустимый набор типов для ограничений
+  уровня. Ничего не сохраняется на сервере и не меняет ЦУП или Viva.</p>
+  <div class="banner">
+    <b>Только приёмка, не production.</b> Источник — сохранённый read-only снимок каталога
+    (GET, 2026-11-10), live-чтение не выполнялось. Правило на нетренировочный тип безвредно,
+    но продуктовый набор должен быть выбран явно, а не эвристикой по имени. Экспорт ниже —
+    предложение решения владельцу продукта; применение в ЦУП остаётся отдельным действием.
+  </div>
+</header>
+
+<main>
+  <section class="panel" aria-labelledby="source-title">
+    <h2 id="source-title">Снимок каталога</h2>
+    <div class="meta">
+      <div>Тенант: <b>iSkq6G</b></div>
+      <div>Наблюдение: <b>2026-11-10T10:55:22.157Z</b></div>
+      <div>Запрос: <b>GET /api/v1/exercises/types</b></div>
+      <div>Типов всего / GROUP: <b>22 / 18</b></div>
+      <div style="grid-column: 1 / -1">SHA-256 снимка: <b style="word-break: break-all">d7fe9088a6f352e90dff1e378ae313eb3ad29babedb673095d965c6ff7d823b8</b></div>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="decision-title">
+    <h2 id="decision-title">Продуктовое решение по GROUP-типам</h2>
+    <p class="sub">Для каждого типа выберите «Тренировка» или «Не тренировка». PERSONAL-типы
+    в список не входят: guard применяется только к GROUP.</p>
+
+    <div class="toolbar">
+      <label for="search" class="sub">Поиск по ID или названию</label>
+      <input id="search" type="search" placeholder="Например, 605 или «Падел»" autocomplete="off">
+    </div>
+
+    <div class="chips" role="group" aria-label="Фильтр списка">
+      <button class="chip" type="button" data-filter="all" aria-pressed="true">Все</button>
+      <button class="chip" type="button" data-filter="undecided" aria-pressed="false">Без решения</button>
+      <button class="chip" type="button" data-filter="training" aria-pressed="false">Тренировки</button>
+      <button class="chip" type="button" data-filter="excluded" aria-pressed="false">Не тренировки</button>
+    </div>
+
+    <div class="counts" aria-live="polite" id="counts"></div>
+
+    <table aria-describedby="decision-title">
+      <thead>
+        <tr><th scope="col">ID</th><th scope="col">Тип Viva</th><th scope="col">Направления</th><th scope="col">Решение</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p class="empty" id="empty" hidden>Нет типов под текущий фильтр.</p>
+  </section>
+
+  <section class="panel" aria-labelledby="export-title">
+    <h2 id="export-title">Экспорт решения</h2>
+    <div class="field">
+      <label for="decided-by">Кто принимает решение (имя/роль)</label>
+      <input id="decided-by" type="text" maxlength="120" placeholder="Например, владелец продукта">
+    </div>
+    <div class="field">
+      <label for="notes">Комментарий (необязательно)</label>
+      <textarea id="notes" rows="2" maxlength="1000" placeholder="Основания, ограничения, ссылки на решение"></textarea>
+    </div>
+    <div class="actions">
+      <button class="primary" type="button" id="export">Скачать JSON</button>
+      <button class="secondary" type="button" id="copy">Скопировать JSON</button>
+      <button class="secondary" type="button" id="print">Печать / PDF</button>
+    </div>
+    <p class="status" id="status" role="status" aria-live="polite"></p>
+    <pre id="json-preview" aria-label="Предпросмотр JSON" hidden></pre>
+    <div class="actions" style="margin-top:12px">
+      <label class="secondary" style="display:inline-flex;align-items:center;gap:8px;padding:10px 14px;border:1px solid var(--line);border-radius:9px;cursor:pointer">
+        Загрузить ранее сохранённый JSON
+        <input id="import" type="file" accept="application/json,.json" style="max-width:220px">
+      </label>
+      <button class="secondary" type="button" id="reset">Сбросить решения</button>
+    </div>
+  </section>
+</main>
+
+<footer>
+  LEVEL-02 / ECP #67. Read-only артефакт; не является разрешением production, миграции или
+  изменения финансовой механики. При новом снимке каталога решение нужно перепроверить:
+  добавленные GROUP-типы появятся без решения и потребуют явного выбора.
+</footer>
+
+<script>
+(function () {
+  "use strict";
+  var META = {"schemaVersion":1,"source":"VIVA","tenantId":"iSkq6G","observedAt":"2026-11-10T10:55:22.157Z","providerRequest":{"method":"GET","path":"/api/v1/exercises/types","query":"?page=0&size=100"},"snapshotSha256":"d7fe9088a6f352e90dff1e378ae313eb3ad29babedb673095d965c6ff7d823b8","totalTypes":22,"groupTypes":18};
+  var TYPES = [{"typeId":491,"name":"Футбольная Академия","showToUser":true,"directionCount":89},{"typeId":605,"name":"Падел групповая тренировка","showToUser":true,"directionCount":24},{"typeId":839,"name":"Падел Турнир","showToUser":true,"directionCount":14},{"typeId":840,"name":"Закрытые категории","showToUser":true,"directionCount":6},{"typeId":847,"name":"Игра+Тренер","showToUser":true,"directionCount":10},{"typeId":917,"name":"Аренда спортивной площадки (групповая)","showToUser":true,"directionCount":16},{"typeId":1013,"name":"Падел Турнир (Особый)","showToUser":true,"directionCount":4},{"typeId":1201,"name":"Абонемент Восход","showToUser":false,"directionCount":1},{"typeId":1271,"name":"Теннис групповые тренировки","showToUser":true,"directionCount":8},{"typeId":1279,"name":"Акционная","showToUser":true,"directionCount":4},{"typeId":1301,"name":"Заряд","showToUser":true,"directionCount":1},{"typeId":1526,"name":"Падел Академия","showToUser":true,"directionCount":8},{"typeId":1613,"name":"Открытая игра","showToUser":false,"directionCount":1},{"typeId":1755,"name":"Пробная групповая","showToUser":true,"directionCount":1},{"typeId":2349,"name":"Корпоративные клиенты","showToUser":true,"directionCount":11},{"typeId":2359,"name":"Rupadel","showToUser":true,"directionCount":1},{"typeId":2491,"name":"Игра PadelApp","showToUser":false,"directionCount":1},{"typeId":2572,"name":"Резидентство","showToUser":false,"directionCount":1}];
+  var STORAGE_KEY = "level02-training-type-decision:" + META.snapshotSha256;
+  var DECISIONS = { TRAINING: "Тренировка", NOT_TRAINING: "Не тренировка" };
+  var state = { decisions: {}, decidedBy: "", notes: "", filter: "all", query: "" };
+
+  function $(id) { return document.getElementById(id); }
+  function allDecided() { return TYPES.every(function (t) { return state.decisions[t.typeId]; }); }
+  function countBy(value) { return TYPES.filter(function (t) { return state.decisions[t.typeId] === value; }).length; }
+
+  function save() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        decisions: state.decisions, decidedBy: state.decidedBy, notes: state.notes
+      }));
+    } catch (error) { /* storage may be disabled; the page still works in memory */ }
+  }
+
+  function restore() {
+    try {
+      var raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      var saved = JSON.parse(raw);
+      if (saved && typeof saved === "object") {
+        state.decidedBy = String(saved.decidedBy || "");
+        state.notes = String(saved.notes || "");
+        TYPES.forEach(function (t) {
+          var value = saved.decisions && saved.decisions[t.typeId];
+          if (value === "TRAINING" || value === "NOT_TRAINING") state.decisions[t.typeId] = value;
+        });
+      }
+    } catch (error) { /* ignore malformed local state */ }
+  }
+
+  function renderCounts() {
+    var total = TYPES.length;
+    var classified = total - TYPES.filter(function (t) { return !state.decisions[t.typeId]; }).length;
+    var training = countBy("TRAINING");
+    var excluded = countBy("NOT_TRAINING");
+    $("counts").innerHTML = "";
+    function add(text, cls) {
+      var span = document.createElement("span");
+      span.className = "count" + (cls ? " " + cls : "");
+      span.textContent = text;
+      $("counts").appendChild(span);
+    }
+    add("Классифицировано: " + classified + " / " + total, classified === total ? "ok" : "");
+    add("Тренировки: " + training, "ok");
+    add("Не тренировки: " + excluded, "bad");
+    if (classified < total) add("Без решения: " + (total - classified));
+    $("export").disabled = !allDecided();
+    $("copy").disabled = !allDecided();
+  }
+
+  function matches(type) {
+    if (state.filter === "undecided" && state.decisions[type.typeId]) return false;
+    if (state.filter === "training" && state.decisions[type.typeId] !== "TRAINING") return false;
+    if (state.filter === "excluded" && state.decisions[type.typeId] !== "NOT_TRAINING") return false;
+    if (!state.query) return true;
+    var q = state.query.toLowerCase();
+    return String(type.typeId).indexOf(q) >= 0 || type.name.toLowerCase().indexOf(q) >= 0;
+  }
+
+  function renderRows() {
+    var body = $("rows");
+    body.innerHTML = "";
+    var visible = 0;
+    TYPES.forEach(function (type) {
+      if (!matches(type)) return;
+      visible += 1;
+      var row = document.createElement("tr");
+      row.dataset.decided = state.decisions[type.typeId] ? "yes" : "no";
+      row.dataset.typeId = String(type.typeId);
+
+      var idCell = document.createElement("td");
+      idCell.className = "id";
+      idCell.textContent = String(type.typeId);
+
+      var nameCell = document.createElement("td");
+      var name = document.createElement("div");
+      name.className = "name";
+      name.textContent = type.name;
+      var tags = document.createElement("div");
+      tags.className = "tags";
+      var fmt = document.createElement("span");
+      fmt.className = "tag";
+      fmt.textContent = "GROUP";
+      tags.appendChild(fmt);
+      var dirs = document.createElement("span");
+      dirs.className = "tag";
+      dirs.textContent = "направлений: " + type.directionCount;
+      tags.appendChild(dirs);
+      if (!type.showToUser) {
+        var hidden = document.createElement("span");
+        hidden.className = "tag";
+        hidden.textContent = "скрыт в витрине";
+        tags.appendChild(hidden);
+      }
+      nameCell.appendChild(name);
+      nameCell.appendChild(tags);
+
+      var dirCell = document.createElement("td");
+      dirCell.className = "dirs";
+      dirCell.textContent = String(type.directionCount);
+
+      var choiceCell = document.createElement("td");
+      var group = document.createElement("div");
+      group.className = "choice";
+      ["TRAINING", "NOT_TRAINING"].forEach(function (value) {
+        var label = document.createElement("label");
+        var input = document.createElement("input");
+        input.type = "radio";
+        input.name = "type-" + type.typeId;
+        input.value = value;
+        input.checked = state.decisions[type.typeId] === value;
+        input.setAttribute("aria-label", "Тип " + type.typeId + " (" + type.name + "): " + DECISIONS[value]);
+        input.addEventListener("change", function (event) {
+          state.decisions[type.typeId] = value;
+          save();
+          renderCounts();
+          var row = event.currentTarget.closest("tr");
+          if (row) row.dataset.decided = "yes";
+          // Rebuilding the list on every choice would drop keyboard focus. Only the
+          // filtered views need a rebuild; the default list keeps the focused control.
+          if (state.filter !== "all") renderRows();
+        });
+        label.appendChild(input);
+        label.appendChild(document.createTextNode(DECISIONS[value]));
+        group.appendChild(label);
+      });
+      choiceCell.appendChild(group);
+
+      row.appendChild(idCell);
+      row.appendChild(nameCell);
+      row.appendChild(dirCell);
+      row.appendChild(choiceCell);
+      body.appendChild(row);
+    });
+    $("empty").hidden = visible > 0;
+    if (visible === 0) {
+      var tr = document.createElement("tr");
+      var td = document.createElement("td");
+      td.colSpan = 4;
+      td.textContent = "Нет типов под текущий фильтр.";
+      td.style.color = "var(--muted)";
+      tr.appendChild(td);
+      body.appendChild(tr);
+      $("empty").hidden = true;
+    }
+  }
+
+  function buildDecision() {
+    var allowed = [];
+    var excluded = [];
+    var decisions = TYPES.map(function (type) {
+      var decision = state.decisions[type.typeId];
+      if (decision === "TRAINING") allowed.push(type.typeId);
+      if (decision === "NOT_TRAINING") excluded.push(type.typeId);
+      return { typeId: type.typeId, name: type.name, decision: decision || null };
+    });
+    return {
+      schema_version: 1,
+      kind: "level-02-training-type-selection",
+      catalog: META,
+      decidedBy: state.decidedBy.trim() || null,
+      decidedAt: new Date().toISOString(),
+      allowedTrainingTypeIds: allowed,
+      excludedTypeIds: excluded,
+      decisions: decisions,
+      notes: state.notes.trim() || null
+    };
+  }
+
+  function exportJson() {
+    var decision = buildDecision();
+    var blob = new Blob([JSON.stringify(decision, null, 2) + "\n"], { type: "application/json" });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement("a");
+    link.href = url;
+    link.download = "level-02-training-type-selection-" + META.observedAt.slice(0, 10) + ".json";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    $("json-preview").hidden = false;
+    $("json-preview").textContent = JSON.stringify(decision, null, 2);
+    setStatus("Решение выгружено. Передайте файл владельцу продукта вместе с SHA снимка.", "ok");
+  }
+
+  function copyJson() {
+    var text = JSON.stringify(buildDecision(), null, 2);
+    $("json-preview").hidden = false;
+    $("json-preview").textContent = text;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        setStatus("JSON скопирован в буфер обмена.", "ok");
+      }, function () {
+        setStatus("Не удалось скопировать автоматически: текст показан ниже.", "bad");
+      });
+    } else {
+      setStatus("Clipboard недоступен: текст показан ниже.", "bad");
+    }
+  }
+
+  function setStatus(text, kind) {
+    var el = $("status");
+    el.textContent = text;
+    el.className = "status" + (kind ? " " + kind : "");
+  }
+
+  function importJson(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var payload = JSON.parse(String(reader.result));
+        if (!payload || payload.kind !== "level-02-training-type-selection") throw new Error("KIND");
+        if (!payload.catalog || payload.catalog.snapshotSha256 !== META.snapshotSha256) throw new Error("SNAPSHOT");
+        var decisions = {};
+        (payload.decisions || []).forEach(function (row) {
+          if (row && (row.decision === "TRAINING" || row.decision === "NOT_TRAINING")) {
+            decisions[Number(row.typeId)] = row.decision;
+          }
+        });
+        TYPES.forEach(function (type) {
+          var value = payload.allowedTrainingTypeIds && payload.allowedTrainingTypeIds.indexOf(type.typeId) >= 0
+            ? "TRAINING" : null;
+          if (!value && payload.excludedTypeIds && payload.excludedTypeIds.indexOf(type.typeId) >= 0) {
+            value = "NOT_TRAINING";
+          }
+          if (value) decisions[type.typeId] = value;
+        });
+        state.decisions = decisions;
+        state.decidedBy = String(payload.decidedBy || "");
+        state.notes = String(payload.notes || "");
+        $("decided-by").value = state.decidedBy;
+        $("notes").value = state.notes;
+        save();
+        renderCounts();
+        renderRows();
+        setStatus("Импортировано. Проверьте, что снимок каталога тот же.", "ok");
+      } catch (error) {
+        setStatus(error.message === "SNAPSHOT"
+          ? "Этот файл относится к другому снимку каталога; решение нельзя перенести автоматически."
+          : "Файл не распознан как решение LEVEL-02.", "bad");
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function reset() {
+    state.decisions = {};
+    state.decidedBy = "";
+    state.notes = "";
+    $("decided-by").value = "";
+    $("notes").value = "";
+    $("json-preview").hidden = true;
+    save();
+    renderCounts();
+    renderRows();
+    setStatus("Решения очищены на этой странице.", "");
+  }
+
+  document.querySelectorAll(".chip").forEach(function (chip) {
+    chip.addEventListener("click", function () {
+      state.filter = chip.dataset.filter;
+      document.querySelectorAll(".chip").forEach(function (other) {
+        other.setAttribute("aria-pressed", other === chip ? "true" : "false");
+      });
+      renderRows();
+    });
+  });
+
+  $("search").addEventListener("input", function (event) {
+    state.query = String(event.target.value || "").trim();
+    renderRows();
+  });
+  $("decided-by").addEventListener("input", function (event) {
+    state.decidedBy = String(event.target.value || "");
+    save();
+  });
+  $("notes").addEventListener("input", function (event) {
+    state.notes = String(event.target.value || "");
+    save();
+  });
+  $("export").addEventListener("click", exportJson);
+  $("copy").addEventListener("click", copyJson);
+  $("print").addEventListener("click", function () { window.print(); });
+  $("reset").addEventListener("click", reset);
+  $("import").addEventListener("change", function (event) {
+    var file = event.target.files && event.target.files[0];
+    importJson(file);
+    event.target.value = "";
+  });
+
+  restore();
+  $("decided-by").value = state.decidedBy;
+  $("notes").value = state.notes;
+  renderCounts();
+  renderRows();
+})();
+</script>
+</body>
+</html>

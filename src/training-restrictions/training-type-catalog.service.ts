@@ -18,6 +18,7 @@ import {
 
 const DEFAULT_CATALOG_TTL_MS = 600_000;
 const FAILED_CATALOG_TTL_MS = 30_000;
+const DEFAULT_MAX_ADMISSION_STALENESS_MS = 86_400_000;
 
 export type TrainingTypeCatalogResult = {
   view: TrainingTypeCatalogView;
@@ -32,6 +33,10 @@ export class TrainingTypeCatalogService {
   private readonly ttlMs = this.readPositiveInteger(
     process.env.TRAINING_TYPE_CATALOG_TTL_MS,
     DEFAULT_CATALOG_TTL_MS
+  );
+  private readonly maxAdmissionStalenessMs = this.readPositiveInteger(
+    process.env.TRAINING_TYPE_CATALOG_MAX_STALENESS_MS,
+    DEFAULT_MAX_ADMISSION_STALENESS_MS
   );
   private cached: { result: TrainingTypeCatalogResult; expiresAt: number } | null = null;
   private inflight: Promise<TrainingTypeCatalogResult> | null = null;
@@ -56,13 +61,27 @@ export class TrainingTypeCatalogService {
     return pending;
   }
 
-  async requireGroupType(typeId: number, options?: { forAdmission: boolean }): Promise<TrainingTypeCatalogEntry> {
+  async requireGroupType(typeId: number): Promise<TrainingTypeCatalogEntry> {
     const result = await this.getCatalog(false);
-    const observed = Date.parse(result.view.observedAt ?? '');
-    const age = Date.now() - observed;
-    if (result.view.source === 'UNAVAILABLE'
-      || (options?.forAdmission && (result.view.source !== 'LIVE' || result.view.stale
-        || result.view.tenantId !== this.tenantId || !Number.isFinite(age) || age < 0 || age > this.ttlMs))) {
+    return this.selectGroupType(result, typeId);
+  }
+
+  /**
+   * Admission path used by the eligibility guard. Only a live provider response is
+   * authority: a cached snapshot is a display/admin fallback, so a missing rule is
+   * never inferred from it, and the guard fails closed until the provider answers.
+   */
+  async requireAdmissionGroupType(typeId: number): Promise<TrainingTypeCatalogEntry> {
+    const result = await this.getCatalog(false);
+    this.assertLiveForAdmission(result);
+    return this.selectGroupType(result, typeId);
+  }
+
+  private selectGroupType(
+    result: TrainingTypeCatalogResult,
+    typeId: number
+  ): TrainingTypeCatalogEntry {
+    if (result.view.source === 'UNAVAILABLE') {
       throw new ServiceUnavailableException({
         code: 'TRAINING_TYPE_CATALOG_UNAVAILABLE',
         message: 'Viva exercise type catalog is unavailable'
@@ -88,6 +107,34 @@ export class TrainingTypeCatalogService {
       });
     }
     return type;
+  }
+
+  private assertLiveForAdmission(result: TrainingTypeCatalogResult): void {
+    if (result.view.source !== 'LIVE') {
+      this.logger.warn(
+        `Training type catalog source=${result.view.source} is not admissible; the guard fails closed`
+      );
+      throw new ServiceUnavailableException({
+        code: 'TRAINING_TYPE_CATALOG_UNAVAILABLE',
+        message: 'Admission requires a live Viva exercise type catalog response'
+      });
+    }
+    const observedAt = Date.parse(String(result.view.observedAt ?? ''));
+    const fetchedAt = Date.parse(String(result.view.fetchedAt ?? ''));
+    const timestamps = [observedAt, fetchedAt].filter((value) => Number.isFinite(value));
+    // Use the oldest known timestamp: a recent fetch of provider data stamped long
+    // ago is still stale evidence. Unknown/future age is not authority either.
+    const oldest = timestamps.length > 0 ? Math.min(...timestamps) : Number.NaN;
+    const ageMs = Number.isFinite(oldest) ? Date.now() - oldest : Number.POSITIVE_INFINITY;
+    if (ageMs >= 0 && ageMs <= this.maxAdmissionStalenessMs) return;
+    this.logger.warn(
+      `Training type catalog live observation age ${Number.isFinite(ageMs) ? ageMs + 'ms' : 'unknown'} ` +
+        `exceeds the admission bound ${this.maxAdmissionStalenessMs}ms; the guard fails closed`
+    );
+    throw new ServiceUnavailableException({
+      code: 'TRAINING_TYPE_CATALOG_UNAVAILABLE',
+      message: 'Viva exercise type catalog observation is outside the admission freshness bound'
+    });
   }
 
   private async resolveCatalog(forceRefresh: boolean): Promise<TrainingTypeCatalogResult> {

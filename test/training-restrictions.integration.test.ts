@@ -334,6 +334,16 @@ async function main(): Promise<void> {
     });
     assert.equal(unauthorized.status, 401);
 
+    // 10b. Shadow target rejection stays HTTP 200 and non-enforcing (F3/C08).
+    process.env.TRAINING_LEVEL_GUARD_SHADOW = 'true';
+    const shadowDeleted = await evaluate({ vivaTypeId: 491, clientId: 'client-1' });
+    assert.equal(shadowDeleted.status, 200, shadowDeleted.text);
+    assert.equal(shadowDeleted.json.decision, 'DENY');
+    assert.equal(shadowDeleted.json.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(shadowDeleted.json.enforced, false);
+    assert.equal(shadowDeleted.json.shadow, true);
+    process.env.TRAINING_LEVEL_GUARD_SHADOW = 'false';
+
     // 11. Cached and unavailable catalog behavior.
     viva.fail = true;
     const cachedRefresh = await request('/admin/training-restrictions/catalog/refresh', {
@@ -343,11 +353,22 @@ async function main(): Promise<void> {
     assert.equal(cachedRefresh.json.catalog.source, 'CACHED');
     assert.equal(cachedRefresh.json.catalog.stale, true);
     assert.equal(cachedRefresh.json.catalog.errorCode, 'VIVA_HTTP_503');
+
+    // 11b. CACHED is never admission authority (F1/C06), even when it is fresh.
     const cachedDecision = await evaluate({ vivaTypeId: 605, clientId: 'client-1' });
-    assert.equal(cachedDecision.status, 200);
+    assert.equal(cachedDecision.status, 200, cachedDecision.text);
+    assert.equal(cachedDecision.json.decision, 'DENY');
     assert.equal(cachedDecision.json.code, 'SOURCE_UNAVAILABLE');
-    assert.equal(cachedDecision.json.enforced, true);
     assert.equal(cachedDecision.json.retryable, true);
+    assert.equal(cachedDecision.json.enforced, true);
+
+    process.env.TRAINING_LEVEL_GUARD_SHADOW = 'true';
+    const cachedShadow = await evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(cachedShadow.status, 200, cachedShadow.text);
+    assert.equal(cachedShadow.json.enforced, false);
+    assert.equal(cachedShadow.json.shadow, true);
+    assert.equal(cachedShadow.json.retryable, true);
+    process.env.TRAINING_LEVEL_GUARD_SHADOW = 'false';
 
     await collections().collection('training_type_catalog').deleteMany({});
     const unavailableRefresh = await request('/admin/training-restrictions/catalog/refresh', {

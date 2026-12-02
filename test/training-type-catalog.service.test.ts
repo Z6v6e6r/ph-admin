@@ -8,7 +8,7 @@ const types: TrainingTypeCatalogEntry[] = [
   { typeId: 491, name: 'Футбольная Академия', format: 'GROUP', deleted: true, showToUser: true, directionCount: 3 }
 ];
 
-function makeHarness() {
+function makeHarness(observedAt = new Date().toISOString()) {
   const state = {
     stored: null as any,
     saveCalls: 0,
@@ -34,7 +34,7 @@ function makeHarness() {
         throw error;
       }
       return {
-        observedAt: '2026-11-10T10:55:22.157Z',
+        observedAt,
         request: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=500' },
         types
       };
@@ -69,23 +69,8 @@ async function main(): Promise<void> {
     assert.equal(cached.view.source, 'CACHED');
     assert.equal(cached.view.stale, true);
     assert.equal(cached.view.errorCode, 'VIVA_HTTP_503');
-    assert.equal(cached.view.observedAt, '2026-11-10T10:55:22.157Z');
+    assert.ok(Number.isFinite(Date.parse(String(cached.view.observedAt))));
     assert.equal(cached.types.length, 3);
-    await assert.rejects(
-      () => new TrainingTypeCatalogService(repository, viva).requireGroupType(605, { forAdmission: true }),
-      (error: any) => error?.getStatus?.() === 503
-    );
-  }
-
-  {
-    const { repository, viva } = makeHarness();
-    const catalog = new TrainingTypeCatalogService(repository, viva);
-    await assert.rejects(() => catalog.requireGroupType(605, { forAdmission: true }),
-      (error: any) => error?.getStatus?.() === 503);
-    const list = viva.listExerciseTypes;
-    viva.listExerciseTypes = async () => ({ ...await list(), observedAt: new Date().toISOString() });
-    await catalog.getCatalog(true);
-    assert.equal((await catalog.requireGroupType(605, { forAdmission: true })).typeId, 605);
   }
 
   {
@@ -141,6 +126,54 @@ async function main(): Promise<void> {
     const live = await service.getCatalog(false);
     assert.equal(live.view.source, 'LIVE', 'a snapshot store failure must not hide the live catalog');
     assert.equal(live.types.length, 3);
+  }
+
+  {
+    // F1/C06: a cached snapshot is never admission authority, even when it is fresh.
+    const { state, repository, viva } = makeHarness();
+    const warm = new TrainingTypeCatalogService(repository, viva);
+    await warm.getCatalog(false);
+    state.failViva = true;
+    const service = new TrainingTypeCatalogService(repository, viva);
+    await assert.rejects(
+      () => service.requireAdmissionGroupType(605),
+      (error: any) => error?.getStatus?.() === 503,
+      'a cached snapshot must fail the admission path closed'
+    );
+    const adminRead = await service.requireGroupType(605);
+    assert.equal(adminRead.typeId, 605, 'the admin read keeps the cached display fallback');
+  }
+
+  {
+    // F1/C06 positive control: a fresh LIVE observation still resolves the target.
+    const { repository, viva } = makeHarness();
+    const live = new TrainingTypeCatalogService(repository, viva);
+    assert.equal((await live.requireAdmissionGroupType(605)).typeId, 605);
+  }
+
+  {
+    // The LIVE observation age bound is configurable.
+    const previous = process.env.TRAINING_TYPE_CATALOG_MAX_STALENESS_MS;
+    try {
+      process.env.TRAINING_TYPE_CATALOG_MAX_STALENESS_MS = '3600000';
+      const twoHoursAgo = new Date(Date.now() - 2 * 3_600_000).toISOString();
+      const stale = makeHarness(twoHoursAgo);
+      const service = new TrainingTypeCatalogService(stale.repository, stale.viva);
+      await assert.rejects(
+        () => service.requireAdmissionGroupType(605),
+        (error: any) => error?.getStatus?.() === 503,
+        'a LIVE response observed outside the bound is not authority'
+      );
+      const adminRead = await service.requireGroupType(605);
+      assert.equal(adminRead.typeId, 605);
+
+      process.env.TRAINING_TYPE_CATALOG_MAX_STALENESS_MS = '10800000';
+      const wider = new TrainingTypeCatalogService(stale.repository, stale.viva);
+      assert.equal((await wider.requireAdmissionGroupType(605)).typeId, 605);
+    } finally {
+      if (previous === undefined) delete process.env.TRAINING_TYPE_CATALOG_MAX_STALENESS_MS;
+      else process.env.TRAINING_TYPE_CATALOG_MAX_STALENESS_MS = previous;
+    }
   }
 
   console.log('Training type catalog service test passed');

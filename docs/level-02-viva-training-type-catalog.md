@@ -127,6 +127,9 @@ content[]: { id, name, format: GROUP | PERSONAL, description, capacity, color,
   гарантировать проверку до необратимого действия. Закрытие — #69/#68 (LEVEL-04), не этот
   аудит. Browser preflight не равен server enforcement.
 - **Свежесть каталога:** последнее подтверждённое наблюдение — 2026-11-10 (22 типа, 18 GROUP).
+  Для admission authority — только LIVE; CACHED/UNAVAILABLE и возраст LIVE старше
+  `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` (default 24 часа) дают `SOURCE_UNAVAILABLE`, а не
+  «нет правила».
   Подготовлена read-only проверка через существующий `VivaAdminService.listExerciseTypes()`
   (GET-only): `node scripts/training-catalog-readonly-check.mjs --live` (требует `MONGODB_URI`,
   `TRAINING_CATALOG_READONLY=CONFIRM`, собранный `dist`). Offline-режим:
@@ -151,5 +154,11 @@ content[]: { id, name, format: GROUP | PERSONAL, description, capacity, color,
   возвращает `SOURCE_UNAVAILABLE` (retryable).
 - Допустимый продуктовый набор GROUP-типов (тренировка vs турнир/аренда/продукт) — решение
   владельца продукта, не эвристика; аудит даёт ID/имена/формат и покрытие каналов.
+  Для приёмки подготовлена offline-страница
+  [`level-02-training-type-selection.html`](./level-02-training-type-selection.html): 18 GROUP-типов
+  из этого снимка, явный выбор «тренировка / не тренировка», экспорт JSON с SHA снимка.
+  Страница ничего не пишет в ЦУП/Viva; при новом снимке каталога решение перепроверяется.
+  Порядок актуализации каталога и допуск описаны в
+  [`level-02-catalog-refresh-runbook.md`](./level-02-catalog-refresh-runbook.md).
 - `963`/`1208` не используются как источник истины; клиентский allow-list ЛК согласуется
   в LEVEL-04, а не копируется в ЦУП.

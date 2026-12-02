@@ -382,12 +382,11 @@ export class TrainingRestrictionsService implements OnModuleInit {
     // Resolve the server-owned Viva target before treating a missing rule as
     // unrestricted. A stale/absent catalog or an unknown/deleted type must fail
     // closed, never become an implicit ALLOW.
+    const enforced = flags.guardEnabled && !flags.shadow;
     try {
-      await this.catalog.requireGroupType(typeId, { forAdmission: true });
+      await this.catalog.requireAdmissionGroupType(typeId);
     } catch (error) {
-      if (error instanceof ServiceUnavailableException || (flags.shadow && (
-        error instanceof NotFoundException || error instanceof ConflictException || error instanceof BadRequestException
-      ))) {
+      if (error instanceof ServiceUnavailableException) {
         return this.result({
           typeId,
           directionId,
@@ -395,7 +394,28 @@ export class TrainingRestrictionsService implements OnModuleInit {
           decision: 'DENY',
           code: 'SOURCE_UNAVAILABLE',
           retryable: true,
-          enforced: flags.guardEnabled && !flags.shadow,
+          enforced,
+          rule: null,
+          level: null,
+          flags
+        });
+      }
+      if (!enforced) {
+        // Shadow/observation must stay non-blocking: a rejected target must not
+        // surface as a transport error, because documented consumers fail closed
+        // on non-200 and the booking would be blocked without an enforcing decision.
+        this.logger.warn(
+          `Training eligibility target rejected in shadow mode: type=${typeId} ` +
+            `request=${requestId ?? 'none'} code=${this.errorCode(error)}`
+        );
+        return this.result({
+          typeId,
+          directionId,
+          requestId,
+          decision: 'DENY',
+          code: 'SOURCE_UNAVAILABLE',
+          retryable: false,
+          enforced: false,
           rule: null,
           level: null,
           flags
@@ -407,11 +427,19 @@ export class TrainingRestrictionsService implements OnModuleInit {
     let rule: TrainingLevelRuleDocument | null;
     try {
       rule = await this.call(() => this.repository.ruleByTypeId(typeId));
-      if (rule !== null && (rule.typeId !== typeId || rule.schemaVersion !== TRAINING_RESTRICTIONS_SCHEMA_VERSION
-        || typeof rule.minLevel !== 'number' || typeof rule.maxLevel !== 'number'
-        || rule.minLevel !== normalizeTrainingLevel(rule.minLevel)
-        || rule.maxLevel !== normalizeTrainingLevel(rule.maxLevel) || rule.minLevel > rule.maxLevel)) {
-        throw new ServiceUnavailableException({ code: 'TRAINING_RULE_INVALID' });
+      if (rule !== null && (
+        rule.typeId !== typeId ||
+        rule.schemaVersion !== TRAINING_RESTRICTIONS_SCHEMA_VERSION ||
+        typeof rule.minLevel !== 'number' ||
+        typeof rule.maxLevel !== 'number' ||
+        rule.minLevel !== normalizeTrainingLevel(rule.minLevel) ||
+        rule.maxLevel !== normalizeTrainingLevel(rule.maxLevel) ||
+        rule.minLevel > rule.maxLevel
+      )) {
+        throw new ServiceUnavailableException({
+          code: 'TRAINING_RULE_INVALID',
+          message: 'Stored training restriction rule is not a valid canonical range'
+        });
       }
     } catch (error) {
       this.logger.warn(`Training eligibility rule read failed: ${this.summarizeError(error)}`);
@@ -707,5 +735,13 @@ export class TrainingRestrictionsService implements OnModuleInit {
   private summarizeError(error: unknown): string {
     if (error instanceof Error) return error.name;
     return typeof error;
+  }
+
+  private errorCode(error: unknown): string {
+    const response = (error as { getResponse?: () => unknown })?.getResponse?.();
+    if (response && typeof response === 'object' && 'code' in response) {
+      return String((response as { code: unknown }).code);
+    }
+    return this.summarizeError(error);
   }
 }
