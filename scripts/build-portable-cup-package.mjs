@@ -128,7 +128,9 @@ for (const required of [distMain, distSdk]) {
 
 // --- Stage the package ---------------------------------------------------------------
 const buildDate = new Date();
-const stamp = buildDate.toISOString().slice(0, 10).replace(/-/g, '');
+// Minute precision keeps two builds of the same commit on the same day apart: a date-only
+// name made the second tarball overwrite the first one on extraction.
+const stamp = buildDate.toISOString().slice(0, 16).replace(/[-:T]/g, '');
 const packageDirName = `ph-admin-${headSha.slice(0, 12)}-${stamp}`;
 const stageRoot = join(outDir, '.stage');
 const stageDir = join(stageRoot, packageDirName);

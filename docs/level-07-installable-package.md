@@ -76,7 +76,7 @@ npm run release:portable:build -- \
 ### Состав пакета
 
 ```
-ph-admin-<sha12>-<yyyymmdd>/
+ph-admin-<sha12>-<yyyymmddHHMM>/
   MANIFEST.json      кандидат, родитель, окружение сборки, pins, счётчик и сводный digest
   SHA256SUMS         digest каждого файла пакета
   install.sh         атомарная установка релиза с автоматическим откатом
