@@ -166,6 +166,26 @@ export interface VivaExerciseStatusSnapshot {
   courtName?: string;
 }
 
+export interface VivaExerciseTypeCatalog {
+  observedAt: string;
+  request: {
+    method: 'GET';
+    path: string;
+    query: string;
+    // LEVEL-02: how many GET pages were required to read the complete catalogue.
+    pages?: number;
+    pageSize?: number;
+  };
+  types: Array<{
+    typeId: number;
+    name: string;
+    format: string;
+    deleted: boolean;
+    showToUser: boolean;
+    directionCount: number;
+  }>;
+}
+
 export interface VivaSubscriptionProductEvidence {
   provider: 'VIVA';
   providerProductId: string;
@@ -228,6 +248,25 @@ class VivaAdminHttpError extends Error {
   }
 }
 
+export type VivaExerciseTypeCatalogErrorCode =
+  | 'VIVA_CATALOG_EMPTY'
+  | 'VIVA_CATALOG_INCOMPLETE'
+  | 'VIVA_CATALOG_INVALID';
+
+/**
+ * LEVEL-02: a provider answer is only usable when it is a complete, well-formed set of
+ * pages. Anything else fails closed instead of becoming a LIVE catalogue snapshot.
+ */
+export class VivaExerciseTypeCatalogError extends Error {
+  constructor(
+    readonly code: VivaExerciseTypeCatalogErrorCode,
+    message: string
+  ) {
+    super(`${code}: ${message}`);
+    this.name = 'VivaExerciseTypeCatalogError';
+  }
+}
+
 class VivaAdminRequestRejectedError extends BadRequestException {
   constructor(readonly providerStatus: number, path: string) {
     super(`Viva CRM request ${path} failed with status ${providerStatus}`);
@@ -255,6 +294,10 @@ interface VivaAdminSettingsRecord {
   updatedBy?: string;
 }
 
+const VIVA_EXERCISE_TYPE_CATALOG_PATH = '/api/v1/exercises/types';
+// LEVEL-D03: the catalogue is read-only. Every catalogue request is a GET page.
+const VIVA_EXERCISE_TYPE_CATALOG_PAGE_SIZE = 500;
+const VIVA_EXERCISE_TYPE_CATALOG_MAX_PAGES = 40;
 const DEFAULT_VIVA_LEVEL_NUMERIC_FIELD_ID = 'eabfe27b-3f72-4496-9185-1a2ec6e6465e';
 const TOURNAMENT_CHECKOUT_REUSE_MIN_REMAINING_MS = 15_000;
 
@@ -580,6 +623,222 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       seen.add(key);
       return true;
     });
+  }
+
+  /**
+   * LEVEL-D03: the catalogue read is GET-only by construction. The verb is explicit and
+   * local to this boundary, so the shared admin JSON reader keeps its accepted behaviour.
+   */
+  private async fetchExerciseTypeCatalogPage(
+    pathAndQuery: string,
+    token: string,
+    baseUrl: string
+  ): Promise<unknown> {
+    const cleanPath = String(pathAndQuery || '').replace(/^\/+/, '');
+    const response = await fetch(new URL(`/${cleanPath}`, `${baseUrl}/`).toString(), {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      signal: this.buildAbortSignal()
+    });
+
+    if (!response.ok) {
+      throw new VivaAdminHttpError(response.status, pathAndQuery);
+    }
+
+    return response.json().catch(() => null);
+  }
+
+  async listExerciseTypes(): Promise<VivaExerciseTypeCatalog> {
+    const token = await this.resolveAccessToken();
+    if (!token) {
+      throw new ServiceUnavailableException('Viva admin API token is not configured');
+    }
+    const resolved = await this.getResolvedSettings();
+    const path = VIVA_EXERCISE_TYPE_CATALOG_PATH;
+
+    const types: VivaExerciseTypeCatalog['types'] = [];
+    let firstQuery = '';
+    let pages = 0;
+    let totalElements: number | undefined;
+
+    for (let page = 0; page < VIVA_EXERCISE_TYPE_CATALOG_MAX_PAGES; page += 1) {
+      const query = `?page=${page}&size=${VIVA_EXERCISE_TYPE_CATALOG_PAGE_SIZE}`;
+      if (page === 0) {
+        firstQuery = query;
+      }
+      const payload = await this.fetchExerciseTypeCatalogPage(
+        `${path}${query}`,
+        token,
+        resolved.config.baseUrl
+      );
+      pages += 1;
+      const parsed = this.parseExerciseTypeCatalogPage(payload, path, page);
+      types.push(...parsed.types);
+      if (parsed.totalElements !== undefined) {
+        totalElements = parsed.totalElements;
+      }
+      if (parsed.last) {
+        break;
+      }
+      if (page + 1 >= VIVA_EXERCISE_TYPE_CATALOG_MAX_PAGES) {
+        throw new VivaExerciseTypeCatalogError(
+          'VIVA_CATALOG_INCOMPLETE',
+          `${path} still reports more pages after ${pages} GET pages`
+        );
+      }
+    }
+
+    // A provider that reports more records than it delivered was truncated. It is not
+    // a smaller catalogue: the missing rows may carry the ranges the guard depends on.
+    if (totalElements !== undefined && types.length < totalElements) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INCOMPLETE',
+        `${path} returned ${types.length} of ${totalElements} records`
+      );
+    }
+    if (types.length === 0) {
+      throw new VivaExerciseTypeCatalogError('VIVA_CATALOG_EMPTY', `${path} returned no records`);
+    }
+
+    return {
+      observedAt: new Date().toISOString(),
+      request: {
+        method: 'GET',
+        path,
+        query: firstQuery,
+        pages,
+        pageSize: VIVA_EXERCISE_TYPE_CATALOG_PAGE_SIZE
+      },
+      types: types.sort((left, right) => left.typeId - right.typeId)
+    };
+  }
+
+  private parseExerciseTypeCatalogPage(
+    payload: unknown,
+    path: string,
+    pageIndex: number
+  ): {
+    types: VivaExerciseTypeCatalog['types'];
+    last: boolean | undefined;
+    totalElements?: number;
+  } {
+    const records = this.findExerciseTypeRecords(payload);
+    if (!records) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INVALID',
+        `${path} page ${pageIndex} has no records array`
+      );
+    }
+    const types = records.map((record) => this.toExerciseTypeEntry(record, path, pageIndex));
+    const meta = this.isRecord(payload) ? payload : null;
+    const nestedMeta = meta && this.isRecord(meta.data) ? meta.data : null;
+    const readCount = (key: string): number | undefined =>
+      this.readCatalogCount(
+        meta?.[key] ?? nestedMeta?.[key] ??
+        (key === 'totalElements' ? meta?.total ?? nestedMeta?.total : undefined)
+      );
+    const totalElements = readCount('totalElements');
+    const totalPages = readCount('totalPages');
+    const explicitLast = typeof meta?.last === 'boolean'
+      ? meta.last
+      : typeof nestedMeta?.last === 'boolean'
+        ? nestedMeta.last
+        : undefined;
+
+    let last = explicitLast;
+    if (last === undefined && totalPages !== undefined) {
+      last = pageIndex >= totalPages - 1;
+    }
+    if (last === undefined) {
+      // No pagination metadata: a short or empty page ends the catalogue, a full page
+      // means another GET is required before the catalogue can be called complete.
+      last = records.length === 0 || records.length < VIVA_EXERCISE_TYPE_CATALOG_PAGE_SIZE;
+    }
+    return { types, last, totalElements };
+  }
+
+  private findExerciseTypeRecords(payload: unknown): unknown[] | null {
+    if (Array.isArray(payload)) {
+      return payload;
+    }
+    if (!this.isRecord(payload)) {
+      return null;
+    }
+    for (const key of ['content', 'items', 'results', 'records', 'list', 'types']) {
+      const value = payload[key];
+      if (Array.isArray(value)) {
+        return value;
+      }
+    }
+    for (const key of ['data', 'result', 'page']) {
+      const value = payload[key];
+      if (Array.isArray(value)) {
+        return value;
+      }
+      if (!this.isRecord(value)) {
+        continue;
+      }
+      for (const nestedKey of ['content', 'items', 'results', 'records', 'list', 'types']) {
+        const nested = value[nestedKey];
+        if (Array.isArray(nested)) {
+          return nested;
+        }
+      }
+    }
+    return null;
+  }
+
+  private toExerciseTypeEntry(
+    record: unknown,
+    path: string,
+    pageIndex: number
+  ): VivaExerciseTypeCatalog['types'][number] {
+    if (!this.isRecord(record)) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INVALID',
+        `${path} page ${pageIndex} contains a non-object type record`
+      );
+    }
+    const typeId = this.pickExerciseTypeId(record);
+    const name = this.pickString(record.name);
+    if (typeId === undefined || !name) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INVALID',
+        `${path} page ${pageIndex} contains a type without a usable id/name`
+      );
+    }
+    const directions = Array.isArray(record.directions) ? record.directions : [];
+    return {
+      typeId,
+      name,
+      format: (this.pickString(record.format) ?? 'UNKNOWN').toUpperCase(),
+      deleted: record.deleted === true,
+      showToUser: record.showToUser !== false,
+      directionCount: directions.length
+    };
+  }
+
+  /**
+   * Viva returns `id`; the CUP shape is `typeId`. Accepting only one of them is what
+   * made the adapter and the standalone reader disagree about the catalogue.
+   */
+  private pickExerciseTypeId(record: Record<string, unknown>): number | undefined {
+    const numeric = this.pickFiniteNumber(record.id ?? record.typeId);
+    if (numeric === undefined || !Number.isInteger(numeric) || numeric <= 0) {
+      return undefined;
+    }
+    return numeric;
+  }
+
+  private readCatalogCount(value: unknown): number | undefined {
+    const numeric = this.pickFiniteNumber(value);
+    if (numeric === undefined || !Number.isInteger(numeric) || numeric < 0) {
+      return undefined;
+    }
+    return numeric;
   }
 
   async getExerciseStatus(
