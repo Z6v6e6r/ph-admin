@@ -35,6 +35,12 @@ export interface RaBoostRuntimeBinding {
     transactionId: string;
     observedAt: string;
   }) | null;
+  writer?: { revision: number; createdAt: string; action: 'JOIN_GAME' | 'BOOK_GROUP_TRAINING' | 'BOOK_TOURNAMENT';
+    stationId: string; directionId: number; typeId: number;
+    sourceTransactionId: string | null; paymentDispatchStartedAt: string | null;
+    claim: { operationId: string; targetKey: string; claimedAt: string; visitsConsumed: number;
+      priorBookingIds: string[]; priceEvidenceRef: string } | null;
+  };
   receipt: (RaBoostReturnRecord & {
     bookingId: string;
     paymentRef: string;
@@ -50,10 +56,19 @@ export function raBoostBindingKey(tenantId: string, clientRefHash: string, purch
   return opaqueId('ra-boost-purchase', [tenantId, clientRefHash, purchaseKey]);
 }
 
-function instant(value: unknown): number {
+export function raBoostInstant(value: unknown): number {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return NaN;
   const time = Date.parse(value);
   return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+}
+
+export function raBoostOperationId(id: string, activity: RaBoostPurchaseIntent['activity']): string {
+  return opaqueId('ra-boost-return', [id, activity.bookingKind, activity.exerciseId, activity.startsAt]);
+}
+
+export function raBoostClaimTargetKey(row: RaBoostRuntimeBinding): string {
+  const { exerciseId, startsAt } = row.intent.activity;
+  return opaqueId('ra-boost-target', [row.tenantId, row.clientRefHash, exerciseId, startsAt]);
 }
 
 const closed = { checkoutAdmission: 'STOP', usageAdmission: 'STOP' } as const;
@@ -85,13 +100,13 @@ export class RaBoostRuntimeService {
     }
     const { intent, instance, payment, receipt } = row;
     const now = this.now();
-    const paidAt = instant(payment?.paidAt);
-    const observedAt = instant(instance?.observedAt);
+    const paidAt = raBoostInstant(payment?.paidAt);
+    const observedAt = raBoostInstant(instance?.observedAt);
     if (!payment || !instance || payment.status !== 'PAID' || !validId(payment.transactionId)
       || payment.providerClientId !== actor.providerClientId || instance.providerClientId !== actor.providerClientId
       || payment.productId !== RA_BOOST_PRODUCT_ID || instance.providerProductId !== RA_BOOST_PRODUCT_ID
       || payment.amountMinor !== RA_BOOST_AMOUNT_MINOR || payment.currency !== 'RUB'
-      || instant(intent.purchasedAt) !== paidAt || !(paidAt <= observedAt && observedAt <= now)
+      || raBoostInstant(intent.purchasedAt) !== paidAt || !(paidAt <= observedAt && observedAt <= now)
       || !validId(instance.instanceId) || instance.transactionId !== payment.transactionId
       || instance.purchasedAt !== payment.paidAt) return pending;
 
@@ -99,18 +114,16 @@ export class RaBoostRuntimeService {
     const activity = {
       tenantId: actor.tenantId, providerClientId: actor.providerClientId, exerciseId, startsAt, bookingKind
     };
-    if (!validId(activity.exerciseId) || !Number.isFinite(instant(activity.startsAt))
+    if (!validId(activity.exerciseId) || !Number.isFinite(raBoostInstant(activity.startsAt))
       || !['GAME', 'GROUP_TRAINING', 'TOURNAMENT'].includes(activity.bookingKind)) return pending;
-    const operationId = opaqueId('ra-boost-return', [
-      id, activity.bookingKind, activity.exerciseId, activity.startsAt
-    ]);
+    const operationId = raBoostOperationId(id, activity);
     if (receipt && (receipt.operationId !== operationId || receipt.purchaseKey !== purchaseKey
       || receipt.tenantId !== actor.tenantId || receipt.providerClientId !== actor.providerClientId
       || receipt.exerciseId !== activity.exerciseId || receipt.bookingKind !== activity.bookingKind
       || receipt.startsAt !== activity.startsAt || !validId(receipt.returnKey)
       || !validId(receipt.bookingId) || !validId(receipt.paymentRef)
       || (receipt.transactionId !== null && !validId(receipt.transactionId))
-      || !(paidAt <= instant(receipt.recordedAt) && instant(receipt.recordedAt) <= now))) return pending;
+      || !(paidAt <= raBoostInstant(receipt.recordedAt) && raBoostInstant(receipt.recordedAt) <= now))) return pending;
 
     if (receipt) {
       // A receipt attests the earlier operation. Reading it does not attest a
