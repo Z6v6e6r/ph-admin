@@ -190,8 +190,10 @@ export async function settleResidency7291(input: {
     const cardStatus = transaction.cardPaymentInfo?.status;
     const activeCard = ['WAITING', 'UNPAID'].includes(transaction.status)
       && (cardStatus === 'PENDING' || (transaction.status === 'WAITING' && cardStatus === 'NEW'));
+    const alreadySettled = booking.settled === true
+      || (record(booking.bookingSettlement) && booking.bookingSettlement.status === 'PAID');
     return paymentUrl && activeCard && Date.parse(transaction.paymentDueDate) > Date.now()
-      && booking.settled !== true && booking.bookingSettlement?.status !== 'PAID'
+      && !alreadySettled
       ? { state: 'PAYMENT_REQUIRED', ...receipt, paymentUrl } : pending;
   }
   if (observed.transaction.status === 'WAITING' && stage === 'PAYMENT_LINKED' && canDispatch
