@@ -29,7 +29,7 @@ test('real Mongo exact indexes and majority CAS survive connection replacement',
   const name = 'ra_boost_fixture_' + randomUUID().replaceAll('-', '');
   const site = pool[0].db(name);
   // Wire the disposable Mongo connection directly. The writer has separate index readiness from other CUP routes.
-  const repo = (client: MongoClient) => Object.assign(new SubscriptionsRepository(), { db: client.db(name) });
+  const repo = (client: MongoClient): SubscriptionsRepository => Object.assign(new SubscriptionsRepository(), { db: client.db(name) });
   const first = repo(pool[0]), peer = repo(pool[1]);
   const collection = 'subscription_ra_boost_intents';
   try {
