@@ -1,3 +1,5 @@
+import type { ResidencyEntryDocument } from './residency-included-entry';
+import type { Residency7291Attempt } from './residency-7291-checkout';
 import { readJoinTransition, readOrganizerTransition } from './tournament-chat-read.contract';
 import { ORGANIZER_CAS_BUDGET_MS, OrganizerState } from './tournament-organizer.contract';
 import { publicTournamentId, LocalOperation } from './tournament-local-operation.contract';
@@ -689,6 +691,13 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     return result.modifiedCount === 1;
   }
 
+  async residency7291Collections() {
+    await this.collection(false);
+    const db = this.requireDb();
+    return { quota: db.collection<ResidencyEntryDocument>('residency_included_entries'),
+      attempts: db.collection<Residency7291Attempt>('residency_7291_checkout_operations') };
+  }
+
   /** Chat reuses the established Mongo client. This path NEVER calls index provisioning. */
   async tournamentChatCollections() {
     const tournaments = await this.collection(false);
@@ -773,7 +782,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
   }
 
   async bindTournamentSubscriptionCopay(id: string, operation: Record<string, any>, receipt: {
-    kind: string; bookingId: string; transactionId: string; amountMinor: number;
+    kind: string; bookingId: string; transactionId: string; amountMinor: number; residency7291BaseMinor?: number;
   }): Promise<'PAYMENT_PENDING' | 'COMPLETED' | null> {
     const collection = await this.collection(false);
     const binding = { transactionId: operation.transactionId, clientId: operation.clientId,
@@ -797,7 +806,8 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     const sameReceipt = !!current && ['PROVIDER_CREATE_PENDING', 'OWNER_COMPLETED'].includes(current.state)
       && current.clientId === operation.clientId && current.ownerReceipt?.kind === receipt.kind
       && current.ownerReceipt.bookingId === receipt.bookingId && current.providerTransactionId === receipt.transactionId
-      && current.ownerReceipt.transactionId === receipt.transactionId && current.ownerReceipt.amountMinor === receipt.amountMinor;
+      && current.ownerReceipt.transactionId === receipt.transactionId && current.ownerReceipt.amountMinor === receipt.amountMinor
+      && current.ownerReceipt.residency7291BaseMinor === receipt.residency7291BaseMinor;
     if (!sameReceipt) return null;
     return current.state === 'OWNER_COMPLETED' ? 'COMPLETED' : 'PAYMENT_PENDING';
   }
@@ -877,6 +887,45 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     });
     return current?.state === 'OWNER_COMPLETED' && current.clientId === operation.clientId
       && current.providerBookingId === bookingId;
+  }
+
+  async claimResidency7291Dispatch(id: string, operation: Record<string, any>, rule: TournamentAdmissionRule,
+    mappingChecks: Document[]): Promise<boolean> {
+    const collection = await this.collection(false);
+    const scope = { ...this.buildIdFilter(id),
+      archived: { $ne: true }, $expr: { $and: mappingChecks },
+      status: { $nin: ['FINISHED', 'CANCELED', 'CANCELLED'] },
+      gender: rule.gender, updatedAt: rule.updatedAt, accessLevels: rule.accessLevels,
+      levelTolerance: rule.levelTolerance ?? { $in: [null, 0] } };
+    const match = {
+      transactionId: operation.transactionId, clientId: operation.clientId, phone: operation.phone,
+      exerciseId: operation.exerciseId, studioId: operation.studioId, widgetId: operation.widgetId,
+      ownerCommand: operation.ownerCommand, state: 'PROVIDER_CREATE_PENDING',
+      providerBookingId: { $exists: false }, ownerReceipt: { $exists: false }
+    };
+    const result = await collection.updateOne({ ...scope,
+      'details.booking.pendingJoinPayments': { $elemMatch: { ...match, providerCreateAttemptedAt: { $exists: false } } }
+    }, { $set: { 'details.booking.pendingJoinPayments.$.providerCreateAttemptedAt': new Date().toISOString() } },
+    { writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
+    if (result.modifiedCount === 1) return true;
+    // This claim can only precede the attempt journal's one-shot provider dispatch.
+    return !!await collection.findOne({ ...scope,
+      'details.booking.pendingJoinPayments': { $elemMatch: { ...match, providerCreateAttemptedAt: { $type: 'string' } } }
+    }, { projection: { _id: 1 }, readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: 5000 });
+  }
+
+  /** Clear a preclaim only after the operation's separate dispatch journal is durably REFUSED. */
+  async abortResidency7291Preclaim(id: string, operation: Record<string, any>) {
+    const collection = await this.collection(false);
+    await collection.updateOne({ ...this.buildIdFilter(id), 'details.booking.pendingJoinPayments': { $elemMatch: {
+      transactionId: operation.transactionId, phone: operation.phone, clientId: operation.clientId,
+      ownerCommand: operation.ownerCommand, state: 'PROVIDER_CREATE_PENDING',
+      providerTransactionId: { $exists: false }, providerBookingId: { $exists: false }, ownerReceipt: { $exists: false }
+    } } }, { $set: { 'details.booking.pendingJoinPayments.$.state': 'FAILED',
+      'details.booking.pendingJoinPayments.$.ownerNoDispatch': true,
+      'details.booking.pendingJoinPayments.$.ownerRefusal': 'RESIDENCY_7291_ADMISSION_REFUSED' },
+      $unset: { 'details.booking.pendingJoinPayments.$.providerCreateAttemptedAt': '' }
+    }, { writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
   }
 
   async claimTournamentCheckout(id: string, operation: Record<string, any>, rule: TournamentAdmissionRule,
