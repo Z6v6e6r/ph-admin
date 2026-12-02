@@ -139,12 +139,24 @@ check('two expired rights are both confirmed ends, not a conflict', () => {
   assert.equal(verdict.code, 'RB05_ALLOWED_REPEAT_AFTER_EXPIRY');
 });
 
-check('released terminal states allow a new purchase', () => {
+check('released terminal states stay fail-closed until separately approved', () => {
   for (const state of ['REFUNDED', 'CANCELLED', 'CANCELLED_PRE_ACTIVATION', 'REVOKED'] as const) {
     const verdict = evaluate([right(state, 0, PAST)]);
-    assert.equal(verdict.allowed, true, state);
-    assert.equal(verdict.code, 'RB05_ALLOWED_NEW_PURCHASE', state);
+    assert.equal(verdict.allowed, false, state);
+    assert.equal(verdict.code, 'RB05_BLOCKED_RELEASED_RIGHT', state);
+    assert.equal(verdict.blockingRights[0].state, state);
+    assert.deepEqual(verdict.details, ['RELEASED_STATE_SEPARATE_APPROVAL_REQUIRED']);
   }
+});
+
+check('a released right outranks a confirmed expiry instead of opening a purchase', () => {
+  const verdict = evaluate([
+    { ...right('EXPIRED', 4, PAST), rightId: 'right:expired' },
+    { ...right('REFUNDED', 0, PAST), rightId: 'right:refunded' }
+  ]);
+  assert.equal(verdict.allowed, false);
+  assert.equal(verdict.code, 'RB05_BLOCKED_RELEASED_RIGHT');
+  assert.equal(verdict.blockingRights.length, 1);
 });
 
 check('invalid visit counters fail closed instead of allowing a purchase', () => {
@@ -223,6 +235,7 @@ check('RB-05 decision records the owner approval and still-live gap', () => {
   assert.equal(RB05_DECISION.storefrontRule, 'ABSENT');
   assert.equal(RB05_DECISION.providerEnforcement, 'UNPROVEN');
   assert.equal(RB05_DECISION.effectiveBehaviour, 'UNRESTRICTED_NEW_PURCHASE');
+  assert.equal(RB05_DECISION.releasedStates, 'FAIL_CLOSED_SEPARATE_APPROVAL_REQUIRED');
 });
 
 console.log(`RB-05 v1 boundary suite — ${checks} checks passed`);

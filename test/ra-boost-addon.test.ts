@@ -233,8 +233,8 @@ void (async () => {
   assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('REFUND_PENDING')], now: RB05_NOW }).code, 'RB05_BLOCKED_REFUND_PENDING');
   assert.equal(evaluateRaBoostRepeatPurchase({ rights: [expiredRight(2)], now: RB05_NOW }).code, 'RB05_ALLOWED_REPEAT_AFTER_EXPIRY');
   assert.equal(evaluateRaBoostRepeatPurchase({ rights: [expiredRight(0)], now: RB05_NOW }).code, 'RB05_ALLOWED_REPEAT_AFTER_EXPIRY');
-  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('REFUNDED')], now: RB05_NOW }).code, 'RB05_ALLOWED_NEW_PURCHASE');
-  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('CANCELLED')], now: RB05_NOW }).code, 'RB05_ALLOWED_NEW_PURCHASE');
+  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('REFUNDED')], now: RB05_NOW }).code, 'RB05_BLOCKED_RELEASED_RIGHT');
+  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('CANCELLED')], now: RB05_NOW }).code, 'RB05_BLOCKED_RELEASED_RIGHT');
   const unapproved = evaluateRaBoostRepeatPurchase({ rights: [], now: RB05_NOW, option: 'R2_ALLOW_STACKING' });
   assert.equal(unapproved.allowed, false);
   assert.equal(unapproved.code, 'RB05_DECISION_NOT_APPROVED');

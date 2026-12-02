@@ -12,7 +12,10 @@ import {
  * - stacking is not allowed, so an exhausted but still running right never
  *   opens a repeat purchase;
  * - a pending/UNKNOWN right does not open a repeat purchase until the result
- *   is established, and any terminal state that is not confirmed stays closed.
+ *   is established, and any terminal state that is not confirmed stays closed;
+ * - released terminal states (REFUNDED, CANCELLED, CANCELLED_PRE_ACTIVATION,
+ *   REVOKED) do not open a new purchase: that policy has no separate approval,
+ *   so it stays fail-closed (owner direction ECP #74 comment 7347901431).
  *
  * The live CUP and the shipped storefront still hold no repeat-purchase rule;
  * this module is the domain answer and is not wired into a route or checkout.
@@ -60,6 +63,8 @@ export const RB05_DECISION = Object.freeze({
   providerEnforcement: 'UNPROVEN' as const,
   /** Live behaviour remains evidence, not a consequence of this domain rule. */
   effectiveBehaviour: 'UNRESTRICTED_NEW_PURCHASE' as const,
+  /** Released terminal states are not covered by the 7344571573 approval. */
+  releasedStates: 'FAIL_CLOSED_SEPARATE_APPROVAL_REQUIRED' as const,
   evidence: Object.freeze([
     'src/subscriptions: no rule keyed by the RA Boost product id',
     'Z6v6e6r/lk src/components/subscription-storefront/zeroCheckoutPayment.ts: only product terms gate the checkout',
@@ -97,6 +102,7 @@ export type Rb05Code =
   | 'RB05_BLOCKED_REFUND_PENDING'
   | 'RB05_BLOCKED_UNKNOWN_STATE'
   | 'RB05_BLOCKED_EXPIRY_UNCONFIRMED'
+  | 'RB05_BLOCKED_RELEASED_RIGHT'
   | 'RB05_BLOCKED_RIGHT_CONFLICT'
   | 'RB05_BLOCKED_INVALID_RIGHT_FACTS'
   | 'RB05_DECISION_NOT_APPROVED';
@@ -122,7 +128,10 @@ const LIVE_STATES: readonly RaBoostRightState[] = Object.freeze([
   'PENDING_ACTIVATION', 'ACTIVE', 'FROZEN', 'REFUND_PENDING'
 ]);
 
-/** Terminal states that are recorded by CUP and release the client. */
+/**
+ * Terminal states that are recorded by CUP. They do not by themselves allow a
+ * new purchase: no separate approval covers that policy, so they fail closed.
+ */
 const RELEASED_STATES: readonly RaBoostRightState[] = Object.freeze([
   'REFUNDED', 'CANCELLED', 'CANCELLED_PRE_ACTIVATION', 'REVOKED'
 ]);
@@ -240,6 +249,16 @@ export function evaluateRaBoostRepeatPurchase(input: {
   const unknown = valid.filter(right => right.state === 'UNKNOWN' || !KNOWN_STATES.includes(right.state));
   if (unknown.length > 0) {
     return blocked(base, 'RB05_BLOCKED_UNKNOWN_STATE', unknown.map(asBlocking), ['RIGHT_STATE_UNRESOLVED']);
+  }
+
+  const released = valid.filter(right => RELEASED_STATES.includes(right.state));
+  if (released.length > 0) {
+    return blocked(
+      base,
+      'RB05_BLOCKED_RELEASED_RIGHT',
+      released.map(asBlocking),
+      ['RELEASED_STATE_SEPARATE_APPROVAL_REQUIRED']
+    );
   }
 
   const live = valid.filter(right => LIVE_STATES.includes(right.state));
