@@ -170,6 +170,46 @@ paid purchase: it must equal line cost minus discount. A genuine `PAID` /
 discount; zero alone never establishes payment. The subscription's `cost` is not
 used to infer gross/net semantics.
 
+### Exact public 790 RUB admission on the buyer refresh
+
+`SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT` is off by default. The installed
+buyer refresh accepts any internally consistent `PAID` amount for the exact
+product; with the flag on, a refreshed eligible purchase must also match the one
+published public-residency tuple:
+
+- net paid amount exactly `79_000` minor units (790 RUB);
+- exactly one `SUBSCRIPTION` line with `count=1` for the residency product;
+- a present payment method other than `NO_PAYMENT`, and RUB when a currency is
+  reported on the transaction or the line;
+- zoned provider `createDate`/`paymentDate` instants for the 30-day window;
+- the transaction linked to exactly one owned subscription.
+
+A consistent but wrong amount is refused with
+`RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH` (409) before any observation is
+persisted, so no booking-context or entitlement is derived from it. Unpaid,
+refunded, foreign-owner and non-tuple evidence keep the existing
+`RESIDENCY_SYNC_*` denials. With the flag off, the provider request, the stored
+observation and the envelope are unchanged.
+
+The buyer refresh uses the existing observation writer. A repeat read of the
+same eligible payment returns the original purchase binding and observation
+revision, with freshness evaluated from the new provider read. Confirmed refund
+evidence follows the denial write path. This flow requires no projector
+checkpoint, backfill, or instance projection. Exact paid-order activation keeps
+its own 790 RUB check and error contract.
+
+Before enabling the exact amount flag, verify the existing paid cohort against
+the 79000 amount, payment method and provider currency contract.
+
+`SUBSCRIPTIONS_RESIDENCY_LEGACY_ZERO_BINDINGS` optionally supplies up to two
+comma-separated `sha256:` digests. Each is the canonical residency digest of
+`{ tenantId, providerClientId, clientSubscriptionId, transactionId,
+acquisitionInstantNs, activeTo, binding }` from one approved existing observation.
+Keep the digests in deployment configuration. A matching, currently eligible
+`NO_PAYMENT` purchase with the same original binding and expiry can read its
+existing right. The zero-price path uses fresh Viva evidence and performs no
+observation write. Expired, reversed, unlisted, or missing rights fail closed.
+
 The agreed PURCHASE rule grants monetary discounts immediately for 30 days from
 confirmed issuance. Its authority is the linked PAID transaction's `paymentDate`,
 not provider visit-counter activation. Both Viva `NEW` and `ACTIVE` are accepted
