@@ -97,6 +97,10 @@ exact deadline.
 | `ACTIVE` | allowed: same activity, `productChargeMinor 0`, one usage unit, no second payment, no second visit |
 | `FROZEN`, `EXPIRED`, `REFUNDED`, `CANCELLED`, `REVOKED` | denied `RA_BOOST_NOT_ACTIVE` |
 
+The context projection refuses an instance whose `activeTo` differs from
+`purchasedAt + activationDays + validityDays` (`RA_BOOST_CONTEXT_VALIDITY_MISMATCH`),
+so a provider-side validity shift cannot silently widen the add-on.
+
 Additional guards: a foreign tenant or provider client is rejected before anything
 else; a different `exerciseId`, `startsAt` or booking kind is
 `RA_BOOST_ACTIVITY_MISMATCH`; zero remaining visits is `RA_BOOST_VISITS_EXHAUSTED`.
