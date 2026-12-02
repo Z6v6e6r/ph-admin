@@ -25,6 +25,7 @@ import {
   GAME_RESTRICTION_MODES,
   GameCorridorRange,
   GameGuardModeResolution,
+  GameGuardSettingsResolution,
   GameLevelCorridor,
   GameRestrictionMode,
   GameRestrictionsActor,
@@ -55,7 +56,12 @@ export class GameRestrictionsService implements OnModuleInit {
   private readonly integrationToken = String(
     process.env.GAME_RESTRICTIONS_INTEGRATION_TOKEN ?? ''
   ).trim();
-  private modeCache?: { mode: GameRestrictionMode; at: number };
+  private modeCache?: {
+    mode: GameRestrictionMode;
+    corridor: GameLevelCorridor | null;
+    revision: number;
+    at: number;
+  };
 
   constructor(private readonly repository: GameRestrictionsRepository) {}
 
@@ -109,9 +115,24 @@ export class GameRestrictionsService implements OnModuleInit {
    * that never opened the CUP page, exactly like the existing GAME guard.
    */
   async resolveGuardMode(): Promise<GameGuardModeResolution> {
+    const resolved = await this.resolveGuardSettings();
+    return { mode: resolved.mode, source: resolved.source };
+  }
+
+  /**
+   * LEVEL-D04: mode and corridor come from one read of one document, so a writer can
+   * never pair a new mode with a stale corridor (or the reverse). The cached value keeps
+   * the same fail-closed behaviour as the mode-only resolution it replaces.
+   */
+  async resolveGuardSettings(): Promise<GameGuardSettingsResolution> {
     const now = Date.now();
     if (this.modeCache && now - this.modeCache.at < MODE_CACHE_TTL_MS) {
-      return { mode: this.modeCache.mode, source: 'SETTINGS_CACHED' };
+      return {
+        mode: this.modeCache.mode,
+        corridor: this.modeCache.corridor,
+        revision: this.modeCache.revision,
+        source: 'SETTINGS_CACHED'
+      };
     }
     let settings: GameRestrictionsSettingsDocument | null;
     try {
@@ -122,7 +143,12 @@ export class GameRestrictionsService implements OnModuleInit {
           'Game restrictions settings read failed; using the last persisted GAME mode: ' +
             this.summarizeError(error)
         );
-        return { mode: this.modeCache.mode, source: 'SETTINGS_CACHED' };
+        return {
+          mode: this.modeCache.mode,
+          corridor: this.modeCache.corridor,
+          revision: this.modeCache.revision,
+          source: 'SETTINGS_CACHED'
+        };
       }
       // Without a successfully read persisted mode we cannot know whether CUP
       // stored ENFORCE. Falling back to the bootstrap environment value would
@@ -138,11 +164,18 @@ export class GameRestrictionsService implements OnModuleInit {
     }
     if (!settings) {
       this.modeCache = undefined;
-      return { mode: this.environmentMode(), source: 'ENVIRONMENT' };
+      // No stored CUP setting yet: the bootstrap environment mode applies and there is
+      // no network corridor. LEVEL-D04 forbids inventing one locally.
+      return { mode: this.environmentMode(), corridor: null, revision: 0, source: 'ENVIRONMENT' };
     }
     this.validateStoredSettings(settings);
     this.rememberSettings(settings);
-    return { mode: settings.mode, source: 'SETTINGS' };
+    return {
+      mode: settings.mode,
+      corridor: settings.corridor ?? null,
+      revision: settings.revision,
+      source: 'SETTINGS'
+    };
   }
 
   async save(
@@ -151,6 +184,15 @@ export class GameRestrictionsService implements OnModuleInit {
   ): Promise<GameRestrictionsMutationResult> {
     const mode = this.requireMode(dto.mode);
     const corridor = this.requireCorridor(dto.corridor);
+    // LEVEL-D04: ENFORCE without a corridor would advertise an enforced restriction and
+    // silently admit everyone. The single switch and the network corridor are saved
+    // together, so the pair can never contradict itself.
+    if (mode === 'ENFORCE' && corridor === null) {
+      throw new BadRequestException({
+        code: 'GAME_CORRIDOR_REQUIRED_FOR_ENFORCE',
+        message: 'ENFORCE requires the network corridor lowerOffset and upperOffset'
+      });
+    }
     const reason = this.requireReason(dto.reason);
     const idempotencyKey = this.requireIdempotencyKey(dto.idempotencyKey);
     const expectedRevision = this.requireRevision(dto.expectedRevision);
@@ -218,7 +260,7 @@ export class GameRestrictionsService implements OnModuleInit {
       const latest = await this.call(() => this.repository.getSettings());
       throw this.revisionConflict(latest?.revision ?? 0);
     }
-    this.modeCache = { mode, at: Date.now() };
+    this.rememberSettings(nextSettings);
     return {
       changed: true,
       replayed: false,
@@ -275,10 +317,14 @@ export class GameRestrictionsService implements OnModuleInit {
       modeSource: settings ? 'SETTINGS' : 'ENVIRONMENT',
       enforced: mode === 'ENFORCE',
       shadow: mode === 'SHADOW',
-      corridorApplied: false,
+      // LEVEL-D04: a configured corridor participates in every decision unless the guard
+      // is OFF; it vetoes only under ENFORCE and is observed under SHADOW.
+      corridorApplied: corridor !== null && mode !== 'OFF',
+      corridorEnforced: corridor !== null && mode === 'ENFORCE',
       corridor,
       updatedAt: settings?.updatedAt ?? null,
-      effectiveRange
+      effectiveRange,
+      networkScope: 'ALL_STATIONS'
     };
   }
 
@@ -507,7 +553,12 @@ export class GameRestrictionsService implements OnModuleInit {
   }
 
   private rememberSettings(settings: GameRestrictionsSettingsDocument): void {
-    this.modeCache = { mode: settings.mode, at: Date.now() };
+    this.modeCache = {
+      mode: settings.mode,
+      corridor: settings.corridor ?? null,
+      revision: settings.revision,
+      at: Date.now()
+    };
   }
 
   private invalidStoredSettings(): ServiceUnavailableException {

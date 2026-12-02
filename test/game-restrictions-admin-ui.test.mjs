@@ -69,14 +69,19 @@ test('the cabinet rules API is server-to-server and returns the corridor preview
   assert.match(service, /GAME_RESTRICTIONS_UNAUTHORIZED/);
 });
 
-test('the page states that corridor semantics are not applied to CREATE/JOIN yet', () => {
-  assert.ok(source.includes('не применяется к CREATE/JOIN'));
-  assert.ok(source.includes('не меняет действующий контракт'));
-  assert.ok(source.includes('тренировки и турниры'));
+test('the page states the LEVEL-D04 network-wide corridor with one switch', () => {
+  // The corridor is a mandatory network rule, not an organizer-controlled option.
+  assert.ok(source.includes('на всю сеть PadlHub'));
+  assert.ok(source.includes('не может расширить или отключить'));
+  assert.ok(source.includes('тренировок и турниров независимы'));
+  // One authoritative control: no second, independent corridor switch.
+  assert.ok(!source.includes('data-game-corridor-enabled'));
+  assert.ok(source.includes('Для режима ENFORCE задайте сетевой коридор'));
 });
 
 test('the existing GAME guard consumes the CUP setting without a second mechanism', () => {
-  assert.match(gameEligibility, /gameRestrictions\.resolveGuardMode\(\)/);
+  // LEVEL-D04: mode and network corridor come from one authoritative read.
+  assert.match(gameEligibility, /gameRestrictions\.resolveGuardSettings\(\)/);
   assert.match(service, /authoritative GAME mode/);
   assert.match(service, /GAME_LEVEL_GUARD_MODE/);
   assert.match(service, /SETTINGS_CACHED/);

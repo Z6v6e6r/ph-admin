@@ -156,15 +156,81 @@ export type GameRestrictionsRulesResult = {
   modeSource: 'SETTINGS' | 'ENVIRONMENT';
   enforced: boolean;
   shadow: boolean;
-  /** Always false until the owner/Codex agreement wires the corridor into writers. */
+  /**
+   * LEVEL-D04: the network corridor is the single mandatory PadlHub-wide rule. It is
+   * applied by the server whenever a corridor is configured and the mode is not OFF;
+   * SHADOW evaluates it without blocking, ENFORCE blocks.
+   */
   corridorApplied: boolean;
+  /** True only when the configured corridor actually vetoes (mode ENFORCE). */
+  corridorEnforced: boolean;
   corridor: GameLevelCorridor | null;
   updatedAt: string | null;
   effectiveRange: GameCorridorRange | null;
+  /** LEVEL-D04: the corridor is network-wide; no station or organizer override exists. */
+  networkScope: 'ALL_STATIONS';
+};
+
+/** LEVEL-07: game-only decision codes; the training union stays unchanged. */
+export type GameEligibilityCode =
+  | 'ELIGIBLE'
+  | 'UNRESTRICTED'
+  | 'OUT_OF_RANGE'
+  | 'LEVEL_UNKNOWN'
+  | 'LEVEL_IDENTITY_CONFLICT'
+  | 'SOURCE_UNAVAILABLE'
+  | 'GUARD_DISABLED'
+  /** The canonical organizer level of the game could not be resolved, so the mandatory
+   *  network corridor cannot be computed. Fail closed instead of admitting silently. */
+  | 'LEVEL_ANCHOR_UNAVAILABLE'
+  /** The individual game rule does not intersect the network corridor. */
+  | 'RULE_OUTSIDE_CORRIDOR';
+
+export type GameEligibilityNetworkRange = {
+  organizerLevel: number;
+  minLevel: number;
+  maxLevel: number;
+  clampedLower: boolean;
+  clampedUpper: boolean;
+};
+
+export type GameEligibilityResult = {
+  schemaVersion: 1;
+  requestId: string;
+  activityId: string;
+  action: 'CREATE_GAME' | 'JOIN_GAME' | 'PROMOTE_GAME_WAITLIST';
+  tenantId: string;
+  decision: 'ALLOW' | 'DENY';
+  code: GameEligibilityCode;
+  retryable: boolean;
+  enforced: boolean;
+  shadow: boolean;
+  /** The individual game rule supplied by the caller, if any. */
+  rule: { minLevel: number; maxLevel: number } | null;
+  /** The mandatory network corridor computed for this game (LEVEL-D04). */
+  networkRange: GameEligibilityNetworkRange | null;
+  /** Intersection of the network corridor and the individual rule, when one applies. */
+  effectiveRange: { minLevel: number; maxLevel: number } | null;
+  networkScope: 'ALL_STATIONS';
+  revision: number;
+  player: { level: number; grade: PlayerRatingGrade } | null;
+  evaluatedAt: string;
 };
 
 export type GameGuardModeResolution = {
   mode: GameRestrictionMode;
+  source: 'SETTINGS' | 'SETTINGS_CACHED' | 'ENVIRONMENT';
+};
+
+/**
+ * LEVEL-D04: the guard needs the mode *and* the network corridor from one authoritative
+ * source. Reading them separately would let a writer see a mode from one revision and a
+ * corridor from another.
+ */
+export type GameGuardSettingsResolution = {
+  mode: GameRestrictionMode;
+  corridor: GameLevelCorridor | null;
+  revision: number;
   source: 'SETTINGS' | 'SETTINGS_CACHED' | 'ENVIRONMENT';
 };
 
@@ -195,9 +261,9 @@ export function sameCorridor(
 }
 
 /**
- * Calculates the permitted corridor around an organizer level. The rule is a
- * proposal only: it is persisted and previewed by CUP, but intentionally not
- * applied to CREATE/JOIN before the owner and Codex agree the final semantics.
+ * Calculates the mandatory network corridor around the canonical organizer level
+ * (LEVEL-D04). The corridor is the outer bound for every station and every managed
+ * channel; an individual game rule can only narrow it, never widen or cancel it.
  */
 export function gameCorridorRange(
   organizerLevel: unknown,
@@ -221,6 +287,21 @@ export function gameCorridorRange(
     clampedLower: rawMin < GAME_LEVEL_MIN,
     clampedUpper: rawMax > GAME_LEVEL_MAX
   };
+}
+
+/**
+ * LEVEL-D04: the effective level window is the intersection of the mandatory network
+ * corridor and the optional individual game rule. A narrower individual rule is allowed;
+ * a wider one is clamped. A disjoint pair admits nobody instead of silently widening.
+ */
+export function intersectCorridorWithRule(
+  network: { minLevel: number; maxLevel: number } | null,
+  rule: { minLevel: number; maxLevel: number } | null
+): { minLevel: number; maxLevel: number; disjoint: boolean } | null {
+  if (network === null && rule === null) return null;
+  const minLevel = Math.max(network?.minLevel ?? GAME_LEVEL_MIN, rule?.minLevel ?? GAME_LEVEL_MIN);
+  const maxLevel = Math.min(network?.maxLevel ?? GAME_LEVEL_MAX, rule?.maxLevel ?? GAME_LEVEL_MAX);
+  return { minLevel, maxLevel, disjoint: minLevel > maxLevel };
 }
 
 export function readGameRestrictionsAdminEnabled(

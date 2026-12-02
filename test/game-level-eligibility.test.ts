@@ -15,10 +15,16 @@ const command: EvaluateGameEligibilityDto = {
 
 function environmentModeService(): GameRestrictionsService {
   return {
-    async resolveGuardMode() {
+    async resolveGuardSettings() {
       const raw = (process.env.GAME_LEVEL_GUARD_MODE || 'off').toLowerCase();
       if (!['off', 'shadow', 'enforce'].includes(raw)) throw new Error('GAME_LEVEL_MODE_INVALID');
-      return { mode: raw.toUpperCase() as 'OFF' | 'SHADOW' | 'ENFORCE', source: 'ENVIRONMENT' as const };
+      // No stored CUP setting: the bootstrap mode applies and no network corridor exists.
+      return {
+        mode: raw.toUpperCase() as 'OFF' | 'SHADOW' | 'ENFORCE',
+        corridor: null,
+        revision: 0,
+        source: 'ENVIRONMENT' as const
+      };
     },
   } as unknown as GameRestrictionsService;
 }
@@ -88,7 +94,7 @@ void test('the persisted CUP mode overrides the environment mode without changin
   try {
     const controller = new GameEligibilityController(
       { async resolveCanonicalLevelByIdentity() { return { ratingNumeric: 5.5 }; } } as unknown as PlayerRatingsService,
-      { async resolveGuardMode() { return { mode: 'SHADOW' as const, source: 'SETTINGS' as const }; } } as unknown as GameRestrictionsService
+      { async resolveGuardSettings() { return { mode: 'SHADOW' as const, corridor: null, revision: 3, source: 'SETTINGS' as const }; } } as unknown as GameRestrictionsService
     );
     const result = await controller.evaluate(fixtureToken, command);
     assert.equal(result.decision, 'ALLOW');

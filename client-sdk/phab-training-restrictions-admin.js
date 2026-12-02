@@ -578,7 +578,6 @@
       if (!state.game.form) {
         state.game.form = {
           mode: 'OFF',
-          corridorEnabled: false,
           lowerOffset: '',
           upperOffset: '',
           reason: ''
@@ -590,7 +589,6 @@
     function gameFormFromOverview(overview) {
       return {
         mode: overview && overview.mode ? overview.mode : 'OFF',
-        corridorEnabled: Boolean(overview && overview.corridor),
         lowerOffset: overview && overview.corridor ? formatNumber(overview.corridor.lowerOffset) : '',
         upperOffset: overview && overview.corridor ? formatNumber(overview.corridor.upperOffset) : '',
         reason: ''
@@ -599,7 +597,7 @@
 
     function gamePreviewRange() {
       var form = gameForm();
-      if (!form.corridorEnabled || form.lowerOffset === '' || form.upperOffset === '') return null;
+      if (form.lowerOffset === '' || form.upperOffset === '') return null;
       var lower = Number(form.lowerOffset);
       var upper = Number(form.upperOffset);
       if (!Number.isFinite(lower) || !Number.isFinite(upper) || lower < 0 || upper < 0 ||
@@ -611,9 +609,6 @@
 
     function gamePreviewHtml() {
       var form = gameForm();
-      if (!form.corridorEnabled) {
-        return '<strong>Коридор выключен</strong><small>Без коридора действующий диапазон игры остаётся тем, который задал организатор.</small>';
-      }
       if (form.lowerOffset === '' || form.upperOffset === '') {
         return '<strong>Укажите обе границы</strong><small>Нижняя и верхняя границы — от 0 до 6 уровней.</small>';
       }
@@ -627,7 +622,8 @@
       return '<strong>' + escapeHtml(gameRangeLabel(range)) + '</strong>' +
         '<small>Организатор ' + escapeHtml(formatNumber(range.organizerLevel)) +
         ': −' + escapeHtml(formatNumber(form.lowerOffset)) + ' / +' + escapeHtml(formatNumber(form.upperOffset)) +
-        '; границы включительные' + (notes.length ? ' · ' + escapeHtml(notes.join('; ')) : '') + '.</small>';
+        '; границы включительные' + (notes.length ? ' · ' + escapeHtml(notes.join('; ')) : '') +
+        '. Это сетевой коридор: индивидуальное правило игры может быть только уже, но не шире.</small>';
     }
 
     function renderGameAudit() {
@@ -668,7 +664,6 @@
         return '<label><input type="radio" name="phab-game-mode" data-game-mode="' + mode.id + '"' +
           (form.mode === mode.id ? ' checked' : '') + '>' + escapeHtml(mode.title) + '</label>';
       }).join('');
-      var disabled = form.corridorEnabled ? '' : ' disabled';
       return '<div class="phab-tr-settings-grid">' +
         '<section class="phab-tr-card"><div class="phab-tr-settings-panel">' +
         '<h3>Глобальный переключатель</h3>' +
@@ -678,17 +673,17 @@
         '<div class="phab-tr-inline-note">OFF не удаляет сохранённые настройки и не отменяет подтверждённые участия. SHADOW считает решение, но не блокирует новую запись.</div>' +
         '</div></section>' +
         '<section class="phab-tr-card"><div class="phab-tr-settings-panel">' +
-        '<h3>Коридор присоединения</h3>' +
-        '<p>Нижняя и верхняя границы задаются относительно канонического уровня организатора. Например, −0.5 / +0.5 вокруг 4.0 даёт 3.5–4.5.</p>' +
-        '<label class="phab-tr-check"><input type="checkbox" data-game-corridor-enabled' +
-        (form.corridorEnabled ? ' checked' : '') + '> Ограничивать присоединение коридором</label>' +
+        '<h3>Сетевой коридор присоединения</h3>' +
+        '<p>Единый коридор задаётся администраторами ЦУП на всю сеть PadlHub. Нижняя и верхняя границы ' +
+        'отсчитываются от канонического уровня организатора. Например, −0.5 / +0.5 вокруг 4.0 даёт 3.5–4.5. ' +
+        'Организатор не может расширить или отключить сетевое ограничение, а отдельной настройки по станциям нет.</p>' +
         '<div class="phab-tr-corridor-row">' +
         '<div class="phab-tr-field"><label for="phab-game-lower">Нижняя граница (−)</label>' +
         '<input id="phab-game-lower" data-game-lower type="number" min="0" max="6" step="0.01" value="' +
-        escapeHtml(form.lowerOffset) + '" inputmode="decimal"' + disabled + '></div>' +
+        escapeHtml(form.lowerOffset) + '" inputmode="decimal"></div>' +
         '<div class="phab-tr-field"><label for="phab-game-upper">Верхняя граница (+)</label>' +
         '<input id="phab-game-upper" data-game-upper type="number" min="0" max="6" step="0.01" value="' +
-        escapeHtml(form.upperOffset) + '" inputmode="decimal"' + disabled + '></div>' +
+        escapeHtml(form.upperOffset) + '" inputmode="decimal"></div>' +
         '</div>' +
         '<div class="phab-tr-two" style="margin-top:12px">' +
         '<div class="phab-tr-field"><label for="phab-game-preview-level">Уровень организатора для предпросмотра</label>' +
@@ -699,7 +694,8 @@
         '</div>' +
         '<section class="phab-tr-card" style="margin-top:12px"><div class="phab-tr-settings-panel">' +
         '<h3>Сохранение</h3>' +
-        '<p>Сохранение меняет только настройку ЦУП. Действующий контракт CREATE/JOIN не изменяется до согласования семантики коридора.</p>' +
+        '<p>Переключатель и коридор сохраняются одной ревизией. ENFORCE требует заданного коридора: ' +
+        'иначе ограничение выглядело бы включённым, но никого не ограничивало. OFF сохраняет настройку, но снимает запрет.</p>' +
         '<div class="phab-tr-field"><label for="phab-game-reason">Причина изменения (минимум 10 символов)</label>' +
         '<textarea id="phab-game-reason" data-game-reason maxlength="1000">' + escapeHtml(form.reason) + '</textarea></div>' +
         '<div class="phab-tr-error" data-game-error>' + escapeHtml(state.game.formError || '') + '</div>' +
@@ -735,10 +731,11 @@
         body = '<div class="phab-tr-card"><div class="phab-tr-state"><strong>Не удалось загрузить настройки</strong>' +
           escapeHtml(state.game.error) + '<div style="margin-top:12px"><button type="button" class="phab-tr-btn" data-game-retry>Повторить</button></div></div></div>';
       } else if (overview) {
-        body = '<div class="phab-tr-status" data-tone="warn" role="status">' +
-          '<strong>Семантика применения коридора ещё согласуется с владельцем и Codex.</strong> ' +
-          'Настройка сохраняется и показывается в предпросмотре, но не применяется к CREATE/JOIN и не меняет действующий контракт. ' +
-          'Переключатель управляет существующим GAME режимом.</div>' +
+        body = '<div class="phab-tr-status" role="status">' +
+          '<strong>Коридор — обязательное сетевое правило (LEVEL-D04).</strong> ' +
+          'Он задаётся администраторами ЦУП на всю сеть и применяется сервером; организатор не может его расширить или отключить. ' +
+          'При ENFORCE индивидуальное правило игры может только дополнительно сузить диапазон. ' +
+          'Ограничения тренировок и турниров независимы.</div>' +
           (state.game.loading ? '<div class="phab-tr-status" role="status">Обновляем…</div>' : '') +
           renderGameSettings() + renderGameAudit();
       } else {
@@ -767,15 +764,6 @@
           gameForm().mode = input.getAttribute('data-game-mode');
           updateGamePreview();
         });
-      });
-      var enabled = gamePage.querySelector('[data-game-corridor-enabled]');
-      if (enabled) enabled.addEventListener('change', function () {
-        gameForm().corridorEnabled = enabled.checked;
-        var lower = gamePage.querySelector('[data-game-lower]');
-        var upper = gamePage.querySelector('[data-game-upper]');
-        if (lower) lower.disabled = !enabled.checked;
-        if (upper) upper.disabled = !enabled.checked;
-        updateGamePreview();
       });
       Array.prototype.forEach.call(gamePage.querySelectorAll('[data-game-lower],[data-game-upper]'), function (input) {
         input.addEventListener('input', function () {
@@ -806,7 +794,8 @@
     function validateGameForm() {
       var form = gameForm();
       if (!GAME_MODES.some(function (mode) { return mode.id === form.mode; })) return 'Выберите режим ограничений игр';
-      if (form.corridorEnabled) {
+      var hasCorridor = form.lowerOffset !== '' || form.upperOffset !== '';
+      if (hasCorridor) {
         if (form.lowerOffset === '' || form.upperOffset === '') return 'Укажите обе границы коридора';
         var lower = Number(form.lowerOffset);
         var upper = Number(form.upperOffset);
@@ -815,6 +804,8 @@
           return 'Границы коридора должны быть в диапазоне 0–6';
         }
       }
+      // LEVEL-D04: ENFORCE without a corridor would be a silent bypass.
+      if (form.mode === 'ENFORCE' && !hasCorridor) return 'Для режима ENFORCE задайте сетевой коридор';
       if (String(form.reason || '').trim().length < 10) return 'Причина должна содержать минимум 10 символов';
       return '';
     }
@@ -834,7 +825,7 @@
           method: 'PUT',
           body: {
             mode: form.mode,
-            corridor: form.corridorEnabled
+            corridor: form.lowerOffset !== '' && form.upperOffset !== ''
               ? { lowerOffset: Number(form.lowerOffset), upperOffset: Number(form.upperOffset) }
               : null,
             expectedRevision: overview ? Number(overview.revision) : 0,

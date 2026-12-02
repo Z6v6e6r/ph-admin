@@ -212,10 +212,22 @@ void test('validation rejects unauthorised modes, one-sided or out-of-scale corr
       command({ corridor: { lowerOffset: 0, upperOffset: 6.5 } }),
       command({ reason: 'short' }),
       command({ idempotencyKey: 'short' }),
-      command({ expectedRevision: -1 })
+      command({ expectedRevision: -1 }),
+      // LEVEL-D04: ENFORCE without the network corridor would advertise an enforced
+      // restriction while admitting everyone.
+      command({ mode: 'ENFORCE', corridor: null })
     ]) {
-      await assert.rejects(() => service.save(invalid), /Bad Request|must contain|must be|lowerOffset|upperOffset/);
+      await assert.rejects(() => service.save(invalid), /Bad Request|must contain|must be|lowerOffset|upperOffset|ENFORCE/);
     }
+    // OFF may keep or drop the corridor; ENFORCE with a corridor is accepted.
+    await service.save(command({ mode: 'SHADOW', corridor: null, idempotencyKey: 'level-d04-shadow-key-01' }));
+    await service.save(command({
+      mode: 'ENFORCE',
+      corridor: { lowerOffset: 0.5, upperOffset: 0.5 },
+      expectedRevision: 1,
+      idempotencyKey: 'level-d04-enforce-key-01',
+      reason: 'LEVEL-D04 enforce with the network corridor'
+    }));
   });
 });
 
@@ -238,7 +250,10 @@ void test('rules expose the current mode and a preview for a personal cabinet wi
     assert.equal(rules.modeSource, 'SETTINGS');
     assert.equal(rules.enforced, true);
     assert.equal(rules.shadow, false);
-    assert.equal(rules.corridorApplied, false);
+    // LEVEL-D04: a configured corridor under ENFORCE now participates in the decision.
+    assert.equal(rules.corridorApplied, true);
+    assert.equal(rules.corridorEnforced, true);
+    assert.equal(rules.networkScope, 'ALL_STATIONS');
     assert.deepEqual(rules.effectiveRange, {
       organizerLevel: 4,
       minLevel: 3.5,

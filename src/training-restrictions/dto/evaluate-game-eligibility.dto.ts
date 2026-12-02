@@ -24,6 +24,21 @@ export class EvaluateGameEligibilityDto {
   @MaxLength(40)
   phone?: string;
 
+  /**
+   * LEVEL-D04: the mandatory network corridor is measured from the canonical organizer
+   * level. The caller sends the organizer identity, CUP resolves the level from its own
+   * rating store. A caller-supplied numeric anchor is deliberately not accepted.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  organizerClientId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  organizerPhone?: string;
+
   @ValidateIf((dto: EvaluateGameEligibilityDto) => dto.minLevel !== null || dto.maxLevel !== null)
   @IsNumber({ maxDecimalPlaces: PLAYER_RATING_PRECISION })
   @Min(PLAYER_RATING_MIN)
