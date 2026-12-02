@@ -34,9 +34,10 @@ import { TournamentResultsStoreService } from './tournament-results-store.servic
 import { TournamentServerBookingService } from './tournament-server-booking.service';
 import { TournamentsService } from './tournaments.service';
 import { TournamentsVivaStatusSyncService } from './tournaments-viva-status-sync.service';
+import { SubscriptionsModule } from '../subscriptions/subscriptions.module';
 
 @Module({
-  imports: [LkPadelHubModule, GamesModule, CommunitiesModule, LkIdentityModule, PlayerRatingsModule],
+  imports: [LkPadelHubModule, GamesModule, CommunitiesModule, LkIdentityModule, PlayerRatingsModule, SubscriptionsModule],
   controllers: [TournamentChatNotificationController, TournamentChatController, TournamentOrganizerController, TournamentsLocalOwnerController, TournamentsController, TournamentsPublicController, TournamentsOwnerPreparationController],
   providers: [
     TournamentChatNotificationProof, TournamentChatNotificationService,
