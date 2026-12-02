@@ -10,6 +10,7 @@ import {
   MongoServerError,
   TransactionOptions
 } from 'mongodb';
+import type { RaBoostRuntimeBinding } from './ra-boost-runtime.service';
 import { ensureMongoIndex } from '../common/mongo-index.guard';
 import type { SubscriptionInstanceProjectionPlan } from './subscription-provider-instance-projector.service';
 import { subscriptionPublicationHistoryMatchesResolution } from './subscription-instance-policy-resolution';
@@ -2963,6 +2964,12 @@ export class SubscriptionsRepository {
       providerProductId: checkpoint.providerProductId,
       subscriptionTypeId: checkpoint.binding.subscriptionTypeId
     };
+  }
+
+  async readRaBoostRuntimeBinding(_id: string, tenantId: string, clientRefHash: string) {
+    await this.connectReadOnly();
+    return this.requireDb().collection<RaBoostRuntimeBinding>('subscription_ra_boost_intents')
+      .findOne({ _id, tenantId, clientRefHash }, { readConcern: { level: 'majority' } });
   }
 
   private types(): Collection<StoredSubscriptionType> {
