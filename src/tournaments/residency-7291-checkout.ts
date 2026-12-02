@@ -234,17 +234,18 @@ export function isResidency7291Paid(command: WireTarget, linked: LinkedPayment, 
   return transaction.status === 'PAID' && booking.transactionId === linked.transactionId && booking.settled === true
     && booking.paymentType === 'ONE_TIME' && booking.cost === linked.amountMinor
     && Array.isArray(transaction.paymentLegs) && transaction.paymentLegs.length === 1
-    && exactCardLeg(transaction.paymentLegs[0], linked.amountMinor)
+    && exactCardLeg(transaction.paymentLegs[0], linked.amountMinor, transaction.cardPaymentInfo?.status)
     && record(booking.bookingSettlement) && booking.bookingSettlement.status === 'PAID' && booking.bookingSettlement.outstanding === 0;
 }
 
-function exactCardLeg(leg: unknown, amount: number): boolean {
+function exactCardLeg(leg: unknown, amount: number, cardStatus: unknown): boolean {
   if (!record(leg) || (leg.type !== undefined && leg.type !== 'CARD')
     || (leg.status !== undefined && leg.status !== 'PAID')
     || (leg.amount !== undefined && leg.amount !== amount)
-    || (leg.amountKopecks !== undefined && leg.amountKopecks !== amount)) return false;
+    || (leg.amountKopecks !== undefined && leg.amountKopecks !== amount)
+    || (cardStatus !== undefined && cardStatus !== 'CONFIRMED')) return false;
   return leg.source === undefined ? leg.type === 'CARD' && leg.status === 'PAID' && leg.amount === amount
-    : leg.source === 'CARD_ONLINE' && leg.amountKopecks === amount;
+    : leg.source === 'CARD_ONLINE' && leg.amountKopecks === amount && cardStatus === 'CONFIRMED';
 }
 
 function matchesWire(command: WireTarget, linked: LinkedPayment,
