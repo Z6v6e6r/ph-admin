@@ -248,7 +248,11 @@ async function main(): Promise<void> {
       events: 2
     }));
   } finally {
+    // The Nest repository owns its Mongo client. Close it explicitly so the disposable
+    // integration process exits instead of holding the CI step open.
+    const repository = app?.get(GameRestrictionsRepository, { strict: false });
     await app?.close().catch(() => undefined);
+    await repository?.close().catch(() => undefined);
     await admin.db(dbName).dropDatabase().catch(() => undefined);
     await admin.close().catch(() => undefined);
   }
