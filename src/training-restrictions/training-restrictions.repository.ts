@@ -139,22 +139,24 @@ export class TrainingRestrictionsRepository {
     typeId: number;
     expectedRevision: number;
     now: string;
-  }): Promise<'ok' | 'conflict'> {
+  }): Promise<'ok' | 'conflict' | 'duplicate'> {
     const client = this.requireClient();
     const session = client.startSession();
     const options: TransactionOptions = {
       readConcern: { level: 'snapshot' },
       writeConcern: { w: 'majority' }
     };
-    let result: 'ok' | 'conflict' = 'conflict';
     try {
-      await session.withTransaction(async () => {
+      // The callback is the single source of truth: a transient retry re-reads
+      // the revision and must be able to return 'conflict' instead of the first
+      // attempt's 'ok'. Never keep the outcome in a mutable outer variable.
+      return await session.withTransaction(async () => {
         const meta = await this.metaCollection().findOne(
           { _id: TRAINING_RESTRICTIONS_META_ID },
           { session }
         );
         const currentRevision = meta?.revision ?? 0;
-        if (currentRevision !== input.expectedRevision) return;
+        if (currentRevision !== input.expectedRevision) return 'conflict' as const;
 
         await this.events().insertOne(input.event, { session });
         if (input.nextRule) {
@@ -176,12 +178,16 @@ export class TrainingRestrictionsRepository {
           },
           { upsert: true, session }
         );
-        result = 'ok';
+        return 'ok' as const;
       }, options);
+    } catch (error) {
+      // A concurrent request with the same idempotency key aborts the loser with
+      // E11000. The service re-reads the winning event and returns the replay.
+      if (this.isDuplicateKey(error)) return 'duplicate';
+      throw error;
     } finally {
       await session.endSession();
     }
-    return result;
   }
 
   async saveCatalog(snapshot: TrainingTypeCatalogSnapshotDocument): Promise<void> {
@@ -245,8 +251,13 @@ export class TrainingRestrictionsRepository {
       ),
       ensureMongoIndex(
         events,
-        { typeId: 1, occurredAt: -1 },
-        { name: 'training_level_rule_event_type_time' }
+        { occurredAt: -1, id: -1 },
+        { name: 'training_level_rule_event_time_id' }
+      ),
+      ensureMongoIndex(
+        events,
+        { typeId: 1, occurredAt: -1, id: -1 },
+        { name: 'training_level_rule_event_type_time_id' }
       ),
       ensureMongoIndex(
         catalog,

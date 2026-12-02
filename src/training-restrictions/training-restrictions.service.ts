@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleInit,
   ServiceUnavailableException,
   UnauthorizedException
 } from '@nestjs/common';
@@ -55,7 +56,7 @@ export type TrainingRestrictionEventsResult = {
 };
 
 @Injectable()
-export class TrainingRestrictionsService {
+export class TrainingRestrictionsService implements OnModuleInit {
   private readonly logger = new Logger(TrainingRestrictionsService.name);
   private readonly tenantId = trainingRestrictionsTenantId();
   private readonly integrationToken = String(
@@ -67,6 +68,14 @@ export class TrainingRestrictionsService {
     private readonly catalog: TrainingTypeCatalogService,
     private readonly playerRatings: PlayerRatingsService
   ) {}
+
+  onModuleInit(): void {
+    // Fail fast on an unparseable flag instead of silently disabling enforcement.
+    const flags = readTrainingRestrictionsFlags();
+    this.logger.log(
+      `Training restrictions flags: admin=${flags.adminEnabled} guard=${flags.guardEnabled} shadow=${flags.shadow}`
+    );
+  }
 
   async overview(): Promise<TrainingRestrictionsOverview> {
     const [rules, meta] = await Promise.all([
@@ -211,6 +220,9 @@ export class TrainingRestrictionsService {
         now
       })
     );
+    if (applied === 'duplicate') {
+      return this.replayDuplicate(idempotencyKey, normalizedTypeId, 'SET');
+    }
     if (applied !== 'ok') {
       const latest = await this.call(() => this.repository.meta());
       throw this.revisionConflict(latest.revision);
@@ -279,6 +291,9 @@ export class TrainingRestrictionsService {
         now
       })
     );
+    if (applied === 'duplicate') {
+      return this.replayDuplicate(idempotencyKey, normalizedTypeId, 'RESET');
+    }
     if (applied !== 'ok') {
       const latest = await this.call(() => this.repository.meta());
       throw this.revisionConflict(latest.revision);
@@ -478,6 +493,23 @@ export class TrainingRestrictionsService {
         : { level: input.level, grade: trainingGrade(input.level) as PlayerRatingGrade },
       evaluatedAt: new Date().toISOString()
     };
+  }
+
+  private async replayDuplicate(
+    idempotencyKey: string,
+    typeId: number,
+    action: 'SET' | 'RESET'
+  ): Promise<TrainingRestrictionMutationResult> {
+    const existing = await this.call(() =>
+      this.repository.eventByIdempotencyKey(idempotencyKey)
+    );
+    if (!existing) {
+      throw new ServiceUnavailableException({
+        code: 'TRAINING_RESTRICTIONS_WRITE_RACE',
+        message: 'Concurrent training restriction write has no readable event yet'
+      });
+    }
+    return this.replayMutation(existing, typeId, action);
   }
 
   private replayMutation(

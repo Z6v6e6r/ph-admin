@@ -5,7 +5,8 @@ import { TrainingTypeCatalogService } from '../src/training-restrictions/trainin
 import {
   TrainingLevelRuleDocument,
   TrainingLevelRuleEventDocument,
-  TrainingTypeCatalogEntry
+  TrainingTypeCatalogEntry,
+  readTrainingRestrictionsFlags
 } from '../src/training-restrictions/training-restrictions.types';
 
 const actor = { id: 'admin-1', login: 'chief', roles: ['SUPER_ADMIN'] as never[], stationIds: [], connectorRoutes: [] };
@@ -41,6 +42,7 @@ type Harness = {
   setTypes: (types: TrainingTypeCatalogEntry[]) => void;
   failRulesRead: boolean;
   failLevelRead: boolean;
+  duplicateWrites: boolean;
 };
 
 function makeHarness(): Harness {
@@ -56,6 +58,7 @@ function makeHarness(): Harness {
   ];
   let failRulesRead = false;
   let failLevelRead = false;
+  let duplicateWrites = false;
   const snapshots = new Map<string, any>();
 
   const repo: any = {
@@ -90,7 +93,7 @@ function makeHarness(): Harness {
       if (input.nextRule) rules.set(input.typeId, input.nextRule);
       else rules.delete(input.typeId);
       revision = input.event.revisionAfter;
-      return 'ok';
+      return duplicateWrites ? 'duplicate' : 'ok';
     },
     saveCatalog: async (snapshot: any) => {
       snapshots.set(snapshot.tenantId, snapshot);
@@ -129,7 +132,9 @@ function makeHarness(): Harness {
     get failRulesRead() { return failRulesRead; },
     set failRulesRead(value) { failRulesRead = value; },
     get failLevelRead() { return failLevelRead; },
-    set failLevelRead(value) { failLevelRead = value; }
+    set failLevelRead(value) { failLevelRead = value; },
+    get duplicateWrites() { return duplicateWrites; },
+    set duplicateWrites(value) { duplicateWrites = value; }
   };
 }
 
@@ -362,6 +367,22 @@ async function main(): Promise<void> {
     );
     const unknownDirection = await h.service.evaluate({ vivaTypeId: 605, directionId: 3935, clientId: 'client-1' });
     assert.equal(unknownDirection.directionId, 3935);
+  });
+
+  await withEnv({ TRAINING_LEVEL_GUARD_ENABLED: '1', TRAINING_LEVEL_GUARD_SHADOW: 'on', TRAINING_RESTRICTIONS_ADMIN_ENABLED: 'yes' }, async () => {
+    const flags = readTrainingRestrictionsFlags();
+    assert.deepEqual(flags, { adminEnabled: true, guardEnabled: true, shadow: true });
+  });
+  await withEnv({ TRAINING_LEVEL_GUARD_ENABLED: 'maybe' }, async () => {
+    assert.throws(() => readTrainingRestrictionsFlags(), /TRAINING_LEVEL_GUARD_ENABLED_INVALID/);
+  });
+  await withEnv({ TRAINING_LEVEL_GUARD_ENABLED: 'true' }, async () => {
+    const h = makeHarness();
+    h.duplicateWrites = true;
+    const replay = await h.service.setRange(847, baseRange('dup-key-0001', 0), actor as any);
+    assert.equal(replay.replayed, true, 'a duplicate-key race is resolved as an idempotent replay');
+    assert.equal(h.events.length, 1);
+    assert.equal(h.rules.get(847)?.minLevel, 2);
   });
 
   console.log('Training restrictions service test passed');

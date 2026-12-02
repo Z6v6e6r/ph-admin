@@ -207,15 +207,23 @@ export function trainingGrade(value: unknown): PlayerRatingGrade | null {
   return numeric === null ? null : ratingNumericToGrade(numeric);
 }
 
+const TRUTHY_FLAG_VALUES = new Set(['1', 'true', 'yes', 'on']);
+const FALSY_FLAG_VALUES = new Set(['', '0', 'false', 'no', 'off']);
+
+function readBooleanFlag(name: string, environment: NodeJS.ProcessEnv): boolean {
+  const raw = String(environment[name] ?? '').trim().toLowerCase();
+  if (TRUTHY_FLAG_VALUES.has(raw)) return true;
+  if (FALSY_FLAG_VALUES.has(raw)) return false;
+  throw new Error(`${name}_INVALID`);
+}
+
 export function readTrainingRestrictionsFlags(
   environment: NodeJS.ProcessEnv = process.env
 ): TrainingRestrictionsFlags {
-  const read = (key: string): boolean =>
-    String(environment[key] ?? '').trim().toLowerCase() === 'true';
   return {
-    adminEnabled: read('TRAINING_RESTRICTIONS_ADMIN_ENABLED'),
-    guardEnabled: read('TRAINING_LEVEL_GUARD_ENABLED'),
-    shadow: read('TRAINING_LEVEL_GUARD_SHADOW')
+    adminEnabled: readBooleanFlag('TRAINING_RESTRICTIONS_ADMIN_ENABLED', environment),
+    guardEnabled: readBooleanFlag('TRAINING_LEVEL_GUARD_ENABLED', environment),
+    shadow: readBooleanFlag('TRAINING_LEVEL_GUARD_SHADOW', environment)
   };
 }
 

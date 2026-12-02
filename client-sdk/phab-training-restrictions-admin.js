@@ -428,7 +428,7 @@
           '<option value="restricted"' + (state.filter === 'restricted' ? ' selected' : '') + '>С ограничением</option>' +
           '<option value="unrestricted"' + (state.filter === 'unrestricted' ? ' selected' : '') + '>Без ограничения</option>' +
           '</select>' +
-          '<button type="button" class="phab-tr-btn secondary" data-tr-refresh-catalog>Обновить каталог Viva</button>' +
+          '<button type="button" class="phab-tr-btn secondary" data-tr-refresh-catalog' + (canWrite ? '' : ' disabled') + '>Обновить каталог Viva</button>' +
           '<button type="button" class="phab-tr-btn secondary" data-tr-reload>Обновить правила</button>' +
           '</div>';
         var table = '<div class="phab-tr-card">' + (state.loading ? '<div class="phab-tr-state">Обновляем…</div>' : renderRows()) + '</div>';
@@ -465,7 +465,10 @@
       var reload = page.querySelector('[data-tr-reload]');
       if (reload) reload.addEventListener('click', function () { void loadOverview(false); });
       var refreshCatalog = page.querySelector('[data-tr-refresh-catalog]');
-      if (refreshCatalog) refreshCatalog.addEventListener('click', function () { void refreshCatalogAction(); });
+      if (refreshCatalog) refreshCatalog.addEventListener('click', function () {
+        if (!canWrite) return;
+        void refreshCatalogAction();
+      });
       var more = page.querySelector('[data-tr-more-events]');
       if (more) more.addEventListener('click', function () { void loadEvents(true); });
       bindRowActions();
@@ -590,7 +593,7 @@
         await loadOverview(true);
         showToast('Ограничение сохранено');
       } catch (error) {
-        if (error && error.status === 409) {
+        if (error && error.status === 409 && error.code === 'TRAINING_RULE_REVISION_CONFLICT') {
           state.editor = null;
           await loadOverview(true);
           showToast('Правила изменились параллельно — данные обновлены, повторите сохранение');
@@ -628,7 +631,7 @@
         await loadOverview(true);
         showToast('Ограничение снято');
       } catch (error) {
-        if (error && error.status === 409) {
+        if (error && error.status === 409 && error.code === 'TRAINING_RULE_REVISION_CONFLICT') {
           state.editor = null;
           await loadOverview(true);
           showToast('Правила изменились параллельно — данные обновлены, повторите');

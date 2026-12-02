@@ -26,7 +26,7 @@
 | Коллекция | Назначение | Индексы |
 | --- | --- | --- |
 | `training_level_rule` | текущее правило на тип | unique `{typeId:1}` — `training_level_rule_type_uq` |
-| `training_level_rule_event` | неизменяемый журнал изменений | unique `{idempotencyKey:1}` — `training_level_rule_event_idem_uq`; `{typeId:1, occurredAt:-1}` — `training_level_rule_event_type_time` |
+| `training_level_rule_event` | неизменяемый журнал изменений | unique `{idempotencyKey:1}` — `training_level_rule_event_idem_uq`; `{occurredAt:-1, id:-1}` — `training_level_rule_event_time_id`; `{typeId:1, occurredAt:-1, id:-1}` — `training_level_rule_event_type_time_id` |
 | `training_type_catalog` | последний доверенный снимок каталога Viva | unique `{tenantId:1}` — `training_type_catalog_tenant_uq` |
 | `training_restrictions_meta` | монотонная ревизия набора правил | `_id` (встроенный) |
 
@@ -45,7 +45,8 @@
 ```js
 db.training_level_rule.createIndex({ typeId: 1 }, { unique: true, name: 'training_level_rule_type_uq' })
 db.training_level_rule_event.createIndex({ idempotencyKey: 1 }, { unique: true, name: 'training_level_rule_event_idem_uq' })
-db.training_level_rule_event.createIndex({ typeId: 1, occurredAt: -1 }, { name: 'training_level_rule_event_type_time' })
+db.training_level_rule_event.createIndex({ occurredAt: -1, id: -1 }, { name: 'training_level_rule_event_time_id' })
+db.training_level_rule_event.createIndex({ typeId: 1, occurredAt: -1, id: -1 }, { name: 'training_level_rule_event_type_time_id' })
 db.training_type_catalog.createIndex({ tenantId: 1 }, { unique: true, name: 'training_type_catalog_tenant_uq' })
 ```
 
@@ -65,7 +66,7 @@ Backfill не требуется: пустой набор правил озна�
 | `TRAINING_TYPE_CATALOG_TTL_MS` | TTL кэша каталога Viva | `600000` |
 | `VIVA_TENANT_ID` | ключ тенанта Viva | `iSkq6G` |
 
-Флаги тренировок независимы от игр и от R3. Токен — только серверный; никогда не попадает в
+Флаги принимают `1/true/yes/on` и `0/false/no/off`; непустое нераспознанное значение останавливает старт приложения, чтобы не выключить проверку молча. Флаги тренировок независимы от игр и от R3. Токен — только серверный; никогда не попадает в
 frontend-конфиг, Node-RED browser responses или логи.
 
 Страница «Уровни → Ограничения тренировок» появляется при `TRAINING_RESTRICTIONS_ADMIN_ENABLED=true`
@@ -133,7 +134,9 @@ Base: `/api/admin/training-restrictions`.
 }
 ```
 
-- `400 INVALID_TRAINING_LEVEL` — уровень вне `1…7` или больше 5 знаков после запятой.
+- `400` (class-validator) — отсутствующие/некорректные поля DTO, включая уровень вне `1…7` и больше 5 знаков после запятой; сообщение валидатора, без машинного `code`.
+- `400 INVALID_TRAINING_LEVEL` — уровень отклонён сервисной проверкой (например, прямой вызов в обход DTO).
+- `400 INVALID_REVISION`, `400 REASON_REQUIRED`, `400 INVALID_VIVA_TYPE_ID` — сервисная валидация.
 - `400 INVALID_TRAINING_RANGE` — `minLevel > maxLevel`.
 - `400 TRAINING_TYPE_NOT_GROUP` — тип не `GROUP`.
 - `404 TRAINING_TYPE_NOT_FOUND` — типа нет в каталоге.
@@ -295,3 +298,12 @@ node --check client-sdk/phab-training-restrictions-admin.js
 неизвестный уровень, конфликт идентичности, недоступность источников, disabled/shadow, валидация
 диапазона, снятие, ревизионный конфликт, идемпотентный повтор, переименование, удаление типа,
 сиротские правила, курсор журнала, токен интеграции, источник каталога LIVE/CACHED/UNAVAILABLE.
+
+## 11. Остаточные риски
+
+- Прямые записи через Viva вне ЛК/ЦУП не покрываются (см. раздел 6) — это ограничение канала, не кода.
+- Эндпоинт guard защищён серверным токеном, но не имеет отдельного per-caller rate limit; при публикации за пределами приватной сети нужен ingress-лимит и мониторинг.
+- Модель правил односторонне-тенантная: `tenantId` фиксируется в ответах и снимке каталога, но правила не разделены по тенантам. Для нескольких организаций потребуется ключ `(tenantId, typeId)`.
+- Live-каталог Viva и Mongo-транзакции проверены unit-тестами и локальным boot smoke, но не на стенде с доверенным доступом; UI не проверялся в браузере.
+- В репозитории пока нет вызывающего кода для guard: end-to-end enforcement появится в LEVEL-04 вместе с решением о прямом канале Viva.
+
