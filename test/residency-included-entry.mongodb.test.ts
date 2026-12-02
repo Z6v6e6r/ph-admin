@@ -280,3 +280,48 @@ test('real Mongo allows one evidence reader across recovery owners for the same 
     await Promise.all([first.close(), second.close()]);
   }
 });
+
+test('two independent residents get their own zero entry and then 790 ₽ without cross-right reuse', async () => {
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri), 'requires disposable loopback Mongo');
+  const [first, second] = await Promise.all([MongoClient.connect(uri), MongoClient.connect(uri)]);
+  const db = first.db('residency_public_entry_test_' + randomUUID().replaceAll('-', ''));
+  const name = 'residency_included_entries';
+  try {
+    const entries = db.collection<ResidencyEntryDocument>(name);
+    await entries.createIndexes(RESIDENCY_ENTRY_INDEXES);
+    const stores = await Promise.all([first, second].map(client =>
+      ResidencyIncludedEntry.connect(client.db(db.databaseName).collection<ResidencyEntryDocument>(name))));
+    const both = [1, 2].map(n => ({
+      ...command, clientId: 'fixture-public-owner-' + n, clientSubscriptionId: '00000000-0000-4000-8000-00000000010' + n,
+      requestOperationId: 'public-first-request-' + n, ownerOperationId: 'public-first-owner-' + n,
+      target: { ...command.target, basePriceMinor: 158000 }
+    }));
+    await Promise.all(both.map((selected, n) => stores[n].registerHistory(selected, history)));
+    assert.equal(await stores[0].quote({ ...both[0], clientSubscriptionId: both[1].clientSubscriptionId }, now, now), null);
+    await Promise.all(both.map(async (selected, n) => {
+      const store = stores[n];
+      const other = stores[1 - n];
+      const bookingId = 'public-test-booking-' + n;
+      const transactionId = 'public-test-transaction-' + n;
+      assert.equal(await store.quote(selected, now, now), 0);
+      assert.equal((await store.reserve(selected, now, 0)).kind, 'INCLUDED');
+      assert.deepEqual((await Promise.all([store.claimBookingDispatch(selected, now), other.claimBookingDispatch(selected, now)])).sort(), [false, true]);
+      assert.equal(await store.recordBooking(selected, bookingId), true);
+      assert.deepEqual((await Promise.all([store.claimPaymentDispatch(selected, bookingId), other.claimPaymentDispatch(selected, bookingId)])).sort(), [false, true]);
+      assert.equal(await store.recordPayment(selected, bookingId, transactionId), true);
+      const readback = evidence(selected);
+      readback.booking.id = bookingId;
+      readback.transaction.id = transactionId;
+      readback.transaction.bookingIds = [bookingId];
+      assert.equal(await store.consume(selected, bookingId, transactionId, readback), true);
+      assert.equal((await other.reserve(selected, now)).kind, 'INCLUDED');
+      assert.equal(await other.claimPaymentDispatch(selected, bookingId), false);
+      const next = { ...selected, requestOperationId: 'public-next-request-' + n, ownerOperationId: 'public-next-owner-' + n,
+        target: { ...selected.target, exerciseId: 'exercise-next' } };
+      assert.equal(await store.quote(next, now, now), 79000);
+    }));
+  } finally {
+    await db.dropDatabase();
+    await Promise.all([first.close(), second.close()]);
+  }
+});
