@@ -19,6 +19,36 @@ function fixture(productId: typeof FRIENDSHIP_PRODUCTS[number]) {
   return { purchase, transaction, subscription, observedAt: '2026-11-11T06:25:00.000Z' };
 }
 
+test('delta: C07-G1 refuses contradictory card evidence for a paid Friendship purchase', () => {
+  for (const product of FRIENDSHIP_PRODUCTS) {
+    const f = fixture(product);
+    const check = (status: string) => readFriendshipAnchors({ ...f,
+      transaction: { ...f.transaction, cardPaymentInfo: { status } } }, f.purchase);
+    assert.equal(check('CONFIRMED').state, 'OBSERVED');
+    for (const status of ['FAILED', 'REJECTED', 'PENDING', 'REFUNDED', 'UNKNOWN']) {
+      assert.deepEqual(check(status), { state: 'UNVERIFIED' });
+    }
+  }
+});
+
+test('delta: read-only purchase readbacks refuse dynamic token acquisition or expired cache', async (t) => {
+  const flags = ['SUBSCRIPTIONS_C07_G1_VIVA_READBACK_ENABLED', 'SUBSCRIPTIONS_RA_BOOST_ADDON_CONTEXT_ENABLED',
+    'SUBSCRIPTIONS_RA_BOOST_RETURN_REFRESH_ENABLED'];
+  const previous = flags.map(flag => process.env[flag]);
+  t.after(() => flags.forEach((flag, i) => { if (previous[i] === undefined) delete process.env[flag]; else process.env[flag] = previous[i]; }));
+  flags.forEach(flag => { process.env[flag] = 'true'; });
+  const reader = new VivaAdminService();
+  Object.assign(reader, {
+    getResolvedSettings: async () => ({ config: { baseUrl: 'https://api.vivacrm.ru', tokenUrl: 'https://issuer.example.invalid',
+      username: 'synthetic-user', password: 'synthetic-value' } }),
+    tokenCache: { value: 'synthetic-expired', expiresAt: Date.now() - 1 }
+  });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('unexpected network call'); });
+  await assert.rejects(() => reader.readFriendshipPurchase(client, transactionId));
+  await assert.rejects(() => reader.readRaBoostReturnPurchase(client, transactionId));
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test('C07-G1 accepts actual same-day activation for both exact SKUs and preserves provider date types', () => {
   for (const product of FRIENDSHIP_PRODUCTS) {
     const f = fixture(product);
@@ -78,8 +108,7 @@ test('trusted route uses only GET, paginates all owned rights, and refuses dupli
   let duplicate = false;
   let partial = false;
   Object.assign(reader, {
-    requireAccessToken: async () => 'synthetic-provider-token',
-    getResolvedSettings: async () => ({ config: { baseUrl: 'https://api.vivacrm.ru' } })
+    getResolvedSettings: async () => ({ config: { baseUrl: 'https://api.vivacrm.ru', staticToken: 'synthetic-provider-token' } })
   });
   t.mock.method(globalThis, 'fetch', async (target: string, init?: RequestInit) => {
     const url = new URL(target);

@@ -102,6 +102,10 @@ export function residencyTransactionAliases(subscription: ProviderObject) {
   return [subscription.transactionId, subscription.transactionUuid, subscription.transaction?.id, subscription.transaction?.uuid];
 }
 
+export function providerCardPaymentConfirmed(transaction: ProviderObject): boolean {
+  return transaction.cardPaymentInfo == null || providerObject(transaction.cardPaymentInfo).status === 'CONFIRMED';
+}
+
 export function residencyCancelled(row: ProviderObject) {
   return Boolean(row.cancelledAt || row.canceledAt || row.cancellationDate || row.cancelled || row.canceled
     || [row.status, row.state, row.processingStatus].some(value => /CANCEL|VOID|REVOK/i.test(String(value ?? ''))));

@@ -5,13 +5,13 @@ import { ResidencyEntryCommand, ResidencyIncludedEntry } from './residency-inclu
 import { readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
 import { BOOKING_REVIEW_BACKOFF_MS, bookingDispatchReviewSlot, captureBookingDispatchSnapshot, classifyBookingDispatch, reviewBookingDispatch,
   type BookingDispatchSnapshot } from './residency-7291-booking-review';
-import { BOOKING_EXPIRED, expireBookingDispatch, linkBookingAcknowledgement, readBookingResolutionAttempt,
+import { BOOKING_EXPIRED, bookingLinkConflicts, expireBookingDispatch, linkBookingAcknowledgement, readBookingResolutionAttempt,
   requireBookingBindingIndex, retainLateBookingAck, retainLateBookingObservation } from './residency-7291-booking-resolution';
 
 type Stage = 'UNPRICED' | 'ADMISSION_PREPARED' | 'ADMISSION_DISPATCHED' | 'REFUSED' | 'PREPARED' | 'BOOKING_DISPATCHED' | 'BOOKING_LINKED' | typeof BOOKING_EXPIRED | 'PAYMENT_DISPATCHED' | 'PAYMENT_LINKED' | 'ZERO_CONFIRM_DISPATCHED';
 export type Residency7291Attempt = { _id: string; command: ResidencyEntryCommand; amountMinor?: number; visitsBefore: number;
   stage: Stage; organizationId: string; bookingId?: string; transactionId?: string; bookingDispatch?: BookingDispatchSnapshot };
-type Result = { state: 'PENDING_CONFIRMATION'; bookingState?: typeof BOOKING_EXPIRED } | { state: 'QUOTE_CHANGED' } | { state: 'ADMISSION_REFUSED' }
+type Result = { state: 'PENDING_CONFIRMATION'; bookingState?: typeof BOOKING_EXPIRED | 'BOOKING_CONFLICT' } | { state: 'QUOTE_CHANGED' } | { state: 'ADMISSION_REFUSED' }
   | { state: 'PAYMENT_REQUIRED' | 'CONFIRMED'; bookingId: string; transactionId: string; amountMinor: number; paymentUrl?: string };
 type Row = Record<string, any>;
 const pending: Result = { state: 'PENDING_CONFIRMATION' };
@@ -47,6 +47,9 @@ export async function settleResidency7291(input: {
   const { command, provider, attempts, quota, visitsNow, expectedAmountMinor } = input;
   const _id = attemptId(command.tenantId, command.clientId, command.requestOperationId);
   let attempt = await attempts.findOne({ _id }, readOptions);
+  if (attempt && JSON.stringify(attempt.command) === JSON.stringify(command) && bookingLinkConflicts(attempt)) {
+    return { state: 'PENDING_CONFIRMATION', bookingState: 'BOOKING_CONFLICT' };
+  }
   if (attempt?.stage === BOOKING_EXPIRED && JSON.stringify(attempt.command) === JSON.stringify(command)) {
     if (attempt.amountMinor === 0) await quota.expireUnverifiedBooking(command);
     return { state: 'PENDING_CONFIRMATION', bookingState: BOOKING_EXPIRED };
@@ -143,7 +146,8 @@ export async function settleResidency7291(input: {
   if (included && (stage === 'BOOKING_DISPATCHED' || stage === 'PAYMENT_DISPATCHED')) {
     const original = await quota.reserve(command);
     if (original.kind !== 'INCLUDED') return pending;
-    if (stage === 'BOOKING_DISPATCHED' && original.attempt.phase === 'BOOKING_LINKED' && original.attempt.bookingId
+    if (stage === 'BOOKING_DISPATCHED' && attempt.bookingDispatch?.recoveryVersion !== 2
+      && original.attempt.phase === 'BOOKING_LINKED' && original.attempt.bookingId
       && await advance(stage, 'BOOKING_LINKED', { bookingId: original.attempt.bookingId })) {
       bookingId = original.attempt.bookingId;
       stage = 'BOOKING_LINKED';

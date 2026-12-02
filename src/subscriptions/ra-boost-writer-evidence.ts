@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { ConflictException } from '@nestjs/common';
 import { RA_BOOST_AMOUNT_MINOR, RA_BOOST_PRODUCT_ID, RA_BOOST_VISITS, RaBoostInstanceState } from './ra-boost';
 import {
-  exactProviderId, providerInstant, providerObject, providerPaymentInstant,
+  exactProviderId, providerCardPaymentConfirmed, providerInstant, providerObject, providerPaymentInstant,
   residencyClientAliases, residencyTransactionAliases
 } from './residency-provider-observation';
 import type { RaBoostRuntimeBinding } from './ra-boost-runtime.service';
@@ -43,6 +43,7 @@ export function normalizeRaBoostEvidence(input: {
     || [transaction.currency, line.currency].some(value => value != null && value !== 'RUB')
     || typeof transaction.paymentMethod !== 'string' || !transaction.paymentMethod.trim() || transaction.paymentMethod === 'NO_PAYMENT'
     || exactProviderId([transaction.status, transaction.state, transaction.paymentStatus]) !== 'PAID'
+    || !providerCardPaymentConfirmed(transaction)
     || [transaction, line, subscription].some(reversed)) throw raBoostEvidenceConflict();
   const paid = providerPaymentInstant(transaction.paymentDate), created = providerPaymentInstant(transaction.createDate);
   const observed = providerInstant(input.observedAt);

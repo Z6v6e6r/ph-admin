@@ -62,6 +62,11 @@ export function assessRaBoostRepeat(view: ProviderView, buyer: string, now: numb
         && (card == null || ['REJECTED', 'EXPIRED', 'CANCELLED', 'FAILED'].includes(card))) continue;
       return open;
     }
+    // The owner approved repeat only after expiry. Keep this boundary closed
+    // while the imported domain still treats released rights as eligible.
+    if (rights.some(right => ['REFUNDED', 'CANCELLED', 'CANCELLED_PRE_ACTIVATION', 'REVOKED'].includes(right.state))) {
+      return { allowed: false, code: 'RB05_STATE_NOT_APPROVED' } as const;
+    }
     const verdict = evaluateRaBoostRepeatPurchase({ rights, now: new Date(now).toISOString() });
     return { allowed: verdict.allowed, code: verdict.code } as const;
   } catch {

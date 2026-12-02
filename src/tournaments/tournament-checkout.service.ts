@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ResidencyIncludedEntry, type ResidencyEntryCommand } from './residency-included-entry';
 import { VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
 import type { RequestUser } from '../common/rbac/request-user.interface';
-import { BOOKING_EXPIRED, adoptBookingDispatch, bookingReviewer, expireBookingDispatch, parseBookingLinkRequest,
+import { BOOKING_EXPIRED, adoptBookingDispatch, bookingLinkConflicts, bookingReviewer, expireBookingDispatch, parseBookingLinkRequest,
   readBookingResolutionAttempt, requireBookingBindingIndex } from './residency-7291-booking-resolution';
 import { observeBookingDispatch, readResidency7291Attempt, settleResidency7291 } from './residency-7291-checkout';
 import { ResidencyProviderSyncService } from '../subscriptions/residency-provider-sync.service';
@@ -554,8 +554,9 @@ export class TournamentCheckoutService {
     if (current.stage === BOOKING_EXPIRED && current.amountMinor === 0) {
       await (await ResidencyIncludedEntry.connect(quota)).expireUnverifiedBooking(current.command);
     }
-    if (current.bookingId) return { state: 'BOOKING_LINKED', bookingId: current.bookingId };
+    if (bookingLinkConflicts(current)) return { state: 'BOOKING_CONFLICT' };
     if (current.stage === BOOKING_EXPIRED) return { state: BOOKING_EXPIRED };
+    if (current.bookingId) return { state: 'BOOKING_LINKED', bookingId: current.bookingId };
     return { state: 'PENDING_CONFIRMATION', review: current.bookingDispatch?.followupReview ?? current.bookingDispatch?.review };
   }
 

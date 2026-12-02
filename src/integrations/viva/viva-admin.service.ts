@@ -691,7 +691,11 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return this.readCausalSubscriptionPurchase(clientId, transactionId, 'friendship');
   }
 
-  private async readCausalSubscriptionPurchase(clientId: string, transactionId: string, scope: 'ra-boost' | 'friendship') {
+  async readRaBoostReturnPurchase(clientId: string, transactionId: string) {
+    return this.readCausalSubscriptionPurchase(clientId, transactionId, 'ra-boost-return');
+  }
+
+  private async readCausalSubscriptionPurchase(clientId: string, transactionId: string, scope: 'ra-boost' | 'ra-boost-return' | 'friendship') {
     exactProviderId([clientId]);
     exactProviderId([transactionId]);
     const read = await this.residencyAdminReader(Date.now() + 8000, scope);
@@ -857,9 +861,12 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return residencyFailure('PAGINATION_LIMIT');
   }
 
-  private async residencyAdminReader(deadline: number, scope: 'residency' | 'ra-boost' | 'friendship' = 'residency'): Promise<ResidencyAdminReader> {
+  private async residencyAdminReader(deadline: number, scope: 'residency' | 'ra-boost' | 'ra-boost-return' | 'friendship' = 'residency'): Promise<ResidencyAdminReader> {
     const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
+    const boostReturnEnabled = process.env.SUBSCRIPTIONS_RA_BOOST_ADDON_CONTEXT_ENABLED === 'true'
+      && process.env.SUBSCRIPTIONS_RA_BOOST_RETURN_REFRESH_ENABLED === 'true';
     const enabled = scope === 'ra-boost' ? process.env.SUBSCRIPTIONS_RA_BOOST_WRITER_ENABLED === 'true'
+      : scope === 'ra-boost-return' ? boostReturnEnabled
       : scope === 'friendship' ? process.env.SUBSCRIPTIONS_C07_G1_VIVA_READBACK_ENABLED === 'true'
       : ['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED ?? '').toLowerCase());
     if (!enabled) return fail();
@@ -871,8 +878,12 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         timer = setTimeout(() => reject(new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' })), remaining);
       })]); } finally { if (timer) clearTimeout(timer); }
     };
-    const token = await bounded(() => this.requireAccessToken());
     const resolved = await bounded(() => this.getResolvedSettings());
+    const readOnlyScope = scope === 'friendship' || scope === 'ra-boost-return';
+    const token = readOnlyScope
+      ? resolved.config.staticToken || (this.tokenCache && this.tokenCache.expiresAt > deadline + 30_000 ? this.tokenCache.value : null)
+      : await bounded(() => this.requireAccessToken());
+    if (!token) return fail();
     try {
       const base = new URL(resolved.config.baseUrl);
       if (base.origin !== 'https://api.vivacrm.ru' || base.username || base.password) return fail();

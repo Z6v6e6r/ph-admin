@@ -73,6 +73,11 @@ outside-eight example that links `paymentStudio` to separately proven sale
 channel/station provenance. The eight catalog records and all-station right
 identify different boundaries.
 
+Four retained sanitized 790 RUB payments show an accounting studio outside
+the eight LK stations. The CUP rule in `residency-booking-policy.ts` separately
+requires an all-station entitlement. The retained payment rows do not identify
+the independently authorized sale station or its sale channel.
+
 ## Native original target and RA usage
 
 The frozen LK lifecycle already persists a verified training target before
@@ -91,9 +96,17 @@ operation, the successor returns `RECONCILE` and creates no new usage receipt.
 The existing read path can replay older stored receipts. Native checkout ACK
 custody and operation-bound usage remain open.
 
+`SUBSCRIPTIONS_RA_BOOST_RETURN_REFRESH_ENABLED` is off by default. Combined
+with the context reader switch, it lets LK read the current Viva purchase
+and issued instance for the buyer's durable dispatch ACK. CUP keeps the
+original target on the recorded intent. Reconciliation, a conflicting
+instance, and a pending usage claim yield no new return action. Friendship
+and the RA return refresh require an existing static or sufficiently fresh
+cached Viva credential. A readback cannot initiate token acquisition.
+
 ## Index readiness and recovery
 
-All three new switches are off by default. Before any authorized future enablement,
+All new switches are off by default. Before any authorized future enablement,
 inspect duplicate groups and validate the exact named partial unique indexes
 `residency_7291_unique_booking` on
 `residency_7291_checkout_operations(command.tenantId, bookingId)` and
@@ -105,3 +118,21 @@ repairing them. A safe rollback disables the new routes, freezes new dispatch,
 retains the journals/indices, and reconciles each existing unresolved operation
 before a different build is allowed to create effects. This candidate carries
 no deployment or pilot authorization.
+
+### Rollback sequence for the source delta
+
+1. Keep the public STOP and block checkout and staff adoption at CUP ingress.
+   The older 7291 handler can hand out an existing bank URL during readback
+   even if it cannot submit a new provider POST.
+2. Freeze new RA work by turning off the writer, usage, RB-05 dispatch and
+   return refresh switches. The older CUP candidate `658d0b4` can write a
+   receipt from a booking and a counter delta through its settlement route
+   with the usage switch off. The writer must also stay off during a downgrade.
+3. Inventory unresolved booking-v2 dispatch, RA buyer leases, RA purchase
+   ACK and claim rows with majority reads. Preserve all journals, indexes
+   and unresolved operation IDs. A binary lacking the v2 protocol must not
+   receive those write paths. Reconcile only through a compatible owner and
+   resume only once the previously issued effects are known.
+4. Verify the pinned rollback binary, graph, worker/launcher and closed
+   public and direct-CUP ingress before reopening any traffic. A synthetic
+   flag flip and journal check qualify only the source transition.

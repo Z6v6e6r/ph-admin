@@ -76,8 +76,7 @@ export class RaBoostWriterService {
     const { actor, row } = await this.authorizedRow(credentials, purchaseKey);
     if (row.writer.paymentDispatchStartedAt) return { state: 'RECONCILE' } as const;
     if (process.env.SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED !== 'true') {
-      await this.advance(row, { 'writer.paymentDispatchStartedAt': this.now().toISOString() });
-      return this.dispatchSlot(row);
+      throw new ServiceUnavailableException({ code: 'RB05_DISPATCH_DISABLED' });
     }
     await this.repository.verifyRaBoostRepeatDispatchIndex();
     const now = this.now().getTime();

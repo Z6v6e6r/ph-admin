@@ -21,6 +21,20 @@ function view(subscriptions: Record<string, unknown>[], transactions: Record<str
     transactions: new Map(transactions.map(value => [value.id as string, value])), observedAt: new Date(now).toISOString() };
 }
 
+test('delta: corroborated released RB-05 states stay closed even beside a valid expired right', () => {
+  const releasedPurchase = { ...transaction, id: 'release-fixture' };
+  for (const status of ['REFUNDED', 'CANCELLED', 'CANCELLED_PRE_ACTIVATION', 'REVOKED']) {
+    const facts = status === 'REFUNDED' ? { refunded: true } : { cancelled: true };
+    const released = { ...expired, id: 'released-instance', transactionId: releasedPurchase.id, status, ...facts };
+    const purchase = status === 'REFUNDED' ? { ...releasedPurchase, ...facts } : releasedPurchase;
+    const blocked = { allowed: false, code: 'RB05_STATE_NOT_APPROVED' };
+    assert.deepEqual(assessRaBoostRepeat(view([released], [purchase]), buyer, now), blocked);
+    assert.deepEqual(assessRaBoostRepeat(view([released, expired], [purchase, transaction]), buyer, now), blocked);
+  }
+  assert.deepEqual(assessRaBoostRepeat(view([expired], [transaction]), buyer, now),
+    { allowed: true, code: 'RB05_ALLOWED_REPEAT_AFTER_EXPIRY' });
+});
+
 test('RB-05 admits an expired right at the boundary with unused visits and blocks exhausted live rights', () => {
   assert.deepEqual(assessRaBoostRepeat(view([expired], [transaction]), buyer, now),
     { allowed: true, code: 'RB05_ALLOWED_REPEAT_AFTER_EXPIRY' });

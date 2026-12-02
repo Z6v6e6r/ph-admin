@@ -1,5 +1,5 @@
 import {
-  exactProviderId, providerObject, providerPaymentInstant, rawProviderDate, residencyCancelled,
+  exactProviderId, providerCardPaymentConfirmed, providerObject, providerPaymentInstant, rawProviderDate, residencyCancelled,
   residencyClientAliases, residencyDigest, residencyRefunded, residencyTransactionAliases
 } from './residency-provider-observation';
 
@@ -30,6 +30,7 @@ export function readFriendshipAnchors(
     const line = providerObject(transaction.products[0]);
     exactProviderId([line.id, line.uuid, line.productId, line.product?.id, transaction.productId], productId);
     if (exactProviderId([transaction.status, transaction.state, transaction.paymentStatus]) !== 'PAID'
+      || !providerCardPaymentConfirmed(transaction)
       || line.type !== 'SUBSCRIPTION' || line.count !== 1 || typeof transaction.paymentMethod !== 'string'
       || !transaction.paymentMethod.trim() || transaction.paymentMethod === 'NO_PAYMENT'
       || !Number.isSafeInteger(transaction.toPay) || transaction.toPay <= 0

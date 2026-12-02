@@ -58,6 +58,16 @@ export async function readBookingResolutionAttempt(attempts: Attempts, _id: stri
   return attempts.findOne({ _id }, { readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: 5000 });
 }
 
+export function bookingLinkConflicts(attempt: Residency7291Attempt): boolean {
+  if (!['BOOKING_LINKED', 'PAYMENT_DISPATCHED', 'PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED'].includes(attempt.stage)) {
+    return false;
+  }
+  if (!id(attempt.bookingId)) return true;
+  if (attempt.bookingDispatch?.recoveryVersion !== 2) return false;
+  const resolution = attempt.bookingDispatch.resolution;
+  return resolution?.source !== 'ACK' && resolution?.source !== 'OPERATOR';
+}
+
 export async function requireBookingBindingIndex(attempts: Attempts) {
   const installed = await attempts.listIndexes({ maxTimeMS: 5000 }).toArray();
   const expected = BOOKING_BINDING_INDEX;

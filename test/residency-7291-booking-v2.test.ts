@@ -10,7 +10,8 @@ import {
   requireBookingBindingIndex, retainLateBookingAck
 } from '../src/tournaments/residency-7291-booking-resolution';
 import { captureBookingDispatchSnapshot, classifyBookingDispatch } from '../src/tournaments/residency-7291-booking-review';
-import type { Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
+import { settleResidency7291, type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
+import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { ResidencyIncludedEntry, RESIDENCY_ENTRY_INDEXES, type ResidencyEntryDocument } from '../src/tournaments/residency-included-entry';
 
 const now = Date.now();
@@ -32,6 +33,65 @@ function candidate(row: Residency7291Attempt, extra = {}) {
     exerciseDirection: { id: 7291 }, exerciseType: { id: 839 }, createdAt: new Date(now - 190_000).toISOString(),
     paymentType: 'ON_PLACE', cost: 0, clientSubscriptionId: null, freeVisitId: null, isCancelled: false, ...extra };
 }
+
+test('delta: Mongo rejects a replaced review digest and terminal v2 linkage without resolution', async (t) => {
+  const uri = process.env.BOOKING_RECOVERY_TEST_MONGO_URI;
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri));
+  const client = await MongoClient.connect(uri);
+  const db = client.db('booking_v2_delta_' + randomUUID().replaceAll('-', ''));
+  t.after(async () => { try { await db.dropDatabase(); } finally { await client.close(); } });
+  const attempts = db.collection<Residency7291Attempt>('attempts');
+  await attempts.createIndexes([BOOKING_BINDING_INDEX]);
+  const row = attempt('delta', now + 60_000);
+  row._id = createHash('sha256').update(JSON.stringify([row.command.tenantId, row.command.clientId,
+    row.command.requestOperationId])).digest('hex');
+  row.bookingDispatch!.recoveryVersion = 2;
+  const review = classifyBookingDispatch(row.command, row.bookingDispatch!, [candidate(row)], now - 10_000);
+  row.bookingDispatch!.review = review;
+  await attempts.insertOne(row);
+  const request = { candidateId: 'booking-fixture', reason: 'checked source', evidenceDigest: review.candidateSetDigest };
+  const provider = () => ({ readResidency7291BookingHistory: async () => new Map([['booking-fixture', candidate(row)]]) });
+  assert.equal(await adoptBookingDispatch(attempts, row, { readResidency7291BookingHistory: async () => {
+    await attempts.updateOne({ _id: row._id }, { $set: { 'bookingDispatch.review.candidateSetDigest': 'f'.repeat(64) } });
+    return provider().readResidency7291BookingHistory();
+  } }, 'staff-reviewer', request), false);
+  assert.equal((await readBookingResolutionAttempt(attempts, row._id))?.stage, 'BOOKING_DISPATCHED');
+  const beforeFreeze = await readBookingResolutionAttempt(attempts, row._id);
+  assert.deepEqual(await settleResidency7291({ command: row.command, phone: '', visitsNow: row.visitsBefore,
+    provider: undefined!, quota: undefined!, attempts, formAdmission: async () => assert.fail('unexpected admission'),
+    claimAdmissionDispatch: async () => assert.fail('unexpected dispatch'),
+    newDispatchEnabled: true, bookingRecoveryV2: false }), { state: 'PENDING_CONFIRMATION' });
+  assert.deepEqual(await readBookingResolutionAttempt(attempts, row._id), beforeFreeze);
+  await attempts.updateOne({ _id: row._id }, { $set: { 'bookingDispatch.review': review } });
+  assert.equal(await adoptBookingDispatch(attempts, row, provider(), 'staff-reviewer', request), true);
+  assert.equal(await adoptBookingDispatch(attempts, row, provider(), 'staff-reviewer', request), false);
+  const flag = 'SUBSCRIPTIONS_RESIDENCY_7291_BOOKING_RECOVERY_V2_ENABLED';
+  const scopes = 'SUBSCRIPTIONS_RESIDENCY_7291_REVIEW_OPERATORS';
+  const before = { [flag]: process.env[flag], [scopes]: process.env[scopes] };
+  t.after(() => { for (const [key, value] of Object.entries(before)) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  } });
+  process.env[flag] = 'true';
+  process.env[scopes] = JSON.stringify([{ reviewerId: 'staff-reviewer', providerClientId: 'staff-viva',
+    tenantId: row.command.tenantId, studioIds: [row.command.target.studioId] }]);
+  const reviewer: RequestUser = { id: 'staff-reviewer', roles: [], authSource: 'token',
+    permissions: [BOOKING_LINK_PERMISSION], permissionStationScopes: { [BOOKING_LINK_PERMISSION]: [row.command.target.studioId] },
+    stationIds: [], connectorRoutes: [] };
+  const service = Object.assign(Object.create(TournamentCheckoutService.prototype),
+    { vivaAdmin: provider(), persistence: { residency7291Collections: async () => ({ attempts }) } }) as TournamentCheckoutService;
+  assert.deepEqual(await service.reviewResidency7291Booking(row._id, reviewer, request),
+    { state: 'BOOKING_LINKED', bookingId: 'booking-fixture' });
+  const settle = () => settleResidency7291({ command: row.command, phone: '', visitsNow: row.visitsBefore,
+    provider: undefined!, quota: undefined!, attempts, formAdmission: async () => assert.fail('unexpected admission'),
+    claimAdmissionDispatch: async () => assert.fail('unexpected dispatch'),
+    newDispatchEnabled: true, bookingRecoveryV2: true });
+  await attempts.updateOne({ _id: row._id }, { $unset: { 'bookingDispatch.resolution': '' } });
+  assert.deepEqual(await service.reviewResidency7291Booking(row._id, reviewer, request), { state: 'BOOKING_CONFLICT' });
+  assert.deepEqual(await settle(), { state: 'PENDING_CONFIRMATION', bookingState: 'BOOKING_CONFLICT' });
+  await attempts.updateOne({ _id: row._id }, { $unset: { bookingId: '' } });
+  assert.deepEqual(await settle(), { state: 'PENDING_CONFIRMATION', bookingState: 'BOOKING_CONFLICT' });
+  assert.equal((await readBookingResolutionAttempt(attempts, row._id))?.stage, 'BOOKING_LINKED');
+});
 
 test('recovery requires explicit staff bearer, exact scoped grant and separate Viva reviewer identity', () => {
   const row = attempt('authorization', now + 60_000);

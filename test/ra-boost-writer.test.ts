@@ -37,6 +37,9 @@ function fixture() {
     exerciseDirection: { id: 7291 }, exerciseType: { id: 839 } };
   const repo = {
     verifyRaBoostWriterIndexes: async () => {},
+    verifyRaBoostRepeatDispatchIndex: async () => {},
+    clearExpiredRaBoostRepeatCheck: async () => {},
+    readRaBoostDispatchHistory: async () => [],
     readRaBoostRuntimeBinding: async (id: string, tenantId: string, clientRefHash: string) =>
       db?._id === id && db?.tenantId === tenantId && db?.clientRefHash === clientRefHash ? structuredClone(db) : null,
     insertRaBoostIntent: async (row: RaBoostWriterBinding) => {
@@ -61,22 +64,30 @@ function fixture() {
   } as unknown as SubscriptionRuntimeContextService;
   const viva = {
     readRaBoostExercise: async () => providerExercise,
+    readRaBoostRepeatView: async () => ({ subscriptions: new Map(), transactions: new Map(), observedAt: at }),
     readRaBoostPaymentInstance: async (buyer: string, id: string) => {
       assert.equal(buyer, actor.providerClientId); assert.equal(id, paymentId);
       return { transaction, subscription, observedAt: at };
     },
     readRaBoostOwnedBookings: async () => bookings
   } as unknown as VivaAdminService;
+  viva.readRaBoostReturnPurchase = viva.readRaBoostPaymentInstance;
   class Writer extends RaBoostWriterService { protected now() { return new Date(at); } }
   class Reader extends RaBoostRuntimeService { protected now() { return Date.parse(at); } }
   const writer = () => new Writer(runtime, { resolveLatest: async () => target } as unknown as SubscriptionCanonicalTargetResolverService, repo, viva);
-  return { writer, repo, transaction, subscription, providerExercise, target, bookings, booking,
-    at: (next: string) => { at = next; }, read: () => new Reader(runtime, repo).read(...credentials.slice(0, 2) as [string, string], purchaseKey) };
+  return { writer, repo, viva, transaction, subscription, providerExercise, target, bookings, booking,
+    at: (next: string) => { at = next; }, read: () => new Reader(runtime, repo, viva).read(...credentials.slice(0, 2) as [string, string], purchaseKey) };
 }
 
 async function intentAndDispatch(f: ReturnType<typeof fixture>) {
   await f.writer().intent([...credentials], purchaseKey, exerciseId, 'BOOK_GROUP_TRAINING');
-  const begun = await f.writer().beginDispatch([...credentials], purchaseKey);
+  const flag = 'SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED';
+  const before = process.env[flag];
+  process.env[flag] = 'true';
+  const begun = await f.writer().beginDispatch([...credentials], purchaseKey).finally(() => {
+    if (before === undefined) delete process.env[flag];
+    else process.env[flag] = before;
+  });
   assert.equal(begun.state, 'DISPATCH_SLOT_RECORDED');
   if (begun.state !== 'DISPATCH_SLOT_RECORDED') throw new Error('fixture dispatch slot missing');
   assert.equal((await f.writer().beginDispatch([...credentials], purchaseKey)).state, 'RECONCILE');
@@ -85,6 +96,63 @@ async function intentAndDispatch(f: ReturnType<typeof fixture>) {
   f.at('2026-12-02T09:02:05.000Z');
   return begun.intentId;
 }
+
+test('delta: RB-05 off freezes new dispatch while previous dispatch stays in reconciliation', async (t) => {
+  const flag = 'SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED';
+  const before = process.env[flag];
+  t.after(() => { if (before === undefined) delete process.env[flag]; else process.env[flag] = before; });
+  delete process.env[flag];
+  const f = fixture();
+  await f.writer().intent([...credentials], purchaseKey, exerciseId, 'BOOK_GROUP_TRAINING');
+  const write = t.mock.method(f.repo, 'advanceRaBoostIntent');
+  await assert.rejects(() => f.writer().beginDispatch([...credentials], purchaseKey),
+    (error: any) => error.getResponse().code === 'RB05_DISPATCH_DISABLED');
+  assert.equal(write.mock.callCount(), 0);
+  await intentAndDispatch(f);
+  const writes = write.mock.callCount();
+  assert.equal((await f.writer().beginDispatch([...credentials], purchaseKey)).state, 'RECONCILE');
+  assert.equal(write.mock.callCount(), writes);
+});
+
+test('delta: RA Boost bank return reads the exact dispatched transaction and original target without writing', async (t) => {
+  const flag = 'SUBSCRIPTIONS_RA_BOOST_RETURN_REFRESH_ENABLED';
+  const before = process.env[flag];
+  t.after(() => { if (before === undefined) delete process.env[flag]; else process.env[flag] = before; });
+  const f = fixture();
+  delete process.env[flag];
+  await f.writer().intent([...credentials], purchaseKey, exerciseId, 'BOOK_GROUP_TRAINING');
+  const read = t.mock.method(f.viva, 'readRaBoostReturnPurchase');
+  assert.equal((await f.read()).state, 'RECONCILE');
+  assert.equal(read.mock.callCount(), 0);
+  process.env[flag] = 'true';
+  assert.equal((await f.read()).state, 'RECONCILE');
+  assert.equal(read.mock.callCount(), 0);
+  await intentAndDispatch(f);
+  const write = t.mock.method(f.repo, 'advanceRaBoostIntent');
+  f.at('2026-12-02T09:05:00.000Z');
+  const result = await f.read();
+  assert.equal(result.state, 'OBSERVED');
+  if (result.state !== 'OBSERVED') return;
+  assert.equal(result.checkoutAdmission, 'STOP');
+  assert.equal(result.usageAdmission, 'STOP');
+  assert.equal(result.receipt, null);
+  assert.deepEqual(result.context.activityReturn?.activity, {
+    tenantId: actor.tenantId, providerClientId: actor.providerClientId, exerciseId, startsAt, bookingKind: 'GROUP_TRAINING'
+  });
+  assert.deepEqual(read.mock.calls[0].arguments, [actor.providerClientId, paymentId]);
+  Object.assign(f.transaction, { cardPaymentInfo: { status: 'FAILED' } });
+  assert.equal((await f.read()).state, 'RECONCILE');
+  Object.assign(f.transaction, { cardPaymentInfo: { status: 'CONFIRMED' } });
+  // A similar or stale instance cannot replace the transaction's issued instance.
+  await f.writer().observe([...credentials], purchaseKey);
+  const writes = write.mock.callCount();
+  f.subscription.id = 'different-instance';
+  assert.equal((await f.read()).state, 'RECONCILE');
+  f.subscription.id = instanceId;
+  f.subscription.transactionId = 'different-payment';
+  assert.equal((await f.read()).state, 'RECONCILE');
+  assert.equal(write.mock.callCount(), writes);
+});
 
 async function usageEnabled(run: () => Promise<void>) {
   const previous = process.env.SUBSCRIPTIONS_RA_BOOST_USAGE_ENABLED;
