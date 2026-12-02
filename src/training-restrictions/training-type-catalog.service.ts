@@ -1,0 +1,201 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+  ServiceUnavailableException
+} from '@nestjs/common';
+import { VivaAdminService } from '../integrations/viva/viva-admin.service';
+import { TrainingRestrictionsRepository } from './training-restrictions.repository';
+import {
+  TrainingTypeCatalogEntry,
+  TrainingTypeCatalogSnapshotDocument,
+  TrainingTypeCatalogView,
+  trainingRestrictionsTenantId
+} from './training-restrictions.types';
+
+const DEFAULT_CATALOG_TTL_MS = 600_000;
+const FAILED_CATALOG_TTL_MS = 30_000;
+
+export type TrainingTypeCatalogResult = {
+  view: TrainingTypeCatalogView;
+  types: TrainingTypeCatalogEntry[];
+  snapshot: TrainingTypeCatalogSnapshotDocument | null;
+};
+
+@Injectable()
+export class TrainingTypeCatalogService {
+  private readonly logger = new Logger(TrainingTypeCatalogService.name);
+  private readonly tenantId = trainingRestrictionsTenantId();
+  private readonly ttlMs = this.readPositiveInteger(
+    process.env.TRAINING_TYPE_CATALOG_TTL_MS,
+    DEFAULT_CATALOG_TTL_MS
+  );
+  private cached: { result: TrainingTypeCatalogResult; expiresAt: number } | null = null;
+  private inflight: Promise<TrainingTypeCatalogResult> | null = null;
+
+  constructor(
+    private readonly repository: TrainingRestrictionsRepository,
+    @Optional() private readonly vivaAdminService?: VivaAdminService
+  ) {}
+
+  async getCatalog(forceRefresh = false): Promise<TrainingTypeCatalogResult> {
+    const now = Date.now();
+    if (!forceRefresh && this.cached && this.cached.expiresAt > now) {
+      return this.cached.result;
+    }
+    if (!forceRefresh && this.inflight) {
+      return this.inflight;
+    }
+    const pending = this.resolveCatalog(forceRefresh).finally(() => {
+      if (this.inflight === pending) this.inflight = null;
+    });
+    this.inflight = pending;
+    return pending;
+  }
+
+  async requireGroupType(typeId: number): Promise<TrainingTypeCatalogEntry> {
+    const result = await this.getCatalog(false);
+    if (result.view.source === 'UNAVAILABLE') {
+      throw new ServiceUnavailableException({
+        code: 'TRAINING_TYPE_CATALOG_UNAVAILABLE',
+        message: 'Viva exercise type catalog is unavailable'
+      });
+    }
+    const type = result.types.find((entry) => entry.typeId === typeId);
+    if (!type) {
+      throw new NotFoundException({
+        code: 'TRAINING_TYPE_NOT_FOUND',
+        message: 'Viva exercise type is not present in the catalog'
+      });
+    }
+    if (type.deleted) {
+      throw new ConflictException({
+        code: 'TRAINING_TYPE_DELETED',
+        message: 'Viva exercise type is deleted'
+      });
+    }
+    if (String(type.format).toUpperCase() !== 'GROUP') {
+      throw new BadRequestException({
+        code: 'TRAINING_TYPE_NOT_GROUP',
+        message: 'Training restrictions apply to group-format Viva types only'
+      });
+    }
+    return type;
+  }
+
+  private async resolveCatalog(forceRefresh: boolean): Promise<TrainingTypeCatalogResult> {
+    try {
+      await this.repository.connect();
+    } catch (error) {
+      return this.unavailable(this.summarizeError(error, 'TRAINING_CATALOG_STORE_UNAVAILABLE'));
+    }
+
+    if (this.vivaAdminService) {
+      try {
+        const live = await this.vivaAdminService.listExerciseTypes();
+        const snapshot: TrainingTypeCatalogSnapshotDocument = {
+          tenantId: this.tenantId,
+          observedAt: live.observedAt,
+          fetchedAt: new Date().toISOString(),
+          source: 'VIVA',
+          providerRequest: live.request,
+          types: live.types
+        };
+        await this.repository.saveCatalog(snapshot).catch((error) => {
+          this.logger.warn(
+            `Training type catalog snapshot was not stored: ${this.summarizeError(error, 'STORE_FAILED')}`
+          );
+        });
+        return this.remember({
+          view: {
+            source: 'LIVE',
+            tenantId: this.tenantId,
+            observedAt: snapshot.observedAt,
+            fetchedAt: snapshot.fetchedAt,
+            stale: false,
+            errorCode: null
+          },
+          types: snapshot.types,
+          snapshot
+        }, this.ttlMs);
+      } catch (error) {
+        const errorCode = this.summarizeError(error, 'VIVA_UNAVAILABLE');
+        const stored = await this.repository
+          .latestCatalog(this.tenantId)
+          .catch(() => null);
+        if (stored) {
+          return this.remember({
+            view: {
+              source: 'CACHED',
+              tenantId: this.tenantId,
+              observedAt: stored.observedAt,
+              fetchedAt: stored.fetchedAt,
+              stale: true,
+              errorCode
+            },
+            types: stored.types,
+            snapshot: stored
+          }, FAILED_CATALOG_TTL_MS);
+        }
+        return this.unavailable(errorCode);
+      }
+    }
+
+    const stored = await this.repository.latestCatalog(this.tenantId).catch(() => null);
+    if (stored) {
+      return this.remember({
+        view: {
+          source: 'CACHED',
+          tenantId: this.tenantId,
+          observedAt: stored.observedAt,
+          fetchedAt: stored.fetchedAt,
+          stale: true,
+          errorCode: 'VIVA_NOT_CONFIGURED'
+        },
+        types: stored.types,
+        snapshot: stored
+      }, FAILED_CATALOG_TTL_MS);
+    }
+    return this.unavailable('VIVA_NOT_CONFIGURED');
+  }
+
+  private unavailable(errorCode: string): TrainingTypeCatalogResult {
+    return this.remember({
+      view: {
+        source: 'UNAVAILABLE',
+        tenantId: this.tenantId,
+        observedAt: null,
+        fetchedAt: null,
+        stale: true,
+        errorCode
+      },
+      types: [],
+      snapshot: null
+    }, FAILED_CATALOG_TTL_MS);
+  }
+
+  private remember(result: TrainingTypeCatalogResult, ttlMs: number): TrainingTypeCatalogResult {
+    this.cached = { result, expiresAt: Date.now() + ttlMs };
+    return result;
+  }
+
+  private summarizeError(error: unknown, fallback: string): string {
+    const status = (error as { status?: unknown; providerStatus?: unknown })?.status
+      ?? (error as { providerStatus?: unknown })?.providerStatus;
+    if (typeof status === 'number' && Number.isFinite(status)) {
+      return `VIVA_HTTP_${status}`;
+    }
+    const message = error instanceof Error ? error.message : '';
+    if (/token|credential|not configured/i.test(message)) return 'VIVA_NOT_CONFIGURED';
+    return fallback;
+  }
+
+  private readPositiveInteger(value: unknown, fallback: number): number {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+    return Math.trunc(parsed);
+  }
+}

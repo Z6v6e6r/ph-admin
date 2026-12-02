@@ -85,6 +85,8 @@
     "test:lk-identity": "ts-node test/lk-identity.service.test.ts",
     "test:tournaments-public-auth": "ts-node test/tournaments-public-auth-redirect.test.ts && node --test test/tournaments-showcase-standard-auth.test.mjs && node --test test/tournament-public-nginx-patch.test.mjs",
     "test:player-ratings": "ts-node test/player-ratings.service.test.ts && ts-node test/player-level-projection.service.test.ts && ts-node test/player-level-projection-outbox.test.ts",
+    "test:training-restrictions": "ts-node test/training-restrictions.service.test.ts",
+    "test:training-type-catalog": "ts-node test/training-type-catalog.service.test.ts",
     "test:subscriptions": "ts-node test/subscriptions.service.test.ts && npm run test:subscriptions-cup-rules",
     "test:subscriptions-owner-evidence": "ts-node test/subscriptions-owner-evidence.test.ts",
     "test:subscriptions-canonical-target-intake": "ts-node test/subscriptions-canonical-target-intake.test.ts",
