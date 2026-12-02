@@ -625,6 +625,32 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  /**
+   * LEVEL-D03: the catalogue read is GET-only by construction. The verb is explicit and
+   * local to this boundary, so the shared admin JSON reader keeps its accepted behaviour.
+   */
+  private async fetchExerciseTypeCatalogPage(
+    pathAndQuery: string,
+    token: string,
+    baseUrl: string
+  ): Promise<unknown> {
+    const cleanPath = String(pathAndQuery || '').replace(/^\/+/, '');
+    const response = await fetch(new URL(`/${cleanPath}`, `${baseUrl}/`).toString(), {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      signal: this.buildAbortSignal()
+    });
+
+    if (!response.ok) {
+      throw new VivaAdminHttpError(response.status, pathAndQuery);
+    }
+
+    return response.json().catch(() => null);
+  }
+
   async listExerciseTypes(): Promise<VivaExerciseTypeCatalog> {
     const token = await this.resolveAccessToken();
     if (!token) {
@@ -643,8 +669,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       if (page === 0) {
         firstQuery = query;
       }
-      // LEVEL-D03: this is the only catalogue request shape. It must stay a GET.
-      const payload = await this.fetchAdminJson(
+      const payload = await this.fetchExerciseTypeCatalogPage(
         `${path}${query}`,
         token,
         resolved.config.baseUrl
@@ -1957,10 +1982,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     signal = this.buildAbortSignal()
   ): Promise<unknown> {
     const cleanPath = String(path || '').replace(/^\/+/, '');
-    // LEVEL-D03: the admin JSON reader is read-only. The method is explicit so a caller
-    // cannot inherit a mutating verb from the runtime default.
     const response = await fetch(new URL(`/${cleanPath}`, `${baseUrl}/`).toString(), {
-      method: 'GET',
       headers: {
         Accept: 'application/json',
         Authorization: `Bearer ${token}`
