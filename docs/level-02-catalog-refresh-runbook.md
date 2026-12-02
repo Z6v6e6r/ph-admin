@@ -88,9 +88,12 @@ node scripts/training-catalog-readonly-check.mjs --live \
 
 ## 7. Ограничения и откат
 
-- CACHED-снимок старше `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` (default 24 часа) не
-  является admission-authority: evaluate отвечает `SOURCE_UNAVAILABLE`, а не «нет правила».
-  Поэтому длительный простой Viva не превращается в неявный ALLOW.
+- Admission-authority — только LIVE. CACHED (даже свежий) и UNAVAILABLE дают
+  `SOURCE_UNAVAILABLE`, а не «нет правила»; возраст LIVE дополнительно ограничен
+  `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` (default 24 часа). Поэтому простой Viva не
+  превращается в неявный ALLOW.
+- До включения SHADOW сначала выполните refresh каталога: иначе все evaluate будут
+  `SOURCE_UNAVAILABLE` и shadow-окно не даст распределения `code`.
 - Автоматического отката снимка нет. Baseline-файл и предыдущий снимок в Mongo сохраняются;
   восстановление — только отдельным подтверждённым действием владельца.
 - Правила, журнал и флаги guard от обновления каталога не меняются. Guard по умолчанию OFF.

@@ -127,8 +127,9 @@ content[]: { id, name, format: GROUP | PERSONAL, description, capacity, color,
   гарантировать проверку до необратимого действия. Закрытие — #69/#68 (LEVEL-04), не этот
   аудит. Browser preflight не равен server enforcement.
 - **Свежесть каталога:** последнее подтверждённое наблюдение — 2026-11-10 (22 типа, 18 GROUP).
-  Для admission CACHED-снимок старше `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` (default 24 часа)
-  не является authority: evaluate отвечает `SOURCE_UNAVAILABLE`, а не «нет правила».
+  Для admission authority — только LIVE; CACHED/UNAVAILABLE и возраст LIVE старше
+  `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` (default 24 часа) дают `SOURCE_UNAVAILABLE`, а не
+  «нет правила».
   Подготовлена read-only проверка через существующий `VivaAdminService.listExerciseTypes()`
   (GET-only): `node scripts/training-catalog-readonly-check.mjs --live` (требует `MONGODB_URI`,
   `TRAINING_CATALOG_READONLY=CONFIRM`, собранный `dist`). Offline-режим:

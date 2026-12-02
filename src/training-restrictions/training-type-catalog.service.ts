@@ -67,13 +67,13 @@ export class TrainingTypeCatalogService {
   }
 
   /**
-   * Admission path used by the eligibility guard. A cached snapshot is a display
-   * fallback, not authority: once it is older than the configured bound, a missing
-   * rule must never be inferred from it, so the guard fails closed and retries later.
+   * Admission path used by the eligibility guard. Only a live provider response is
+   * authority: a cached snapshot is a display/admin fallback, so a missing rule is
+   * never inferred from it, and the guard fails closed until the provider answers.
    */
   async requireAdmissionGroupType(typeId: number): Promise<TrainingTypeCatalogEntry> {
     const result = await this.getCatalog(false);
-    this.assertFreshForAdmission(result);
+    this.assertLiveForAdmission(result);
     return this.selectGroupType(result, typeId);
   }
 
@@ -109,23 +109,31 @@ export class TrainingTypeCatalogService {
     return type;
   }
 
-  private assertFreshForAdmission(result: TrainingTypeCatalogResult): void {
-    if (result.view.source !== 'CACHED') return;
+  private assertLiveForAdmission(result: TrainingTypeCatalogResult): void {
+    if (result.view.source !== 'LIVE') {
+      this.logger.warn(
+        `Training type catalog source=${result.view.source} is not admissible; the guard fails closed`
+      );
+      throw new ServiceUnavailableException({
+        code: 'TRAINING_TYPE_CATALOG_UNAVAILABLE',
+        message: 'Admission requires a live Viva exercise type catalog response'
+      });
+    }
     const observedAt = Date.parse(String(result.view.observedAt ?? ''));
     const fetchedAt = Date.parse(String(result.view.fetchedAt ?? ''));
     const timestamps = [observedAt, fetchedAt].filter((value) => Number.isFinite(value));
     // Use the oldest known timestamp: a recent fetch of provider data stamped long
-    // ago is still stale evidence. Unknown age is treated as stale (fail closed).
+    // ago is still stale evidence. Unknown/future age is not authority either.
     const oldest = timestamps.length > 0 ? Math.min(...timestamps) : Number.NaN;
     const ageMs = Number.isFinite(oldest) ? Date.now() - oldest : Number.POSITIVE_INFINITY;
-    if (ageMs <= this.maxAdmissionStalenessMs) return;
+    if (ageMs >= 0 && ageMs <= this.maxAdmissionStalenessMs) return;
     this.logger.warn(
-      `Training type catalog snapshot age ${Number.isFinite(ageMs) ? ageMs + 'ms' : 'unknown'} ` +
+      `Training type catalog live observation age ${Number.isFinite(ageMs) ? ageMs + 'ms' : 'unknown'} ` +
         `exceeds the admission bound ${this.maxAdmissionStalenessMs}ms; the guard fails closed`
     );
     throw new ServiceUnavailableException({
       code: 'TRAINING_TYPE_CATALOG_UNAVAILABLE',
-      message: 'Viva exercise type catalog snapshot is older than the admission freshness bound'
+      message: 'Viva exercise type catalog observation is outside the admission freshness bound'
     });
   }
 

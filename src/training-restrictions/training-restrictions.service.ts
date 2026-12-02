@@ -405,7 +405,8 @@ export class TrainingRestrictionsService implements OnModuleInit {
         // surface as a transport error, because documented consumers fail closed
         // on non-200 and the booking would be blocked without an enforcing decision.
         this.logger.warn(
-          `Training eligibility target rejected in shadow mode: ${this.summarizeError(error)}`
+          `Training eligibility target rejected in shadow mode: type=${typeId} ` +
+            `request=${requestId ?? 'none'} code=${this.errorCode(error)}`
         );
         return this.result({
           typeId,
@@ -426,6 +427,20 @@ export class TrainingRestrictionsService implements OnModuleInit {
     let rule: TrainingLevelRuleDocument | null;
     try {
       rule = await this.call(() => this.repository.ruleByTypeId(typeId));
+      if (rule !== null && (
+        rule.typeId !== typeId ||
+        rule.schemaVersion !== TRAINING_RESTRICTIONS_SCHEMA_VERSION ||
+        typeof rule.minLevel !== 'number' ||
+        typeof rule.maxLevel !== 'number' ||
+        rule.minLevel !== normalizeTrainingLevel(rule.minLevel) ||
+        rule.maxLevel !== normalizeTrainingLevel(rule.maxLevel) ||
+        rule.minLevel > rule.maxLevel
+      )) {
+        throw new ServiceUnavailableException({
+          code: 'TRAINING_RULE_INVALID',
+          message: 'Stored training restriction rule is not a valid canonical range'
+        });
+      }
     } catch (error) {
       this.logger.warn(`Training eligibility rule read failed: ${this.summarizeError(error)}`);
       return this.result({
@@ -720,5 +735,13 @@ export class TrainingRestrictionsService implements OnModuleInit {
   private summarizeError(error: unknown): string {
     if (error instanceof Error) return error.name;
     return typeof error;
+  }
+
+  private errorCode(error: unknown): string {
+    const response = (error as { getResponse?: () => unknown })?.getResponse?.();
+    if (response && typeof response === 'object' && 'code' in response) {
+      return String((response as { code: unknown }).code);
+    }
+    return this.summarizeError(error);
   }
 }

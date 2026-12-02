@@ -93,13 +93,14 @@ response, логи, URL или клиентский конфиг. В CORS allowl
 | `LEVEL_UNKNOWN` | DENY | false | canonical read успешен, уровня нет |
 | `LEVEL_IDENTITY_CONFLICT` | DENY | false | противоречивая идентичность/состояние |
 | `SOURCE_UNAVAILABLE` | DENY | true* | правило/уровень/каталог недостоверны |
-
-\* `retryable=true` для сбоя каталога/хранилища. В SHADOW отказ разрешения target
-(неизвестный/deleted/PERSONAL тип, устаревший admission-снимок каталога) отдаётся как
-HTTP 200 `SOURCE_UNAVAILABLE`, `retryable=false`, `enforced=false`, `shadow=true`:
-наблюдение не должно блокировать запись через non-200. В ENFORCE те же случаи остаются
-`404/400/409/200 SOURCE_UNAVAILABLE` по таблице §2.3.
 | `GUARD_DISABLED` | ALLOW | false | OFF; не доказательство допуска |
+
+\* `retryable=true` для сбоя источника/хранилища, включая недоступный или не-LIVE каталог.
+В SHADOW отказ разрешения target (неизвестный/deleted/PERSONAL тип) отдаётся как HTTP 200
+`SOURCE_UNAVAILABLE`, `retryable=false`, `enforced=false`, `shadow=true`: наблюдение не
+должно блокировать запись через non-200. Сбой или не-LIVE источник в SHADOW сохраняет
+`retryable=true`. В ENFORCE target-ошибки остаются `404/400/409`, недоступный источник —
+`200 SOURCE_UNAVAILABLE`.
 
 Инварианты:
 
@@ -121,8 +122,8 @@ HTTP 200 `SOURCE_UNAVAILABLE`, `retryable=false`, `enforced=false`, `shadow=true
 | 400 | `TRAINING_TYPE_NOT_GROUP` | тип PERSONAL/не GROUP |
 | 404 | `TRAINING_TYPE_NOT_FOUND` | типа нет в актуальном/сохранённом каталоге |
 | 409 | `TRAINING_TYPE_DELETED` | тип помечен deleted |
-| 200 | `SOURCE_UNAVAILABLE` | каталог UNAVAILABLE; retryable=true |
-| 200 | `SOURCE_UNAVAILABLE` | SHADOW: target отклонён или snapshot каталога старше admission-bound; retryable=false, enforced=false |
+| 200 | `SOURCE_UNAVAILABLE` | каталог UNAVAILABLE/не-LIVE; retryable=true |
+| 200 | `SOURCE_UNAVAILABLE` | SHADOW: target отклонён; retryable=false, enforced=false |
 
 Для Codex: любой non-200, таймаут или невалидный JSON — **fail closed** для новой записи.
 `SOURCE_UNAVAILABLE` можно повторить с backoff; `LEVEL_UNKNOWN` и `OUT_OF_RANGE` — нет.
@@ -136,10 +137,10 @@ HTTP 200 `SOURCE_UNAVAILABLE`, `retryable=false`, `enforced=false`, `shadow=true
 | ENFORCE | true | false | `DENY` блокирует новую запись |
 | ENFORCE+shadow | true | true | считается решение, `enforced=false` (наблюдение) |
 
-В SHADOW любой отказ разрешения target (404/400/409) и устаревший admission-снимок
-каталога возвращаются как 200 `SOURCE_UNAVAILABLE` с `enforced=false`; `decision=DENY`
-остаётся вычисленным решением, но не блокирует. В ENFORCE target-ошибки сохраняют
-4xx/200-семантику §2.3, а stale-снимок даёт `SOURCE_UNAVAILABLE` retryable.
+В SHADOW отказ разрешения target (404/400/409) возвращается как 200
+`SOURCE_UNAVAILABLE` с `enforced=false` и `retryable=false`; `decision=DENY` остаётся
+вычисленным решением, но не блокирует. Недоступный или не-LIVE каталог в любом режиме
+даёт `SOURCE_UNAVAILABLE` retryable. В ENFORCE target-ошибки сохраняют 4xx/200-семантику §2.3.
 
 Codex обязан логировать `code`, `enforced`, `shadow`, `requestId` и exact target. Нельзя
 превращать `enforced=false` в отказ и нельзя превращать `DENY` при HTTP 200 в allow.
@@ -188,12 +189,12 @@ entitlement reserve, создания exercise/booking, покупки прав�
 - Rule = `{ typeId, minLevel, maxLevel, revision, schemaVersion, updatedAt, updatedBy, lastEventId }`.
   Персональные данные и телефоны не хранятся.
 - Каталог: `LIVE` → `CACHED` (stale) → `UNAVAILABLE`. Правила по сохранённым ID
-  действуют при CACHED; при UNAVAILABLE admin write отклоняется, evaluate fail closed.
-- Admission freshness: CACHED-снимок старше `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS`
-  (default 86400000; возраст считается по самому старому из `observedAt`/`fetchedAt`,
-  неизвестный возраст = stale) не является authority для evaluate: guard возвращает
-  `SOURCE_UNAVAILABLE` (retryable) и не выводит отсутствие правила. Админский просмотр
-  и admin write сохраняют CACHED-fallback; это display/ops путь, не admission.
+  видны в админке при CACHED; при UNAVAILABLE admin write отклоняется.
+- Admission использует **только LIVE**: CACHED (даже свежий) и UNAVAILABLE дают
+  `SOURCE_UNAVAILABLE` (retryable) и никогда не выводят отсутствие правила. Дополнительно
+  возраст LIVE-наблюдения (`TRAINING_TYPE_CATALOG_MAX_STALENESS_MS`, default 86400000;
+  самый старый из `observedAt`/`fetchedAt`, неизвестный/будущий возраст) ограничен.
+  Админский просмотр и admin write сохраняют CACHED-fallback; это display/ops путь, не admission.
 - Каталог читается существующим `VivaAdminService.listExerciseTypes()` — только
   `GET /api/v1/exercises/types?page=0&size=500`; Viva не изменяется.
 - Тип без правила = unrestricted только если тип найден в каталоге, не deleted и GROUP.
@@ -321,6 +322,7 @@ npx tsc -p tsconfig.build.json --noEmit --incremental false
 подменяет только Viva и canonical level reader, и проверяет: live/cached/unavailable
 каталог, запись правила, индексы, ревизию, идемпотентность, снятие диапазона,
 переименование, новый тип, границы, shadow/OFF, 401/404/409/503 и отдачу admin UI script.
-Целевые контроли F1/C06 и F3/C08: stale CACHED → `SOURCE_UNAVAILABLE` на HTTP evaluate;
-свежий CACHED → `UNRESTRICTED`/правило работает; SHADOW + deleted target → HTTP 200,
-`enforced=false`; ENFORCE + deleted target → 409.
+Целевые контроли F1/C06 и F3/C08: CACHED (свежий и stale) → `SOURCE_UNAVAILABLE` на HTTP
+evaluate; LIVE positive → `ELIGIBLE`/`UNRESTRICTED`; SHADOW + deleted target → HTTP 200,
+`enforced=false, retryable=false`; SHADOW + не-LIVE источник → `retryable=true`;
+ENFORCE + deleted target → 409; битое сохранённое правило → `SOURCE_UNAVAILABLE`.

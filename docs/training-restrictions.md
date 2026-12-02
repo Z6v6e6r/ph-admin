@@ -67,7 +67,7 @@ TRAINING_RESTRICTIONS_MONGODB_URI=... TRAINING_RESTRICTIONS_INDEX_APPLY=CONFIRM 
 | `TRAINING_RESTRICTIONS_MONGODB_URI` | переопределение БД правил | `PLAYER_RATINGS_MONGODB_URI` → `MONGODB_URI` |
 | `TRAINING_RESTRICTIONS_MONGODB_DB` | имя БД | `PLAYER_RATINGS_MONGODB_DB` → `GAMES_MONGODB_DB` → `games` |
 | `TRAINING_TYPE_CATALOG_TTL_MS` | TTL кэша каталога Viva | `600000` |
-| `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` | максимальный возраст CACHED-снимка для admission; старше — `SOURCE_UNAVAILABLE` | `86400000` |
+| `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` | максимальный возраст LIVE-наблюдения для admission; старше — `SOURCE_UNAVAILABLE` | `86400000` |
 | `VIVA_TENANT_ID` | ключ тенанта Viva | `iSkq6G` |
 
 Флаги принимают `1/true/yes/on` и `0/false/no/off`; непустое нераспознанное значение останавливает старт приложения, чтобы не выключить проверку молча. Флаги тренировок независимы от игр и от R3. Токен — только серверный; никогда не попадает в
@@ -120,12 +120,12 @@ Base: `/api/admin/training-restrictions`.
 ```
 
 `catalog.source`: `LIVE` (свежий ответ Viva), `CACHED` (последний сохранённый снимок, `stale=true`),
-`UNAVAILABLE` (нет ни ответа, ни снимка). Правила по сохранённым ID продолжают действовать при
+`UNAVAILABLE` (нет ни ответа, ни снимка). Правила по сохранённым ID видны в админке при
 `CACHED`; при `UNAVAILABLE` страница показывает ошибку, а создание/изменение правила отклоняется.
-CACHED — отображение и admin-путь, но не admission-authority: если снимок старше
-`TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` (возраст по самому старому из `observedAt`/`fetchedAt`,
-неизвестный возраст = stale), evaluate отвечает `SOURCE_UNAVAILABLE` (retryable) и не выводит
-«нет правила» из устаревшего каталога.
+Для admission authority — **только `LIVE`**: CACHED (даже свежий) и UNAVAILABLE дают
+`SOURCE_UNAVAILABLE` (retryable) и никогда не выводят «нет правила». Дополнительно возраст
+LIVE-наблюдения ограничен `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` (самый старый из
+`observedAt`/`fetchedAt`; неизвестный/будущий возраст — не authority).
 
 Правило, чей тип исчез из каталога, остаётся в `types` с `deleted=true`, `format="UNKNOWN"` и
 именем `Тип Viva #<id>` — это гарантия, что удаление типа не теряет и не переносит правило.
@@ -243,12 +243,12 @@ x-cup-training-eligibility-token: <TRAINING_ELIGIBILITY_INTEGRATION_TOKEN>
 
 Перед чтением правила guard разрешает target по каталогу: тип должен существовать,
 быть `GROUP` и не `deleted`. В ENFORCE иначе возвращается `404 TRAINING_TYPE_NOT_FOUND`,
-`400 TRAINING_TYPE_NOT_GROUP` или `409 TRAINING_TYPE_DELETED`; при `UNAVAILABLE`/устаревшем
-каталоге — `SOURCE_UNAVAILABLE` с `retryable=true`. В SHADOW те же отказы target и stale-снимок
-возвращаются как HTTP 200 `SOURCE_UNAVAILABLE`, `retryable=false`, `enforced=false`: shadow не
-блокирует запись и не превращается в transport error. `UNRESTRICTED` допустим только после
-успешного разрешения типа: новый GROUP-тип без правила — да, неизвестный/deleted/PERSONAL/
-устаревший target — нет.
+`400 TRAINING_TYPE_NOT_GROUP` или `409 TRAINING_TYPE_DELETED`; при не-LIVE/`UNAVAILABLE`
+каталоге — `SOURCE_UNAVAILABLE` с `retryable=true`. В SHADOW отказы target возвращаются как
+HTTP 200 `SOURCE_UNAVAILABLE`, `retryable=false`, `enforced=false`; не-LIVE источник сохраняет
+`retryable=true`. Shadow не блокирует запись и не превращается в transport error.
+`UNRESTRICTED` допустим только после успешного LIVE-разрешения типа: новый GROUP-тип без
+правила — да, неизвестный/deleted/PERSONAL/CACHED target — нет.
 
 Правила для клиента:
 
@@ -342,8 +342,9 @@ canonical level reader. Покрыто: live/cached/unavailable каталог, 
 UI-тест проверяет точные endpoint-ы, permission gating, состояния loading/error/empty,
 CACHED/UNAVAILABLE, мобильную раскладку, отсутствие inline handlers и совпадение отображаемых
 грейдов с canonical шкалой. Целевые контроли F1/C06 и F3/C08 входят в unit/integration набор:
-stale CACHED не даёт `UNRESTRICTED`, свежий CACHED работает, SHADOW + отклонённый target —
-HTTP 200 `enforced=false`, ENFORCE + deleted target — 409.
+CACHED (свежий и stale) не даёт `UNRESTRICTED`, LIVE positive работает, SHADOW + отклонённый
+target — HTTP 200 `enforced=false, retryable=false`, SHADOW + не-LIVE источник — `retryable=true`,
+ENFORCE + deleted target — 409, битое сохранённое правило — `SOURCE_UNAVAILABLE`.
 
 ## 11. Остаточные риски и зависимости
 
@@ -368,10 +369,12 @@ HTTP 200 `enforced=false`, ENFORCE + deleted target — 409.
   reads не разрешены. Конкретная зависимость: оператор с trusted Viva admin token и доступом к
   MongoDB-настройкам ЦУП запускает проверку и сравнивает `diff` (added/removed/renamed).
   До этого каталог ЦУП считается «снимок + обновление по кнопке».
-  Admission-путь ограничен возрастом CACHED-снимка (`TRAINING_TYPE_CATALOG_MAX_STALENESS_MS`,
-  default 24 часа); при превышении evaluate отвечает `SOURCE_UNAVAILABLE`, а не неявным
-  `UNRESTRICTED`. Это не заменяет live-проверку: только оператор с доверенным доступом
-  подтверждает актуальный ID/набор типов.
+  Admission использует только LIVE и ограничен возрастом LIVE-наблюдения
+  (`TRAINING_TYPE_CATALOG_MAX_STALENESS_MS`, default 24 часа); CACHED/UNAVAILABLE и превышение
+  возраста дают `SOURCE_UNAVAILABLE`, а не неявный `UNRESTRICTED`. Это не заменяет
+  live-проверку: только оператор с доверенным доступом подтверждает актуальный ID/набор типов.
+  До обновления снимка и включения SHADOW нужно сначала выполнить refresh каталога, иначе
+  shadow-окно будет давать `SOURCE_UNAVAILABLE` по всем target-ам.
 - Mongo-транзакции, HTTP API и UI проверены локальным интеграционным тестом на synthetic
   данных; на стенде с доверенным доступом и в браузере не проверялись.
 - В репозитории пока нет вызывающего кода для guard: end-to-end enforcement появится в

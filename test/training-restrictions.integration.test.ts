@@ -354,18 +354,21 @@ async function main(): Promise<void> {
     assert.equal(cachedRefresh.json.catalog.stale, true);
     assert.equal(cachedRefresh.json.catalog.errorCode, 'VIVA_HTTP_503');
 
-    // 11b. A cached snapshot older than the admission bound fails closed (F1/C06).
-    await collections().collection('training_type_catalog').updateMany({}, {
-      $set: { observedAt: '2000-01-01T00:00:00.000Z', fetchedAt: '2000-01-01T00:00:00.000Z' }
-    });
-    await request('/admin/training-restrictions/catalog/refresh', {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}'
-    });
-    const staleDecision = await evaluate({ vivaTypeId: 605, clientId: 'client-1' });
-    assert.equal(staleDecision.status, 200, staleDecision.text);
-    assert.equal(staleDecision.json.decision, 'DENY');
-    assert.equal(staleDecision.json.code, 'SOURCE_UNAVAILABLE');
-    assert.equal(staleDecision.json.retryable, true);
+    // 11b. CACHED is never admission authority (F1/C06), even when it is fresh.
+    const cachedDecision = await evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(cachedDecision.status, 200, cachedDecision.text);
+    assert.equal(cachedDecision.json.decision, 'DENY');
+    assert.equal(cachedDecision.json.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(cachedDecision.json.retryable, true);
+    assert.equal(cachedDecision.json.enforced, true);
+
+    process.env.TRAINING_LEVEL_GUARD_SHADOW = 'true';
+    const cachedShadow = await evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(cachedShadow.status, 200, cachedShadow.text);
+    assert.equal(cachedShadow.json.enforced, false);
+    assert.equal(cachedShadow.json.shadow, true);
+    assert.equal(cachedShadow.json.retryable, true);
+    process.env.TRAINING_LEVEL_GUARD_SHADOW = 'false';
 
     await collections().collection('training_type_catalog').deleteMany({});
     const unavailableRefresh = await request('/admin/training-restrictions/catalog/refresh', {

@@ -104,7 +104,7 @@ function makeHarness(): Harness {
 
   const viva: any = {
     listExerciseTypes: async () => ({
-      observedAt: '2026-11-10T10:55:22.157Z',
+      observedAt: new Date().toISOString(),
       request: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=500' },
       types
     })
@@ -239,6 +239,21 @@ async function main(): Promise<void> {
     assert.equal(reset.rule, null);
     assert.equal(h.rules.size, 0);
     assert.equal((await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' })).code, 'UNRESTRICTED');
+
+    h.rules.set(605, {
+      typeId: 605,
+      minLevel: 2,
+      maxLevel: 4,
+      revision: 1,
+      schemaVersion: 99,
+      updatedAt: new Date().toISOString(),
+      updatedBy: { id: 'admin-1' },
+      lastEventId: 'invalid-rule-event'
+    });
+    const invalidRule = await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(invalidRule.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(invalidRule.retryable, true, 'a malformed stored rule is not a valid admission source');
+    h.rules.delete(605);
 
     const resetReplay = await h.service.resetRange(605, {
       expectedRevision: 1,
@@ -392,6 +407,30 @@ async function main(): Promise<void> {
     assert.equal(shadowDeleted.enforced, false);
     assert.equal(shadowDeleted.shadow, true);
     assert.equal(shadowDeleted.retryable, false, 'a deleted target is not retryable');
+
+    // A non-live catalogue source is a transient source outage, so shadow keeps retryable.
+    const originalGetCatalog = (h.service as any).catalog.getCatalog;
+    (h.service as any).catalog.getCatalog = async () => ({
+      view: {
+        source: 'CACHED',
+        tenantId: 'iSkq6G',
+        observedAt: new Date(0).toISOString(),
+        fetchedAt: new Date(0).toISOString(),
+        stale: true,
+        errorCode: 'VIVA_HTTP_503'
+      },
+      types: [
+        { typeId: 605, name: 'Падел групповая тренировка', format: 'GROUP', deleted: false, showToUser: true, directionCount: 24 }
+      ],
+      snapshot: null
+    });
+    const shadowCached = await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' });
+    assert.equal(shadowCached.decision, 'DENY');
+    assert.equal(shadowCached.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(shadowCached.enforced, false);
+    assert.equal(shadowCached.shadow, true);
+    assert.equal(shadowCached.retryable, true, 'a cached/outage source is retryable in shadow');
+    (h.service as any).catalog.getCatalog = originalGetCatalog;
   });
 
   await withEnv({ TRAINING_ELIGIBILITY_INTEGRATION_TOKEN: undefined }, async () => {
