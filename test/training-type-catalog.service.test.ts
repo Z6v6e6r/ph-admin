@@ -61,6 +61,28 @@ async function main(): Promise<void> {
   }
 
   {
+    // The provider may repeat a type id while paging; the CUP keeps one row per id.
+    const { repository } = makeHarness();
+    const repeated: TrainingTypeCatalogEntry[] = [
+      ...types,
+      { typeId: 605, name: 'Падел групповая тренировка (новое имя)', format: 'GROUP', deleted: false, showToUser: true, directionCount: 24 }
+    ];
+    const viva: any = {
+      listExerciseTypes: async () => ({
+        observedAt: new Date().toISOString(),
+        request: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=500' },
+        types: repeated
+      })
+    };
+    const service = new TrainingTypeCatalogService(repository, viva);
+    const result = await service.getCatalog(false);
+    assert.equal(result.types.length, 3, 'a repeated provider id never duplicates a CUP row');
+    const entries = result.types.filter((type) => type.typeId === 605);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].name, 'Падел групповая тренировка (новое имя)', 'the newest provider record wins');
+  }
+
+  {
     const { state, repository, viva } = makeHarness();
     const service = new TrainingTypeCatalogService(repository, viva);
     await service.getCatalog(false);

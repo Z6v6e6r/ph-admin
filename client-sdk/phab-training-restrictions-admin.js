@@ -92,6 +92,11 @@
       '.phab-tr-chip[data-tone="warn"]{background:rgba(255,200,90,.24);border-color:rgba(190,140,20,.3);color:#7a5403}',
       '.phab-tr-chip[data-tone="bad"]{background:rgba(255,90,90,.16);border-color:rgba(190,40,40,.3);color:#8f1f1f}',
       '.phab-tr-toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}',
+      '.phab-tr-status{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 12px;padding:10px 14px;border:1px solid rgba(51,0,32,.12);border-radius:12px;background:rgba(255,255,255,.72);font-size:11px;line-height:1.4;color:rgba(51,0,32,.7)}',
+      '.phab-tr-status strong{font-weight:800;color:#330020}',
+      '.phab-tr-status[data-tone="warn"]{border-color:rgba(190,140,20,.3);background:rgba(255,200,90,.14)}',
+      '.phab-tr-status[data-tone="bad"]{border-color:rgba(190,40,40,.3);background:rgba(255,90,90,.08)}',
+      '.phab-tr-status-error{color:#8f1f1f;font-weight:700}',
       '.phab-tr-search{flex:1 1 240px;min-width:180px;display:flex;align-items:center;gap:8px;background:#fff;border:1px solid rgba(51,0,32,.16);border-radius:12px;padding:8px 12px}',
       '.phab-tr-search input{border:0;outline:0;flex:1;font:500 13px/1.3 "Manrope",sans-serif;color:#330020;background:transparent}',
       '.phab-tr-select{appearance:none;border:1px solid rgba(51,0,32,.16);border-radius:12px;background:#fff;color:#330020;padding:9px 12px;font:600 12px/1.2 "Manrope",sans-serif}',
@@ -222,6 +227,8 @@
       loading: false,
       loaded: false,
       error: '',
+      refreshing: false,
+      refreshError: '',
       overview: null,
       search: '',
       filter: 'group',
@@ -397,6 +404,25 @@
         '</div></div></div>';
     }
 
+    function renderCatalogStatus(overview) {
+      var catalog = overview.catalog;
+      var tone = catalog.source === 'LIVE' ? 'ok' : (catalog.source === 'CACHED' ? 'warn' : 'bad');
+      var parts = [];
+      if (state.refreshing) {
+        parts.push('<strong>Обновляем каталог Viva…</strong>');
+      } else {
+        parts.push(catalog.fetchedAt
+          ? '<strong>Последнее успешное обновление:</strong> ' + escapeHtml(formatTime(catalog.fetchedAt))
+          : '<strong>Каталог ещё не обновлялся</strong>');
+        if (catalog.source === 'CACHED') parts.push('показан сохранённый снимок — Viva недоступна');
+        if (catalog.source === 'UNAVAILABLE') parts.push('сохранённые правила продолжают действовать');
+      }
+      if (state.refreshError) {
+        parts.push('<span class="phab-tr-status-error">Ошибка обновления: ' + escapeHtml(state.refreshError) + '</span>');
+      }
+      return '<div class="phab-tr-status" data-tr-status data-tone="' + (state.refreshError ? 'bad' : tone) + '" role="status" aria-live="polite">' + parts.join(' · ') + '</div>';
+    }
+
     function render() {
       var overview = state.overview;
       var header = '<div class="phab-tr-hero"><div><h2>Уровень → Ограничения тренировок</h2>' +
@@ -428,11 +454,11 @@
           '<option value="restricted"' + (state.filter === 'restricted' ? ' selected' : '') + '>С ограничением</option>' +
           '<option value="unrestricted"' + (state.filter === 'unrestricted' ? ' selected' : '') + '>Без ограничения</option>' +
           '</select>' +
-          '<button type="button" class="phab-tr-btn secondary" data-tr-refresh-catalog' + (canWrite ? '' : ' disabled') + '>Обновить каталог Viva</button>' +
-          '<button type="button" class="phab-tr-btn secondary" data-tr-reload>Обновить правила</button>' +
+          '<button type="button" class="phab-tr-btn" data-tr-refresh-catalog aria-label="Обновить каталог типов Viva"' + (canWrite && !state.refreshing ? '' : ' disabled') + (state.refreshing ? ' aria-busy="true"' : '') + '>' + (state.refreshing ? 'Обновляем…' : 'Обновить') + '</button>' +
+          '<button type="button" class="phab-tr-btn secondary" data-tr-reload>Перечитать</button>' +
           '</div>';
         var table = '<div class="phab-tr-card">' + (state.loading ? '<div class="phab-tr-state">Обновляем…</div>' : renderRows()) + '</div>';
-        body = catalogWarning + toolbar + table + renderAudit();
+        body = catalogWarning + toolbar + renderCatalogStatus(overview) + table + renderAudit();
       } else {
         body = '';
       }
@@ -466,7 +492,7 @@
       if (reload) reload.addEventListener('click', function () { void loadOverview(false); });
       var refreshCatalog = page.querySelector('[data-tr-refresh-catalog]');
       if (refreshCatalog) refreshCatalog.addEventListener('click', function () {
-        if (!canWrite) return;
+        if (!canWrite || state.refreshing) return;
         void refreshCatalogAction();
       });
       var more = page.querySelector('[data-tr-more-events]');
@@ -664,22 +690,31 @@
     }
 
     async function refreshCatalogAction() {
-      if (state.loading) return;
-      state.loading = true;
+      if (!canWrite || state.refreshing) return;
+      // The refresh only re-reads the catalogue and the persisted rules: an error here
+      // must never clear state.overview, so saved ranges stay visible and intact.
+      state.refreshing = true;
+      state.refreshError = '';
       render();
       try {
         var overview = await apiRequest('/admin/training-restrictions/catalog/refresh', { method: 'POST', body: {} });
         state.overview = overview;
         state.loaded = true;
         state.error = '';
-        showToast(overview.catalog.source === 'LIVE' ? 'Каталог Viva обновлён' : 'Viva недоступна — показан сохранённый каталог');
+        state.refreshError = '';
+        showToast(overview.catalog.source === 'LIVE'
+          ? 'Каталог Viva обновлён'
+          : overview.catalog.source === 'CACHED'
+            ? 'Viva недоступна — показан сохранённый каталог, правила сохранены'
+            : 'Viva недоступна — каталог не получен, правила сохранены');
       } catch (error) {
-        state.error = error && error.message ? error.message : 'Не удалось обновить каталог';
-        showToast(state.error);
+        state.refreshError = error && error.message ? error.message : 'Не удалось обновить каталог';
+        showToast(state.refreshError);
       } finally {
-        state.loading = false;
+        state.refreshing = false;
         render();
       }
+      if (state.overview) await loadEvents(false);
     }
 
     async function loadEventsForType(typeId) {

@@ -108,8 +108,37 @@ test('keyboard, modal and mobile behaviour follow the existing admin patterns', 
 
 test('write actions are disabled without training-restrictions:write', () => {
   assert.match(source, /canWrite \? '' : ' disabled'/);
-  assert.match(source, /data-tr-refresh-catalog' \+ \(canWrite \? '' : ' disabled'\)/);
-  assert.match(source, /if \(!canWrite\) return;/);
+  assert.match(source, /data-tr-refresh-catalog[^']*' \+ \(canWrite && !state\.refreshing \? '' : ' disabled'\)/);
+  assert.match(source, /if \(!canWrite \|\| state\.refreshing\) return;/);
+});
+
+test('the refresh control reports loading, the last successful update and errors', () => {
+  assert.match(source, /data-tr-refresh-catalog aria-label="Обновить каталог типов Viva"/);
+  assert.match(source, /state\.refreshing \? 'Обновляем…' : 'Обновить'/);
+  assert.match(source, /state\.refreshing \? ' aria-busy="true"' : ''/);
+  assert.match(source, /data-tr-status/);
+  assert.match(source, /role="status" aria-live="polite"/);
+  assert.ok(source.includes('Последнее успешное обновление:'));
+  assert.match(source, /catalog\.fetchedAt/);
+  assert.ok(source.includes('Ошибка обновления:'));
+  assert.match(source, /state\.refreshError/);
+  assert.match(source, /state\.refreshing = true/);
+  assert.match(source, /state\.refreshing = false/);
+  const action = source.slice(
+    source.indexOf('async function refreshCatalogAction'),
+    source.indexOf('async function loadEventsForType')
+  );
+  assert.ok(action.length > 0, 'the refresh action stays a single documented unit');
+  assert.match(action, /'\/admin\/training-restrictions\/catalog\/refresh', \{ method: 'POST', body: \{\} \}/);
+  assert.doesNotMatch(action, /state\.overview\s*=\s*(null|undefined)/, 'a failed refresh never clears the rules');
+  assert.doesNotMatch(action, /state\.events\s*=\s*\[\]/, 'a failed refresh never clears the audit');
+});
+
+test('the training types come from the live catalogue, never a static id list', () => {
+  assert.doesNotMatch(source, /ALLOWED_TYPE_IDS|allowedTypeIds|TYPE_ID_ALLOWLIST/);
+  assert.doesNotMatch(source, /\b605\b/, 'the UI must not seed a hardcoded Viva type id');
+  assert.match(source, /state\.overview\.types\.filter/);
+  assert.match(source, /String\(type\.format\)\.toUpperCase\(\) !== 'GROUP'/);
 });
 
 test('the admin panel, client-script route and release fence serve the new UI', () => {
