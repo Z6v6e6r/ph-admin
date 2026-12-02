@@ -299,6 +299,7 @@ async function testExactPublicPaymentGuard() {
   let cases = 0;
   const publicFixture = (patch?: (f: any) => void) => {
     const fixture: any = providerFixture();
+    fixture.subscription.visitsLeft = 30;
     fixture.transaction.paymentMethod = 'CARD';
     fixture.transaction.createDate = '2026-11-10T11:00:00.000Z';
     fixture.transaction.currency = 'RUB';
@@ -309,7 +310,7 @@ async function testExactPublicPaymentGuard() {
   };
   const run = async (evidence: any, activate?: string, observations: Array<StoredResidencyObservation | null> = []) => {
     const calls: any[][] = [];
-    const identity: any = { authorizeResidencyRefresh: async () => actor };
+    const identity: any = { authorizeResidencyRefresh: async () => actor, authorizeResidencyTournamentRead: async () => actor };
     const repository: any = {
       binding: async () => {
         const snapshot = bindingFixture();
@@ -331,7 +332,10 @@ async function testExactPublicPaymentGuard() {
       return { result, code: null };
     } catch (error: any) { return { result: null, code: error.getResponse?.().code ?? error.message }; } };
     const first = await response();
-    return { ...first, calls, reads, replay: () => response() };
+    const tournamentRead = (clientId = actor.providerClientId) => service.readTournamentRight('Bearer test', {
+      tenantId: actor.tenantId, clientId, clientSubscriptionId: evidence.subscription.subscriptionId
+    });
+    return { ...first, calls, reads, replay: () => response(), tournamentRead };
   };
 
   try {
@@ -368,13 +372,16 @@ async function testExactPublicPaymentGuard() {
     }).join(',');
     for (const [index, purchase] of purchases.entries()) {
       const original = stored[index];
-      const grandfathered = await run(purchase, undefined, [original, original, original, original]);
+      const grandfathered = await run(purchase, undefined, [original, original, original, original, original, original]);
       assert.equal(grandfathered.code, null);
       assert.equal(grandfathered.result.context.instance.activeTo, original.facts.activeTo);
       assert.equal(grandfathered.result.context.evidence.instanceRevision, original.revision);
       assert.equal(grandfathered.result.context.evidence.mappingVerifiedAt, purchase.productObservedAt);
       assert.equal(grandfathered.result.context.evidence.instanceAsOf, purchase.instanceObservedAt);
       assert.deepEqual((await grandfathered.replay()).result, grandfathered.result);
+      assert.deepEqual(await grandfathered.tournamentRead(), {
+        activeFrom: Date.parse(original.facts.activeFrom!), activeTo: Date.parse(original.facts.activeTo!), visits: 30
+      });
       assert.equal(grandfathered.calls.length, 0);
       cases += 1;
     }
@@ -383,6 +390,18 @@ async function testExactPublicPaymentGuard() {
     revoked.facts.eligible = false;
     const corrupt = { ...stored[0], refreshId: 'corrupt' };
     const unlisted = zeroPurchase('-unlisted');
+    const paidTournament = await run(publicFixture());
+    const paidWrites = paidTournament.calls.length;
+    assert.equal((await paidTournament.tournamentRead()).visits, 30);
+    const paidProviderReads = paidTournament.reads.length;
+    await assert.rejects(() => paidTournament.tournamentRead('foreign-client'), (error: any) =>
+      error.getResponse()?.code === 'RESIDENCY_7291_IDENTITY_MISMATCH');
+    assert.equal(paidTournament.reads.length, paidProviderReads);
+    assert.equal(paidTournament.calls.length, paidWrites);
+    const unlistedTournament = await run(unlisted);
+    await assert.rejects(() => unlistedTournament.tournamentRead(), (error: any) =>
+      error.getResponse()?.code === 'RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH');
+    assert.equal(unlistedTournament.calls.length, 0);
     const changedTransaction = structuredClone(purchases[0]);
     changedTransaction.transaction.id = changedTransaction.subscription.transactionId += '-replacement';
     for (const [purchase, observations] of [

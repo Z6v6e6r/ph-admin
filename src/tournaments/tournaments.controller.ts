@@ -1,5 +1,6 @@
 import { TournamentCheckoutService } from './tournament-checkout.service';
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -408,7 +409,28 @@ export class TournamentsController {
   @Roles()
   checkoutStatus(@Param('id') id: string, @Req() request: Request, @Body() body?: Record<string, unknown>) {
     if (!this.checkoutService) throw new ServiceUnavailableException();
-    return this.checkoutService.reconcile(id, this.pickString(request.headers.authorization), body?.cancelledBookingId);
+    const auth = this.pickString(request.headers.authorization);
+    if (body && Object.prototype.hasOwnProperty.call(body, 'residency7291BookingId')) {
+      if (body.cancelledBookingId !== undefined) throw new BadRequestException();
+      return this.checkoutService.reconcileResidency7291(id, auth, body.residency7291BookingId);
+    }
+    return this.checkoutService.reconcile(id, auth, body?.cancelledBookingId);
+  }
+
+  @Post(':id/residency-7291/quote')
+  @Header('Cache-Control', 'private, no-store')
+  @Roles()
+  quoteResidency7291(@Param('id') id: string, @Body('clientSubscriptionId') clientSubscriptionId: unknown, @Req() request: Request) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.quoteResidency7291(id, clientSubscriptionId, this.pickString(request.headers.authorization));
+  }
+
+  @Post(':id/residency-7291')
+  @Roles()
+  residency7291(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.residency7291(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']), body);
   }
 
   @Post(':id/subscription-admission/abort')
