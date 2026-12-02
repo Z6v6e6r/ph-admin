@@ -3,7 +3,7 @@ import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
-import { MongoClient } from 'mongodb';
+import { MongoClient, type Collection } from 'mongodb';
 import type { RequestUser } from '../src/common/rbac/request-user.interface';
 import {
   adoptBookingDispatch, bookingReviewer, BOOKING_BINDING_INDEX, BOOKING_EXPIRED, BOOKING_LINK_PERMISSION,
@@ -11,7 +11,7 @@ import {
   requireBookingBindingIndex, retainLateBookingAck, retainLateBookingReview
 } from '../src/tournaments/residency-7291-booking-resolution';
 import { captureBookingDispatchSnapshot, classifyBookingDispatch } from '../src/tournaments/residency-7291-booking-review';
-import { settleResidency7291, type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
+import { observeBookingDispatch, settleResidency7291, type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { ResidencyIncludedEntry, RESIDENCY_ENTRY_INDEXES, type ResidencyEntryDocument } from '../src/tournaments/residency-included-entry';
 
@@ -260,7 +260,10 @@ test('Mongo booking recovery serializes expiry, operator link, and duplicate own
       assert.equal(current?.stage, BOOKING_EXPIRED);
       assert.equal(current.bookingId, undefined);
       assert.deepEqual(current.bookingDispatch?.unknownHistory?.map(entry => entry.state),
-        ['ABSENT_SUSPECTED', BOOKING_EXPIRED, 'LATE_RESULT_UNLINKED']);
+        ['ABSENT_SUSPECTED', BOOKING_EXPIRED, 'LATE_RESULT_UNLINKED', 'LATE_RESULT_UNLINKED']);
+      const observations = current.bookingDispatch!.unknownHistory!.slice(2);
+      assert.equal(observations.filter(entry => entry.classification === 'CANDIDATE').length, 1);
+      assert.equal(observations.filter(entry => entry.classification === undefined).length, 1);
       assert.equal(current.bookingDispatch?.review?.candidateSetDigest, expiredRequest.evidenceDigest);
       assert.equal(await expireBookingDispatch(attempts, cutoff), false);
       const ledger = await ResidencyIncludedEntry.connect(quota);
@@ -278,4 +281,103 @@ test('Mongo booking recovery serializes expiry, operator link, and duplicate own
     assert.equal(await linkBookingAcknowledgement(attempts, ack, 'direct-ack'), true);
     assert.equal((await readBookingResolutionAttempt(peer, ack._id))?.bookingDispatch?.resolution?.source, 'ACK');
   } finally { await db.dropDatabase(); await Promise.all([first.close(), second.close()]); }
+});
+
+
+test('B21: the booking index admits only one concurrent owner and preserves tenant isolation', async (t) => {
+  const uri = process.env.BOOKING_RECOVERY_TEST_MONGO_URI;
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri));
+  const [first, second] = await Promise.all([MongoClient.connect(uri), MongoClient.connect(uri)]);
+  const db = first.db('booking_b21_owner_' + randomUUID().replaceAll('-', ''));
+  t.after(async () => { try { await db.dropDatabase(); } finally { await Promise.all([first.close(), second.close()]); } });
+  const attempts = db.collection<Residency7291Attempt>('attempts');
+  const peer = second.db(db.databaseName).collection<Residency7291Attempt>('attempts');
+  const start = Date.now() + 60_000;
+  const left = attempt('left', start);
+  const right = attempt('right', start);
+  const otherTenant = attempt('other-tenant', start, 'tenant-other');
+  const otherBooking = attempt('other-booking', start);
+  for (const row of [left, right, otherTenant, otherBooking]) {
+    row.bookingDispatch = captureBookingDispatchSnapshot(row.command, [], Date.now())!;
+  }
+  await attempts.insertMany([left, right, otherTenant, otherBooking]);
+  await attempts.createIndexes([BOOKING_BINDING_INDEX]);
+  const results = await Promise.all([
+    linkBookingAcknowledgement(attempts, left, 'shared-booking'),
+    linkBookingAcknowledgement(peer, right, 'shared-booking')
+  ]);
+  assert.deepEqual([...results].sort(), [false, true]);
+  const winner = results[0] ? left : right;
+  const loser = results[0] ? right : left;
+  assert.equal((await readBookingResolutionAttempt(peer, winner._id))?.bookingId, 'shared-booking');
+  assert.deepEqual(await readBookingResolutionAttempt(peer, loser._id), loser);
+  assert.equal(await linkBookingAcknowledgement(peer, otherTenant, 'shared-booking'), true);
+  assert.equal(await linkBookingAcknowledgement(attempts, otherBooking, 'different-booking'), true);
+});
+
+test('B21: proposals observed before cutoff cannot link after Mongo cutoff and their evidence survives', async (t) => {
+  const uri = process.env.BOOKING_RECOVERY_TEST_MONGO_URI;
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri));
+  const client = await MongoClient.connect(uri);
+  const db = client.db('booking_b21_cutoff_' + randomUUID().replaceAll('-', ''));
+  t.after(async () => { try { await db.dropDatabase(); } finally { await client.close(); } });
+  const attempts = db.collection<Residency7291Attempt>('attempts');
+  await attempts.createIndexes([BOOKING_BINDING_INDEX]);
+  const mongoTime = async () => (await db.command({ hello: 1 })).localTime.getTime() as number;
+  const cutoff = await mongoTime() + 1600;
+  const ack = attempt('cutoff-ack', cutoff);
+  ack.bookingDispatch = captureBookingDispatchSnapshot(ack.command, [], Date.now())!;
+  assert.ok(ack.bookingDispatch.leaseUntil > cutoff);
+  const operator = attempt('cutoff-operator', cutoff);
+  const owner = attempt('cutoff-owner-read', cutoff);
+  const review = classifyBookingDispatch(operator.command, operator.bookingDispatch!, [candidate(operator)], now - 10_000);
+  operator.bookingDispatch!.review = review;
+  await attempts.insertMany([ack, operator, owner]);
+  assert.equal(await expireBookingDispatch(attempts, ack), false);
+  // Hold the final write at the client boundary, then send the original filter to Mongo.
+  const updateOne: typeof attempts.updateOne = async (...args) => {
+    const update = args[1];
+    const linking = Array.isArray(update) && update[0]?.$set?.['bookingDispatch.linkedAt'] === '$$NOW';
+    const savingReview = !Array.isArray(update) && update.$set?.['bookingDispatch.review'];
+    if (linking || savingReview) {
+      const remaining = cutoff - await mongoTime();
+      assert.ok(remaining > 0);
+      await wait(remaining + 25);
+      assert.ok(await mongoTime() >= cutoff);
+    }
+    return attempts.updateOne(...args);
+  };
+  const delayed = new Proxy(attempts, {
+    get(target, key) {
+      if (key === 'updateOne') return updateOne;
+      const value = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    }
+  }) as Collection<Residency7291Attempt>;
+  const checkedAt = Date.now();
+  assert.ok(checkedAt < cutoff);
+  const [ackLinked, operatorLinked] = await Promise.all([
+    linkBookingAcknowledgement(delayed, ack, 'late-ack'),
+    adoptBookingDispatch(delayed, operator, { readResidency7291BookingHistory: async () =>
+      new Map([['booking-fixture', candidate(operator)]]) }, 'staff-reviewer',
+    { candidateId: 'booking-fixture', reason: 'checked source', evidenceDigest: review.candidateSetDigest }),
+    observeBookingDispatch(owner.command, owner.bookingDispatch!, owner._id, { readResidency7291BookingHistory: async () =>
+      new Map([['booking-fixture', candidate(owner)]]) }, delayed, true)
+  ]);
+  assert.deepEqual([ackLinked, operatorLinked], [false, false]);
+  await Promise.all([
+    retainLateBookingAck(attempts, ack, 'late-ack', checkedAt),
+    retainLateBookingAck(attempts, ack, 'late-ack', checkedAt)
+  ]);
+  for (const [row, bookingId] of [[ack, 'late-ack'], [operator, 'booking-fixture'], [owner, 'booking-fixture']] as const) {
+    const stored = await readBookingResolutionAttempt(attempts, row._id);
+    assert.equal(stored?.stage, BOOKING_EXPIRED);
+    assert.equal(stored?.bookingId, undefined);
+    assert.equal(stored?.bookingDispatch?.resolution, undefined);
+    assert.ok(stored!.bookingDispatch!.expiredAt!.getTime() >= cutoff);
+    const observations = stored!.bookingDispatch!.unknownHistory!;
+    assert.deepEqual(observations.map(entry => entry.state), [BOOKING_EXPIRED, 'LATE_RESULT_UNLINKED']);
+    assert.equal(observations[1].bookingId, bookingId);
+    assert.ok(observations[1].checkedAt.getTime() < cutoff);
+  }
 });

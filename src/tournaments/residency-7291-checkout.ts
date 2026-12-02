@@ -303,7 +303,8 @@ export async function settleResidency7291(input: {
 }
 
 export async function observeBookingDispatch(command: ResidencyEntryCommand, snapshot: BookingDispatchSnapshot,
-  _id: string, provider: VivaAdminService, attempts: Collection<Residency7291Attempt>, recoveryV2 = false) {
+  _id: string, provider: Pick<VivaAdminService, 'readResidency7291BookingHistory'>,
+  attempts: Collection<Residency7291Attempt>, recoveryV2 = false) {
   const now = Date.now();
   const slot = bookingDispatchReviewSlot(command, snapshot, now);
   if (!slot) return;
@@ -322,18 +323,20 @@ export async function observeBookingDispatch(command: ResidencyEntryCommand, sna
   if (claimed.modifiedCount !== 1) return;
   const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
   const checkedAt = Date.now();
+  const attempt = { _id, stage: 'BOOKING_DISPATCHED' as const, command, bookingDispatch: snapshot };
   if (recoveryV2 && checkedAt >= command.target.startsAt) {
-    const attempt = { _id, stage: 'BOOKING_DISPATCHED' as const, command, bookingDispatch: snapshot };
     if (history) await retainLateBookingReview(attempts, attempt, classifyBookingDispatch(command, snapshot, [...history.values()], checkedAt));
     else await expireBookingDispatch(attempts, attempt);
     return;
   }
   const review = history && checkedAt < lease
     && reviewBookingDispatch(command, snapshot, [...history.values()], checkedAt);
-  if (review) await attempts.updateOne({ ...guard, 'bookingDispatch.reviewLeaseUntil': lease },
+  if (!review) return;
+  const stored = await attempts.updateOne({ ...guard, 'bookingDispatch.reviewLeaseUntil': lease },
     { $set: { [field]: review }, $push: { 'bookingDispatch.unknownHistory': {
       state: review.state, checkedAt: new Date(review.checkedAt), readDigest: review.candidateSetDigest
     } } }, { writeConcern });
+  if (recoveryV2 && stored.modifiedCount !== 1) await retainLateBookingReview(attempts, attempt, review);
 }
 
 function isAuthoritativeAdmissionRefusal(failure: unknown): boolean {

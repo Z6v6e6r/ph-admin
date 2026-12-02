@@ -5,7 +5,7 @@ import { ResidencyIncludedEntry, type ResidencyEntryCommand } from './residency-
 import { VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
 import type { RequestUser } from '../common/rbac/request-user.interface';
 import { BOOKING_EXPIRED, adoptBookingDispatch, bookingLinkConflicts, bookingReviewer, expireBookingDispatch, parseBookingLinkRequest,
-  readBookingResolutionAttempt, requireBookingBindingIndex } from './residency-7291-booking-resolution';
+  readBookingResolutionAttempt } from './residency-7291-booking-resolution';
 import { observeBookingDispatch, readResidency7291Attempt, settleResidency7291 } from './residency-7291-checkout';
 import { ResidencyProviderSyncService } from '../subscriptions/residency-provider-sync.service';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
@@ -541,7 +541,6 @@ export class TournamentCheckoutService {
       await expireBookingDispatch(attempts, attempt);
       if (Date.now() < attempt.command.target.startsAt) {
         if (request) {
-          await requireBookingBindingIndex(attempts);
           await adoptBookingDispatch(attempts, attempt, this.vivaAdmin, reviewer, request);
           await expireBookingDispatch(attempts, attempt);
         } else {
