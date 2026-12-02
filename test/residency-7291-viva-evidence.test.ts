@@ -372,6 +372,9 @@ test('the zero checkout requests exactly one matched SERVICE with NO_PAYMENT and
     assert.equal(await store.recordBooking(manual, bookingId), true);
     assert.equal(await store.claimPaymentDispatch(manual, bookingId), true);
     assert.equal(await store.claimPaymentDispatch(manual, bookingId), false);
+    await assert.rejects(viva.createBookingPaymentCheckout({ ...checkout, beforeResidencyDispatch: async () => false }),
+      error => (error as { getResponse(): { code: string } }).getResponse().code === 'RESIDENCY_7291_CHECKOUT_DISABLED');
+    assert.deepEqual(creates, []);
     const created = await viva.createBookingPaymentCheckout(checkout);
     assert.equal(created.transactionId, transactionId);
     assert.equal(created.paid, undefined);

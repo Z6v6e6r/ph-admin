@@ -8,7 +8,10 @@ import { isAbsolute } from 'node:path';
  */
 export async function residencyAdmissionOpen(): Promise<boolean> {
   const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
-  if (filename === undefined) return true;
+  return filename === undefined || trustedResidencyAdmissionOpen(filename);
+}
+
+export async function trustedResidencyAdmissionOpen(filename: string): Promise<boolean> {
   if (!isAbsolute(filename)) return false;
   const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
   if (!file) return false;

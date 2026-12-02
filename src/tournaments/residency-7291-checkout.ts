@@ -38,7 +38,8 @@ export async function settleResidency7291(input: {
   canContinueDispatch: () => Promise<boolean>;
   releaseAdmissionBeforeDispatch?: () => Promise<boolean>;
   newDispatchEnabled: boolean;
-  pilotDeadlineMs?: number;
+  dispatchDeadlineMs?: number;
+  beforeProviderDispatch?: () => Promise<boolean>;
   bookingDispatchReviewEnabled?: boolean;
   bookingDispatchReviewOnly?: boolean;
   expectedAmountMinor?: number;
@@ -78,14 +79,23 @@ export async function settleResidency7291(input: {
     }
     return pending;
   }
-  const pilotWindowOpen = () => input.pilotDeadlineMs === undefined || Date.now() < input.pilotDeadlineMs;
+  const dispatchDeadlineOpen = () => input.dispatchDeadlineMs === undefined || Date.now() < input.dispatchDeadlineMs;
   const canDispatch = studio?.organizationId === organizationId && visitsBefore === visitsNow;
   const advance = async (stage: Stage, next: Stage, fields: Partial<Residency7291Attempt> = {}) => {
     const result = await attempts.updateOne({ _id, stage }, { $set: { stage: next, ...fields } }, { writeConcern });
     return result.modifiedCount === 1;
   };
+  const readBookingSnapshot = async () => {
+    const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
+    const snapshot = history && captureBookingDispatchSnapshot(command, [...history.values()], Date.now());
+    if (!snapshot || (input.dispatchDeadlineMs !== undefined && snapshot.preBookingIds.length)) return undefined;
+    return snapshot;
+  };
+  let bookingDispatch: BookingDispatchSnapshot | undefined;
   if (stage === 'UNPRICED') {
-    if (!canDispatch || !pilotWindowOpen() || !await quota.mayStart(command)) return pending;
+    if (!canDispatch || !dispatchDeadlineOpen() || !await quota.mayStart(command)) return pending;
+    if (input.bookingDispatchReviewEnabled && !(bookingDispatch = await readBookingSnapshot())) return pending;
+    if (!dispatchDeadlineOpen()) return pending;
     const decision = await quota.reserve(command, Date.now(), expectedAmountMinor);
     if (decision.kind === 'QUOTE_CHANGED') return { state: 'QUOTE_CHANGED' };
     if (decision.kind !== 'INCLUDED' && decision.kind !== 'HALF_PRICE') return pending;
@@ -112,12 +122,16 @@ export async function settleResidency7291(input: {
     return { state: 'ADMISSION_REFUSED' };
   }
   if (expectedAmountMinor !== undefined && amountMinor !== expectedAmountMinor) return { state: 'QUOTE_CHANGED' };
+  const refuseWithoutDispatch = async (stage: Stage) => {
+    if (!input.releaseAdmissionBeforeDispatch || !await advance(stage, 'REFUSED')) return false;
+    await releaseRefused();
+    return true;
+  };
   const rejectAdmission = async (stage: Stage, failure: unknown) => {
-    if (input.releaseAdmissionBeforeDispatch && isAuthoritativeAdmissionRefusal(failure)
-      && await advance(stage, 'REFUSED')) await releaseRefused();
+    if (isAuthoritativeAdmissionRefusal(failure)) await refuseWithoutDispatch(stage);
   };
   if (stage === 'ADMISSION_PREPARED') {
-    if (!canDispatch || !pilotWindowOpen() || !await advance(stage, 'ADMISSION_DISPATCHED')) return pending;
+    if (!canDispatch || !dispatchDeadlineOpen() || !await advance(stage, 'ADMISSION_DISPATCHED')) return pending;
     try {
       await input.formAdmission();
     } catch (failure) {
@@ -147,11 +161,13 @@ export async function settleResidency7291(input: {
   }
   if (stage === 'PREPARED') {
     if (!canDispatch || (!included && !studio?.onlinePaymentEnabled) || !await quota.mayStart(command)) return pending;
-    let bookingDispatch: BookingDispatchSnapshot | undefined;
     if (input.bookingDispatchReviewEnabled) {
-      const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
-      bookingDispatch = history && captureBookingDispatchSnapshot(command, [...history.values()], Date.now());
-      if (!bookingDispatch || (input.pilotDeadlineMs !== undefined && bookingDispatch.preBookingIds.length)) return pending;
+      if (!bookingDispatch || Date.now() >= bookingDispatch.startedAt + 8_000) {
+        bookingDispatch = await readBookingSnapshot();
+      }
+      if (!bookingDispatch) {
+        return await refuseWithoutDispatch(stage) ? { state: 'ADMISSION_REFUSED' } : pending;
+      }
     }
     try {
       if (!await input.claimAdmissionDispatch()) return pending;
@@ -161,13 +177,17 @@ export async function settleResidency7291(input: {
     }
     if (included && !await quota.ensureBookingDispatchClaim(command)) return pending;
     const dispatchBeforeMs = bookingDispatch && Math.min(
-      bookingDispatch.leaseUntil, command.target.startsAt, input.pilotDeadlineMs ?? Infinity);
+      bookingDispatch.leaseUntil, command.target.startsAt, input.dispatchDeadlineMs ?? Infinity);
     const dispatchWindowOpen = () => dispatchBeforeMs === undefined || Date.now() < dispatchBeforeMs;
     if (!dispatchWindowOpen() || !await advance(stage, 'BOOKING_DISPATCHED', bookingDispatch && { bookingDispatch })) return pending;
     if (!dispatchWindowOpen()) return pending;
     const booking = await provider.createExerciseBooking({ exerciseId: command.target.exerciseId,
       clientId: command.clientId, phone: input.phone, forbidRedirect: true,
-      ...(dispatchBeforeMs !== undefined ? { dispatchBeforeMs } : {}) });
+      ...(dispatchBeforeMs !== undefined ? { dispatchBeforeMs } : {}),
+      beforeResidencyDispatch: input.beforeProviderDispatch });
+    if (booking.outcome === 'REJECTED' && booking.reasonCode === 'RESIDENCY_7291_STOP_BEFORE_BOOKING_POST') {
+      return await refuseWithoutDispatch('BOOKING_DISPATCHED') ? { state: 'ADMISSION_REFUSED' } : pending;
+    }
     if (booking.outcome !== 'CREATED' || !dispatchWindowOpen()) return pending;
     bookingId = booking.bookingId;
     if (included && !await quota.recordBooking(command, bookingId)) return pending;
@@ -175,19 +195,19 @@ export async function settleResidency7291(input: {
     stage = 'BOOKING_LINKED';
   }
   if (stage === 'BOOKING_LINKED' && bookingId) {
-    if (!canDispatch || !pilotWindowOpen() || (!included && !studio?.onlinePaymentEnabled)) return pending;
+    if (!canDispatch || !dispatchDeadlineOpen() || (!included && !studio?.onlinePaymentEnabled)) return pending;
     const booking = await provider.readResidency7291Booking({ clientId: command.clientId,
       exerciseId: command.target.exerciseId, bookingId }).catch(() => undefined);
     if (!booking || !matchesActiveBooking(command, bookingId, booking)
       || booking.settled !== false || booking.transactionId != null
       || !await input.canContinueDispatch()
       || (included && !await quota.ensurePaymentDispatchClaim(command, bookingId))
-      || !pilotWindowOpen() || !await advance(stage, 'PAYMENT_DISPATCHED') || !pilotWindowOpen()) return pending;
+      || !dispatchDeadlineOpen() || !await advance(stage, 'PAYMENT_DISPATCHED') || !dispatchDeadlineOpen()) return pending;
     const checkout = await provider.createBookingPaymentCheckout({ clientId: command.clientId, clientPhone: input.phone,
       studioId: command.target.studioId, bookingIds: [bookingId], paymentMethod: included ? 'NO_PAYMENT' : 'SMS',
       amountMinor, baseAmountMinor: command.target.basePriceMinor, discountAmountMinor: command.target.basePriceMinor - amountMinor,
       discountReason, productId: VIVA_RESIDENT_DAY_SERVICE, exactResidencyService: true,
-      dispatchBeforeMs: input.pilotDeadlineMs }).catch(() => undefined);
+      dispatchBeforeMs: input.dispatchDeadlineMs, beforeResidencyDispatch: input.beforeProviderDispatch }).catch(() => undefined);
     if (!checkout?.transactionId) return pending;
     if (included && !await quota.recordPayment(command, bookingId, checkout.transactionId)) return pending;
     if (!await advance('PAYMENT_DISPATCHED', 'PAYMENT_LINKED', { transactionId: checkout.transactionId })) return pending;
@@ -238,8 +258,8 @@ export async function settleResidency7291(input: {
   if (observed.transaction.status === 'WAITING' && stage === 'PAYMENT_LINKED' && canDispatch
     && matchesWire(command, linked, observed.transaction, observed.booking, true)
     && await input.canContinueDispatch()
-    && pilotWindowOpen() && await advance('PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED') && pilotWindowOpen()) {
-    try { await provider.confirmResidencyZeroTransaction(transactionId, input.pilotDeadlineMs); } catch { return pending; }
+    && dispatchDeadlineOpen() && await advance('PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED') && dispatchDeadlineOpen()) {
+    try { await provider.confirmResidencyZeroTransaction(transactionId, input.dispatchDeadlineMs, input.beforeProviderDispatch); } catch { return pending; }
     observed = await read().catch(() => undefined);
   }
   if (!observed || !record(observed.transaction) || !record(observed.booking)

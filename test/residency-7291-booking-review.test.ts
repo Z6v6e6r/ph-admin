@@ -282,3 +282,34 @@ test('the original included checkout collects advisory evidence without claiming
   assert.equal(f.attempt.bookingDispatch?.review?.state, 'CANDIDATE');
   assert.equal(f.counts().creates, 0);
 });
+
+test('adapter checks scoped STOP after async preparation for booking and zero confirm', async t => {
+  t.mock.method(Date, 'now', () => start);
+  const flag = 'SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED';
+  const old = process.env[flag];
+  process.env[flag] = 'true';
+  t.after(() => { if (old === undefined) delete process.env[flag]; else process.env[flag] = old; });
+  let isOpen = true;
+  const phases: string[] = [];
+  const service = new VivaAdminService();
+  const close = async () => { isOpen = false; return 'fixture-token'; };
+  Object.assign(service, {
+    resolveAccessToken: async () => 'fixture-token',
+    getResolvedSettings: async () => {
+      phases.push('settings');
+      isOpen = false;
+      return { config: { baseUrl: 'https://api.vivacrm.ru' } };
+    },
+    requireAccessToken: close,
+    fetchAdminJsonWithBody: async () => assert.fail('STOP must not reach Viva POST')
+  });
+  const readGate = async () => { phases.push('read-gate'); return isOpen; };
+  assert.deepEqual(await service.createExerciseBooking({
+    exerciseId: command.target.exerciseId, clientId: command.clientId, phone: ['+7', '0000000000'].join(''),
+    dispatchBeforeMs: start + 5_000, beforeResidencyDispatch: readGate
+  }), { outcome: 'REJECTED', reasonCode: 'RESIDENCY_7291_STOP_BEFORE_BOOKING_POST' });
+  isOpen = true;
+  await assert.rejects(() => service.confirmResidencyZeroTransaction('fixture-tx', start + 5_000, readGate),
+    error => (error as { getResponse(): { code: string } }).getResponse().code === 'RESIDENCY_7291_CHECKOUT_DISABLED');
+  assert.deepEqual(phases, ['settings', 'read-gate', 'settings', 'read-gate']);
+});

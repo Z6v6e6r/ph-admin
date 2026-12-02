@@ -1,5 +1,8 @@
 import * as assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
+import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { RESIDENCY_ENTRY_INDEXES } from '../src/tournaments/residency-included-entry';
 import { VIVA_RESIDENT_DAY_SERVICE } from '../src/tournaments/residency-7291-viva-evidence';
 import { type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
@@ -23,7 +26,7 @@ const transactionId = 'fixture-transaction';
 const organizationId = 'fixture-organization';
 const paymentUrl = 'https://pay.vivacrm.ru/fixture';
 
-function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: number; linkedBooking?: boolean; cancelled?: boolean; expiresAfterBooking?: boolean; hasHistory?: boolean } = {}) {
+function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: number; linkedBooking?: boolean; cancelled?: boolean; expiresAfterBooking?: boolean; hasHistory?: boolean; otherType?: boolean; dispatchDeadlineMs?: number; stopBeforePost?: () => Promise<void> } = {}) {
   const now = Date.now();
   let timeShift = 0;
   t.mock.method(Date, 'now', () => now + timeShift);
@@ -52,7 +55,7 @@ function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: num
     tournament: { id: pilot.tournamentId }, mappingChecks: []
   };
   const exercise = {
-    id: pilot.exerciseId, studio: { id: pilot.studioId }, direction: { id: 7291 }, type: { id: 839 },
+    id: pilot.exerciseId, studio: { id: pilot.studioId }, direction: { id: 7291 }, type: { id: options.otherType ? 840 : 839 },
     timeFrom: new Date(now + 3_600_000).toISOString(), timeTo: new Date(now + 9_000_000).toISOString()
   };
   const effects = { providerReads: 0, rightReads: 0, ledgerReads: 0, attemptWrites: 0, admissions: 0, claims: 0, bookings: 0, payments: 0, historyReads: 0 };
@@ -86,6 +89,10 @@ function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: num
       effects.claims++;
       operation!.providerCreateAttemptedAt = new Date(now).toISOString();
       return true;
+    },
+    abortResidency7291Preclaim: async () => {
+      Object.assign(operation!, { state: 'FAILED', ownerNoDispatch: true });
+      delete operation!.providerCreateAttemptedAt;
     },
     bindTournamentSubscriptionCopay: async () => 'PAYMENT_PENDING',
     residency7291Collections: async () => ({
@@ -132,15 +139,19 @@ function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: num
         exerciseDirection: { id: 7291 }, exerciseType: { id: 839 }, isCancelled: false
       }]]) : new Map();
     },
-    createExerciseBooking: async (input: { exerciseId: string; clientId: string }) => {
+    createExerciseBooking: async (input: { exerciseId: string; clientId: string; beforeResidencyDispatch: () => Promise<boolean> }) => {
       assert.equal(input.exerciseId, pilot.exerciseId);
       assert.equal(input.clientId, pilot.clientId);
+      await options.stopBeforePost?.();
+      if (!await input.beforeResidencyDispatch()) {
+        return { outcome: 'REJECTED', reasonCode: 'RESIDENCY_7291_STOP_BEFORE_BOOKING_POST' };
+      }
       effects.bookings++;
       if (options.expiresAfterBooking) timeShift = 600_000;
       return options.linkedBooking ? { outcome: 'CREATED', bookingId } : { outcome: 'UNKNOWN' };
     },
     createBookingPaymentCheckout: async (input: { dispatchBeforeMs: number }) => {
-      assert.equal(input.dispatchBeforeMs, now + 600_000);
+      assert.equal(input.dispatchBeforeMs, now + (options.dispatchDeadlineMs ?? 600_000));
       assert.equal(options.linkedBooking, true, 'unknown booking must not start a payment');
       effects.payments++;
       return { transactionId };
@@ -293,6 +304,7 @@ test('7291 freezes the approved tariff and rejects pre-existing Viva bookings be
   process.env[pilotKey] = approved;
   assert.equal((await f.start()).state, 'PENDING_CONFIRMATION');
   assert.equal(f.effects.historyReads, 1);
+  assert.equal(f.effects.admissions, 0);
   assert.equal(f.effects.claims, 0);
   assert.equal(f.effects.bookings, 0);
   assert.equal(f.effects.payments, 0);
@@ -313,4 +325,83 @@ test('registration readback identifies a resident-day copay independently of Viv
   assert.equal(result.residentDayCheckout, true);
   operation.ownerCommand.residency7291 = false;
   assert.equal((await service.getPublicRegistrationByTournamentRef(pilot.exerciseId, operation.phone)).residentDayCheckout, undefined);
+});
+
+async function publicControl(t: TestContext) {
+  const name = 'SUBSCRIPTIONS_RESIDENCY_7291_PUBLIC_CONTROL_FILE';
+  const original = process.env[name];
+  const directory = await mkdtemp(join(tmpdir(), 'cup-7291-public-'));
+  const path = join(directory, 'mode');
+  process.env[name] = path;
+  t.after(async () => {
+    if (original === undefined) delete process.env[name];
+    else process.env[name] = original;
+    await rm(directory, { recursive: true, force: true });
+  });
+  return { path, directory, write: (mode: string) => writeFile(path, mode, { mode: 0o600 }) };
+}
+
+test('public 7291 requires a trusted OPEN file and supports an eligible owner outside the pilot', async t => {
+  const f = fixture(t, { linkedBooking: true, dispatchDeadlineMs: 3_600_000 });
+  const control = await publicControl(t);
+  const oldPilot = JSON.parse(process.env[pilotKey]!);
+  // A stale pilot tuple cannot accidentally override a separately configured public STOP.
+  assert.equal((await f.quote()).state, 'PENDING_CONFIRMATION');
+  const alternate = join(control.directory, 'other');
+  await writeFile(alternate, 'open', { mode: 0o600 });
+  await symlink(alternate, control.path);
+  assert.equal((await f.quote()).state, 'PENDING_CONFIRMATION');
+  await rm(control.path);
+  await control.write('open');
+  await chmod(control.path, 0o666);
+  assert.equal((await f.quote()).state, 'PENDING_CONFIRMATION');
+  await chmod(control.path, 0o600);
+  process.env[pilotKey] = JSON.stringify({ ...oldPilot, clientId: 'other-owner' });
+  assert.deepEqual(await f.quote(), { state: 'READY', amountMinor: 79000, included: false });
+  assert.equal((await f.start()).paymentUrl, paymentUrl);
+  await control.write('stop');
+  assert.equal((await f.quote()).state, 'PENDING_CONFIRMATION');
+  assert.equal((await f.start()).paymentUrl, undefined);
+  assert.equal((await f.reconcile()).state, 'PAYMENT_PENDING');
+  assert.equal(f.effects.bookings, 1);
+  assert.equal(f.effects.payments, 1);
+});
+
+test('public 7291 checks the exact Viva type before resolving a right or creating a booking', async t => {
+  const f = fixture(t, { otherType: true });
+  const control = await publicControl(t);
+  await control.write('open');
+  await assert.rejects(() => f.quote(), error => (error as { getResponse(): { code: string } }).getResponse().code
+    === 'RESIDENCY_7291_TARGET_UNVERIFIED');
+  await assert.rejects(() => f.start(), error => (error as { getResponse(): { code: string } }).getResponse().code
+    === 'RESIDENCY_7291_TARGET_UNVERIFIED');
+  assert.equal(f.effects.admissions, 0);
+  assert.equal(f.effects.bookings, 0);
+});
+
+test('public 7291 gives the included price for unused quota and rejects a stale discounted request', async t => {
+  const f = fixture(t, { used: false });
+  const control = await publicControl(t);
+  await control.write('open');
+  delete process.env[pilotKey];
+  assert.deepEqual(await f.quote(), { state: 'READY', amountMinor: 0, included: true });
+  await assert.rejects(() => f.start(), error => (error as { getResponse(): { code: string } }).getResponse().code
+    === 'RESIDENCY_7291_QUOTE_CHANGED');
+  assert.equal(f.effects.attemptWrites, 0);
+  assert.equal(f.effects.bookings, 0);
+});
+
+test('a provider adapter STOP before any booking POST records a proven refusal and cannot be replayed', async t => {
+  const control = await publicControl(t);
+  const f = fixture(t, { stopBeforePost: () => control.write('stop') });
+  await control.write('open');
+  const refused = (error: unknown) => (error as { getResponse(): { code: string } }).getResponse().code
+    === 'RESIDENCY_7291_ADMISSION_REFUSED';
+  await assert.rejects(() => f.start(), refused);
+  assert.equal(f.currentAttempt()?.stage, 'REFUSED');
+  assert.equal(f.effects.admissions, 1);
+  assert.equal(f.effects.bookings, 0);
+  assert.equal(f.effects.payments, 0);
+  await assert.rejects(() => f.start(), refused);
+  assert.equal(f.effects.admissions, 1);
 });
