@@ -292,7 +292,9 @@ x-cup-game-restrictions-token: <GAME_RESTRICTIONS_INTEGRATION_TOKEN>
 
 ```sh
 npx tsc -p tsconfig.build.json --noEmit --incremental false
-npm run test:game-restrictions
+npx ts-node test/game-restrictions.service.test.ts
+npx ts-node test/game-level-eligibility.test.ts
+node --test test/game-restrictions-admin-ui.test.mjs test/training-restrictions-admin-ui.test.mjs
 npm run build
 ```
 
