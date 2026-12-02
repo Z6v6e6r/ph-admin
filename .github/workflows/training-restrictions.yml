@@ -53,6 +53,7 @@ jobs:
         run: |
           node --test test/training-catalog-chain.test.mjs
           node --test test/training-catalog-readonly-check.test.mjs
+          node --test test/training-catalog-strict-read.test.mjs
       - name: Start disposable Mongo replica set
         run: |
           docker run --detach --name phab-training-mongo --publish 127.0.0.1:27020:27017 mongo:7 --replSet rs0 --bind_ip_all

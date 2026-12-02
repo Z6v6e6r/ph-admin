@@ -60,13 +60,23 @@ export function normalizeType(record) {
   const raw = record.typeId ?? record.id;
   const typeId = Number(raw);
   if (!Number.isFinite(typeId) || !Number.isInteger(typeId) || typeId <= 0) return null;
+  // LEVEL-02 RC-DIRECTION-COUNT: the provider shape counts `directions`, the CUP shape
+  // carries the normalised `directionCount`. Ignoring the normalised field turns a known
+  // count into zero and makes the two shapes disagree about the same type.
+  const directions = Array.isArray(record.directions) ? record.directions : null;
+  const normalizedCount = Number(record.directionCount);
+  const directionCount = directions && directions.length > 0
+    ? directions.length
+    : Number.isInteger(normalizedCount) && normalizedCount >= 0
+      ? normalizedCount
+      : 0;
   return {
     typeId,
     name: String(record.name ?? ''),
     format: String(record.format ?? 'UNKNOWN').toUpperCase(),
     deleted: record.deleted === true,
     showToUser: record.showToUser !== false,
-    directionCount: Array.isArray(record.directions) ? record.directions.length : 0
+    directionCount
   };
 }
 
