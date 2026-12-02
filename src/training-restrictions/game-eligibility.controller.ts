@@ -3,6 +3,7 @@ import { BadRequestException, Body, ConflictException, Controller, ForbiddenExce
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { SkipAdminMutationAudit } from '../common/observability/admin-audit.decorator';
 import { Roles } from '../common/rbac/roles.decorator';
+import { GameRestrictionsService } from '../game-restrictions/game-restrictions.service';
 import { PlayerRatingsService } from '../player-ratings/player-ratings.service';
 import { normalizeRatingNumeric, ratingNumericToGrade } from '../player-ratings/player-ratings.types';
 import { EvaluateGameEligibilityDto } from './dto/evaluate-game-eligibility.dto';
@@ -11,7 +12,10 @@ import { trainingRestrictionsTenantId, TrainingEligibilityResult } from './train
 @Controller('internal/game-eligibility')
 @Roles()
 export class GameEligibilityController {
-  constructor(private readonly ratings: PlayerRatingsService) {}
+  constructor(
+    private readonly ratings: PlayerRatingsService,
+    private readonly gameRestrictions: GameRestrictionsService
+  ) {}
 
   @Post('evaluate')
   @SkipAdminMutationAudit()
@@ -31,7 +35,10 @@ export class GameEligibilityController {
     const tenantId = trainingRestrictionsTenantId();
     if (input.tenantId !== tenantId) throw new ForbiddenException({ code: 'GAME_ELIGIBILITY_TENANT_MISMATCH' });
     if (!input.clientId.trim()) throw new BadRequestException({ code: 'PLAYER_IDENTITY_REQUIRED' });
-    const mode = process.env.GAME_LEVEL_GUARD_MODE || 'off';
+    // The CUP setting is authoritative once it exists; the environment value is the
+    // bootstrap/default for installations that never opened «Уровень → Ограничения игр».
+    const resolved = await this.gameRestrictions.resolveGuardMode();
+    const mode = resolved.mode.toLowerCase();
     if (!['off', 'shadow', 'enforce'].includes(mode)) throw new ServiceUnavailableException({ code: 'GAME_LEVEL_MODE_INVALID' });
     if ((input.minLevel === null) !== (input.maxLevel === null)
       || (input.minLevel !== null && input.maxLevel !== null && input.minLevel > input.maxLevel)) {
