@@ -1,6 +1,7 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { MongoClient, Db } from 'mongodb';
 import { isDeepStrictEqual } from 'node:util';
+import { residencyAdmissionOpen } from './residency-admission-control';
 import { RESIDENCY_PRODUCT_ID, residencyBookingPolicyBlockers } from './residency-booking-policy';
 import { validateStoredSubscriptionPolicyPublication, validateStoredSubscriptionProviderMapping,
   validateStoredSubscriptionProjectionFence } from './subscription-runtime-contracts';
@@ -219,6 +220,12 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
         validateStoredSubscriptionProviderMapping(nextMapping); validateStoredSubscriptionProjectionFence(nextFence);
         const next = { ...observation, revision: (existing?.revision ?? 0) + 1,
           createdAt: existing?.createdAt ?? observation.createdAt };
+        // Keep exact replays and existing denials/refunds usable. Check again on
+        // each MongoDB transaction attempt, immediately before its first write.
+        if ((!existing || observation.facts.eligible)
+          && !await withinResidencyDeadline(residencyAdmissionOpen, deadline)) {
+          residencyFailure('ADMISSION_STOPPED');
+        }
         const m = await db.collection('subscription_provider_mappings').replaceOne(
           { mappingId: snapshot.mapping.mappingId, revision: snapshot.mapping.revision }, nextMapping, { session });
         const f = await db.collection('subscription_projection_fences').replaceOne(

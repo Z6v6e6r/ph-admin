@@ -4,6 +4,7 @@ import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
+import { residencyAdmissionOpen } from './residency-admission-control';
 import { RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
 import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
@@ -70,13 +71,19 @@ export class ResidencyProviderSyncService {
       { providerTransactionId: dto.providerTransactionId, publicPayment: true });
     const existing = await readback();
     if (existing) return { active: true, activated: false };
-    if (!activate) return { active: false, activated: false };
+    if (!activate || !await withinResidencyDeadline(residencyAdmissionOpen, Date.now() + 3000)) {
+      return { active: false, activated: false };
+    }
     if (process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate') residencyFailure('PUBLIC_ACTIVATION_DISABLED');
     let acknowledged = false;
     try {
       await this.refreshOwned(actor, dto.clientSubscriptionId, dto.providerTransactionId, true);
       acknowledged = true;
-    } catch {
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException
+        && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_ADMISSION_STOPPED') {
+        return { active: Boolean(await readback()), activated: false };
+      }
       // An ambiguous write response is reconciled by exact persisted evidence.
     }
     const confirmed = await readback();
