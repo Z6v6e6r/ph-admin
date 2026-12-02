@@ -83,11 +83,13 @@ const sha256File = (path) => createHash('sha256').update(readFileSync(path)).dig
 
 // --- Preconditions -------------------------------------------------------------------
 const headSha = run('git', ['rev-parse', 'HEAD']).trim();
-const expectedSha = readFlag('--sha', headSha);
-if (headSha !== expectedSha) {
-  console.error(`HEAD ${headSha} does not match the expected candidate ${expectedSha}`);
+const requestedSha = readFlag('--sha', headSha);
+if (!headSha.startsWith(requestedSha) || requestedSha.length < 7) {
+  console.error(`HEAD ${headSha} does not match the expected candidate ${requestedSha}`);
   process.exit(3);
 }
+// Always record and package the full object name, even when the caller used an abbreviation.
+const expectedSha = headSha;
 const dirty = run('git', ['status', '--porcelain']).trim();
 if (dirty) {
   console.error(`refusing to package a dirty tree:\n${dirty}`);
