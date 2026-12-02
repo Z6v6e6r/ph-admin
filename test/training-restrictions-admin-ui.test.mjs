@@ -18,7 +18,7 @@ function bands(text) {
 
 test('UI mounts only when the admin flag and read permission allow it', () => {
   assert.match(source, /trainingRestrictionsAdminEnabled/);
-  assert.match(source, /if \(!canRead\) return;/);
+  assert.match(source, /if \(!canReadTraining && !canReadGames\) return;/);
   assert.match(source, /training-restrictions:read/);
   assert.match(source, /training-restrictions:write/);
   assert.match(source, /roles\.indexOf\('SUPER_ADMIN'\)/);
@@ -107,9 +107,9 @@ test('keyboard, modal and mobile behaviour follow the existing admin patterns', 
 });
 
 test('write actions are disabled without training-restrictions:write', () => {
-  assert.match(source, /canWrite \? '' : ' disabled'/);
-  assert.match(source, /data-tr-refresh-catalog[^']*' \+ \(canWrite && !state\.refreshing \? '' : ' disabled'\)/);
-  assert.match(source, /if \(!canWrite \|\| state\.refreshing\) return;/);
+  assert.match(source, /canWriteTraining \? '' : ' disabled'/);
+  assert.match(source, /data-tr-refresh-catalog[^']*' \+ \(canWriteTraining && !state\.refreshing \? '' : ' disabled'\)/);
+  assert.match(source, /if \(!canWriteTraining \|\| state\.refreshing\) return;/);
 });
 
 test('the refresh control reports loading, the last successful update and errors', () => {

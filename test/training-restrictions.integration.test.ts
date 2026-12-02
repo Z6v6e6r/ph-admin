@@ -258,7 +258,11 @@ async function main(): Promise<void> {
     const afterNewType = await request('/admin/training-restrictions');
     const newType = afterNewType.json.types.find((type: any) => type.typeId === 2572);
     assert.ok(newType);
+    assert.equal(newType.format, 'GROUP', 'the new Viva group type keeps its provider format');
     assert.equal(newType.restricted, false);
+    const untouched605 = afterNewType.json.types.find((type: any) => type.typeId === 605);
+    assert.equal(untouched605.rule.minLevel, 2, 'an unrelated new GROUP type never moves an existing range');
+    assert.equal(untouched605.rule.maxLevel, 4);
     assert.equal((await evaluate({ vivaTypeId: 2572, clientId: 'client-1' })).json.code, 'UNRESTRICTED');
 
     // 6b. A repeated provider record never duplicates a CUP row or a rule target.
@@ -277,6 +281,9 @@ async function main(): Promise<void> {
       1,
       'the stored snapshot keeps one record per Viva type id'
     );
+    assert.equal(storedSnapshot?.providerRequest?.method, 'GET', 'LEVEL-D03: the snapshot is read-only provenance');
+    const storedIds = storedSnapshot?.types.map((type: any) => type.typeId) ?? [];
+    assert.equal(new Set(storedIds).size, storedIds.length, 'the stored snapshot never keeps duplicate type ids');
     viva.types.splice(viva.types.indexOf(repeatedNewType), 1);
 
     // 7. Rename keeps the rule; removing the range makes the type unrestricted.

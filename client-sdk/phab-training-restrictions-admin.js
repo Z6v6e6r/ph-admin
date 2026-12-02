@@ -13,6 +13,12 @@
     { grade: 'B+', below: 5.5 },
     { grade: 'A', below: null }
   ];
+  var GAME_MODES = [
+    { id: 'OFF', title: 'OFF — выключено', hint: 'Ограничения игр не применяются. Подтверждённые участия и оплаты не меняются.' },
+    { id: 'SHADOW', title: 'SHADOW — наблюдение', hint: 'Решение рассчитывается, но новая запись продолжается; режим для сверки перед включением.' },
+    { id: 'ENFORCE', title: 'ENFORCE — проверка включена', hint: 'Отказ по уровню блокирует новую запись. Существующие участия, оплаты и replay сохраняются.' }
+  ];
+  var GAME_CORRIDOR_MAX = 6;
 
   if (window.__PHAB_TRAINING_RESTRICTIONS_BOOTSTRAPPED__) return;
   window.__PHAB_TRAINING_RESTRICTIONS_BOOTSTRAPPED__ = true;
@@ -47,6 +53,50 @@
     if (!rule) return 'Без ограничения';
     return gradeFor(rule.minLevel) + ' — ' + gradeFor(rule.maxLevel) +
       ' (' + formatNumber(rule.minLevel) + '–' + formatNumber(rule.maxLevel) + ')';
+  }
+
+
+  function gameModeMeta(mode) {
+    for (var i = 0; i < GAME_MODES.length; i += 1) {
+      if (GAME_MODES[i].id === mode) return GAME_MODES[i];
+    }
+    return GAME_MODES[0];
+  }
+
+  function roundLevel(value) {
+    return Math.round(Number(value) * 100000) / 100000;
+  }
+
+  function gameRange(organizerLevel, corridor) {
+    var level = Number(organizerLevel);
+    if (!Number.isFinite(level) || level < 1 || level > 7 || !corridor) return null;
+    var lower = Number(corridor.lowerOffset);
+    var upper = Number(corridor.upperOffset);
+    if (!Number.isFinite(lower) || !Number.isFinite(upper)) return null;
+    var rawMin = roundLevel(level - lower);
+    var rawMax = roundLevel(level + upper);
+    var minLevel = Math.max(1, rawMin);
+    var maxLevel = Math.min(7, rawMax);
+    return {
+      organizerLevel: level,
+      minLevel: minLevel,
+      maxLevel: maxLevel,
+      minGrade: gradeFor(minLevel),
+      maxGrade: gradeFor(maxLevel),
+      clampedLower: rawMin < 1,
+      clampedUpper: rawMax > 7
+    };
+  }
+
+  function gameRangeLabel(range) {
+    if (!range) return 'Коридор не задан';
+    return gradeFor(range.minLevel) + ' — ' + gradeFor(range.maxLevel) +
+      ' (' + formatNumber(range.minLevel) + '–' + formatNumber(range.maxLevel) + ')';
+  }
+
+  function corridorLabel(corridor) {
+    if (!corridor) return 'Коридор не задан';
+    return '−' + formatNumber(corridor.lowerOffset) + ' / +' + formatNumber(corridor.upperOffset);
   }
 
   function formatTime(value) {
@@ -150,14 +200,30 @@
       '.phab-tr-hint{font-size:11px;color:rgba(51,0,32,.56);line-height:1.45}',
       '.phab-tr-error{color:#8f1f1f;font-size:12px;font-weight:700;min-height:16px;margin:6px 0}',
       '.phab-tr-editor-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin-top:14px}',
-      '@media(max-width:820px){.phab-tr-table thead{display:none}.phab-tr-table tr{display:grid;grid-template-columns:1fr;gap:2px;padding:12px 14px;border-top:1px solid rgba(51,0,32,.08)}.phab-tr-table td{border:0;padding:2px 0}.phab-tr-actions{margin-top:6px}.phab-tr-hero{padding:16px}.phab-tr-chips{justify-content:flex-start}.phab-tr-audit-row{grid-template-columns:1fr;gap:4px}.phab-tr-audit-time{white-space:normal}.phab-tr-two{grid-template-columns:1fr}}'
+      '.phab-tr-settings-grid{display:grid;grid-template-columns:minmax(220px,1fr) minmax(260px,1fr);gap:14px}',
+      '.phab-tr-settings-panel{padding:16px}',
+      '.phab-tr-settings-panel h3{margin:0 0 4px;font:800 15px/1.2 "Druk Wide","Unbounded",sans-serif}',
+      '.phab-tr-settings-panel p{margin:0 0 12px;font-size:11px;line-height:1.45;color:rgba(51,0,32,.62)}',
+      '.phab-tr-segmented{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}',
+      '.phab-tr-segmented label{display:flex;align-items:center;gap:6px;border:1px solid rgba(51,0,32,.16);border-radius:999px;padding:7px 10px;font-size:11px;font-weight:700;cursor:pointer;background:#fff}',
+      '.phab-tr-segmented input{accent-color:#330020}',
+      '.phab-tr-corridor-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}',
+      '.phab-tr-preview-box{padding:12px;border-radius:14px;background:rgba(182,253,255,.3);border:1px solid rgba(51,0,32,.1)}',
+      '.phab-tr-preview-box strong{display:block;font-size:16px;margin-bottom:2px}',
+      '.phab-tr-preview-box small{display:block;color:rgba(51,0,32,.6);font-size:10px;line-height:1.4}',
+      '.phab-tr-inline-note{margin:10px 0 0;padding:10px 12px;border-radius:12px;background:rgba(255,200,90,.16);border:1px solid rgba(190,140,20,.24);font-size:11px;line-height:1.45;color:rgba(51,0,32,.72)}',
+      '.phab-tr-check{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;margin:4px 0 10px}',
+      '.phab-tr-check input{accent-color:#330020}',
+      '@media(max-width:820px){.phab-tr-table thead{display:none}.phab-tr-table tr{display:grid;grid-template-columns:1fr;gap:2px;padding:12px 14px;border-top:1px solid rgba(51,0,32,.08)}.phab-tr-table td{border:0;padding:2px 0}.phab-tr-actions{margin-top:6px}.phab-tr-hero{padding:16px}.phab-tr-chips{justify-content:flex-start}.phab-tr-audit-row{grid-template-columns:1fr;gap:4px}.phab-tr-audit-time{white-space:normal}.phab-tr-two{grid-template-columns:1fr}.phab-tr-settings-grid{grid-template-columns:1fr}.phab-tr-corridor-row{grid-template-columns:1fr}}'
     ].join('\n');
     document.head.appendChild(style);
   }
 
   function mount(attempt) {
     var cfg = window.__PHAB_ADMIN_CONFIG__ || {};
-    if (!cfg.trainingRestrictionsAdminEnabled) return;
+    var trainingEnabled = Boolean(cfg.trainingRestrictionsAdminEnabled);
+    var gamesEnabled = Boolean(cfg.gameRestrictionsAdminEnabled);
+    if (!trainingEnabled && !gamesEnabled) return;
     var root = document.querySelector(cfg.mountSelector || '#phab-admin-root');
     var shell = root && root.querySelector('.phab-admin-player-ratings-section');
     if (!root || !shell) {
@@ -170,11 +236,17 @@
     var ratingsSection = shell.parentElement;
     var permissions = Array.isArray(cfg.permissions) ? cfg.permissions : [];
     var roles = Array.isArray(cfg.roles) ? cfg.roles : [];
-    var canRead = permissions.indexOf('*') >= 0 || permissions.indexOf('training-restrictions:read') >= 0 ||
-      roles.indexOf('SUPER_ADMIN') >= 0 || roles.indexOf('MANAGER') >= 0;
-    var canWrite = permissions.indexOf('*') >= 0 || permissions.indexOf('training-restrictions:write') >= 0 ||
-      roles.indexOf('SUPER_ADMIN') >= 0;
-    if (!canRead) return;
+    var isSuperAdmin = permissions.indexOf('*') >= 0 || roles.indexOf('SUPER_ADMIN') >= 0;
+    var isManager = roles.indexOf('MANAGER') >= 0;
+    var canReadTraining = trainingEnabled &&
+      (isSuperAdmin || permissions.indexOf('training-restrictions:read') >= 0 || isManager);
+    var canWriteTraining = trainingEnabled &&
+      (isSuperAdmin || permissions.indexOf('training-restrictions:write') >= 0);
+    var canReadGames = gamesEnabled &&
+      (isSuperAdmin || permissions.indexOf('game-restrictions:read') >= 0);
+    var canWriteGames = gamesEnabled &&
+      (isSuperAdmin || permissions.indexOf('game-restrictions:write') >= 0);
+    if (!canReadTraining && !canReadGames) return;
 
     var apiBase = String(cfg.apiBaseUrl || '').replace(/\/+$/, '');
 
@@ -239,15 +311,38 @@
       eventsTypeId: null,
       editor: null,
       toast: '',
-      toastTimer: null
+      toastTimer: null,
+      game: {
+        loading: false,
+        loaded: false,
+        error: '',
+        overview: null,
+        events: [],
+        eventsLoading: false,
+        eventsError: '',
+        eventsBefore: null,
+        form: null,
+        previewLevel: '4',
+        saving: false,
+        formError: ''
+      }
     };
 
     var subnav = document.createElement('div');
     subnav.className = 'phab-tr-subnav';
     subnav.innerHTML =
       '<button type="button" class="phab-tr-subnav-btn" data-tr-view="players" aria-current="true">Игроки</button>' +
-      '<button type="button" class="phab-tr-subnav-btn" data-tr-view="restrictions" aria-current="false">Ограничения тренировок</button>' +
-      '<span class="phab-tr-subnav-note">Правило действует на тип Viva, пока обе границы установлены</span>';
+      (canReadTraining
+        ? '<button type="button" class="phab-tr-subnav-btn" data-tr-view="restrictions" aria-current="false">Ограничения тренировок</button>'
+        : '') +
+      (canReadGames
+        ? '<button type="button" class="phab-tr-subnav-btn" data-tr-view="games" aria-current="false">Ограничения игр</button>'
+        : '') +
+      '<span class="phab-tr-subnav-note">' +
+      (canReadGames
+        ? 'Ограничения игр и тренировок независимы'
+        : 'Правило действует на тип Viva, пока обе границы установлены') +
+      '</span>';
     ratingsSection.insertBefore(subnav, shell);
 
     var page = document.createElement('div');
@@ -255,16 +350,24 @@
     page.hidden = true;
     ratingsSection.appendChild(page);
 
+    var gamePage = document.createElement('div');
+    gamePage.className = 'phab-tr-page';
+    gamePage.hidden = true;
+    ratingsSection.appendChild(gamePage);
+
     var lastFocus = null;
 
     function setView(view) {
       var restrictions = view === 'restrictions';
-      shell.style.display = restrictions ? 'none' : '';
+      var games = view === 'games';
+      shell.style.display = restrictions || games ? 'none' : '';
       page.hidden = !restrictions;
+      gamePage.hidden = !games;
       Array.prototype.forEach.call(subnav.querySelectorAll('[data-tr-view]'), function (button) {
         button.setAttribute('aria-current', button.getAttribute('data-tr-view') === view ? 'true' : 'false');
       });
       if (restrictions && !state.loaded && !state.loading) void loadOverview(false);
+      if (games && !state.game.loaded && !state.game.loading) void loadGame(false);
     }
 
     subnav.addEventListener('click', function (event) {
@@ -283,8 +386,10 @@
       state.toastTimer = window.setTimeout(function () {
         state.toast = '';
         render();
+        if (!gamePage.hidden) renderGame();
       }, 4200);
       render();
+      if (!gamePage.hidden) renderGame();
     }
 
     function catalogTone(view) {
@@ -333,8 +438,8 @@
           (rule ? '<div class="phab-tr-hint">Обновлено ' + escapeHtml(formatTime(rule.updatedAt)) + '</div>' : '') +
           '</td>' +
           '<td><div class="phab-tr-actions">' +
-          '<button type="button" class="phab-tr-mini" data-tr-edit="' + type.typeId + '"' + (canWrite ? '' : ' disabled') + '>' + (rule ? 'Изменить' : 'Задать') + '</button>' +
-          (rule ? '<button type="button" class="phab-tr-mini danger" data-tr-reset="' + type.typeId + '"' + (canWrite ? '' : ' disabled') + '>Снять</button>' : '') +
+          '<button type="button" class="phab-tr-mini" data-tr-edit="' + type.typeId + '"' + (canWriteTraining ? '' : ' disabled') + '>' + (rule ? 'Изменить' : 'Задать') + '</button>' +
+          (rule ? '<button type="button" class="phab-tr-mini danger" data-tr-reset="' + type.typeId + '"' + (canWriteTraining ? '' : ' disabled') + '>Снять</button>' : '') +
           '</div></td></tr>';
       }).join('');
       return '<table class="phab-tr-table"><thead><tr><th>Тип Viva</th><th>Уровень</th><th>Действия</th></tr></thead><tbody>' + rows + '</tbody></table>';
@@ -400,7 +505,7 @@
         '<div class="phab-tr-editor-actions">' +
         (editor.hasRule ? '<button type="button" class="phab-tr-btn danger" data-tr-editor-reset>Снять ограничение</button>' : '') +
         '<button type="button" class="phab-tr-btn secondary" data-tr-editor-cancel>Отмена</button>' +
-        '<button type="button" class="phab-tr-btn" data-tr-editor-save' + (editor.busy ? ' disabled' : '') + (canWrite ? '' : ' disabled') + '>' + (editor.busy ? 'Сохраняем…' : 'Сохранить') + '</button>' +
+        '<button type="button" class="phab-tr-btn" data-tr-editor-save' + (editor.busy ? ' disabled' : '') + (canWriteTraining ? '' : ' disabled') + '>' + (editor.busy ? 'Сохраняем…' : 'Сохранить') + '</button>' +
         '</div></div></div>';
     }
 
@@ -454,7 +559,7 @@
           '<option value="restricted"' + (state.filter === 'restricted' ? ' selected' : '') + '>С ограничением</option>' +
           '<option value="unrestricted"' + (state.filter === 'unrestricted' ? ' selected' : '') + '>Без ограничения</option>' +
           '</select>' +
-          '<button type="button" class="phab-tr-btn" data-tr-refresh-catalog aria-label="Обновить каталог типов Viva"' + (canWrite && !state.refreshing ? '' : ' disabled') + (state.refreshing ? ' aria-busy="true"' : '') + '>' + (state.refreshing ? 'Обновляем…' : 'Обновить') + '</button>' +
+          '<button type="button" class="phab-tr-btn" data-tr-refresh-catalog aria-label="Обновить каталог типов Viva"' + (canWriteTraining && !state.refreshing ? '' : ' disabled') + (state.refreshing ? ' aria-busy="true"' : '') + '>' + (state.refreshing ? 'Обновляем…' : 'Обновить') + '</button>' +
           '<button type="button" class="phab-tr-btn secondary" data-tr-reload>Перечитать</button>' +
           '</div>';
         var table = '<div class="phab-tr-card">' + (state.loading ? '<div class="phab-tr-state">Обновляем…</div>' : renderRows()) + '</div>';
@@ -466,6 +571,330 @@
       var toast = state.toast ? '<div class="phab-tr-toast" role="status">' + escapeHtml(state.toast) + '</div>' : '';
       page.innerHTML = header + body + toast + renderEditor();
       bind();
+    }
+
+
+    function gameForm() {
+      if (!state.game.form) {
+        state.game.form = {
+          mode: 'OFF',
+          lowerOffset: '',
+          upperOffset: '',
+          reason: ''
+        };
+      }
+      return state.game.form;
+    }
+
+    function gameFormFromOverview(overview) {
+      return {
+        mode: overview && overview.mode ? overview.mode : 'OFF',
+        lowerOffset: overview && overview.corridor ? formatNumber(overview.corridor.lowerOffset) : '',
+        upperOffset: overview && overview.corridor ? formatNumber(overview.corridor.upperOffset) : '',
+        reason: ''
+      };
+    }
+
+    function gamePreviewRange() {
+      var form = gameForm();
+      if (form.lowerOffset === '' || form.upperOffset === '') return null;
+      var lower = Number(form.lowerOffset);
+      var upper = Number(form.upperOffset);
+      if (!Number.isFinite(lower) || !Number.isFinite(upper) || lower < 0 || upper < 0 ||
+          lower > GAME_CORRIDOR_MAX || upper > GAME_CORRIDOR_MAX) {
+        return null;
+      }
+      return gameRange(Number(state.game.previewLevel), { lowerOffset: lower, upperOffset: upper });
+    }
+
+    function gamePreviewHtml() {
+      var form = gameForm();
+      if (form.lowerOffset === '' || form.upperOffset === '') {
+        return '<strong>Укажите обе границы</strong><small>Нижняя и верхняя границы — от 0 до 6 уровней.</small>';
+      }
+      var range = gamePreviewRange();
+      if (!range) {
+        return '<strong>Проверьте границы</strong><small>Границы должны быть числами от 0 до 6, шкала 1–7.</small>';
+      }
+      var notes = [];
+      if (range.clampedLower) notes.push('нижняя граница ограничена уровнем 1');
+      if (range.clampedUpper) notes.push('верхняя граница ограничена уровнем 7');
+      return '<strong>' + escapeHtml(gameRangeLabel(range)) + '</strong>' +
+        '<small>Организатор ' + escapeHtml(formatNumber(range.organizerLevel)) +
+        ': −' + escapeHtml(formatNumber(form.lowerOffset)) + ' / +' + escapeHtml(formatNumber(form.upperOffset)) +
+        '; границы включительные' + (notes.length ? ' · ' + escapeHtml(notes.join('; ')) : '') +
+        '. Это сетевой коридор: индивидуальное правило игры может быть только уже, но не шире.</small>';
+    }
+
+    function renderGameAudit() {
+      var body;
+      if (state.game.eventsLoading) {
+        body = '<div class="phab-tr-state">Загружаем журнал…</div>';
+      } else if (state.game.eventsError) {
+        body = '<div class="phab-tr-state"><strong>Журнал недоступен</strong>' + escapeHtml(state.game.eventsError) + '</div>';
+      } else if (!state.game.events.length) {
+        body = '<div class="phab-tr-state"><strong>Изменений пока нет</strong>Журнал заполнится после первого сохранения настроек.</div>';
+      } else {
+        body = '<div class="phab-tr-audit-list">' + state.game.events.map(function (event) {
+          var before = event.before
+            ? event.before.mode + ', ' + corridorLabel(event.before.corridor)
+            : 'настройки не заданы';
+          var after = event.after.mode + ', ' + corridorLabel(event.after.corridor);
+          var actor = event.actor && (event.actor.title || event.actor.login || event.actor.id) || 'неизвестно';
+          return '<div class="phab-tr-audit-row">' +
+            '<span class="phab-tr-audit-action">Настройки</span>' +
+            '<div class="phab-tr-audit-body"><strong>Ревизия ' + Number(event.revisionBefore) + ' → ' +
+            Number(event.revisionAfter) + ':</strong> ' + escapeHtml(before) + ' → ' + escapeHtml(after) +
+            '<small>' + escapeHtml(actor) + ' · ' + escapeHtml(event.reason) + '</small></div>' +
+            '<span class="phab-tr-audit-time">' + escapeHtml(formatTime(event.occurredAt)) + '</span>' +
+            '</div>';
+        }).join('') + '</div>';
+        if (state.game.eventsBefore) {
+          body += '<div style="padding:12px 16px"><button type="button" class="phab-tr-btn secondary" data-game-more-events>Показать ещё</button></div>';
+        }
+      }
+      return '<section class="phab-tr-card phab-tr-audit"><div class="phab-tr-audit-head"><h3>Журнал изменений</h3>' +
+        '<span class="phab-tr-hint">actor, время и причина без персональных данных</span></div>' + body + '</section>';
+    }
+
+    function renderGameSettings() {
+      var form = gameForm();
+      var meta = gameModeMeta(form.mode);
+      var modes = GAME_MODES.map(function (mode) {
+        return '<label><input type="radio" name="phab-game-mode" data-game-mode="' + mode.id + '"' +
+          (form.mode === mode.id ? ' checked' : '') + '>' + escapeHtml(mode.title) + '</label>';
+      }).join('');
+      return '<div class="phab-tr-settings-grid">' +
+        '<section class="phab-tr-card"><div class="phab-tr-settings-panel">' +
+        '<h3>Глобальный переключатель</h3>' +
+        '<p>Это существующий режим GAME. Отдельного флага ограничений игр нет; тренировки и турниры управляются независимо.</p>' +
+        '<div class="phab-tr-segmented" role="radiogroup" aria-label="Режим ограничений игр">' + modes + '</div>' +
+        '<div class="phab-tr-hint" data-game-mode-hint>' + escapeHtml(meta.hint) + '</div>' +
+        '<div class="phab-tr-inline-note">OFF не удаляет сохранённые настройки и не отменяет подтверждённые участия. SHADOW считает решение, но не блокирует новую запись.</div>' +
+        '</div></section>' +
+        '<section class="phab-tr-card"><div class="phab-tr-settings-panel">' +
+        '<h3>Сетевой коридор присоединения</h3>' +
+        '<p>Единый коридор задаётся администраторами ЦУП на всю сеть PadlHub. Нижняя и верхняя границы ' +
+        'отсчитываются от канонического уровня организатора. Например, −0.5 / +0.5 вокруг 4.0 даёт 3.5–4.5. ' +
+        'Организатор не может расширить или отключить сетевое ограничение, а отдельной настройки по станциям нет.</p>' +
+        '<div class="phab-tr-corridor-row">' +
+        '<div class="phab-tr-field"><label for="phab-game-lower">Нижняя граница (−)</label>' +
+        '<input id="phab-game-lower" data-game-lower type="number" min="0" max="6" step="0.01" value="' +
+        escapeHtml(form.lowerOffset) + '" inputmode="decimal"></div>' +
+        '<div class="phab-tr-field"><label for="phab-game-upper">Верхняя граница (+)</label>' +
+        '<input id="phab-game-upper" data-game-upper type="number" min="0" max="6" step="0.01" value="' +
+        escapeHtml(form.upperOffset) + '" inputmode="decimal"></div>' +
+        '</div>' +
+        '<div class="phab-tr-two" style="margin-top:12px">' +
+        '<div class="phab-tr-field"><label for="phab-game-preview-level">Уровень организатора для предпросмотра</label>' +
+        '<input id="phab-game-preview-level" data-game-preview-level type="number" min="1" max="7" step="0.01" value="' +
+        escapeHtml(state.game.previewLevel) + '" inputmode="decimal"></div>' +
+        '<div class="phab-tr-preview-box" data-game-preview-box>' + gamePreviewHtml() + '</div>' +
+        '</div></div></section>' +
+        '</div>' +
+        '<section class="phab-tr-card" style="margin-top:12px"><div class="phab-tr-settings-panel">' +
+        '<h3>Сохранение</h3>' +
+        '<p>Переключатель и коридор сохраняются одной ревизией. ENFORCE требует заданного коридора: ' +
+        'иначе ограничение выглядело бы включённым, но никого не ограничивало. OFF сохраняет настройку, но снимает запрет.</p>' +
+        '<div class="phab-tr-field"><label for="phab-game-reason">Причина изменения (минимум 10 символов)</label>' +
+        '<textarea id="phab-game-reason" data-game-reason maxlength="1000">' + escapeHtml(form.reason) + '</textarea></div>' +
+        '<div class="phab-tr-error" data-game-error>' + escapeHtml(state.game.formError || '') + '</div>' +
+        '<div class="phab-tr-editor-actions">' +
+        '<button type="button" class="phab-tr-btn" data-game-save' +
+        (state.game.saving ? ' disabled' : '') + (canWriteGames ? '' : ' disabled') + '>' +
+        (state.game.saving ? 'Сохраняем…' : 'Сохранить настройки') + '</button>' +
+        '</div></div></section>';
+    }
+
+    function renderGame() {
+      var overview = state.game.overview;
+      var header = '<div class="phab-tr-hero"><div><h2>Уровень → Ограничения игр</h2>' +
+        '<p>Каноническая шкала ЦУП: 1–7 (D, D+, C, C+, B, B+, A). Коридор задаётся относительно уровня организатора и показывается в предпросмотре. Глобальный переключатель использует существующие GAME OFF/SHADOW/ENFORCE; ограничения тренировок и турниров не меняются.</p></div>' +
+        '<div class="phab-tr-chips">' +
+        (overview
+          ? '<span class="phab-tr-chip" data-tone="' + (overview.mode === 'ENFORCE' ? 'ok' : overview.mode === 'SHADOW' ? 'warn' : '') + '">GAME ' + escapeHtml(overview.mode) + '</span>' +
+            '<span class="phab-tr-chip">Ревизия ' + Number(overview.revision) + '</span>' +
+            '<span class="phab-tr-chip">' + escapeHtml(corridorLabel(overview.corridor)) + '</span>' +
+            (overview.modeSource === 'ENVIRONMENT'
+              ? '<span class="phab-tr-chip" data-tone="warn">Источник: окружение</span>'
+              : '<span class="phab-tr-chip" data-tone="ok">Источник: настройка ЦУП</span>') +
+            (overview.flags && overview.flags.environmentModeValid === false
+              ? '<span class="phab-tr-chip" data-tone="bad">ENV режим некорректен</span>'
+              : '')
+          : '') +
+        '</div></div>';
+
+      var body;
+      if (state.game.loading && !overview) {
+        body = '<div class="phab-tr-card"><div class="phab-tr-state">Загружаем настройки ограничений игр…</div></div>';
+      } else if (state.game.error && !overview) {
+        body = '<div class="phab-tr-card"><div class="phab-tr-state"><strong>Не удалось загрузить настройки</strong>' +
+          escapeHtml(state.game.error) + '<div style="margin-top:12px"><button type="button" class="phab-tr-btn" data-game-retry>Повторить</button></div></div></div>';
+      } else if (overview) {
+        body = '<div class="phab-tr-status" role="status">' +
+          '<strong>Коридор — обязательное сетевое правило (LEVEL-D04).</strong> ' +
+          'Он задаётся администраторами ЦУП на всю сеть и применяется сервером; организатор не может его расширить или отключить. ' +
+          'При ENFORCE индивидуальное правило игры может только дополнительно сузить диапазон. ' +
+          'Ограничения тренировок и турниров независимы.</div>' +
+          (state.game.loading ? '<div class="phab-tr-status" role="status">Обновляем…</div>' : '') +
+          renderGameSettings() + renderGameAudit();
+      } else {
+        body = '';
+      }
+      var toast = state.toast ? '<div class="phab-tr-toast" role="status">' + escapeHtml(state.toast) + '</div>' : '';
+      gamePage.innerHTML = header + body + toast;
+      bindGame();
+    }
+
+    function updateGamePreview() {
+      var box = gamePage.querySelector('[data-game-preview-box]');
+      if (box) box.innerHTML = gamePreviewHtml();
+      var hint = gamePage.querySelector('[data-game-mode-hint]');
+      if (hint) hint.textContent = gameModeMeta(gameForm().mode).hint;
+    }
+
+    function bindGame() {
+      var retry = gamePage.querySelector('[data-game-retry]');
+      if (retry) retry.addEventListener('click', function () { void loadGame(false); });
+      var more = gamePage.querySelector('[data-game-more-events]');
+      if (more) more.addEventListener('click', function () { void loadGameEvents(true); });
+      Array.prototype.forEach.call(gamePage.querySelectorAll('[data-game-mode]'), function (input) {
+        input.addEventListener('change', function () {
+          if (!input.checked) return;
+          gameForm().mode = input.getAttribute('data-game-mode');
+          updateGamePreview();
+        });
+      });
+      Array.prototype.forEach.call(gamePage.querySelectorAll('[data-game-lower],[data-game-upper]'), function (input) {
+        input.addEventListener('input', function () {
+          if (input.hasAttribute('data-game-lower')) gameForm().lowerOffset = input.value;
+          else gameForm().upperOffset = input.value;
+          updateGamePreview();
+        });
+      });
+      var previewLevel = gamePage.querySelector('[data-game-preview-level]');
+      if (previewLevel) previewLevel.addEventListener('input', function () {
+        state.game.previewLevel = previewLevel.value;
+        updateGamePreview();
+      });
+      var reason = gamePage.querySelector('[data-game-reason]');
+      if (reason) reason.addEventListener('input', function () {
+        gameForm().reason = reason.value;
+      });
+      var save = gamePage.querySelector('[data-game-save]');
+      if (save) save.addEventListener('click', function () { void saveGame(); });
+    }
+
+    function gameFormError(message) {
+      state.game.formError = message || '';
+      var node = gamePage.querySelector('[data-game-error]');
+      if (node) node.textContent = state.game.formError;
+    }
+
+    function validateGameForm() {
+      var form = gameForm();
+      if (!GAME_MODES.some(function (mode) { return mode.id === form.mode; })) return 'Выберите режим ограничений игр';
+      var hasCorridor = form.lowerOffset !== '' || form.upperOffset !== '';
+      if (hasCorridor) {
+        if (form.lowerOffset === '' || form.upperOffset === '') return 'Укажите обе границы коридора';
+        var lower = Number(form.lowerOffset);
+        var upper = Number(form.upperOffset);
+        if (!Number.isFinite(lower) || !Number.isFinite(upper)) return 'Границы коридора должны быть числами';
+        if (lower < 0 || upper < 0 || lower > GAME_CORRIDOR_MAX || upper > GAME_CORRIDOR_MAX) {
+          return 'Границы коридора должны быть в диапазоне 0–6';
+        }
+      }
+      // LEVEL-D04: ENFORCE without a corridor would be a silent bypass.
+      if (form.mode === 'ENFORCE' && !hasCorridor) return 'Для режима ENFORCE задайте сетевой коридор';
+      if (String(form.reason || '').trim().length < 10) return 'Причина должна содержать минимум 10 символов';
+      return '';
+    }
+
+    async function saveGame() {
+      if (state.game.saving) return;
+      var invalid = validateGameForm();
+      if (invalid) { gameFormError(invalid); return; }
+      var form = gameForm();
+      state.game.saving = true;
+      state.game.formError = '';
+      var save = gamePage.querySelector('[data-game-save]');
+      if (save) { save.disabled = true; save.textContent = 'Сохраняем…'; }
+      var overview = state.game.overview;
+      try {
+        await apiRequest('/admin/game-restrictions', {
+          method: 'PUT',
+          body: {
+            mode: form.mode,
+            corridor: form.lowerOffset !== '' && form.upperOffset !== ''
+              ? { lowerOffset: Number(form.lowerOffset), upperOffset: Number(form.upperOffset) }
+              : null,
+            expectedRevision: overview ? Number(overview.revision) : 0,
+            idempotencyKey: randomKey(),
+            reason: String(form.reason).trim()
+          }
+        });
+        state.game.saving = false;
+        await loadGame(true);
+        showToast('Настройки ограничений игр сохранены');
+      } catch (error) {
+        state.game.saving = false;
+        if (error && error.status === 409 && error.code === 'GAME_RESTRICTIONS_REVISION_CONFLICT') {
+          // Keep the user's draft. Reloading the form here would silently discard
+          // the edit, and a second click would submit the server state as "saved".
+          try {
+            state.game.overview = await apiRequest('/admin/game-restrictions');
+          } catch (_reloadError) {
+            // Keep the old revision; the next save will surface the conflict again.
+          }
+          state.game.formError = 'Настройки изменились параллельно. Черновик сохранён; проверьте данные и сохраните ещё раз.';
+          showToast('Настройки изменились параллельно — черновик не отправлен');
+          return;
+        }
+        gameFormError(error && error.message ? error.message : 'Не удалось сохранить настройки');
+        if (save) { save.disabled = false; save.textContent = 'Сохранить настройки'; }
+      }
+    }
+
+    async function loadGame(silent) {
+      if (state.game.loading) return;
+      state.game.loading = true;
+      state.game.error = '';
+      if (!silent) renderGame();
+      try {
+        var overview = await apiRequest('/admin/game-restrictions');
+        state.game.overview = overview;
+        state.game.loaded = true;
+        state.game.form = gameFormFromOverview(overview);
+        state.game.formError = '';
+      } catch (error) {
+        state.game.error = error && error.message ? error.message : 'Не удалось загрузить настройки';
+      } finally {
+        state.game.loading = false;
+        renderGame();
+      }
+      if (state.game.overview) await loadGameEvents(false);
+    }
+
+    async function loadGameEvents(append) {
+      if (state.game.eventsLoading) return;
+      state.game.eventsLoading = true;
+      state.game.eventsError = '';
+      if (!append) {
+        state.game.events = [];
+        state.game.eventsBefore = null;
+      }
+      try {
+        var query = '?limit=' + EVENT_LIMIT +
+          (append && state.game.eventsBefore ? '&before=' + encodeURIComponent(state.game.eventsBefore) : '');
+        var result = await apiRequest('/admin/game-restrictions/events' + query);
+        state.game.events = append ? state.game.events.concat(result.items || []) : (result.items || []);
+        state.game.eventsBefore = result.nextBefore || null;
+      } catch (error) {
+        state.game.eventsError = error && error.message ? error.message : 'Не удалось загрузить журнал';
+      } finally {
+        state.game.eventsLoading = false;
+        renderGame();
+      }
     }
 
     function bind() {
@@ -492,7 +921,7 @@
       if (reload) reload.addEventListener('click', function () { void loadOverview(false); });
       var refreshCatalog = page.querySelector('[data-tr-refresh-catalog]');
       if (refreshCatalog) refreshCatalog.addEventListener('click', function () {
-        if (!canWrite || state.refreshing) return;
+        if (!canWriteTraining || state.refreshing) return;
         void refreshCatalogAction();
       });
       var more = page.querySelector('[data-tr-more-events]');
@@ -690,7 +1119,7 @@
     }
 
     async function refreshCatalogAction() {
-      if (!canWrite || state.refreshing) return;
+      if (!canWriteTraining || state.refreshing) return;
       // The refresh only re-reads the catalogue and the persisted rules: an error here
       // must never clear state.overview, so saved ranges stay visible and intact.
       state.refreshing = true;

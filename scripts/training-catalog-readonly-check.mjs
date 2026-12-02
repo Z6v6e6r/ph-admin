@@ -1,5 +1,10 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import {
+  assertLiveCatalog,
+  diff,
+  normalizeCatalog
+} from './training-catalog-readonly-core.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -26,53 +31,6 @@ if (live && process.env.TRAINING_CATALOG_READONLY !== 'CONFIRM') {
   process.exit(3);
 }
 
-function normalizeType(record) {
-  const id = Number(record?.id);
-  if (!Number.isFinite(id) || id <= 0) return null;
-  return {
-    typeId: Math.trunc(id),
-    name: String(record?.name ?? ''),
-    format: String(record?.format ?? 'UNKNOWN').toUpperCase(),
-    deleted: record?.deleted === true,
-    showToUser: record?.showToUser !== false,
-    directionCount: Array.isArray(record?.directions) ? record.directions.length : 0
-  };
-}
-
-function normalizeList(payload) {
-  const records = Array.isArray(payload) ? payload : Array.isArray(payload?.content) ? payload.content
-    : Array.isArray(payload?.types) ? payload.types : null;
-  if (!records) throw new Error('CATALOG_SHAPE_INVALID: expected content[] or types[]');
-  return records.map(normalizeType).filter(Boolean).sort((left, right) => left.typeId - right.typeId);
-}
-
-function typeMap(types) {
-  return new Map(types.map((type) => [type.typeId, type]));
-}
-
-function diff(baseline, current) {
-  const before = typeMap(baseline);
-  const after = typeMap(current);
-  const added = current.filter((type) => !before.has(type.typeId)).map((type) => type.typeId);
-  const removed = baseline.filter((type) => !after.has(type.typeId)).map((type) => type.typeId);
-  const renamed = [];
-  const changed = [];
-  for (const type of current) {
-    const previous = before.get(type.typeId);
-    if (!previous) continue;
-    if (previous.name !== type.name) renamed.push({ typeId: type.typeId, from: previous.name, to: type.name });
-    if (previous.format !== type.format || previous.deleted !== type.deleted || previous.directionCount !== type.directionCount) {
-      changed.push({
-        typeId: type.typeId,
-        format: [previous.format, type.format],
-        deleted: [previous.deleted, type.deleted],
-        directionCount: [previous.directionCount, type.directionCount]
-      });
-    }
-  }
-  return { added, removed, renamed, changed };
-}
-
 async function readJson(path) {
   return JSON.parse(await readFile(path, 'utf8'));
 }
@@ -92,8 +50,10 @@ async function readLive() {
   try {
     await client.connect();
     service.db = client.db(service.dbName);
-    const catalog = await service.listExerciseTypes();
-    return { types: catalog.types, request: catalog.request, fetchedAt: new Date().toISOString() };
+    // VivaAdminService.listExerciseTypes() pages through GET /api/v1/exercises/types,
+    // fails closed on an incomplete or malformed answer, and returns the CUP shape
+    // (typeId). It never issues a mutating provider request.
+    return await service.listExerciseTypes();
   } finally {
     await client.close().catch(() => undefined);
   }
@@ -103,23 +63,38 @@ async function main() {
   let current;
   let source;
   let observedAt = null;
+  let providerRequest = null;
+  let providerPages = null;
+  let providerPageSize = null;
+  let rawRecordCount = null;
+  let duplicatesCollapsed = 0;
+
   if (fixturePath) {
     const payload = await readJson(fixturePath);
-    current = normalizeList(payload);
+    const normalized = normalizeCatalog(payload);
+    current = normalized.types;
+    rawRecordCount = normalized.rawCount;
+    duplicatesCollapsed = normalized.duplicateCount;
     source = 'FIXTURE';
     observedAt = String(payload?.observedAt ?? payload?.fetchedAt ?? '') || null;
   } else {
-    const liveResult = await readLive();
-    current = normalizeList(liveResult.types);
+    const catalog = assertLiveCatalog(await readLive());
+    const normalized = normalizeCatalog(catalog);
+    current = normalized.types;
+    rawRecordCount = normalized.rawCount;
+    duplicatesCollapsed = normalized.duplicateCount;
     source = 'LIVE';
-    observedAt = liveResult.fetchedAt;
+    observedAt = catalog.observedAt;
+    providerRequest = `${catalog.request.method} ${catalog.request.path}${catalog.request.query}`;
+    providerPages = Number.isFinite(catalog.request.pages) ? catalog.request.pages : null;
+    providerPageSize = Number.isFinite(catalog.request.pageSize) ? catalog.request.pageSize : null;
   }
 
   let baseline = null;
   let ageHours = null;
   if (baselinePath) {
     const payload = await readJson(baselinePath);
-    baseline = normalizeList(payload);
+    baseline = normalizeCatalog(payload, { allowEmpty: true }).types;
     const fetchedAt = String(payload?.fetchedAt ?? payload?.observedAt ?? '');
     if (fetchedAt && !Number.isNaN(Date.parse(fetchedAt))) {
       ageHours = Math.round(((Date.now() - Date.parse(fetchedAt)) / 3_600_000) * 100) / 100;
@@ -132,7 +107,7 @@ async function main() {
       const db = client.db(process.env.TRAINING_RESTRICTIONS_MONGODB_DB || process.env.PLAYER_RATINGS_MONGODB_DB || 'games');
       const stored = await db.collection('training_type_catalog').findOne({ tenantId: process.env.VIVA_TENANT_ID || 'iSkq6G' });
       if (stored) {
-        baseline = normalizeList(stored);
+        baseline = normalizeCatalog(stored, { allowEmpty: true }).types;
         if (stored.fetchedAt && !Number.isNaN(Date.parse(stored.fetchedAt))) {
           ageHours = Math.round(((Date.now() - Date.parse(stored.fetchedAt)) / 3_600_000) * 100) / 100;
         }
@@ -142,6 +117,7 @@ async function main() {
     }
   }
 
+  const catalogDiff = baseline ? diff(baseline, current) : null;
   const result = {
     schemaVersion: 1,
     source,
@@ -150,13 +126,17 @@ async function main() {
     totalTypes: current.length,
     groupTypes: current.filter((type) => type.format === 'GROUP').length,
     deletedTypes: current.filter((type) => type.deleted).length,
-    providerRequest: source === 'LIVE' ? '/api/v1/exercises/types?page=0&size=500 (GET only)' : null,
+    rawRecordCount,
+    duplicatesCollapsed,
+    providerRequest,
+    providerPages,
+    providerPageSize,
     baselineTypes: baseline ? baseline.length : 0,
     baselineAgeHours: ageHours,
     stale: baseline ? (ageHours === null ? null : ageHours > maxAgeHours) : null,
-    diff: baseline ? diff(baseline, current) : null,
+    diff: catalogDiff,
     reviewRequired: Boolean(
-      baseline && diff(baseline, current).added.some((typeId) => {
+      catalogDiff && catalogDiff.added.some((typeId) => {
         const type = current.find((item) => item.typeId === typeId);
         return type && type.format === 'GROUP';
       })
@@ -174,7 +154,7 @@ main().catch((error) => {
   console.error(JSON.stringify({
     schemaVersion: 1,
     ok: false,
-    code: String(error?.message || error),
+    code: String(error?.code || error?.message || error),
     note: 'no provider or database writes were attempted'
   }));
   process.exit(1);

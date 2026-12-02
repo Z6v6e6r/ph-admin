@@ -410,6 +410,10 @@ export class UiController {
         ['1', 'true', 'yes', 'on'].includes(
           String(process.env.TRAINING_RESTRICTIONS_ADMIN_ENABLED ?? '').trim().toLowerCase()
         ),
+      gameRestrictionsAdminEnabled:
+        ['1', 'true', 'yes', 'on'].includes(
+          String(process.env.GAME_RESTRICTIONS_ADMIN_ENABLED ?? '').trim().toLowerCase()
+        ),
       subscriptionAdminEnabled:
         ['1', 'true', 'yes'].includes(
           String(process.env.SUBSCRIPTIONS_ADMIN_ENABLED ?? '').trim().toLowerCase()

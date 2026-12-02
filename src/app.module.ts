@@ -7,6 +7,7 @@ import { CommunitiesModule } from './communities/communities.module';
 import { RequestMetricsInterceptor } from './common/observability/request-metrics.interceptor';
 import { RequestMetricsService } from './common/observability/request-metrics.service';
 import { AdminAuditInterceptor } from './common/observability/admin-audit.interceptor';
+import { GameRestrictionsModule } from './game-restrictions/game-restrictions.module';
 import { GamesModule } from './games/games.module';
 import { LkIdentityModule } from './lk-identity/lk-identity.module';
 import { TelegramConnectorModule } from './integrations/telegram/telegram-connector.module';
@@ -34,6 +35,7 @@ import { TrafficModule } from './traffic/traffic.module';
     ClientScriptModule,
     CommunitiesModule,
     GamesModule,
+    GameRestrictionsModule,
     LkIdentityModule,
     TournamentsModule,
     TrainingRestrictionsModule,

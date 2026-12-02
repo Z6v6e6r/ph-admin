@@ -16,10 +16,29 @@
 ## 1. Граница и авторизация
 
 - Транспорт: существующий `VivaAdminService.listExerciseTypes()` —
-  `GET /api/v1/exercises/types?page=0&size=500`. Других запросов к Viva нет.
-- Скрипт `scripts/training-catalog-readonly-check.mjs` **не пишет** в Viva и не меняет
-  настройки ЦУП; он читает провайдера и (для baseline) сохранённый снимок, затем печатает
-  diff и, по `--out`, локальный JSON-артефакт.
+  `GET /api/v1/exercises/types?page=N&size=500`. LEVEL-D03: других запросов к Viva нет,
+  метод всегда GET. Адаптер читает страницы, пока провайдер не вернёт `last` или пока
+  собранные записи не покроют `totalElements`; лимит — 40 страниц, дальше
+  `VIVA_CATALOG_INCOMPLETE`.
+- Полнота и форма ответа проверяются **до** присвоения `LIVE`:
+  пустой список → `VIVA_CATALOG_EMPTY`, неполная пагинация → `VIVA_CATALOG_INCOMPLETE`,
+  запись без числового id/имени, неизвестная форма или не-GET запрос → `VIVA_CATALOG_INVALID`,
+  ответ 3xx (редирект) → `VIVA_CATALOG_REDIRECT`, отсутствие действующей авторизации →
+  `VIVA_CATALOG_AUTH_UNAVAILABLE`.
+  Во всех случаях ответ `CACHED`/`UNAVAILABLE`, снимок и правила не перезаписываются.
+- LEVEL-02 rework (пять замечаний независимой проверки): чтение не следует редиректам
+  и не выполняет второй запрос; метаданные страницы читаются из того же wrapper'а, что и
+  записи; номер доставленной страницы должен совпадать с запрошенным; нормализованный
+  `directionCount` не обнуляется. Обычное чтение **не выпускает** access token: при
+  холодном/истёкшем состоянии оно отказывает до token POST.
+  Токен может получить только явное действие оператора «Обновить» в ЦУП
+  (`refreshCatalog`, `allowCredentialIssue`). Практическое следствие: в конфигурации
+  только с password grant после истечения токена обновление каталога выполняет оператор
+  кнопкой «Обновить»; при настроенном `VIVA_ADMIN_API_TOKEN` ограничение не проявляется.
+- Читатель `scripts/training-catalog-readonly-check.mjs` (общая логика —
+  `scripts/training-catalog-readonly-core.mjs`) **не пишет** в Viva и не меняет настройки
+  ЦУП; он принимает и сырой ответ провайдера (`id`), и нормализованный вид ЦУП (`typeId`),
+  схлопывает повторяющиеся id, затем печатает diff и, по `--out`, локальный JSON-артефакт.
 - Live-чтение допустимо только при одновременном наличии:
   1. явного разрешения владельца на read-only проверку доверенного стенда;
   2. trusted Viva admin token, уже настроенного в ЦУП (не передаётся в аргументах и не
@@ -51,8 +70,9 @@ node scripts/training-catalog-readonly-check.mjs \
   --fixture <provider-json> --baseline <snapshot-json> --out <evidence.json>
 ```
 
-Offline-режим проверен на снимке 2026-11-10 (22 типа, 18 GROUP, diff пуст). `--out`
-создаёт новый файл (`wx`), чтобы не перезаписать предыдущее доказательство.
+Offline-режим проверен на снимке 2026-11-10 (22 типа, 18 GROUP, diff пуст). `--fixture`
+принимает и `{"content":[{"id":…}]}`, и `{"types":[{"typeId":…}]}`. `--out` создаёт новый
+файл (`wx`), чтобы не перезаписать предыдущее доказательство.
 
 ## 4. Live-проверка (только с допуском)
 
@@ -63,12 +83,15 @@ node scripts/training-catalog-readonly-check.mjs --live \
   --baseline <saved-snapshot.json> --out <evidence-$(date -u +%Y%m%dT%H%M%SZ).json>
 ```
 
-Ожидаемый вывод: `source=LIVE`, `totalTypes`, `groupTypes`, `diff`, `reviewRequired`.
-Код выхода 1 означает `stale=true` у baseline, а не ошибку чтения. Ошибки провайдера
-печатаются как JSON с `ok=false` и не сопровождаются записями.
+Ожидаемый вывод: `source=LIVE`, `totalTypes`, `groupTypes`, `rawRecordCount`,
+`duplicatesCollapsed`, `providerRequest`/`providerPages`/`providerPageSize`, `diff`,
+`reviewRequired`. Код выхода 1 означает `stale=true` у baseline, а не ошибку чтения.
+Неполный/пустой/битый ответ печатается в stderr как JSON с `ok=false` и кодом
+`CATALOG_*`; `LIVE` в этом случае не печатается вообще.
 
-Что проверить в артефакте: `providerRequest` (только GET), `observedAt`, `fetchedAt`,
-`diff.added/removed/renamed/changed`, `reviewRequired`. SHA-256 артефакта записать в ECP.
+Что проверить в артефакте: `providerRequest` (только GET, `pages` = число страниц),
+`observedAt`, `fetchedAt`, `duplicatesCollapsed`, `diff.added/removed/renamed/changed`,
+`reviewRequired`. SHA-256 артефакта записать в ECP.
 
 ## 5. Обновление снимка ЦУП
 
@@ -105,7 +128,7 @@ node scripts/training-catalog-readonly-check.mjs --live \
 | Переименование | Правило сохраняется по `type.id`; обновить только отображаемое имя |
 | Удалён/скрыт | Проверить orphan-правило; запись по deleted типу отклоняется |
 | Смена format на PERSONAL | Правило не должно применяться; проверить admin/guard |
-| Пустой/невалидный ответ | Не обновлять снимок; считать каталог недоступным, guard fail closed |
+| Пустой/неполный/невалидный ответ (`VIVA_CATALOG_*`) | Не обновлять снимок; считать каталог недоступным, guard fail closed |
 
 ## 7. Ограничения и откат
 

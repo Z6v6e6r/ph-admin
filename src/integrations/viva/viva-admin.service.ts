@@ -168,7 +168,14 @@ export interface VivaExerciseStatusSnapshot {
 
 export interface VivaExerciseTypeCatalog {
   observedAt: string;
-  request: { method: 'GET'; path: string; query: string };
+  request: {
+    method: 'GET';
+    path: string;
+    query: string;
+    // LEVEL-02: how many GET pages were required to read the complete catalogue.
+    pages?: number;
+    pageSize?: number;
+  };
   types: Array<{
     typeId: number;
     name: string;
@@ -241,6 +248,31 @@ class VivaAdminHttpError extends Error {
   }
 }
 
+export type VivaExerciseTypeCatalogErrorCode =
+  | 'VIVA_CATALOG_EMPTY'
+  | 'VIVA_CATALOG_INCOMPLETE'
+  | 'VIVA_CATALOG_INVALID'
+  // LEVEL-02 RC-AUTH: the read-only catalogue path has no usable existing authorization
+  // and refuses before it would issue a credential (token POST).
+  | 'VIVA_CATALOG_AUTH_UNAVAILABLE'
+  // LEVEL-02 RC-REDIRECT: the provider answered 3xx, so the catalogue read was refused
+  // instead of following a second, unapproved request.
+  | 'VIVA_CATALOG_REDIRECT';
+
+/**
+ * LEVEL-02: a provider answer is only usable when it is a complete, well-formed set of
+ * pages. Anything else fails closed instead of becoming a LIVE catalogue snapshot.
+ */
+export class VivaExerciseTypeCatalogError extends Error {
+  constructor(
+    readonly code: VivaExerciseTypeCatalogErrorCode,
+    message: string
+  ) {
+    super(`${code}: ${message}`);
+    this.name = 'VivaExerciseTypeCatalogError';
+  }
+}
+
 class VivaAdminRequestRejectedError extends BadRequestException {
   constructor(readonly providerStatus: number, path: string) {
     super(`Viva CRM request ${path} failed with status ${providerStatus}`);
@@ -268,6 +300,10 @@ interface VivaAdminSettingsRecord {
   updatedBy?: string;
 }
 
+const VIVA_EXERCISE_TYPE_CATALOG_PATH = '/api/v1/exercises/types';
+// LEVEL-D03: the catalogue is read-only. Every catalogue request is a GET page.
+const VIVA_EXERCISE_TYPE_CATALOG_PAGE_SIZE = 500;
+const VIVA_EXERCISE_TYPE_CATALOG_MAX_PAGES = 40;
 const DEFAULT_VIVA_LEVEL_NUMERIC_FIELD_ID = 'eabfe27b-3f72-4496-9185-1a2ec6e6465e';
 const TOURNAMENT_CHECKOUT_REUSE_MIN_REMAINING_MS = 15_000;
 
@@ -595,43 +631,295 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  async listExerciseTypes(): Promise<VivaExerciseTypeCatalog> {
-    const token = await this.resolveAccessToken();
+  /**
+   * LEVEL-D03: the catalogue read is GET-only by construction. The verb is explicit and
+   * local to this boundary, so the shared admin JSON reader keeps its accepted behaviour.
+   *
+   * LEVEL-02 RC-REDIRECT: a redirect is a second, unapproved catalogue request. The page
+   * read refuses any 3xx answer instead of following it, so a provider cannot move the
+   * catalogue read to another path or to another origin. The Location header is not
+   * echoed into the error because it is provider-controlled input.
+   */
+  private async fetchExerciseTypeCatalogPage(
+    pathAndQuery: string,
+    token: string,
+    baseUrl: string
+  ): Promise<unknown> {
+    const cleanPath = String(pathAndQuery || '').replace(/^\/+/, '');
+    const target = new URL(`/${cleanPath}`, `${baseUrl}/`).toString();
+    const response = await fetch(target, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      signal: this.buildAbortSignal()
+    });
+
+    if (response.status >= 300 && response.status < 400) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_REDIRECT',
+        `${pathAndQuery} answered with a ${response.status} redirect`
+      );
+    }
+
+    if (!response.ok) {
+      throw new VivaAdminHttpError(response.status, pathAndQuery);
+    }
+
+    // A redirected read must never be mistaken for the requested catalogue page either.
+    const deliveredPath = response.url ? new URL(response.url).pathname : '';
+    if (deliveredPath && deliveredPath !== new URL(target).pathname) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_REDIRECT',
+        `${pathAndQuery} was answered from an unexpected path`
+      );
+    }
+
+    return response.json().catch(() => null);
+  }
+
+  /**
+   * LEVEL-02 RC-AUTH: the ordinary catalogue read is strict. It uses either the
+   * configured static token or an access token this process already holds, and refuses
+   * before any token POST when neither exists. Credential issuance belongs to an
+   * explicit operator refresh, never to a passive read.
+   */
+  async listExerciseTypes(
+    options: { allowCredentialIssue?: boolean } = {}
+  ): Promise<VivaExerciseTypeCatalog> {
+    const token = options.allowCredentialIssue === true
+      ? await this.resolveAccessToken()
+      : await this.resolveExistingAccessToken();
     if (!token) {
-      throw new ServiceUnavailableException('Viva admin API token is not configured');
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_AUTH_UNAVAILABLE',
+        'the catalogue read has no configured or already valid Viva authorization'
+      );
     }
     const resolved = await this.getResolvedSettings();
-    const path = '/api/v1/exercises/types';
-    const query = '?page=0&size=500';
-    const payload = await this.fetchAdminJson(
-      `${path}${query}`,
-      token,
-      resolved.config.baseUrl
-    );
-    const records = this.unwrapRecords(payload);
-    const types = records
-      .map((record) => {
-        const typeId = this.pickFiniteNumber(record.id);
-        const name = this.pickString(record.name);
-        if (typeId === undefined || !name) return null;
-        const directions = Array.isArray(record.directions) ? record.directions : [];
-        return {
-          typeId: Math.trunc(typeId),
-          name,
-          format: (this.pickString(record.format) ?? 'UNKNOWN').toUpperCase(),
-          deleted: record.deleted === true,
-          showToUser: record.showToUser !== false,
-          directionCount: directions.length
-        };
-      })
-      .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
-      .sort((left, right) => left.typeId - right.typeId);
+    const path = VIVA_EXERCISE_TYPE_CATALOG_PATH;
+
+    const types: VivaExerciseTypeCatalog['types'] = [];
+    let firstQuery = '';
+    let pages = 0;
+    let totalElements: number | undefined;
+
+    for (let page = 0; page < VIVA_EXERCISE_TYPE_CATALOG_MAX_PAGES; page += 1) {
+      const query = `?page=${page}&size=${VIVA_EXERCISE_TYPE_CATALOG_PAGE_SIZE}`;
+      if (page === 0) {
+        firstQuery = query;
+      }
+      const payload = await this.fetchExerciseTypeCatalogPage(
+        `${path}${query}`,
+        token,
+        resolved.config.baseUrl
+      );
+      pages += 1;
+      const parsed = this.parseExerciseTypeCatalogPage(payload, path, page);
+      types.push(...parsed.types);
+      if (parsed.totalElements !== undefined) {
+        totalElements = parsed.totalElements;
+      }
+      if (parsed.last) {
+        break;
+      }
+      if (page + 1 >= VIVA_EXERCISE_TYPE_CATALOG_MAX_PAGES) {
+        throw new VivaExerciseTypeCatalogError(
+          'VIVA_CATALOG_INCOMPLETE',
+          `${path} still reports more pages after ${pages} GET pages`
+        );
+      }
+    }
+
+    // A provider that reports more records than it delivered was truncated. It is not
+    // a smaller catalogue: the missing rows may carry the ranges the guard depends on.
+    if (totalElements !== undefined && types.length < totalElements) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INCOMPLETE',
+        `${path} returned ${types.length} of ${totalElements} records`
+      );
+    }
+    if (types.length === 0) {
+      throw new VivaExerciseTypeCatalogError('VIVA_CATALOG_EMPTY', `${path} returned no records`);
+    }
 
     return {
       observedAt: new Date().toISOString(),
-      request: { method: 'GET', path, query },
-      types
+      request: {
+        method: 'GET',
+        path,
+        query: firstQuery,
+        pages,
+        pageSize: VIVA_EXERCISE_TYPE_CATALOG_PAGE_SIZE
+      },
+      types: types.sort((left, right) => left.typeId - right.typeId)
     };
+  }
+
+  private parseExerciseTypeCatalogPage(
+    payload: unknown,
+    path: string,
+    pageIndex: number
+  ): {
+    types: VivaExerciseTypeCatalog['types'];
+    last: boolean | undefined;
+    totalElements?: number;
+  } {
+    const located = this.findExerciseTypeRecords(payload);
+    if (!located) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INVALID',
+        `${path} page ${pageIndex} has no records array`
+      );
+    }
+    const { records, meta } = located;
+    const types = records.map((record) => this.toExerciseTypeEntry(record, path, pageIndex));
+
+    // LEVEL-02 RC-NESTED-PAGING: the page metadata lives next to the records. Reading
+    // only the top level loses last/totalPages/totalElements of a wrapped payload such
+    // as {result: {content, last, totalPages, totalElements}}.
+    const isPlain = (value: unknown): value is Record<string, unknown> =>
+      Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    const sources: Array<Record<string, unknown>> = [];
+    if (meta) sources.push(meta);
+    if (isPlain(payload) && payload !== meta) sources.push(payload);
+    const readCount = (...keys: string[]): number | undefined => {
+      for (const source of sources) {
+        for (const key of keys) {
+          const count = this.readCatalogCount(source[key]);
+          if (count !== undefined) return count;
+        }
+      }
+      return undefined;
+    };
+    const readBoolean = (key: string): boolean | undefined => {
+      for (const source of sources) {
+        if (typeof source[key] === 'boolean') return source[key] as boolean;
+      }
+      return undefined;
+    };
+
+    const totalElements = readCount('totalElements', 'total');
+    const totalPages = readCount('totalPages');
+    const pageNumber = readCount('number', 'pageNumber', 'pageIndex', 'page');
+    // LEVEL-02 RC-REPEATED-PAGE: a provider that answers with a page other than the one
+    // that was requested cannot prove coverage. Two copies of page zero are not two
+    // pages, and duplicate records that come from distinct, correctly numbered pages
+    // stay legitimate.
+    if (pageNumber !== undefined && pageNumber !== pageIndex) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INCOMPLETE',
+        `${path} answered page ${pageNumber} for the requested page ${pageIndex}`
+      );
+    }
+
+    let last = readBoolean('last');
+    if (last === undefined && totalPages !== undefined) {
+      last = pageIndex >= totalPages - 1;
+    }
+    if (last === undefined) {
+      // No pagination metadata: a short or empty page ends the catalogue, a full page
+      // means another GET is required before the catalogue can be called complete.
+      last = records.length === 0 || records.length < VIVA_EXERCISE_TYPE_CATALOG_PAGE_SIZE;
+    }
+    return { types, last, totalElements };
+  }
+
+  /**
+   * LEVEL-02 RC-NESTED-PAGING: a page is a records array *and* the object that carries
+   * it. Returning the array alone loses the sibling pagination metadata of a wrapped
+   * payload, which is how a truncated multi-page catalogue used to look complete.
+   */
+  private findExerciseTypeRecords(
+    payload: unknown
+  ): { records: unknown[]; meta: Record<string, unknown> | null } | null {
+    if (Array.isArray(payload)) {
+      return { records: payload, meta: null };
+    }
+    if (!this.isRecord(payload)) {
+      return null;
+    }
+    const recordKeys = ['content', 'items', 'results', 'records', 'list', 'types'];
+    for (const key of recordKeys) {
+      const value = payload[key];
+      if (Array.isArray(value)) {
+        return { records: value, meta: payload };
+      }
+    }
+    for (const key of ['data', 'result', 'page']) {
+      const value = payload[key];
+      if (Array.isArray(value)) {
+        return { records: value, meta: payload };
+      }
+      if (!this.isRecord(value)) {
+        continue;
+      }
+      for (const nestedKey of recordKeys) {
+        const nested = value[nestedKey];
+        if (Array.isArray(nested)) {
+          return { records: nested, meta: value };
+        }
+      }
+    }
+    return null;
+  }
+
+  private toExerciseTypeEntry(
+    record: unknown,
+    path: string,
+    pageIndex: number
+  ): VivaExerciseTypeCatalog['types'][number] {
+    if (!this.isRecord(record)) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INVALID',
+        `${path} page ${pageIndex} contains a non-object type record`
+      );
+    }
+    const typeId = this.pickExerciseTypeId(record);
+    const name = this.pickString(record.name);
+    if (typeId === undefined || !name) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INVALID',
+        `${path} page ${pageIndex} contains a type without a usable id/name`
+      );
+    }
+    // LEVEL-02 RC-DIRECTION-COUNT: the raw provider shape counts directions, the CUP
+    // shape carries the already normalised count. Dropping the normalised field turns a
+    // known direction count into zero and silently changes the stored metadata.
+    const directions = Array.isArray(record.directions) ? record.directions : [];
+    const directionCount = directions.length > 0
+      ? directions.length
+      : this.readCatalogCount(record.directionCount) ?? 0;
+    return {
+      typeId,
+      name,
+      format: (this.pickString(record.format) ?? 'UNKNOWN').toUpperCase(),
+      deleted: record.deleted === true,
+      showToUser: record.showToUser !== false,
+      directionCount
+    };
+  }
+
+  /**
+   * Viva returns `id`; the CUP shape is `typeId`. Accepting only one of them is what
+   * made the adapter and the standalone reader disagree about the catalogue.
+   */
+  private pickExerciseTypeId(record: Record<string, unknown>): number | undefined {
+    const numeric = this.pickFiniteNumber(record.id ?? record.typeId);
+    if (numeric === undefined || !Number.isInteger(numeric) || numeric <= 0) {
+      return undefined;
+    }
+    return numeric;
+  }
+
+  private readCatalogCount(value: unknown): number | undefined {
+    const numeric = this.pickFiniteNumber(value);
+    if (numeric === undefined || !Number.isInteger(numeric) || numeric < 0) {
+      return undefined;
+    }
+    return numeric;
   }
 
   async getExerciseStatus(
@@ -2019,6 +2307,22 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       );
     }
     return token;
+  }
+
+  /**
+   * LEVEL-02 RC-AUTH: a strict read never mints credentials. Only a configured static
+   * token or an already valid cached access token counts as existing authorization;
+   * a cold or expired state returns null *before* any token POST is attempted.
+   */
+  private async resolveExistingAccessToken(): Promise<string | null> {
+    const resolved = await this.getResolvedSettings();
+    if (resolved.config.staticToken) {
+      return resolved.config.staticToken;
+    }
+    if (this.tokenCache && this.tokenCache.expiresAt > Date.now() + 30_000) {
+      return this.tokenCache.value;
+    }
+    return null;
   }
 
   private async resolveAccessToken(): Promise<string | null> {
