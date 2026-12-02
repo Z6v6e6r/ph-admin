@@ -37,7 +37,7 @@ export interface RaBoostRuntimeBinding {
   }) | null;
   writer?: { revision: number; createdAt: string; action: 'JOIN_GAME' | 'BOOK_GROUP_TRAINING' | 'BOOK_TOURNAMENT';
     stationId: string; directionId: number; typeId: number;
-    sourceTransactionId: string | null; paymentDispatchStartedAt: string | null;
+    sourceTransactionId: string | null; paymentDispatchStartedAt: string | null; repeatDispatchKey?: string | null; repeatCheckExpiresAt?: string | null;
     claim: { operationId: string; targetKey: string; claimedAt: string; visitsConsumed: number;
       priorBookingIds: string[]; priceEvidenceRef: string } | null;
   };
@@ -152,7 +152,7 @@ export class RaBoostRuntimeService {
       return pending;
     }
     // The local snapshot covers this issued instance, not the buyer's full rights.
-    // Keep RB-05 unresolved and expose neither a purchase verdict nor a usage command.
+    // RB-05 requires the separate authority route. Expose no purchase verdict or usage command here.
     const { repeatPurchase: _repeatPurchase, ...readback } = context;
     return { state: 'OBSERVED', ...closed, operationId, context: readback, receipt: null } as const;
   }

@@ -139,7 +139,7 @@ test('wrong buyer, amount, chronological inference or missing causal instance ca
   }
 });
 
-test('one majority-CAS winner, recovery reads one causal provider booking and returns an inert replay', async () => usageEnabled(async () => {
+test('one majority-CAS winner, observed one visit stays in reconciliation until the native ACK', async () => usageEnabled(async () => {
   const f = fixture();
   await intentAndDispatch(f);
   assert.equal((await f.writer().observe([...credentials], purchaseKey)).state, 'OBSERVED');
@@ -155,14 +155,13 @@ test('one majority-CAS winner, recovery reads one causal provider booking and re
   f.bookings.set('booking-duplicate', { ...f.booking, id: 'booking-duplicate' });
   await assert.rejects(() => f.writer().settle([...credentials], purchaseKey));
   f.bookings.delete('booking-duplicate');
-  assert.equal((await f.writer().settle([...credentials], purchaseKey)).state, 'OBSERVED_ONE_VISIT');
-  assert.equal((await f.writer().settle([...credentials], purchaseKey)).state, 'REPLAY_AVAILABLE');
-  f.at('2026-12-10T09:00:00.000Z');
-  const replay = await f.read();
-  assert.equal(replay.state, 'REPLAYED');
-  assert.equal(replay.usageAdmission, 'STOP');
-  if (replay.state !== 'REPLAYED') return;
-  assert.equal(replay.receipt.bookingId, f.booking.id);
+  const expected = { state: 'RECONCILE', reason: 'RA_BOOST_NATIVE_USAGE_ACK_REQUIRED' };
+  assert.deepEqual(await f.writer().settle([...credentials], purchaseKey), expected);
+  assert.deepEqual(await f.writer().settle([...credentials], purchaseKey, f.booking.id), expected);
+  const observed = await f.read();
+  assert.equal(observed.state, 'RECONCILE');
+  assert.equal(observed.usageAdmission, 'STOP');
+  assert.equal('receipt' in observed, false);
 }));
 
 test('pending, rescheduled, repriced, out-of-scope or pre-existing provider bookings fail closed', async () => usageEnabled(async () => {

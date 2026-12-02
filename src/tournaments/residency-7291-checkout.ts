@@ -53,6 +53,7 @@ export async function settleResidency7291(input: {
   }
   const recoveryV2 = input.bookingRecoveryV2 === true;
   const recoveryClosed = attempt?.bookingDispatch?.recoveryVersion === 2 && !recoveryV2;
+  if (recoveryV2 && input.newDispatchEnabled && !input.bookingDispatchReviewOnly) await requireBookingBindingIndex(attempts);
   const studio = input.newDispatchEnabled && !input.bookingDispatchReviewOnly && !recoveryClosed
     ? await provider.readResidency7291Studio(command.target.studioId).catch(() => undefined) : undefined;
   if (!attempt) {
@@ -157,7 +158,6 @@ export async function settleResidency7291(input: {
     if (!canDispatch || (!included && !studio?.onlinePaymentEnabled) || !await quota.mayStart(command)) return pending;
     let bookingDispatch: BookingDispatchSnapshot | undefined;
     if (input.bookingDispatchReviewEnabled) {
-      if (recoveryV2) await requireBookingBindingIndex(attempts);
       const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
       bookingDispatch = history && captureBookingDispatchSnapshot(command, [...history.values()], Date.now());
       if (!bookingDispatch) return pending;

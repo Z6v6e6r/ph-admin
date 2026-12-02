@@ -93,7 +93,7 @@ export async function expireBookingDispatch(attempts: Attempts, attempt: Recover
 }
 
 export async function retainLateBookingAck(attempts: Attempts, attempt: Residency7291Attempt, bookingId: string, checkedAt: number) {
-  if (!id(bookingId) || !attempt.bookingDispatch) return;
+  if (!id(bookingId) || !attempt.bookingDispatch || attempt.bookingDispatch.preBookingIds.includes(bookingId)) return;
   if (checkedAt < attempt.command.target.startsAt) return expireBookingDispatch(attempts, attempt);
   return retainLateBookingObservation(attempts, attempt, bookingId, checkedAt,
     digest([attempt.bookingDispatch.preDigest, 'CREATED', bookingId]));
@@ -105,7 +105,7 @@ export async function retainLateBookingObservation(attempts: Attempts, attempt: 
   await expireBookingDispatch(attempts, attempt);
   await attempts.updateOne({ _id: attempt._id, stage: BOOKING_EXPIRED,
     'bookingDispatch.preDigest': attempt.bookingDispatch.preDigest,
-    'bookingDispatch.unknownHistory.readDigest': { $ne: readDigest }
+    'bookingDispatch.unknownHistory': { $not: { $elemMatch: { state: 'LATE_RESULT_UNLINKED', bookingId } } }
   }, [{ $set: { 'bookingDispatch.unknownHistory': { $concatArrays: [
     { $ifNull: ['$bookingDispatch.unknownHistory', []] },
     [{ state: 'LATE_RESULT_UNLINKED', bookingId: { $literal: bookingId }, checkedAt: new Date(checkedAt), readDigest }]
@@ -145,9 +145,13 @@ export async function adoptBookingDispatch(attempts: Attempts, attempt: Residenc
     || prior.candidateIds[0] !== request.candidateId || !id(reviewerId)) return false;
   const rows = await provider.readResidency7291BookingHistory(attempt.command.clientId).catch(() => undefined);
   const checkedAt = Date.now();
-  if (!rows || checkedAt >= attempt.command.target.startsAt) return false;
+  if (!rows) return false;
   const fresh = classifyBookingDispatch(attempt.command, snapshot, [...rows.values()], checkedAt);
   if (fresh.state !== 'CANDIDATE' || fresh.candidateIds[0] !== request.candidateId) return false;
+  if (checkedAt >= attempt.command.target.startsAt) {
+    await retainLateBookingObservation(attempts, attempt, request.candidateId, checkedAt, fresh.candidateSetDigest);
+    return false;
+  }
   const reviewFilter: Filter<Residency7291Attempt> = { [`bookingDispatch.${slot}.candidateSetDigest`]: prior.candidateSetDigest };
   if (slot === 'review') reviewFilter['bookingDispatch.followupReview'] = { $exists: false };
   return linkBooking(attempts, attempt, request.candidateId, {

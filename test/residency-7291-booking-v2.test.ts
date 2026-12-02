@@ -105,10 +105,16 @@ test('Mongo booking recovery serializes expiry, operator link, and duplicate own
     cutoff.amountMinor = 0;
     cutoff.bookingDispatch!.unknownHistory = [{ state: 'ABSENT_SUSPECTED', checkedAt: new Date(now - 30_000) }];
     const expiredRequest = await putReviewed(cutoff);
-    assert.deepEqual(await Promise.all([
+    const [linkedAfterStart] = await Promise.all([
       adoptBookingDispatch(attempts, cutoff, provider(cutoff), 'staff-reviewer', expiredRequest),
       expireBookingDispatch(peer, cutoff)
-    ]), [false, true]);
+    ]);
+    assert.equal(linkedAfterStart, false);
+    const expiresOnce = attempt('expiry-once', now - 1000);
+    await attempts.insertOne(expiresOnce);
+    assert.deepEqual((await Promise.all([
+      expireBookingDispatch(attempts, expiresOnce), expireBookingDispatch(peer, expiresOnce)
+    ])).sort(), [false, true]);
     await retainLateBookingAck(attempts, cutoff, 'booking-fixture', now - 2000);
     await Promise.all([
       retainLateBookingAck(attempts, cutoff, 'booking-fixture', now),
