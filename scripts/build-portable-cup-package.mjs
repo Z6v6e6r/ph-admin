@@ -33,11 +33,12 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   rmSync,
   statSync,
   writeFileSync
 } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const rootDir = resolve(process.cwd());
 const args = process.argv.slice(2);
@@ -166,6 +167,36 @@ for (const script of ['install.sh', 'rollback.sh']) {
   execFileSync('chmod', ['755', join(stageDir, script)]);
 }
 
+// --- Package symlinks ----------------------------------------------------------------
+// Every symlink inside the package must stay inside it. This is the artifact-level
+// counterpart of the repository gate: a package that points at a neighbouring checkout is
+// not portable even when the git index is clean.
+const packageSymlinks = [];
+const auditSymlinks = (dir) => {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const absolute = join(dir, entry.name);
+    const relativePath = relative(stageDir, absolute).split(sep).join('/');
+    if (entry.isSymbolicLink()) {
+      const target = readlinkSync(absolute);
+      const resolved = resolve(dir, target);
+      const inside = relative(stageDir, resolved);
+      if (isAbsolute(target) || inside.startsWith('..') || isAbsolute(inside)) {
+        console.error(`package symlink escapes the package: ${relativePath} -> ${target}`);
+        process.exit(6);
+      }
+      if (!existsSync(resolved)) {
+        console.error(`package symlink dangles: ${relativePath} -> ${target}`);
+        process.exit(6);
+      }
+      packageSymlinks.push(`${relativePath} -> ${target}`);
+      continue;
+    }
+    if (entry.isDirectory()) auditSymlinks(absolute);
+  }
+};
+step('checking package symlinks');
+auditSymlinks(stageDir);
+
 // --- Digests -------------------------------------------------------------------------
 function listFiles(dir, skip = new Set()) {
   const result = [];
@@ -195,6 +226,7 @@ const manifest = {
   },
   candidate: {
     sha: headSha,
+    tree: run('git', ['rev-parse', 'HEAD^{tree}']).trim(),
     ref: (() => {
       try {
         return run('git', ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
@@ -224,7 +256,17 @@ const manifest = {
     lockfileVersion: JSON.parse(readFileSync(join(stageDir, 'package-lock.json'), 'utf8')).lockfileVersion
   },
   pins,
-  files: { count: 0, aggregateSha256: null }
+  symlinks: {
+    count: packageSymlinks.length,
+    scope: 'all package symlinks resolve inside the package directory',
+    entries: packageSymlinks.sort()
+  },
+  files: {
+    count: 0,
+    aggregateSha256: null,
+    aggregateScope:
+      'sha256 of the "<sha256>  <path>" lines in the path order they appear in SHA256SUMS, excluding SHA256SUMS and MANIFEST.json'
+  }
 };
 writeFileSync(join(stageDir, 'MANIFEST.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 
@@ -233,16 +275,22 @@ const sums = [];
 for (const relativePath of files) {
   sums.push(`${sha256File(join(stageDir, relativePath))}  ${relativePath}`);
 }
-writeFileSync(join(stageDir, 'SHA256SUMS'), `${sums.join('\n')}\n`);
-
-manifest.files.count = files.length;
-manifest.files.aggregateSha256 = createHash('sha256').update(sums.join('\n')).digest('hex');
+if (sums.length !== files.length) {
+  console.error('digest list does not match the packaged file list');
+  process.exit(7);
+}
+manifest.files.count = sums.length;
+// SHA256SUMS keeps the path-sorted order of `files`, so the aggregate covers exactly the
+// lines a verifier sees after dropping the self-referential MANIFEST entry.
+manifest.files.aggregateSha256 = createHash('sha256')
+  .update(sums.filter((line) => !line.endsWith('  MANIFEST.json')).join('\n'))
+  .digest('hex');
 writeFileSync(join(stageDir, 'MANIFEST.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-// MANIFEST.json is written last, so refresh its own line in SHA256SUMS to keep `sha256sum -c` exact.
+// MANIFEST.json is written last, so refresh its own line in place and keep the path order.
 const manifestLine = `${sha256File(join(stageDir, 'MANIFEST.json'))}  MANIFEST.json`;
-const refreshed = sums.filter((line) => !line.endsWith('  MANIFEST.json'));
-refreshed.push(manifestLine);
-writeFileSync(join(stageDir, 'SHA256SUMS'), `${refreshed.sort().join('\n')}\n`);
+const manifestIndex = sums.findIndex((line) => line.endsWith('  MANIFEST.json'));
+sums[manifestIndex] = manifestLine;
+writeFileSync(join(stageDir, 'SHA256SUMS'), `${sums.join('\n')}\n`);
 
 // --- Archive -------------------------------------------------------------------------
 mkdirSync(outDir, { recursive: true });

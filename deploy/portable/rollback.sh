@@ -78,14 +78,13 @@ fi
 
 switch_to() {
   local release_path="$1"
-  ln -sfn "$release_path" "$TARGET/.current.next"
-  mv "$TARGET/.current.next" "$TARGET/current"
+  # Replace the symlink itself; `mv` into a symlink-to-directory would keep the old target.
+  ln -sfn "$release_path" "$TARGET/current"
 }
 
 log "switching current -> releases/$TO_RELEASE (was $CURRENT_TARGET)"
 switch_to "releases/$TO_RELEASE"
-ln -sfn "$CURRENT_TARGET" "$TARGET/.previous.next"
-mv "$TARGET/.previous.next" "$TARGET/previous"
+ln -sfn "$CURRENT_TARGET" "$TARGET/previous"
 
 if [ "$RESTART" -eq 1 ] && [ -n "$SERVICE" ]; then
   log "restarting $SERVICE"

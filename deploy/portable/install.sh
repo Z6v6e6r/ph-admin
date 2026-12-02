@@ -100,13 +100,13 @@ fi
 
 switch_to() {
   local release_path="$1"
-  ln -sfn "$release_path" "$TARGET/.current.next"
-  mv "$TARGET/.current.next" "$TARGET/current"
+  # Replace the symlink itself: `mv new current` would move the link *into* a
+  # symlink-to-directory destination and silently keep the old release.
+  ln -sfn "$release_path" "$TARGET/current"
 }
 
 if [ -n "$PREVIOUS" ]; then
-  ln -sfn "$PREVIOUS" "$TARGET/.previous.next"
-  mv "$TARGET/.previous.next" "$TARGET/previous"
+  ln -sfn "$PREVIOUS" "$TARGET/previous"
   log "previous release: $PREVIOUS"
 fi
 
