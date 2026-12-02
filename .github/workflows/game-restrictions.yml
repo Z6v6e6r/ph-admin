@@ -12,6 +12,7 @@ on:
       - 'client-sdk/phab-training-restrictions-admin.js'
       - 'scripts/game-restrictions-indexes.mjs'
       - 'scripts/check-installable-tree.mjs'
+      - 'scripts/build-portable-cup-package.mjs'
       - 'test/game-restrictions*'
       - 'test/game-corridor*'
       - 'test/game-level-eligibility*'

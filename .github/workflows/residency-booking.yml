@@ -2,7 +2,7 @@ name: Residency booking contracts
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/check-installable-tree.mjs', 'scripts/managed-subscriptions-*', 'scripts/lk-test-read-broker/**', '.github/workflows/residency-booking.yml']
+    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/check-installable-tree.mjs', 'scripts/build-portable-cup-package.mjs', 'scripts/managed-subscriptions-*', 'scripts/lk-test-read-broker/**', '.github/workflows/residency-booking.yml']
 permissions:
   contents: read
 jobs:

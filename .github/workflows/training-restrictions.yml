@@ -16,6 +16,7 @@ on:
       - 'scripts/copy-client-sdk.mjs'
       - 'scripts/training-restrictions-indexes.mjs'
       - 'scripts/check-installable-tree.mjs'
+      - 'scripts/build-portable-cup-package.mjs'
       - 'scripts/training-catalog-readonly-check.mjs'
       - 'scripts/training-catalog-readonly-core.mjs'
       - 'test/training-restrictions*'
