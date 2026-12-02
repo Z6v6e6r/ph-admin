@@ -187,8 +187,11 @@ export async function settleResidency7291(input: {
     if (isResidency7291Paid(command, linked, transaction, booking)) return { state: 'CONFIRMED', ...receipt };
     if (!matchesWire(command, linked, transaction, booking, false)) return pending;
     const paymentUrl = safePaymentUrl(transaction.cardPaymentInfo?.paymentUrl);
-    return paymentUrl && transaction.cardPaymentInfo?.status === 'PENDING'
-      && Date.parse(transaction.paymentDueDate) > Date.now() && ['WAITING', 'UNPAID'].includes(transaction.status)
+    const cardStatus = transaction.cardPaymentInfo?.status;
+    const activeCard = ['WAITING', 'UNPAID'].includes(transaction.status)
+      && (cardStatus === 'PENDING' || (transaction.status === 'WAITING' && cardStatus === 'NEW'));
+    return paymentUrl && activeCard && Date.parse(transaction.paymentDueDate) > Date.now()
+      && booking.settled !== true && booking.bookingSettlement?.status !== 'PAID'
       ? { state: 'PAYMENT_REQUIRED', ...receipt, paymentUrl } : pending;
   }
   if (observed.transaction.status === 'WAITING' && stage === 'PAYMENT_LINKED' && canDispatch

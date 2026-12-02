@@ -101,9 +101,15 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
     { name: 'explicit foreign currency in Viva receipt fails closed', amountMinor: 79000, wrongCurrency: true },
     { name: 'paid card readback after expiry', amountMinor: 79000, state: 'CONFIRMED', noDispatch: true },
     { name: '790 ₽ opens the correctly bound payment link', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true },
-    { name: '790 ₽ link accepts Viva UNPAID refund placeholders', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true, unpaidRefunds: true },
+    { name: '790 ₽ link accepts Viva WAITING/NEW with a future due date', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true, cardStatus: 'NEW', refundPlaceholders: true },
+    { name: '790 ₽ link rejects Viva WAITING/NEW after its due date', amountMinor: 79000, payable: true, cardStatus: 'NEW', expired: true },
+    { name: '790 ₽ link rejects an inconsistent Viva UNPAID/NEW combination', amountMinor: 79000, payable: true, cardStatus: 'NEW', unpaid: true },
+    { name: '790 ₽ link rejects a booking already marked settled', amountMinor: 79000, payable: true, cardStatus: 'NEW', alreadySettled: true },
+    { name: '790 ₽ link rejects a booking with a contradictory paid settlement', amountMinor: 79000, payable: true, cardStatus: 'NEW', alreadyPaid: true },
+    { name: '790 ₽ link rejects Viva WAITING/REJECTED', amountMinor: 79000, payable: true, cardStatus: 'REJECTED' },
+    { name: '790 ₽ link accepts Viva UNPAID refund placeholders', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true, unpaid: true, refundPlaceholders: true },
     { name: '790 ₽ link rejects an unsettled refunded line', amountMinor: 79000, payable: true, refunded: true },
-    { name: 'paid card requires explicit no-refund fields', amountMinor: 79000, unpaidRefunds: true },
+    { name: 'paid card requires explicit no-refund fields', amountMinor: 79000, refundPlaceholders: true },
     { name: '790 ₽ rejects an unrelated payment host', amountMinor: 79000, payable: true, wrongHost: true },
     { name: 'paid BONUS instead of CARD', amountMinor: 79000, paymentType: 'BONUS' },
     { name: 'paid wrong leg amount', amountMinor: 79000, legAmount: 1 },
@@ -123,28 +129,30 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
       const providerTransaction = {
         ...transaction, currency: scenario.wrongCurrency ? 'USD' : scenario.liveShape ? undefined : 'RUB',
         organization: { id: scenario.foreignOrg ? 'other-organization' : organizationId },
-        status: amount && !scenario.payable ? 'PAID' : scenario.unpaidRefunds ? 'UNPAID' : 'WAITING',
+        status: amount && !scenario.payable ? 'PAID' : scenario.unpaid ? 'UNPAID' : 'WAITING',
         paymentMethod: amount ? 'SMS' : 'NO_PAYMENT', discountReason: reason,
         acquiringRrnCode: scenario.rrn ?? null, acquiringAuthCode: scenario.auth ?? null,
         discount, toPay: amount,
         products: [{ ...transaction.products[0], count: 1, discount,
-          refunded: scenario.refunded ? true : scenario.unpaidRefunds ? null : false,
-          refundStatus: scenario.unpaidRefunds ? null : 'NONE',
+          refunded: scenario.refunded ? true : scenario.refundPlaceholders ? null : false,
+          refundStatus: scenario.refundPlaceholders ? null : 'NONE',
           clientBookingId: scenario.liveShape ? undefined : bookingId,
           discountParts: [{ source: scenario.discountSource ?? 'MANUAL', amount: discount }] }],
         paymentLegs: amount ? scenario.liveShape ? [{ source: 'CARD_ONLINE', amountKopecks: amount }]
           : [{ type: scenario.paymentType ?? 'CARD', status: 'PAID', amount: scenario.legAmount ?? amount }] : [],
-        cardPaymentInfo: scenario.payable ? { status: 'PENDING', paymentUrl: scenario.wrongHost
+        cardPaymentInfo: scenario.payable ? { status: scenario.cardStatus ?? 'PENDING', paymentUrl: scenario.wrongHost
           ? 'https://other.invalid/example' : 'https://pay.vivacrm.ru/fixture' }
           : amount && scenario.liveShape && !scenario.missingCard ? { status: scenario.cardStatus ?? 'CONFIRMED' } : undefined,
-        paymentDueDate: scenario.payable ? new Date(Date.now() + 60_000).toISOString() : undefined,
+        paymentDueDate: scenario.payable ? new Date(Date.now() + (scenario.expired ? -60_000 : 60_000)).toISOString() : undefined,
         purchasedServices: amount && !scenario.missingPurchase && !scenario.payable ? [{ ...transaction.purchasedServices[0], cost: amount,
           bookingId: scenario.wrongPurchaseBooking ? 'another-booking' : bookingId,
           oneTimeId: scenario.wrongOneTimeId ? 'another-one-time-id' : oneTimeId,
           transactionFormat: scenario.liveShape ? undefined : 'BOOKING_PAYMENT_SERVICE' }] : []
       };
       const providerBooking = {
-        ...booking, paymentType: amount ? 'ONE_TIME' : 'ON_PLACE', settled: !!amount && !scenario.payable, cost: amount,
+        ...booking, paymentType: amount ? 'ONE_TIME' : 'ON_PLACE',
+        settled: scenario.alreadySettled || !!amount && !scenario.payable, cost: amount,
+        bookingSettlement: scenario.payable && !scenario.alreadyPaid ? { status: 'UNPAID', outstanding: amount } : booking.bookingSettlement,
         transactionId: scenario.wrongBookingTransaction ? 'another-transaction' : transactionId
       };
       const attempt: Residency7291Attempt = { _id, command, organizationId, stage: 'PAYMENT_LINKED', visitsBefore: 30,
