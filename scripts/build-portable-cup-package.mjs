@@ -296,9 +296,43 @@ writeFileSync(join(stageDir, 'SHA256SUMS'), `${sums.join('\n')}\n`);
 mkdirSync(outDir, { recursive: true });
 const tarball = join(outDir, `${packageDirName}.tar.gz`);
 rmSync(tarball, { force: true });
-run('tar', ['-czf', tarball, '-C', stageRoot, packageDirName], { capture: false });
+// COPYFILE_DISABLE stops macOS bsdtar from adding AppleDouble "._*" members.
+run('tar', ['-czf', tarball, '-C', stageRoot, packageDirName], {
+  capture: false,
+  env: { COPYFILE_DISABLE: '1' }
+});
 const tarballSha = sha256File(tarball);
 writeFileSync(`${tarball}.sha256`, `${tarballSha}  ${packageDirName}.tar.gz\n`);
+
+// The archive must contain exactly the declared files plus SHA256SUMS, and directories only
+// as structure: no AppleDouble, no .DS_Store, nothing outside the package directory.
+const listing = run('tar', ['-tzf', tarball]).trim().split('\n').filter(Boolean);
+const archiveDirs = listing.filter((entry) => entry.endsWith('/'));
+const archiveFiles = listing.filter((entry) => !entry.endsWith('/'));
+const expected = new Set([...files, 'SHA256SUMS'].map((relativePath) => `${packageDirName}/${relativePath}`));
+const actual = new Set(archiveFiles);
+const outside = listing.filter((entry) => !entry.startsWith(`${packageDirName}/`));
+const appleDouble = listing.filter((entry) => /(^|\/)\._/.test(entry) || entry.includes('.DS_Store'));
+const missing = [...expected].filter((entry) => !actual.has(entry));
+const extra = [...actual].filter((entry) => !expected.has(entry));
+if (outside.length || appleDouble.length || missing.length || extra.length) {
+  console.error(
+    `archive inventory mismatch: outside=${outside.length} appleDouble=${appleDouble.length} ` +
+      `missing=${missing.length} extra=${extra.length}`
+  );
+  process.exit(8);
+}
+const archive = {
+  entries: listing.length,
+  directories: archiveDirs.length,
+  files: archiveFiles.length,
+  expectedFiles: expected.size,
+  missing: 0,
+  extra: 0,
+  appleDouble: 0,
+  outsidePackage: 0,
+  inventoryMatched: true
+};
 
 const record = {
   schemaVersion: 1,
@@ -310,6 +344,7 @@ const record = {
   filesSha256: sha256File(join(stageDir, 'SHA256SUMS')),
   manifestSha256: sha256File(join(stageDir, 'MANIFEST.json')),
   builtAt: buildDate.toISOString(),
+  archive,
   pins
 };
 writeFileSync(join(outDir, `${packageDirName}.manifest.json`), `${JSON.stringify(record, null, 2)}\n`);
