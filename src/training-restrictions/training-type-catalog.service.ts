@@ -77,6 +77,20 @@ export class TrainingTypeCatalogService {
     return this.selectGroupType(result, typeId);
   }
 
+  /**
+   * The provider may repeat a type id while paging. A repeated id must never become a
+   * second CUP row or a second rule target, so the catalogue keeps one entry per id and
+   * the newest provider record wins.
+   */
+  private dedupeTypes(types: TrainingTypeCatalogEntry[]): TrainingTypeCatalogEntry[] {
+    const byId = new Map<number, TrainingTypeCatalogEntry>();
+    for (const type of types) {
+      if (!Number.isFinite(type.typeId)) continue;
+      byId.set(Math.trunc(type.typeId), type);
+    }
+    return Array.from(byId.values()).sort((left, right) => left.typeId - right.typeId);
+  }
+
   private selectGroupType(
     result: TrainingTypeCatalogResult,
     typeId: number
@@ -153,7 +167,7 @@ export class TrainingTypeCatalogService {
           fetchedAt: new Date().toISOString(),
           source: 'VIVA',
           providerRequest: live.request,
-          types: live.types
+          types: this.dedupeTypes(live.types)
         };
         await this.repository.saveCatalog(snapshot).catch((error) => {
           this.logger.warn(

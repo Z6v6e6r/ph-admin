@@ -261,6 +261,24 @@ async function main(): Promise<void> {
     assert.equal(newType.restricted, false);
     assert.equal((await evaluate({ vivaTypeId: 2572, clientId: 'client-1' })).json.code, 'UNRESTRICTED');
 
+    // 6b. A repeated provider record never duplicates a CUP row or a rule target.
+    const repeatedNewType: TrainingTypeCatalogEntry = {
+      typeId: 2572, name: 'Резидентство (повтор)', format: 'GROUP', deleted: false, showToUser: true, directionCount: 1
+    };
+    viva.types.push(repeatedNewType);
+    await request('/admin/training-restrictions/catalog/refresh', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    const repeated = await request('/admin/training-restrictions');
+    const repeatedIds = repeated.json.types.map((type: any) => type.typeId);
+    assert.equal(new Set(repeatedIds).size, repeatedIds.length, 'a repeated provider id must not duplicate a CUP row');
+    assert.equal(repeatedIds.filter((typeId: number) => typeId === 2572).length, 1);
+    const storedSnapshot = await collections().collection('training_type_catalog').findOne({});
+    assert.equal(
+      storedSnapshot?.types.filter((type: any) => type.typeId === 2572).length,
+      1,
+      'the stored snapshot keeps one record per Viva type id'
+    );
+    viva.types.splice(viva.types.indexOf(repeatedNewType), 1);
+
     // 7. Rename keeps the rule; removing the range makes the type unrestricted.
     viva.types = viva.types.map((type) => type.typeId === 605
       ? { ...type, name: 'Падел групповая тренировка (новое имя)' }
@@ -345,6 +363,16 @@ async function main(): Promise<void> {
     process.env.TRAINING_LEVEL_GUARD_SHADOW = 'false';
 
     // 11. Cached and unavailable catalog behavior.
+    // A rule must exist before the provider fails, otherwise "kept" proves nothing.
+    const preservedSet = await request('/admin/training-restrictions/605', jsonInit('PUT', {
+      minLevel: 2,
+      maxLevel: 4,
+      expectedRevision: 2,
+      idempotencyKey: 'itest-set-0002',
+      reason: 'Интеграционная проверка сохранности правила'
+    }));
+    assert.equal(preservedSet.status, 200, preservedSet.text);
+    assert.equal(preservedSet.json.revision, 3);
     viva.fail = true;
     const cachedRefresh = await request('/admin/training-restrictions/catalog/refresh', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}'
@@ -353,6 +381,11 @@ async function main(): Promise<void> {
     assert.equal(cachedRefresh.json.catalog.source, 'CACHED');
     assert.equal(cachedRefresh.json.catalog.stale, true);
     assert.equal(cachedRefresh.json.catalog.errorCode, 'VIVA_HTTP_503');
+    assert.ok(cachedRefresh.json.catalog.fetchedAt, 'the last successful refresh time survives a failed refresh');
+    const cachedRule = cachedRefresh.json.types.find((type: any) => type.typeId === 605);
+    assert.equal(cachedRule.restricted, true, 'a failed Viva read keeps the persisted rule');
+    assert.equal(cachedRule.rule.minLevel, 2);
+    assert.equal(cachedRule.rule.maxLevel, 4);
 
     // 11b. CACHED is never admission authority (F1/C06), even when it is fresh.
     const cachedDecision = await evaluate({ vivaTypeId: 605, clientId: 'client-1' });
@@ -376,6 +409,15 @@ async function main(): Promise<void> {
     });
     assert.equal(unavailableRefresh.status, 200);
     assert.equal(unavailableRefresh.json.catalog.source, 'UNAVAILABLE');
+    assert.equal(unavailableRefresh.json.catalog.fetchedAt, null);
+    const unavailableRule = unavailableRefresh.json.types.find((type: any) => type.typeId === 605);
+    assert.equal(unavailableRule.restricted, true, 'an unavailable catalogue never drops a persisted rule');
+    assert.equal(unavailableRule.rule.minLevel, 2);
+    assert.equal(
+      await collections().collection('training_level_rule').countDocuments({ typeId: 605 }),
+      1,
+      'the rule store is untouched by a failed catalogue refresh'
+    );
     const unavailableDecision = await evaluate({ vivaTypeId: 605, clientId: 'client-1' });
     assert.equal(unavailableDecision.status, 200);
     assert.equal(unavailableDecision.json.decision, 'DENY');
@@ -384,7 +426,7 @@ async function main(): Promise<void> {
     const unavailableSet = await request('/admin/training-restrictions/605', jsonInit('PUT', {
       minLevel: 2,
       maxLevel: 4,
-      expectedRevision: 2,
+      expectedRevision: 4,
       idempotencyKey: 'itest-unavailable-0001',
       reason: 'Интеграционная недоступность каталога'
     }));
