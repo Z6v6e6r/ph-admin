@@ -194,6 +194,19 @@ export type GameEligibilityNetworkRange = {
   clampedUpper: boolean;
 };
 
+/** LEVEL-D04: the trusted organizer snapshot captured when the game was created. */
+export type GameEligibilityAnchor = {
+  organizerClientId: string;
+  ratingNumeric: number;
+  scale: 'padel-rating-grade-v1';
+  capturedAt: string;
+  source: 'CUP_CANONICAL';
+};
+
+export const LEVEL_GAME_POLICY_CONTRACT = 'level-game-corridor-v1' as const;
+export const LEVEL_GAME_SCALE = 'padel-rating-grade-v1' as const;
+export type LevelGameIndividualRuleState = 'RESOLVED' | 'UNRESOLVED';
+
 export type GameEligibilityResult = {
   schemaVersion: 1;
   requestId: string;
@@ -205,21 +218,35 @@ export type GameEligibilityResult = {
   retryable: boolean;
   enforced: boolean;
   shadow: boolean;
-  /** The individual game rule supplied by the caller, if any. */
+  /** LEVEL-D04: for a D04 caller this is the effective range, never the raw input. */
   rule: { minLevel: number; maxLevel: number } | null;
-  /** The mandatory network corridor computed for this game (LEVEL-D04). */
+  /** The mandatory network corridor computed from the immutable anchor (LEVEL-D04). */
   networkRange: GameEligibilityNetworkRange | null;
   /** Intersection of the network corridor and the individual rule, when one applies. */
   effectiveRange: { minLevel: number; maxLevel: number } | null;
   networkScope: 'ALL_STATIONS';
+  /** Legacy policy revision echo; D04 callers also receive policyRevision. */
   revision: number;
   player: { level: number; grade: PlayerRatingGrade } | null;
   evaluatedAt: string;
+  /** D04 binding fields are present only when policyContract was requested. */
+  policyContract?: typeof LEVEL_GAME_POLICY_CONTRACT;
+  clientId?: string;
+  gameContextRevision?: string;
+  policyRevision?: number;
+  mode?: GameRestrictionMode;
+  policySource?: 'SETTINGS';
+  corridorApplied?: boolean;
+  anchor?: GameEligibilityAnchor | null;
+  individualRange?: { minLevel: number; maxLevel: number } | null;
+  individualRuleState?: LevelGameIndividualRuleState;
+  reason?: string;
 };
 
 export type GameGuardModeResolution = {
   mode: GameRestrictionMode;
-  source: 'SETTINGS' | 'SETTINGS_CACHED' | 'ENVIRONMENT';
+  /** LEVEL-D04: admission always reads the persisted setting, never a cached copy. */
+  source: 'SETTINGS' | 'ENVIRONMENT';
 };
 
 /**
@@ -231,7 +258,8 @@ export type GameGuardSettingsResolution = {
   mode: GameRestrictionMode;
   corridor: GameLevelCorridor | null;
   revision: number;
-  source: 'SETTINGS' | 'SETTINGS_CACHED' | 'ENVIRONMENT';
+  /** LEVEL-D04: only a fresh SETTINGS read can authorize an admission decision. */
+  source: 'SETTINGS' | 'ENVIRONMENT';
 };
 
 const TRUTHY_FLAG_VALUES = new Set(['1', 'true', 'yes', 'on']);

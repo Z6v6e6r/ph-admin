@@ -30,11 +30,13 @@
   включённым, но никого не ограничивал.
 - При `ENFORCE` действующий диапазон = пересечение сетевого коридора и индивидуального
   правила игры. Индивидуальное правило может быть только уже; более широкое обрезается.
-  Пустое пересечение — отказ (`RULE_OUTSIDE_CORRIDOR`), а не «разрешено всем».
-- Якорь коридора — канонический уровень организатора, который ЦУП читает из своего хранилища
-  рейтингов. Числовой якорь от вызывающей стороны не принимается: иначе клиент мог бы сдвинуть
-  коридор под себя. Историческая игра без resolvable-якоря получает явный
-  `LEVEL_ANCHOR_UNAVAILABLE` (DENY), а не молчаливый обход.
+  Пустое пересечение — отказ (`OUT_OF_RANGE`, reason `EMPTY_INTERSECTION`), а не «разрешено всем».
+- Якорь коридора — **неизменяемый canonical snapshot организатора**, сохранённый доверенным
+  writer'ом при создании игры. D04 `JOIN_GAME`/`PROMOTE_GAME_WAITLIST` не перечитывает текущий
+  уровень организатора и не переякоривает коридор. Только `CREATE_GAME` под `ENFORCE` без
+  сохранённого snapshot может один раз получить его свежим canonical-чтением ЦУП. Историческая
+  игра без snapshot получает `SOURCE_UNAVAILABLE` / reason `GAME_ANCHOR_UNRESOLVED` (retryable),
+  а не молчаливый обход или live lookup, выданный за исторический snapshot.
 - Ограничения игр независимы от ограничений тренировок и от турниров: отдельные коллекции,
   отдельные права, отдельный admin-флаг, отдельный экземпляр настроек.
 - Правило не меняет цену, скидки, права, резидентство, R3 и обработку оплаченных операций.
@@ -104,19 +106,19 @@ GAME_RESTRICTIONS_MONGODB_URI=... GAME_RESTRICTIONS_INDEX_APPLY=CONFIRM \
 
 ### Один источник режима
 
-- Пока настройка `game_restrictions_settings` отсутствует, GAME guard использует
-  `GAME_LEVEL_GUARD_MODE` — это существующее поведение и bootstrap для установок, которые ещё
-  не открывали страницу ЦУП.
+- Пока настройка `game_restrictions_settings` отсутствует, **legacy/bootstrap** GAME guard
+  использует `GAME_LEVEL_GUARD_MODE` — это существующее совместимое поведение установок, которые
+  ещё не открывали страницу ЦУП. D04-вызов (`policyContract`) в этом состоянии получает
+  `503 GAME_RESTRICTIONS_SETTINGS_UNAVAILABLE`: локальный env-режим не является D04-решением.
 - После первого сохранения на странице ЦУП сохранённый `mode` становится авторитетным; значение
   окружения больше не переопределяет его. В ответе admin overview это видно как
   `modeSource: "SETTINGS"` (до сохранения — `"ENVIRONMENT"`).
-- Если хранилище настроек недоступно, guard не подставляет env-режим:
-  - при наличии последнего успешно прочитанного сохранённого режима используется он
-    (`SETTINGS_CACHED`); быстрый путь кэшируется на 2 с, а при ошибке чтения последний известный
-    режим сохраняется до следующего успешного чтения;
-  - если сохранённый режим ещё ни разу не читался, guard отвечает
-    `503 GAME_RESTRICTIONS_MODE_UNAVAILABLE` (fail-closed), а не `ALLOW`/`GUARD_DISABLED`.
-  Отсутствие документа настроек очищает кэш.
+- Каждый новый admission читает `mode + corridor + revision` **одним свежим authoritative
+  чтением**. Кэша режима/коридора нет: даже недавно прочитанный `OFF` не может авторизовать
+  последующий JOIN после переключения на `ENFORCE`.
+- Если хранилище настроек недоступно, guard отвечает
+  `503 GAME_RESTRICTIONS_MODE_UNAVAILABLE` (fail-closed). Последний известный режим и env-режим
+  как fallback не используются: иначе сохранённый `ENFORCE` мог бы молча превратиться в `ALLOW`.
 - Если сохранённый режим или коридор повреждён, guard отвечает
   `503 GAME_RESTRICTIONS_SETTINGS_INVALID`, а не молча понижает режим.
 - Если сохранённая настройка уже есть, а значение окружения стало невалидным, admin overview и
@@ -250,46 +252,127 @@ x-cup-game-restrictions-token: <GAME_RESTRICTIONS_INTEGRATION_TOKEN>
 Клиент не должен трактовать недоступность API или `null`-коридор как «ограничений нет»:
 недоступность — это отдельное состояние, которое запрещает новый ENFORCE, а не разрешает запись.
 
-### Оценка допуска к игре (writer contract для Codex #66/#69)
+### Оценка допуска к игре (writer contract LEVEL-D04 для Codex #66/#69)
 
 `POST /api/internal/game-eligibility/evaluate` — единственная точка применения коридора.
+Один и тот же endpoint обслуживает два явно разделённых контракта:
 
-Запрос дополняется идентичностью организатора; числовой якорь не принимается:
+- **D04** — запрос с `policyContract: "level-game-corridor-v1"` и обязательным `gameContext`;
+- **legacy compatibility** — прежний envelope без `policyContract`. Он остаётся совместимым, но
+  **не является D04 binding**: в ответе нет D04-маркера, а организатор по-прежнему резолвится
+  live. D04-managed writer не должен использовать legacy-ответ как разрешение.
+
+D04-запрос (точный wire):
 
 ```json
 {
-  "requestId": "join-42",
+  "requestId": "join-42:1",
   "activityId": "game-42",
   "action": "JOIN_GAME",
   "tenantId": "iSkq6G",
   "clientId": "player-123",
-  "organizerClientId": "organizer-9",
+  "phone": "79990000000",
   "minLevel": null,
-  "maxLevel": null
+  "maxLevel": null,
+  "policyContract": "level-game-corridor-v1",
+  "gameContext": {
+    "revision": "2",
+    "organizerClientId": "organizer-9",
+    "anchor": {
+      "ratingNumeric": 4,
+      "scale": "padel-rating-grade-v1",
+      "capturedAt": "2026-01-01T10:00:00.000Z"
+    },
+    "individualRuleState": "RESOLVED"
+  }
 }
 ```
 
-Ответ (фрагмент новых полей):
+Правила wire:
+
+- `policyContract` и `gameContext` обязательны вместе; одно без другого — `400`.
+  `gameContext.revision` — непустая server-owned версия exact game/draft.
+- Для `CREATE_GAME` `organizerClientId` обязателен. Для исторического `JOIN_GAME`/
+  `PROMOTE_GAME_WAITLIST` допускается `null` — это явная unresolved identity, не auth bypass.
+  Если `anchor` задан, `organizerClientId` обязателен.
+- `anchor` — нормализованный snapshot `{ratingNumeric, scale, capturedAt}`; `source` и
+  `organizerClientId` добавляет ЦУП в ответе. Числовой якорь из браузера не принимается.
+- `minLevel/maxLevel` — индивидуальное правило игры; `null/null` означает отсутствие
+  индивидуального правила, но не отменяет сетевой коридор.
+- `individualRuleState` обязателен: `RESOLVED` (нет правила или валидная пара) либо
+  `UNRESOLVED` (persisted правило нечитаемо). `UNRESOLVED` передаётся с `null/null`
+  placeholders и никогда не трактуется как unrestricted.
+
+D04-ответ (успешный ENFORCE):
 
 ```json
 {
-  "decision": "DENY",
-  "code": "OUT_OF_RANGE",
-  "rule": null,
+  "schemaVersion": 1,
+  "requestId": "join-42:1",
+  "activityId": "game-42",
+  "action": "JOIN_GAME",
+  "tenantId": "iSkq6G",
+  "clientId": "player-123",
+  "decision": "ALLOW",
+  "code": "ELIGIBLE",
+  "retryable": false,
+  "enforced": true,
+  "shadow": false,
+  "rule": { "minLevel": 3.5, "maxLevel": 4.5 },
   "networkRange": { "organizerLevel": 4, "minLevel": 3.5, "maxLevel": 4.5, "clampedLower": false, "clampedUpper": false },
   "effectiveRange": { "minLevel": 3.5, "maxLevel": 4.5 },
   "networkScope": "ALL_STATIONS",
-  "revision": 7
+  "revision": 7,
+  "policyRevision": 7,
+  "policyContract": "level-game-corridor-v1",
+  "gameContextRevision": "2",
+  "mode": "ENFORCE",
+  "policySource": "SETTINGS",
+  "corridorApplied": true,
+  "anchor": {
+    "organizerClientId": "organizer-9",
+    "ratingNumeric": 4,
+    "scale": "padel-rating-grade-v1",
+    "capturedAt": "2026-01-01T10:00:00.000Z",
+    "source": "CUP_CANONICAL"
+  },
+  "individualRange": null,
+  "individualRuleState": "RESOLVED",
+  "player": { "level": 4.2, "grade": "C+" },
+  "evaluatedAt": "2026-12-02T10:00:00.000Z"
 }
 ```
 
-Новые коды: `LEVEL_ANCHOR_UNAVAILABLE` (нет канонического уровня организатора — DENY,
-не retryable), `RULE_OUTSIDE_CORRIDOR` (пересечение пусто — DENY).
-Существующие коды и `enforced`/`shadow` не изменились.
+Семантика полей:
 
-Обязанности writer'а Codex: передавать организатора для `CREATE_GAME`/`JOIN_GAME`/
-`PROMOTE_GAME_WAITLIST`, уважать `decision` при `enforced=true`, не блокировать при
-`shadow=true`, не кэшировать `effectiveRange` дольше ревизии и не отменять ранее подтверждённые
+- `clientId` — echo актуального участника, не организатора. Writer сравнивает его со связанным
+  actor вместе с `tenantId/activityId/action/requestId/gameContextRevision/policyContract`.
+- `anchor` — нормализованный snapshot с `source: "CUP_CANONICAL"`; `null`, если snapshot
+  отсутствует или не был получен. Даты и числа не выдумываются.
+- `rule` для D04 — **effective range** (пересечение), `individualRange` — исходное
+  индивидуальное правило; при `UNRESOLVED` `individualRange: null` не доказывает отсутствие
+  правила.
+- `policyRevision` — revision авторитетной настройки; `revision` сохранён для совместимости.
+  `policySource` у D04 всегда `SETTINGS`.
+
+Режимы:
+
+| Состояние | Ответ D04 |
+| --- | --- |
+| Свежий trusted `OFF` | `ALLOW/GUARD_DISABLED`, `enforced=false`, `shadow=false`, `corridorApplied=false`, `rule/networkRange=null`; participant/anchor для LEVEL не читаются; `anchor` может быть `null`. |
+| Свежий trusted `SHADOW` | тот же расчёт и would-deny, `enforced=false`, `shadow=true`; LEVEL-ошибка наблюдается, но не блокирует команду. |
+| `ENFORCE`, участник без canonical уровня | `LEVEL_UNKNOWN/DENY`, `retryable=false`. |
+| `ENFORCE`, identity conflict | `LEVEL_IDENTITY_CONFLICT/DENY`, без bypass. |
+| `ENFORCE`, нет anchor / `UNRESOLVED` / нет corridor | `SOURCE_UNAVAILABLE/DENY`, `retryable=true`, reason `GAME_ANCHOR_UNRESOLVED` или `GAME_CONTEXT_UNRESOLVED`; новых effects 0. |
+| Нет persisted настройки или storage недоступен | HTTP `503` (`GAME_RESTRICTIONS_SETTINGS_UNAVAILABLE` / `GAME_RESTRICTIONS_MODE_UNAVAILABLE`), не `OFF`. |
+
+`CREATE_GAME` с `anchor: null` под `ENFORCE` один раз получает свежий canonical snapshot
+организатора и возвращает его в `anchor`. `JOIN_GAME`/`PROMOTE_GAME_WAITLIST` с `anchor: null`
+под `ENFORCE` получают `SOURCE_UNAVAILABLE`, без live-перечитывания организатора.
+
+Обязанности writer'а Codex: передавать точный server-owned `gameContext` и immutable `anchor`,
+сохранять полученный при CREATE snapshot, уважать `decision` при `enforced=true`, не блокировать
+при `shadow=true`, не кэшировать решение как transferable grant и не отменять ранее подтверждённые
 участия при изменении сетевой настройки.
 
 ## 7. Журнал изменений
@@ -353,6 +436,7 @@ npx tsc -p tsconfig.build.json --noEmit --incremental false
 npx ts-node test/game-restrictions.service.test.ts
 npx ts-node test/game-level-eligibility.test.ts
 npx ts-node test/game-corridor-enforcement.test.ts
+npx ts-node test/game-d04-wire.test.ts
 node --test test/game-restrictions-admin-ui.test.mjs test/training-restrictions-admin-ui.test.mjs
 npm run build
 ```
@@ -373,11 +457,11 @@ npm run build
   `LK_GAME_LEVEL_MODE`. CUP-настройка авторитетна для `/internal/game-eligibility/evaluate`, но
   пока не доказано, что все writer-пути ЛК1 используют этот endpoint. Это остаётся границей
   интеграции #66/#69; второй независимый флаг в ЦУП не вводится.
-- **Доступность Mongo.** Если сохранённая настройка уже читалась, при сбое используется последний
-  известный режим (`SETTINGS_CACHED`, TTL 2 с). Если сохранённой настройки ещё нет в кэше, guard
-  отвечает `503 GAME_RESTRICTIONS_MODE_UNAVAILABLE`, а не подставляет env-режим: иначе сохранённый
-  `ENFORCE` мог бы молча превратиться в `ALLOW`. После подключения writer-а нужно подтвердить эту
-  fail-closed границу.
+- **Доступность Mongo.** Каждый новый admission читает настройку свежим запросом; кэша режима
+  нет. При сбое хранилища guard отвечает `503 GAME_RESTRICTIONS_MODE_UNAVAILABLE`, а не последним
+  известным `OFF` и не env-режимом: иначе сохранённый `ENFORCE` мог бы молча превратиться в
+  `ALLOW`. Эту fail-closed границу нужно подтверждать на целевом runtime, а не по локальному
+  mock.
 - **Права и аудит.** Изменения прав RBAC и новый публичный internal-контракт требуют
   независимого review; интеграция с реальным ЛК не проверена в этом сеансе.
 - **Индексы.** В production runtime только проверяет индексы; оператор применяет их скриптом
@@ -386,7 +470,9 @@ npm run build
 - **Один тенант в MVP.** Настройка хранится одним документом `_id:"settings"` без tenant-ключа,
   как и правила тренировок; `VIVA_TENANT_ID` только возвращается в ответах. Для нескольких
   организаций потребуется ключ `(tenantId)` и миграция.
-- **Исторические игры без якоря.** Коридор считается от канонического уровня организатора; если
-  для исторической игры его нельзя достоверно определить, `ENFORCE` отвечает
-  `LEVEL_ANCHOR_UNAVAILABLE` (DENY), а не пропускает запись. Ретроактивных изменений нет:
-  настройка не переписывает существующие игры и подтверждённые участия.
+- **Исторические игры без якоря.** D04 `JOIN_GAME`/`PROMOTE_GAME_WAITLIST` использует только
+  сохранённый server-owned snapshot организатора. Если его нет, `ENFORCE` отвечает
+  `SOURCE_UNAVAILABLE` / `GAME_ANCHOR_UNRESOLVED` (retryable), а не перечитывает текущий уровень
+  организатора и не пропускает запись. Ретроактивных изменений и массового backfill нет: настройка
+  не переписывает существующие игры и подтверждённые участия. Отдельная последующая server-owned
+  фиксация anchor — только как явная операция, не автоматическая.

@@ -84,7 +84,8 @@ test('the existing GAME guard consumes the CUP setting without a second mechanis
   assert.match(gameEligibility, /gameRestrictions\.resolveGuardSettings\(\)/);
   assert.match(service, /authoritative GAME mode/);
   assert.match(service, /GAME_LEVEL_GUARD_MODE/);
-  assert.match(service, /SETTINGS_CACHED/);
+  // LEVEL-D04: admission must never reuse a cached OFF after storage becomes unreadable.
+  assert.doesNotMatch(service, /SETTINGS_CACHED/);
   assert.match(service, /GAME_RESTRICTIONS_MODE_UNAVAILABLE/);
   assert.doesNotMatch(service, /ENVIRONMENT_FALLBACK/);
   assert.match(permissions, /game-restrictions:read/);

@@ -47,7 +47,6 @@ import {
 } from './game-restrictions.types';
 
 const INTEGRATION_TOKEN_MIN_LENGTH = 32;
-const MODE_CACHE_TTL_MS = 2000;
 
 @Injectable()
 export class GameRestrictionsService implements OnModuleInit {
@@ -56,12 +55,6 @@ export class GameRestrictionsService implements OnModuleInit {
   private readonly integrationToken = String(
     process.env.GAME_RESTRICTIONS_INTEGRATION_TOKEN ?? ''
   ).trim();
-  private modeCache?: {
-    mode: GameRestrictionMode;
-    corridor: GameLevelCorridor | null;
-    revision: number;
-    at: number;
-  };
 
   constructor(private readonly repository: GameRestrictionsRepository) {}
 
@@ -85,12 +78,7 @@ export class GameRestrictionsService implements OnModuleInit {
 
   async overview(): Promise<GameRestrictionsOverview> {
     const settings = await this.call(() => this.repository.getSettings());
-    if (settings) {
-      this.validateStoredSettings(settings);
-      this.rememberSettings(settings);
-    } else {
-      this.modeCache = undefined;
-    }
+    if (settings) this.validateStoredSettings(settings);
     const environmentMode = this.optionalEnvironmentMode(settings !== null);
     const mode = settings?.mode ?? environmentMode!;
     return {
@@ -120,42 +108,18 @@ export class GameRestrictionsService implements OnModuleInit {
   }
 
   /**
-   * LEVEL-D04: mode and corridor come from one read of one document, so a writer can
-   * never pair a new mode with a stale corridor (or the reverse). The cached value keeps
-   * the same fail-closed behaviour as the mode-only resolution it replaces.
+   * LEVEL-D04: mode and corridor come from one fresh authoritative read of one document.
+   * A cached copy (even a two-second cache) could serve an outdated OFF after the admin
+   * switched to ENFORCE, so admission never reuses a previous read. Storage failure is a
+   * typed 503, never the last-known mode.
    */
   async resolveGuardSettings(): Promise<GameGuardSettingsResolution> {
-    const now = Date.now();
-    if (this.modeCache && now - this.modeCache.at < MODE_CACHE_TTL_MS) {
-      return {
-        mode: this.modeCache.mode,
-        corridor: this.modeCache.corridor,
-        revision: this.modeCache.revision,
-        source: 'SETTINGS_CACHED'
-      };
-    }
     let settings: GameRestrictionsSettingsDocument | null;
     try {
       settings = await this.call(() => this.repository.getSettings());
     } catch (error) {
-      if (this.modeCache) {
-        this.logger.warn(
-          'Game restrictions settings read failed; using the last persisted GAME mode: ' +
-            this.summarizeError(error)
-        );
-        return {
-          mode: this.modeCache.mode,
-          corridor: this.modeCache.corridor,
-          revision: this.modeCache.revision,
-          source: 'SETTINGS_CACHED'
-        };
-      }
-      // Without a successfully read persisted mode we cannot know whether CUP
-      // stored ENFORCE. Falling back to the bootstrap environment value would
-      // silently turn a configured restriction into ALLOW/GUARD_DISABLED.
       this.logger.error(
-        'Game restrictions settings read failed with no cached mode; failing closed: ' +
-          this.summarizeError(error)
+        'Game restrictions settings read failed; failing closed: ' + this.summarizeError(error)
       );
       throw new ServiceUnavailableException({
         code: 'GAME_RESTRICTIONS_MODE_UNAVAILABLE',
@@ -163,13 +127,11 @@ export class GameRestrictionsService implements OnModuleInit {
       });
     }
     if (!settings) {
-      this.modeCache = undefined;
       // No stored CUP setting yet: the bootstrap environment mode applies and there is
       // no network corridor. LEVEL-D04 forbids inventing one locally.
       return { mode: this.environmentMode(), corridor: null, revision: 0, source: 'ENVIRONMENT' };
     }
     this.validateStoredSettings(settings);
-    this.rememberSettings(settings);
     return {
       mode: settings.mode,
       corridor: settings.corridor ?? null,
@@ -206,12 +168,7 @@ export class GameRestrictionsService implements OnModuleInit {
     }
 
     const current = await this.call(() => this.repository.getSettings());
-    if (current) {
-      this.validateStoredSettings(current);
-      this.rememberSettings(current);
-    } else {
-      this.modeCache = undefined;
-    }
+    if (current) this.validateStoredSettings(current);
     const currentRevision = current?.revision ?? 0;
     if (currentRevision !== expectedRevision) {
       throw this.revisionConflict(currentRevision);
@@ -260,7 +217,6 @@ export class GameRestrictionsService implements OnModuleInit {
       const latest = await this.call(() => this.repository.getSettings());
       throw this.revisionConflict(latest?.revision ?? 0);
     }
-    this.rememberSettings(nextSettings);
     return {
       changed: true,
       replayed: false,
@@ -289,12 +245,7 @@ export class GameRestrictionsService implements OnModuleInit {
 
   async rules(organizerLevel?: unknown): Promise<GameRestrictionsRulesResult> {
     const settings = await this.call(() => this.repository.getSettings());
-    if (settings) {
-      this.validateStoredSettings(settings);
-      this.rememberSettings(settings);
-    } else {
-      this.modeCache = undefined;
-    }
+    if (settings) this.validateStoredSettings(settings);
     const environmentMode = this.optionalEnvironmentMode(settings !== null);
     const mode = settings?.mode ?? environmentMode!;
     const corridor = settings?.corridor ?? null;
@@ -408,12 +359,7 @@ export class GameRestrictionsService implements OnModuleInit {
     // changed the settings after this event. Return the current settings and
     // current revision so a client does not reuse an outdated expectedRevision.
     const current = await this.call(() => this.repository.getSettings());
-    if (current) {
-      this.validateStoredSettings(current);
-      this.rememberSettings(current);
-    } else {
-      this.modeCache = undefined;
-    }
+    if (current) this.validateStoredSettings(current);
     return {
       changed: false,
       replayed: true,
@@ -550,15 +496,6 @@ export class GameRestrictionsService implements OnModuleInit {
         throw this.invalidStoredSettings();
       }
     }
-  }
-
-  private rememberSettings(settings: GameRestrictionsSettingsDocument): void {
-    this.modeCache = {
-      mode: settings.mode,
-      corridor: settings.corridor ?? null,
-      revision: settings.revision,
-      at: Date.now()
-    };
   }
 
   private invalidStoredSettings(): ServiceUnavailableException {

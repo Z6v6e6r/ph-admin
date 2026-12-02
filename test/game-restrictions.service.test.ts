@@ -268,7 +268,7 @@ void test('rules expose the current mode and a preview for a personal cabinet wi
   });
 });
 
-void test('guard mode uses the CUP setting when present and environment otherwise, with a cached last-known mode', async () => {
+void test('guard mode uses the CUP setting when present and environment otherwise, always reading it fresh', async () => {
   await withEnv({ VIVA_TENANT_ID: 'iSkq6G', GAME_LEVEL_GUARD_MODE: 'enforce' }, async () => {
     const repository = new FakeRepository();
     const service = serviceWith(repository);
@@ -285,11 +285,16 @@ void test('guard mode uses the CUP setting when present and environment otherwis
     };
     assert.deepEqual(await service.resolveGuardMode(), { mode: 'SHADOW', source: 'SETTINGS' });
     repository.failReads = true;
-    assert.deepEqual(await service.resolveGuardMode(), { mode: 'SHADOW', source: 'SETTINGS_CACHED' });
+    // LEVEL-D04: a previous read (even a fresh OFF) must not authorize an admission.
+    await assert.rejects(
+      () => service.resolveGuardMode(),
+      (error: unknown) => error instanceof ServiceUnavailableException &&
+        (error.getResponse() as any).code === 'GAME_RESTRICTIONS_MODE_UNAVAILABLE'
+    );
   });
 });
 
-void test('an unreadable persisted setting without a cached mode fails closed instead of falling back to env off', async () => {
+void test('an unreadable persisted setting fails closed even after a prior successful read', async () => {
   await withEnv({ VIVA_TENANT_ID: 'iSkq6G', GAME_LEVEL_GUARD_MODE: 'off' }, async () => {
     const repository = new FakeRepository();
     repository.settings = {
@@ -325,7 +330,11 @@ void test('an unreadable persisted setting without a cached mode fails closed in
     const service = serviceWith(repository);
     assert.deepEqual(await service.resolveGuardMode(), { mode: 'ENFORCE', source: 'SETTINGS' });
     repository.failReads = true;
-    assert.deepEqual(await service.resolveGuardMode(), { mode: 'ENFORCE', source: 'SETTINGS_CACHED' });
+    await assert.rejects(
+      () => service.resolveGuardMode(),
+      (error: unknown) => error instanceof ServiceUnavailableException &&
+        (error.getResponse() as any).code === 'GAME_RESTRICTIONS_MODE_UNAVAILABLE'
+    );
   });
 });
 
@@ -348,7 +357,7 @@ void test('a stored CUP setting stays authoritative when the bootstrap environme
     assert.equal(overview.modeSource, 'SETTINGS');
     assert.equal(overview.flags.environmentModeValid, false);
     assert.equal((await service.rules('4')).mode, 'SHADOW');
-    assert.deepEqual(await service.resolveGuardMode(), { mode: 'SHADOW', source: 'SETTINGS_CACHED' });
+    assert.deepEqual(await service.resolveGuardMode(), { mode: 'SHADOW', source: 'SETTINGS' });
   });
 });
 
