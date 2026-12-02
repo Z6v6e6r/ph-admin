@@ -1,13 +1,13 @@
 import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, chown, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileFunction } from 'node:vm';
 import { Db, MongoClient, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
-import { residencyAdmissionOpen } from '../src/subscriptions/residency-admission-control';
+import { residencyAdmissionOpen, residencyPaidRecoveryFingerprint } from '../src/subscriptions/residency-admission-control';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { ResidencyObservationRepository } from '../src/subscriptions/residency-observation.repository';
 import { RESIDENCY_OBSERVATION_COLLECTION, RESIDENCY_OBSERVATION_INDEXES } from '../src/subscriptions/residency-provider-observation';
@@ -93,13 +93,13 @@ async function loadLkPriceConsumer() {
   return {
     graphSha256, routerSha256: hash(Buffer.from(router.func)), finalSha256: hash(Buffer.from(final.func)),
     async quote(controller: SubscriptionTrustedShadowController, fixture: ReturnType<typeof fixturePayment>,
-      group: boolean) {
+      group: boolean, authorization = buyerBearer) {
       const { providerClientId, clientSubscriptionId } = fixture.ids;
       const startsAt = new Date(Date.now() + 60 * 60_000).toISOString();
       const roomId = 'room:synthetic';
       const target = { stationId: fixtureStudio, roomId, startsAt, durationMinutes: 60 };
       const message = { _subscriptionPricePreview: {
-        step: 'next', startedAt: Date.now(), auth: buyerBearer, tenantKey: actor.tenantId, actorClientId: providerClientId, target,
+        step: 'next', startedAt: Date.now(), auth: authorization, tenantKey: actor.tenantId, actorClientId: providerClientId, target,
         exerciseId: group ? randomUUID() : null, eventCategory: group ? 'GROUP_TRAINING' : null,
         exercise: group ? { id: 'group:synthetic', studioId: fixtureStudio, roomId, timeFrom: startsAt,
           timeTo: new Date(Date.parse(startsAt) + 60 * 60_000).toISOString(), directionId: groupDirection, typeId: 605 } : null,
@@ -144,6 +144,15 @@ async function main() {
   const savedFetch = globalThis.fetch;
   const paid = fixturePayment(), pending = fixturePayment();
   const fixtures = [paid];
+  const buyerByBearer = new Map([
+    [buyerBearer, paid.ids.providerClientId], ['Bearer synthetic-pending', pending.ids.providerClientId]
+  ]);
+  const fingerprint = (fixture: typeof paid) => residencyPaidRecoveryFingerprint({ ...fixture.ids, tenantId: actor.tenantId });
+  const recoveryManifest = (purchases: string[], issueOffset = -1000, expiryOffset = 60_000) => {
+    const now = Date.now();
+    return JSON.stringify({ version: 1, mode: 'reconcile-paid', purchases,
+      issuedAt: new Date(now + issueOffset).toISOString(), expiresAt: new Date(now + expiryOffset).toISOString() });
+  };
   const publishControl = async (value: string) => {
     const staged = join(temp, 'staged');
     await writeFile(staged, value, { mode: 0o600, flag: 'wx' });
@@ -220,9 +229,9 @@ async function main() {
     }) as typeof fetch;
     const identity = new SubscriptionRuntimeContextService({
       verifyTrustedBearer: async (authorization: string) => {
-        assert.ok([buyerBearer, 'Bearer synthetic-pending'].includes(authorization));
-        return { actor: { tenantKey: actor.tenantId,
-          clientId: authorization === buyerBearer ? paid.ids.providerClientId : pending.ids.providerClientId } };
+        const clientId = buyerByBearer.get(authorization);
+        assert.ok(clientId);
+        return { actor: { tenantKey: actor.tenantId, clientId } };
       }
     } as never, {
       connectReadOnly: async () => undefined,
@@ -311,7 +320,31 @@ async function main() {
     await assert.rejects(readback(), httpError('RESIDENCY_SYNC_ACTIVATION_NOT_VERIFIED'));
     assert.deepEqual(await revisions(), { mapping: 3, count: 1 });
 
-    await publishControl('open\n');
+    const permitted = fingerprint(pending);
+    for (const invalid of [recoveryManifest([permitted], -3000, -1000),
+      recoveryManifest([permitted], 30_000, 60_000), recoveryManifest([permitted], -1000, 900_000),
+      recoveryManifest([permitted, permitted]), recoveryManifest([permitted, 'invalid']),
+      recoveryManifest([permitted, ...Array.from({ length: 7 }, () => fingerprint(fixturePayment()))])]) {
+      await publishControl(invalid);
+      assert.equal(await residencyAdmissionOpen(permitted), false);
+    }
+
+    await publishControl(recoveryManifest([permitted]));
+    await chmod(control, 0o644);
+    assert.equal(await residencyAdmissionOpen(permitted), false, 'a recovery file must have mode 0600');
+    await chmod(control, 0o600);
+    await chown(control, 65534, 65534);
+    assert.equal(await residencyAdmissionOpen(permitted), false, 'only a root-owned recovery file is accepted');
+    await publishControl(recoveryManifest([permitted]));
+    assert.equal(await residencyAdmissionOpen(permitted), true);
+    assert.equal(await residencyAdmissionOpen(), false, 'the scoped file does not open ordinary admission');
+    for (const key of ['providerClientId', 'providerTransactionId', 'clientSubscriptionId', 'tenantId'] as const) {
+      const changed = residencyPaidRecoveryFingerprint({ ...pending.ids, tenantId: actor.tenantId, [key]: randomUUID() });
+      assert.equal(await residencyAdmissionOpen(changed), false);
+    }
+    await assert.rejects(buyerRefresh('Bearer synthetic-pending', pending), stoppedError);
+    await assert.rejects(controller.activateResidencyBackground(syntheticKey, pending.ids), stoppedError);
+    await assert.rejects(controller.activatePaidResidencyOrder('Bearer synthetic-pending', syntheticKey, pending.ids), stoppedError);
     let writeAttempts = 0;
     repo.beforeMappingWrite = async () => {
       writeAttempts++;
@@ -320,13 +353,16 @@ async function main() {
       error.addErrorLabel('TransientTransactionError');
       throw error;
     };
-    await assert.rejects(buyerRefresh('Bearer synthetic-pending', pending), stoppedError);
+    const recoveryStopped = await scan();
     repo.beforeMappingWrite = undefined;
     assert.equal(writeAttempts, 1, 'retried transaction rechecks STOP before reaching the write');
+    assert.equal(recoveryStopped.activated, 0);
+    assert.equal(recoveryStopped.paidWithoutRights, 1);
+    assert.equal(recoveryStopped.unverified, 0);
     assert.equal(await read(pending), null);
     assert.deepEqual(await revisions(), { mapping: 3, count: 1 });
 
-    await publishControl('open\n');
+    await publishControl(recoveryManifest([permitted]));
     repo.beforeMappingWrite = async () => {
       repo.beforeMappingWrite = undefined;
       await publishControl('stop\n');
@@ -344,12 +380,38 @@ async function main() {
     assert.equal((await read(pending))?.facts.transactionId, pending.ids.providerTransactionId);
     assert.deepEqual(await revisions(), { mapping: 4, count: 2 });
     assert.equal((await scan()).activated, 0);
+
+    const remaining = Array.from({ length: 6 }, fixturePayment);
+    const unlisted = fixturePayment();
+    fixtures.push(...remaining, unlisted);
+    const allowed = [pending, ...remaining];
+    await publishControl(recoveryManifest(allowed.map(fingerprint)));
+    const recovered = await scan();
+    assert.equal(recovered.activeRights, 7);
+    assert.equal(recovered.activated, 6);
+    assert.equal(recovered.paidWithoutRights, 1);
+    assert.equal(recovered.unverified, 0);
+    assert.equal(await read(unlisted), null, 'the eighth paid purchase remains outside the recovery scope');
+
+    await publishControl('stop\n');
+    for (const [index, item] of allowed.entries()) {
+      const persisted = await read(item);
+      assert.equal(persisted?.facts.transactionId, item.ids.providerTransactionId);
+      const authorization = 'Bearer synthetic-recovered-' + index;
+      buyerByBearer.set(authorization, item.ids.providerClientId);
+      const status = await controller.residencyActivationReadback(authorization, syntheticKey, item.ids);
+      assert.equal(status.state, 'ACTIVE');
+      if (consumer) assert.equal((await consumer.quote(controller, item, true, authorization)).amount, 61_729);
+    }
+    assert.deepEqual(await revisions(), { mapping: 10, count: 8 });
+    assert.equal((await scan()).activated, 0);
     assert.equal(await db.collection('subscription_instances').countDocuments(), 0);
 
     console.log(JSON.stringify({ result: 'PASS', amountMinor: 79000, currency: 'RUB',
       source: 'synthetic Viva DTO via real VivaAdminService GET reader', buyerBeforeQuotes: 'worker observation',
       stop: { pendingPreserved: true, noNewAdmissionWrites: true, existingQuoteAndReadback: true, durableRefund: true,
-        reopenIssuedPendingExactlyOnce: true, preCutoffCommitWithLostAckRecovered: true, retryAfterCutoffBlocked: true },
+        scopedRecoveryIssuedSevenExactlyOnce: true, eighthBlocked: true, ordinaryWriterBlocked: true,
+        preCutoffCommitWithLostAckRecovered: true, retryAfterCutoffBlocked: true },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));
   } finally {
