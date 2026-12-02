@@ -18,6 +18,8 @@ const bookingId = 'synthetic-booking';
 const transactionId = 'synthetic-transaction';
 const oneTimeId = 'synthetic-one-time';
 const phone = '70000000000';
+const organizationId = 'synthetic-organization';
+const studioAuthority = { organizationId, onlinePaymentEnabled: true };
 const manual: ResidencyEntryCommand = {
   tenantId: 'isolated-tenant', clientId: 'synthetic-client',
   clientSubscriptionId: '00000000-0000-4000-8000-000000000101',
@@ -39,7 +41,7 @@ function providerReadback(command: ResidencyEntryCommand) {
   const visits = { subscriptionId: command.clientSubscriptionId, visitsLeft: 30 };
   return { command, bookingId, transactionId, currency: 'RUB' as const, evidenceRef: 'synthetic-authoritative-proof',
     visitsBefore: visits, visitsAfter: visits,
-    transaction: { id: transactionId, client, paymentStudio: studio, status: 'PAID', paymentMethod: 'NO_PAYMENT',
+    transaction: { id: transactionId, client, paymentStudio: studio, organization: { id: organizationId }, status: 'PAID', paymentMethod: 'NO_PAYMENT',
       paymentDate: new Date(now).toISOString(), refundedAt: null, transactionRefunds: [] as unknown[],
       acquiringRrnCode: null, acquiringAuthCode: null,
       sum: basePriceMinor, toPay: 0, discount: basePriceMinor, deposit: 0, paymentLegs: [] as unknown[], refundSum: null,
@@ -48,7 +50,7 @@ function providerReadback(command: ResidencyEntryCommand) {
         discountParts: [{ source: 'MANUAL', amount: basePriceMinor }] }],
       purchasedServices: [{ oneTimeId, transactionFormat: 'BOOKING_PAYMENT_SERVICE', bookingId, cost: 0,
         product: { id: VIVA_RESIDENT_DAY_SERVICE } }] },
-    booking: { id: bookingId, client, studio, exerciseId, exerciseDirection: { id: 7291 }, paymentType: 'ONE_TIME',
+    booking: { id: bookingId, client, studio, exerciseId, exerciseDirection: { id: 7291 }, exerciseType: { id: 839 }, paymentType: 'ONE_TIME',
       createdAt: new Date(now - 1000).toISOString(),
       cost: 0, transactionId, clientSubscriptionId: null, freeVisitId: null, clientOneTimeId: oneTimeId,
       isCancelled: false, settled: true, bookingSettlement: { status: 'PAID', outstanding: 0 } }
@@ -84,14 +86,21 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
   const _id = createHash('sha256').update(JSON.stringify([command.tenantId, command.clientId, command.requestOperationId])).digest('hex');
   const cases = [
     { name: 'zero WAITING control', amountMinor: 0, confirms: 1 },
+    { name: 'Viva zero without DTO currency uses the exact verified studio organization', amountMinor: 0, confirms: 1, liveShape: true },
+    { name: 'zero for another organization is not confirmed', amountMinor: 0, liveShape: true, foreignOrg: true },
     { name: 'zero WAITING with RRN', amountMinor: 0, rrn: 'fixture-rrn' },
     { name: 'zero WAITING with Auth', amountMinor: 0, auth: 'fixture-auth' },
     { name: 'zero WAITING with RRN and Auth', amountMinor: 0, rrn: 'fixture-rrn', auth: 'fixture-auth' },
     { name: 'zero WAITING with another booking transaction', amountMinor: 0, wrongBookingTransaction: true },
     { name: 'zero WAITING with promotion instead of manual discount', amountMinor: 0, discountSource: 'PROMO' },
     { name: 'paid card control', amountMinor: 79000, state: 'CONFIRMED' },
+    { name: 'paid 790 Viva CARD_ONLINE and amountKopecks shape', amountMinor: 79000, state: 'CONFIRMED', liveShape: true },
+    { name: 'explicit foreign currency in Viva receipt fails closed', amountMinor: 79000, wrongCurrency: true },
     { name: 'paid card readback after expiry', amountMinor: 79000, state: 'CONFIRMED', noDispatch: true },
     { name: '790 ₽ opens the correctly bound payment link', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true },
+    { name: '790 ₽ link accepts Viva UNPAID refund placeholders', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true, unpaidRefunds: true },
+    { name: '790 ₽ link rejects an unsettled refunded line', amountMinor: 79000, payable: true, refunded: true },
+    { name: 'paid card requires explicit no-refund fields', amountMinor: 79000, unpaidRefunds: true },
     { name: '790 ₽ rejects an unrelated payment host', amountMinor: 79000, payable: true, wrongHost: true },
     { name: 'paid BONUS instead of CARD', amountMinor: 79000, paymentType: 'BONUS' },
     { name: 'paid wrong leg amount', amountMinor: 79000, legAmount: 1 },
@@ -109,25 +118,32 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
       const discount = command.target.basePriceMinor - amount;
       const reason = scenario.wrongReason ? 'another-operation' : `Residency 7291 ${_id}`;
       const providerTransaction = {
-        ...transaction, currency: 'RUB', status: amount && !scenario.payable ? 'PAID' : 'WAITING',
+        ...transaction, currency: scenario.wrongCurrency ? 'USD' : scenario.liveShape ? undefined : 'RUB',
+        organization: { id: scenario.foreignOrg ? 'other-organization' : organizationId },
+        status: amount && !scenario.payable ? 'PAID' : scenario.unpaidRefunds ? 'UNPAID' : 'WAITING',
         paymentMethod: amount ? 'SMS' : 'NO_PAYMENT', discountReason: reason,
         acquiringRrnCode: scenario.rrn ?? null, acquiringAuthCode: scenario.auth ?? null,
         discount, toPay: amount,
         products: [{ ...transaction.products[0], count: 1, discount,
+          refunded: scenario.refunded ? true : scenario.unpaidRefunds ? null : false,
+          refundStatus: scenario.unpaidRefunds ? null : 'NONE',
+          clientBookingId: scenario.liveShape ? undefined : bookingId,
           discountParts: [{ source: scenario.discountSource ?? 'MANUAL', amount: discount }] }],
-        paymentLegs: amount ? [{ type: scenario.paymentType ?? 'CARD', status: 'PAID', amount: scenario.legAmount ?? amount }] : [],
+        paymentLegs: amount ? scenario.liveShape ? [{ source: 'CARD_ONLINE', amountKopecks: amount }]
+          : [{ type: scenario.paymentType ?? 'CARD', status: 'PAID', amount: scenario.legAmount ?? amount }] : [],
         cardPaymentInfo: scenario.payable ? { status: 'PENDING', paymentUrl: scenario.wrongHost
           ? 'https://other.invalid/example' : 'https://pay.vivacrm.ru/fixture' } : undefined,
         paymentDueDate: scenario.payable ? new Date(Date.now() + 60_000).toISOString() : undefined,
         purchasedServices: amount && !scenario.missingPurchase && !scenario.payable ? [{ ...transaction.purchasedServices[0], cost: amount,
           bookingId: scenario.wrongPurchaseBooking ? 'another-booking' : bookingId,
-          oneTimeId: scenario.wrongOneTimeId ? 'another-one-time-id' : oneTimeId }] : []
+          oneTimeId: scenario.wrongOneTimeId ? 'another-one-time-id' : oneTimeId,
+          transactionFormat: scenario.liveShape ? undefined : 'BOOKING_PAYMENT_SERVICE' }] : []
       };
       const providerBooking = {
         ...booking, paymentType: amount ? 'ONE_TIME' : 'ON_PLACE', settled: !!amount && !scenario.payable, cost: amount,
         transactionId: scenario.wrongBookingTransaction ? 'another-transaction' : transactionId
       };
-      const attempt: Residency7291Attempt = { _id, command, stage: 'PAYMENT_LINKED', visitsBefore: 30,
+      const attempt: Residency7291Attempt = { _id, command, organizationId, stage: 'PAYMENT_LINKED', visitsBefore: 30,
         amountMinor: amount, bookingId, transactionId };
       const confirms: string[] = [];
       const result = await settleResidency7291({
@@ -142,7 +158,8 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
         } as unknown as Input['attempts'],
         provider: {
           readTournamentCopayTransaction: async () => providerTransaction,
-          readActiveExerciseBookings: async () => [providerBooking],
+          readResidency7291Studio: async () => studioAuthority,
+          readResidency7291Booking: async () => providerBooking,
           readResidencySubscriptionEvidence: async () => ({ subscription: { visitsLeft: 30 } }),
           confirmResidencyZeroTransaction: async (id: string) => {
             confirms.push(id);
@@ -172,7 +189,9 @@ test('ordinary 7291 return checks the original owned zero booking without a new 
     ownerCommand: { kind: 'SUBSCRIPTION', version: 1, residency7291: true,
       requestOperationId: command.requestOperationId, clientSubscriptionId: command.clientSubscriptionId } };
   const _id = createHash('sha256').update(JSON.stringify([command.tenantId, command.clientId, command.requestOperationId])).digest('hex');
-  const attempt = { _id, command, stage: 'ZERO_CONFIRM_DISPATCHED', visitsBefore: 30, amountMinor: 0, bookingId, transactionId };
+  const providerTransaction = { ...proof.transaction, discountReason: `Residency 7291 ${_id}`,
+    products: [{ ...proof.transaction.products[0], count: 1 }] };
+  const attempt = { _id, command, organizationId, stage: 'ZERO_CONFIRM_DISPATCHED', visitsBefore: 30, amountMinor: 0, bookingId, transactionId };
   let completions = 0;
   const service = new TournamentCheckoutService({
     resolveCheckoutIdentity: async (ref: string, auth: string) => {
@@ -196,8 +215,8 @@ test('ordinary 7291 return checks the original owned zero booking without a new 
       return true;
     }
   } as any, {
-    readTournamentCopayTransaction: async () => proof.transaction,
-    readActiveExerciseBookings: async () => [proof.booking],
+    readTournamentCopayTransaction: async () => providerTransaction,
+    readResidency7291Booking: async () => proof.booking,
     readResidencySubscriptionEvidence: async () => ({ subscription: { visitsLeft: 30 } }),
     confirmResidencyZeroTransaction: async () => assert.fail('Readback must not confirm again'),
     createExerciseBooking: async () => assert.fail('Readback must not book again'),

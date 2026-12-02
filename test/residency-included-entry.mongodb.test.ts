@@ -166,7 +166,8 @@ test('real Mongo holds one included entry across events, dispatch loss and owner
       const result = await settleResidency7291({
         command: usedToday, phone: '70000000000', visitsNow: 30, quota: durable,
         attempts: db.collection<Residency7291Attempt>('attempts'), newDispatchEnabled: true, expectedAmountMinor: 0,
-        provider: { createExerciseBooking: noDispatch } as unknown as VivaAdminService,
+        provider: { createExerciseBooking: noDispatch, readResidency7291Studio: async () =>
+          ({ organizationId: 'fixture-org', onlinePaymentEnabled: true }) } as unknown as VivaAdminService,
         formAdmission: noDispatch, claimAdmissionDispatch: noDispatch
       });
       assert.deepEqual(result, { state: 'QUOTE_CHANGED' });
@@ -183,7 +184,8 @@ test('real Mongo holds one included entry across events, dispatch loss and owner
         const options = {
           command: rejected, phone: '70000000000', visitsNow: 30, quota: durable,
           attempts: db.collection<Residency7291Attempt>('attempts'), newDispatchEnabled: true, expectedAmountMinor: 0,
-          provider: { createExerciseBooking: noDispatch } as unknown as VivaAdminService,
+          provider: { createExerciseBooking: noDispatch, readResidency7291Studio: async () =>
+            ({ organizationId: 'fixture-org', onlinePaymentEnabled: true }) } as unknown as VivaAdminService,
           claimAdmissionDispatch: noDispatch, releaseAdmissionBeforeDispatch: async () => true
         };
         let admissions = 0;
@@ -203,7 +205,8 @@ test('real Mongo holds one included entry across events, dispatch loss and owner
       const releaseOptions = {
         command: releaseRetry, phone: '70000000000', visitsNow: 30, quota: durable,
         attempts: db.collection<Residency7291Attempt>('attempts'), newDispatchEnabled: true, expectedAmountMinor: 0,
-        provider: { createExerciseBooking: noDispatch } as unknown as VivaAdminService,
+        provider: { createExerciseBooking: noDispatch, readResidency7291Studio: async () =>
+          ({ organizationId: 'fixture-org', onlinePaymentEnabled: true }) } as unknown as VivaAdminService,
         claimAdmissionDispatch: noDispatch
       };
       await assert.rejects(() => settleResidency7291({ ...releaseOptions,

@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { createHash, randomUUID } from 'node:crypto';
 import { ResidencyIncludedEntry, type ResidencyEntryCommand } from './residency-included-entry';
 import { VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
-import { isResidency7291Paid, readResidency7291Attempt, settleResidency7291 } from './residency-7291-checkout';
+import { readResidency7291Attempt, settleResidency7291 } from './residency-7291-checkout';
 import { ResidencyProviderSyncService } from '../subscriptions/residency-provider-sync.service';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID } from '../subscriptions/residency-booking-policy';
@@ -173,19 +173,8 @@ export class TournamentCheckoutService {
       return this.subscriptionPaymentView(operation);
     }
     if (receipt.residency7291BaseMinor !== undefined) {
-      const tenantId = context.tenantKey;
-      const requestOperationId = operation.ownerCommand?.requestOperationId;
-      if (!tenantId || !id(requestOperationId)) return this.subscriptionPaymentView(operation);
-      const [transaction, roster] = await Promise.all([
-        this.vivaAdmin?.readTournamentCopayTransaction(receipt.transactionId).catch(() => undefined),
-        this.vivaAdmin?.readActiveExerciseBookings(context.exerciseId).catch(() => undefined)
-      ]);
-      const exact = roster?.filter(row => row.id === receipt.bookingId);
-      const proof = exact?.length === 1 && isResidency7291Paid({ tenantId, clientId: operation.clientId, requestOperationId,
-        target: { studioId: context.studioId, exerciseId: context.exerciseId, basePriceMinor: receipt.residency7291BaseMinor }
-      }, { bookingId: receipt.bookingId, transactionId: receipt.transactionId, amountMinor: receipt.amountMinor }, transaction, exact[0]);
-      const completed = proof && await this.persistence.completeTournamentCheckout(context.tournament.id, operation, receipt.bookingId, true);
-      return this.subscriptionPaymentView(completed ? { ...operation, state: 'OWNER_COMPLETED' } : operation);
+      const readback = await this.reconcileResidency7291(context.exerciseId, auth, receipt.bookingId);
+      return this.subscriptionPaymentView(readback.state === 'COMPLETED' ? { ...operation, state: 'OWNER_COMPLETED' } : operation);
     }
     const raw = await this.vivaAdmin?.readTournamentCopayTransaction(receipt.transactionId).catch(() => undefined);
     const transaction = record(raw) && record(raw.data) ? raw.data : raw;
@@ -527,7 +516,10 @@ export class TournamentCheckoutService {
     const { quota } = await this.persistence.residency7291Collections();
     const ledger = await ResidencyIncludedEntry.connect(quota);
     const amountMinor = await ledger.quote(command, effectiveAt);
-    return amountMinor === null ? { state: 'PENDING_CONFIRMATION' } : { state: 'READY', amountMinor, included: amountMinor === 0 };
+    const studio = amountMinor === null ? undefined
+      : await this.vivaAdmin?.readResidency7291Studio(target.studioId).catch(() => undefined);
+    return amountMinor === null || !studio || (amountMinor > 0 && !studio.onlinePaymentEnabled)
+      ? { state: 'PENDING_CONFIRMATION' } : { state: 'READY', amountMinor, included: amountMinor === 0 };
   }
 
   async residency7291(ref: string, auth: string | undefined, token: string | undefined, body: unknown): Promise<Row> {
