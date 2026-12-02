@@ -355,6 +355,31 @@ export class ResidencyIncludedEntry {
     return validId(bookingId) && this.transition(command, 'BOOKING_DISPATCHED', 'BOOKING_LINKED', { 'entry.bookingId': bookingId });
   }
 
+  async ensureRecordedBooking(command: ResidencyEntryCommand, bookingId: string): Promise<boolean> {
+    if (!validCommand(command) || !validId(bookingId)) return false;
+    if (await this.recordBooking(command, bookingId)) return true;
+    const existing = classify(await this.entries.findOne({ _id: instanceKey(command) }, readOptions), command);
+    return existing?.kind === 'INCLUDED' && existing.attempt.bookingId === bookingId
+      && ['BOOKING_LINKED', 'PAYMENT_DISPATCHED'].includes(existing.attempt.phase);
+  }
+
+  async readExpiredBookingClaim(instance: ResidencyEntryInstance, now: number): Promise<ResidencyEntryCommand | undefined> {
+    if (!validInstance(instance)) return;
+    const { tenantId, clientId, clientSubscriptionId, activeFrom, activeTo } = instance;
+    const row = await this.entries.findOne({ _id: instanceKey(instance), tenantId, clientId, clientSubscriptionId,
+      activeFrom, activeTo, 'entry.phase': 'BOOKING_DISPATCHED', 'entry.target.startsAt': { $lte: now }
+    }, readOptions);
+    const entry = row?.entry;
+    if (!entry || entry.phase !== 'BOOKING_DISPATCHED') return;
+    return { tenantId, clientId, clientSubscriptionId, activeFrom, activeTo, target: entry.target,
+      requestOperationId: entry.requestOperationId, ownerOperationId: entry.ownerOperationId };
+  }
+
+  /** Called after the checkout journal commits the terminal expiry for this exact operation. */
+  async expireUnverifiedBooking(command: ResidencyEntryCommand): Promise<boolean> {
+    return this.release(command, 'BOOKING_DISPATCHED', '7291-booking-expired-unverified');
+  }
+
   async claimPaymentDispatch(command: ResidencyEntryCommand, bookingId: string): Promise<boolean> {
     return validId(bookingId) && this.transition(command, 'BOOKING_LINKED', 'PAYMENT_DISPATCHED', {}, { 'entry.bookingId': bookingId });
   }

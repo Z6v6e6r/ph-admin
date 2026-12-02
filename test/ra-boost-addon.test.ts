@@ -210,29 +210,35 @@ void (async () => {
     baseKind: 'RESIDENCY', baseRepurchaseCharged: false, productChargeMinor: 900000, participationQuoteMinor: null
   }), /RA_BOOST_PRODUCT_CHARGE_MISMATCH/);
 
-  // 4. RB-05 stays unresolved and fail-closed: the owner decision is not taken here.
-  assert.equal(RB05_DECISION.state, 'UNRESOLVED');
-  assert.equal(RB05_DECISION.recommendedDefault, 'R0_DENY_WHILE_RIGHT_EXISTS');
+  // 4. RB-05 v1 is approved: no stacking, repeat only after confirmed expiry.
+  assert.equal(RB05_DECISION.state, 'APPROVED');
+  assert.equal(RB05_DECISION.ruleVersion, 'v1');
+  assert.equal(RB05_DECISION.executableOption, 'RB05_V1_DEFINED');
   assert.equal(RB05_DECISION.effectiveBehaviour, 'UNRESTRICTED_NEW_PURCHASE');
   assert.equal(RB05_DECISION.cupRule, 'ABSENT');
 
+  const RB05_NOW = '2026-12-02T12:00:00.000Z';
   const right = (state: RaBoostRightState, visitsRemaining = 7) => ({
     rightId: `right:${state}`, state, visitsRemaining, activeTo: '2026-12-10T09:00:00.000Z'
   });
+  const expiredRight = (visitsRemaining = 0) => ({
+    rightId: 'right:EXPIRED', state: 'EXPIRED' as const,
+    visitsRemaining, activeTo: '2026-12-01T09:00:00.000Z'
+  });
 
-  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [] }).code, 'RB05_ALLOWED_NEW_PURCHASE');
-  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('ACTIVE')] }).code, 'RB05_BLOCKED_ACTIVE');
-  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('PENDING_ACTIVATION')] }).code, 'RB05_BLOCKED_PENDING_ACTIVATION');
-  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('FROZEN')] }).code, 'RB05_BLOCKED_FROZEN');
-  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('REFUND_PENDING')] }).code, 'RB05_BLOCKED_REFUND_PENDING');
-  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('EXPIRED', 2)] }).code, 'RB05_BLOCKED_UNUSED_VISITS');
-  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('EXPIRED', 0)] }).code, 'RB05_ALLOWED_NEW_PURCHASE');
-  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('REFUNDED')] }).code, 'RB05_ALLOWED_NEW_PURCHASE');
-  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('CANCELLED')] }).code, 'RB05_ALLOWED_NEW_PURCHASE');
-  const unapproved = evaluateRaBoostRepeatPurchase({ rights: [], option: 'R2_ALLOW_STACKING' });
+  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [], now: RB05_NOW }).code, 'RB05_ALLOWED_NEW_PURCHASE');
+  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('ACTIVE')], now: RB05_NOW }).code, 'RB05_BLOCKED_ACTIVE');
+  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('PENDING_ACTIVATION')], now: RB05_NOW }).code, 'RB05_BLOCKED_PENDING_ACTIVATION');
+  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('FROZEN')], now: RB05_NOW }).code, 'RB05_BLOCKED_FROZEN');
+  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('REFUND_PENDING')], now: RB05_NOW }).code, 'RB05_BLOCKED_REFUND_PENDING');
+  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [expiredRight(2)], now: RB05_NOW }).code, 'RB05_ALLOWED_REPEAT_AFTER_EXPIRY');
+  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [expiredRight(0)], now: RB05_NOW }).code, 'RB05_ALLOWED_REPEAT_AFTER_EXPIRY');
+  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('REFUNDED')], now: RB05_NOW }).code, 'RB05_BLOCKED_RELEASED_RIGHT');
+  assert.equal(evaluateRaBoostRepeatPurchase({ rights: [right('CANCELLED')], now: RB05_NOW }).code, 'RB05_BLOCKED_RELEASED_RIGHT');
+  const unapproved = evaluateRaBoostRepeatPurchase({ rights: [], now: RB05_NOW, option: 'R2_ALLOW_STACKING' });
   assert.equal(unapproved.allowed, false);
   assert.equal(unapproved.code, 'RB05_DECISION_NOT_APPROVED');
-  assert.deepEqual(evaluateRaBoostRepeatPurchase({ rights: [right('ACTIVE')] }).blockingRights[0].state, 'ACTIVE');
+  assert.deepEqual(evaluateRaBoostRepeatPurchase({ rights: [right('ACTIVE')], now: RB05_NOW }).blockingRights[0].state, 'ACTIVE');
 
   assertRaBoostPurchaseFacts({
     providerProductId: RA_BOOST_PRODUCT_ID, productAmountMinor: 880000, validityDays: 7, visits: 7

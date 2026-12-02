@@ -83,7 +83,7 @@ export function providerPaymentInstant(value: unknown) {
     ceilMs: floorMs + (remainder > 0n ? 1 : 0), canonical: new Date(floorMs).toISOString() };
 }
 
-function rawProviderDate(value: unknown): string | null {
+export function rawProviderDate(value: unknown): string | null {
   if (value === undefined || value === null) return null;
   // Viva counters can expose a LocalDate. Keep it verbatim, never as a UTC instant.
   if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
@@ -102,12 +102,16 @@ export function residencyTransactionAliases(subscription: ProviderObject) {
   return [subscription.transactionId, subscription.transactionUuid, subscription.transaction?.id, subscription.transaction?.uuid];
 }
 
-function residencyCancelled(row: ProviderObject) {
+export function providerCardPaymentConfirmed(transaction: ProviderObject): boolean {
+  return transaction.cardPaymentInfo == null || providerObject(transaction.cardPaymentInfo).status === 'CONFIRMED';
+}
+
+export function residencyCancelled(row: ProviderObject) {
   return Boolean(row.cancelledAt || row.canceledAt || row.cancellationDate || row.cancelled || row.canceled
     || [row.status, row.state, row.processingStatus].some(value => /CANCEL|VOID|REVOK/i.test(String(value ?? ''))));
 }
 
-function residencyRefunded(row: ProviderObject) {
+export function residencyRefunded(row: ProviderObject) {
   if ((row.transactionRefunds != null && !Array.isArray(row.transactionRefunds))
     || (row.refundSum != null && (!Number.isSafeInteger(row.refundSum) || row.refundSum < 0))
     || (row.refunded != null && typeof row.refunded !== 'boolean')) residencyFailure('REFUND_SHAPE');

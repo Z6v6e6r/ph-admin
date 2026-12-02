@@ -59,7 +59,7 @@ interface AdminRoleInput {
 }
 
 /** Grants that a persisted deployment must store in a role; they never come from built-in defaults. */
-const EXPLICIT_GRANT_PERMISSIONS = new Set(['player-ratings:write']);
+const EXPLICIT_GRANT_PERMISSIONS = new Set(['player-ratings:write', 'tournaments:residency:link']);
 const withoutExplicitGrants = (permissions: readonly string[]): string[] =>
   permissions.filter((permission) => !EXPLICIT_GRANT_PERMISSIONS.has(permission));
 
@@ -758,7 +758,9 @@ export class AuthService implements OnModuleInit {
     const scopes: Record<string, string[] | null> = {};
     for (const { key: permission } of ADMIN_PERMISSION_CATALOG) {
       const grantingRoles = roles.filter((role) =>
-        hasAdminPermission(role.permissions, permission)
+        permission === 'tournaments:residency:link'
+          ? role.permissions.includes(permission)
+          : hasAdminPermission(role.permissions, permission)
       );
       if (grantingRoles.length === 0) {
         continue;

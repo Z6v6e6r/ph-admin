@@ -8,6 +8,7 @@ on:
     paths:
       - 'src/subscriptions/ra-boost/**'
       - 'test/ra-boost-addon*.test.ts'
+      - 'test/ra-boost-rb05-boundary.test.ts'
       - 'docs/subscriptions/ra-boost-addon-cup.md'
       - 'package*.json'
       - 'tsconfig*.json'
@@ -44,3 +45,5 @@ jobs:
         run: npx ts-node test/ra-boost-addon.test.ts
       - name: Targeted F1-F3 regressions
         run: npx ts-node test/ra-boost-addon-regressions.test.ts
+      - name: RB-05 v1 boundary suite
+        run: npx ts-node test/ra-boost-rb05-boundary.test.ts

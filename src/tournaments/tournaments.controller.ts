@@ -21,6 +21,7 @@ import { RequestUser } from '../common/rbac/request-user.interface';
 import { Role } from '../common/rbac/role.enum';
 import { Roles } from '../common/rbac/roles.decorator';
 import { Permissions } from '../common/rbac/permissions.decorator';
+import { BOOKING_LINK_PERMISSION } from './residency-7291-booking-resolution';
 import { AmericanoRatingSimulationResult } from './americano-rating.types';
 import { AmericanoScheduleResult } from './americano-schedule.types';
 import { CreateCustomTournamentFromVivaLinkDto } from './dto/create-custom-tournament-from-viva-link.dto';
@@ -415,6 +416,23 @@ export class TournamentsController {
       return this.checkoutService.reconcileResidency7291(id, auth, body.residency7291BookingId);
     }
     return this.checkoutService.reconcile(id, auth, body?.cancelledBookingId);
+  }
+
+  @Post('admin/residency-7291/bookings/:attemptId/review')
+  @Permissions(BOOKING_LINK_PERMISSION)
+  @Header('Cache-Control', 'private, no-store')
+  reviewResidency7291Booking(@Param('attemptId') attemptId: string, @CurrentUser() user?: RequestUser) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.reviewResidency7291Booking(attemptId, user);
+  }
+
+  @Post('admin/residency-7291/bookings/:attemptId/adopt')
+  @Permissions(BOOKING_LINK_PERMISSION)
+  @Header('Cache-Control', 'private, no-store')
+  adoptResidency7291Booking(@Param('attemptId') attemptId: string, @Body() body: unknown, @CurrentUser() user?: RequestUser) {
+    if (body === undefined) throw new BadRequestException();
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.reviewResidency7291Booking(attemptId, user, body);
   }
 
   @Post(':id/residency-7291/quote')

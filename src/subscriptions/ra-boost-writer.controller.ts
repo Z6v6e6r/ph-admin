@@ -38,6 +38,15 @@ export class RaBoostWriterController {
     return this.service.intent([authorization, integration, writer], dto.purchaseKey, dto.exerciseId, dto.action);
   }
 
+  @Post('ra-boost-repeat-eligibility')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  repeatEligibility(@Headers('authorization') authorization: string | undefined,
+    @Headers('x-subscriptions-integration-token') integration: string | undefined,
+    @Headers('x-ra-boost-writer-token') writer: string | undefined) {
+    return this.service.repeatEligibility([authorization, integration, writer]);
+  }
+
   @Post('ra-boost-addon-begin-dispatch')
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')

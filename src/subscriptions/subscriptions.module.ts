@@ -31,6 +31,7 @@ import { CanonicalTargetIntakeService } from './canonical-target-intake.service'
 import { SubscriptionShadowQuoteJournalService } from './subscription-shadow-quote-journal.service';
 import { RaBoostWriterController } from './ra-boost-writer.controller';
 import { RaBoostWriterService } from './ra-boost-writer.service';
+import { FriendshipReadbackController } from './friendship-readback.controller';
 import { RaBoostRuntimeController } from './ra-boost-runtime.controller';
 import { RaBoostRuntimeService } from './ra-boost-runtime.service';
 import { Lk2QuoteController } from './lk2-runtime/lk2-quote.controller';
@@ -50,6 +51,7 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
     SubscriptionTrustedShadowController,
     Lk2QuoteController,
     CanonicalTargetIntakeController,
+    FriendshipReadbackController,
     RaBoostRuntimeController,
     RaBoostWriterController
   ],

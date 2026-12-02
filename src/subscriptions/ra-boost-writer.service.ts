@@ -10,6 +10,7 @@ import { normalizeRaBoostEvidence, raBoostEvidenceConflict, raBoostTargetBooking
 import { exactProviderId, providerInstant } from './residency-provider-observation';
 import { SubscriptionCanonicalTargetResolverService } from './subscription-canonical-target-resolver.service';
 import { SubscriptionRuntimeContextService } from './subscription-runtime-context.service';
+import { assessRaBoostRepeat } from './ra-boost-repeat-authority';
 import { SubscriptionsRepository } from './subscriptions.repository';
 
 export const raBoostActions = ['JOIN_GAME', 'BOOK_GROUP_TRAINING', 'BOOK_TOURNAMENT'] as const;
@@ -50,11 +51,64 @@ export class RaBoostWriterService {
     return this.intentReplay(await this.load(actor, purchaseKey), actor, exerciseId, action);
   }
 
+  async repeatEligibility(credentials: Credentials) {
+    if (process.env.SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED !== 'true') {
+      throw new ServiceUnavailableException({ code: 'RB05_READBACK_DISABLED' });
+    }
+    const actor = await this.runtime.authorizeRaBoostWriter(...credentials);
+    return { eligibility: await this.assessRepeat(actor), checkoutAdmission: 'STOP' } as const;
+  }
+
+  private async assessRepeat(actor: Actor) {
+    const view = await this.viva.readRaBoostRepeatView(actor.providerClientId, RA_BOOST_PRODUCT_ID).catch(() => undefined);
+    if (!view) return { allowed: false, code: 'RB05_AUTHORITY_UNAVAILABLE' } as const;
+    const history = await this.repository.readRaBoostDispatchHistory(actor.tenantId, actor.clientRefHash).catch(() => undefined);
+    if (!history || history.length > 100) return { allowed: false, code: 'RB05_AUTHORITY_UNAVAILABLE' } as const;
+    if (history.some(row => {
+      const transactionId = row.writer?.sourceTransactionId;
+      return !transactionId || !row.instance || row.instance.transactionId !== transactionId
+        || !view.transactions.has(transactionId) || !view.subscriptions.has(row.instance.instanceId);
+    })) return { allowed: false, code: 'RB05_OPEN_OR_UNKNOWN_PAYMENT' } as const;
+    return assessRaBoostRepeat(view, actor.providerClientId, this.now().getTime());
+  }
+
   async beginDispatch(credentials: Credentials, purchaseKey: string) {
-    const { row } = await this.authorizedRow(credentials, purchaseKey);
+    const { actor, row } = await this.authorizedRow(credentials, purchaseKey);
     if (row.writer.paymentDispatchStartedAt) return { state: 'RECONCILE' } as const;
-    await this.advance(row, { 'writer.paymentDispatchStartedAt': this.now().toISOString() });
-    // This is a journal transition, not commercial permission to submit a checkout.
+    if (process.env.SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED !== 'true') {
+      throw new ServiceUnavailableException({ code: 'RB05_DISPATCH_DISABLED' });
+    }
+    await this.repository.verifyRaBoostRepeatDispatchIndex();
+    const now = this.now().getTime();
+    await this.repository.clearExpiredRaBoostRepeatCheck(actor.tenantId, actor.clientRefHash, new Date(now).toISOString());
+    const current = await this.load(actor, purchaseKey);
+    if (current.writer.paymentDispatchStartedAt || current.writer.repeatDispatchKey) return { state: 'RECONCILE' } as const;
+    const expiresAt = now + 30_000;
+    const claimed = await this.repository.advanceRaBoostIntent(current, {
+      'writer.repeatDispatchKey': actor.clientRefHash, 'writer.repeatCheckExpiresAt': new Date(expiresAt).toISOString()
+    });
+    if (!claimed) return { state: 'RECONCILE' } as const;
+    const claimedRow = { ...current, writer: { ...current.writer, revision: current.writer.revision + 1,
+      repeatCheckExpiresAt: new Date(expiresAt).toISOString() } };
+    let dispatched = false;
+    try {
+      const eligibility = await this.assessRepeat(actor);
+      if (!eligibility.allowed) return { state: 'RB05_BLOCKED', eligibility, checkoutAdmission: 'STOP' } as const;
+      const readyAt = this.now();
+      if (readyAt.getTime() >= expiresAt) return { state: 'RECONCILE' } as const;
+      dispatched = await this.repository.advanceRaBoostIntent(claimedRow, {
+        'writer.paymentDispatchStartedAt': readyAt.toISOString(), 'writer.repeatCheckExpiresAt': null
+      });
+      return dispatched ? this.dispatchSlot(current) : { state: 'RECONCILE' } as const;
+    } finally {
+      if (!dispatched) await this.repository.advanceRaBoostIntent(claimedRow, {
+        'writer.repeatDispatchKey': null, 'writer.repeatCheckExpiresAt': null
+      });
+    }
+  }
+
+  private dispatchSlot(row: RaBoostWriterBinding) {
+    // The local journal is not permission to submit a checkout.
     return { state: 'DISPATCH_SLOT_RECORDED', intentId: row.intent.intentId, checkoutAdmission: 'STOP' } as const;
   }
 
@@ -75,7 +129,8 @@ export class RaBoostWriterService {
     const { row } = await this.authorizedRow(credentials, purchaseKey);
     if (row.receipt) return { state: 'REPLAY_AVAILABLE' } as const;
     const { payment, instance } = await this.readPaymentInstance(row);
-    await this.advance(row, { payment, instance, 'intent.purchasedAt': payment.paidAt });
+    await this.advance(row, { payment, instance, 'intent.purchasedAt': payment.paidAt,
+      ...(row.writer.repeatDispatchKey ? { 'writer.repeatDispatchKey': null } : {}) });
     return { state: 'OBSERVED' } as const;
   }
 
@@ -124,13 +179,12 @@ export class RaBoostWriterService {
       || bookings.some(({ id, booking }) => previous.has(id) && booking.isCancelled !== true)
       || instance.visitsConsumed !== claim.visitsConsumed + 1) throw raBoostEvidenceConflict();
     const [candidate] = candidates;
-    const references = { bookingId: candidate.id, ...verifyRaBoostBooking(candidate.booking, {
-      instanceId: instance.instanceId, startsAt: row.intent.activity.startsAt, claimedAt: claim.claimedAt, observedAt: now }) };
+    const references = verifyRaBoostBooking(candidate.booking, {
+      instanceId: instance.instanceId, startsAt: row.intent.activity.startsAt, claimedAt: claim.claimedAt, observedAt: now });
     if (references.transactionId === payment.transactionId) throw raBoostEvidenceConflict();
-    const receipt = { ...row.intent.activity, purchaseKey, operationId: claim.operationId,
-      returnKey: claim.operationId, recordedAt: now, ...references };
-    await this.advance(row, { payment, instance, receipt });
-    return { state: 'OBSERVED_ONE_VISIT' } as const;
+    // Matching rows and one visit decrement do not attest the receiving owner's dispatch.
+    // Keep the existing claim until the native writer can prove its exact operation and ACK.
+    return { state: 'RECONCILE', reason: 'RA_BOOST_NATIVE_USAGE_ACK_REQUIRED' } as const;
   }
 
   private async authorizedRow(credentials: Credentials, purchaseKey: string) {

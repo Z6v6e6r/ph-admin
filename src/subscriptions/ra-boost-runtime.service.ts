@@ -1,11 +1,14 @@
 import { Injectable } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import {
   assertRaBoostPurchaseIntent, buildRaBoostAddOnContext, RA_BOOST_AMOUNT_MINOR, RA_BOOST_PRODUCT_ID,
   RaBoostAddOnContextInput, RaBoostPurchaseIntent, RaBoostReturnRecord
 } from './ra-boost';
 import { SubscriptionRuntimeContextService } from './subscription-runtime-context.service';
 import { SubscriptionsRepository } from './subscriptions.repository';
+import { normalizeRaBoostEvidence } from './ra-boost-writer-evidence';
 
 const validId = (value: unknown): value is string =>
   typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(value);
@@ -37,7 +40,7 @@ export interface RaBoostRuntimeBinding {
   }) | null;
   writer?: { revision: number; createdAt: string; action: 'JOIN_GAME' | 'BOOK_GROUP_TRAINING' | 'BOOK_TOURNAMENT';
     stationId: string; directionId: number; typeId: number;
-    sourceTransactionId: string | null; paymentDispatchStartedAt: string | null;
+    sourceTransactionId: string | null; paymentDispatchStartedAt: string | null; repeatDispatchKey?: string | null; repeatCheckExpiresAt?: string | null;
     claim: { operationId: string; targetKey: string; claimedAt: string; visitsConsumed: number;
       priorBookingIds: string[]; priceEvidenceRef: string } | null;
   };
@@ -77,7 +80,8 @@ const closed = { checkoutAdmission: 'STOP', usageAdmission: 'STOP' } as const;
 export class RaBoostRuntimeService {
   constructor(
     private readonly runtime: SubscriptionRuntimeContextService,
-    private readonly repository: SubscriptionsRepository
+    private readonly repository: SubscriptionsRepository,
+    private readonly viva?: VivaAdminService
   ) {}
 
   async read(authorization: string | undefined, integrationToken: string | undefined, purchaseKey: string) {
@@ -98,7 +102,24 @@ export class RaBoostRuntimeService {
     } catch {
       return pending;
     }
-    const { intent, instance, payment, receipt } = row;
+    const { receipt } = row;
+    let { intent, instance, payment } = row;
+    if (!receipt && row.writer && process.env.SUBSCRIPTIONS_RA_BOOST_RETURN_REFRESH_ENABLED === 'true') {
+      const { sourceTransactionId, paymentDispatchStartedAt, claim } = row.writer;
+      if (!this.viva || claim || !validId(sourceTransactionId) || !Number.isFinite(raBoostInstant(paymentDispatchStartedAt))) return pending;
+      try {
+        const fresh = normalizeRaBoostEvidence(await this.viva.readRaBoostReturnPurchase(actor.providerClientId, sourceTransactionId), {
+          providerClientId: actor.providerClientId, transactionId: sourceTransactionId, intentCreatedAt: paymentDispatchStartedAt!
+        });
+        if ((payment && !isDeepStrictEqual(payment, fresh.payment))
+          || (instance && (instance.instanceId !== fresh.instance.instanceId
+            || !(raBoostInstant(instance.observedAt) <= raBoostInstant(fresh.instance.observedAt))))) return pending;
+        ({ payment, instance } = fresh);
+        intent = { ...intent, purchasedAt: payment.paidAt };
+      } catch {
+        return pending;
+      }
+    }
     const now = this.now();
     const paidAt = raBoostInstant(payment?.paidAt);
     const observedAt = raBoostInstant(instance?.observedAt);
@@ -152,7 +173,7 @@ export class RaBoostRuntimeService {
       return pending;
     }
     // The local snapshot covers this issued instance, not the buyer's full rights.
-    // Keep RB-05 unresolved and expose neither a purchase verdict nor a usage command.
+    // RB-05 requires the separate authority route. Expose no purchase verdict or usage command here.
     const { repeatPurchase: _repeatPurchase, ...readback } = context;
     return { state: 'OBSERVED', ...closed, operationId, context: readback, receipt: null } as const;
   }

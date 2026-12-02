@@ -1,0 +1,57 @@
+name: residency-booking-v2
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/residency-booking-v2.yml'
+      - 'src/tournaments/residency-7291-*.ts'
+      - 'src/tournaments/residency-included-entry.ts'
+      - 'src/tournaments/tournament-checkout.service.ts'
+      - 'src/tournaments/tournaments.controller.ts'
+      - 'src/subscriptions/friendship-readback*.ts'
+      - 'src/subscriptions/ra-boost-repeat-authority.ts'
+      - 'src/subscriptions/ra-boost-writer*.ts'
+      - 'test/residency-7291-booking-v2.test.ts'
+      - 'test/friendship-readback.test.ts'
+      - 'test/ra-boost-repeat-authority.test.ts'
+
+permissions:
+  contents: read
+
+jobs:
+  exact-candidate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    services:
+      mongo:
+        image: mongo:8.0.5
+        ports: ['127.0.0.1:27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: git rev-parse HEAD
+      - run: npm ci --ignore-scripts
+      - name: Typecheck CUP
+        run: npx tsc -p tsconfig.build.json --noEmit --incremental false
+      - name: Booking v2 authorization, Mongo CAS, expiry, and restart
+        env:
+          BOOKING_RECOVERY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/booking_v2_fixture
+        run: npx ts-node test/residency-7291-booking-v2.test.ts
+      - name: C07-G1 trusted Viva readback
+        run: npx ts-node test/friendship-readback.test.ts
+      - name: RB-05 runtime authority and buyer-wide lease
+        env:
+          RA_BOOST_TEST_MONGO_URI: mongodb://127.0.0.1:27017/ra_boost_fixture
+        run: |
+          npx ts-node test/ra-boost-repeat-authority.test.ts
+          npx ts-node test/ra-boost-writer.mongodb.test.ts
+      - name: RA Boost observation without native ACK
+        run: npx ts-node test/ra-boost-writer.test.ts

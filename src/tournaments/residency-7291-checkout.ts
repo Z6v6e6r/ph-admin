@@ -3,13 +3,15 @@ import { Collection, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { ResidencyEntryCommand, ResidencyIncludedEntry } from './residency-included-entry';
 import { readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
-import { BOOKING_REVIEW_BACKOFF_MS, bookingDispatchReviewSlot, captureBookingDispatchSnapshot, reviewBookingDispatch,
+import { BOOKING_REVIEW_BACKOFF_MS, bookingDispatchReviewSlot, captureBookingDispatchSnapshot, classifyBookingDispatch, reviewBookingDispatch,
   type BookingDispatchSnapshot } from './residency-7291-booking-review';
+import { BOOKING_EXPIRED, bookingLinkConflicts, expireBookingDispatch, linkBookingAcknowledgement, readBookingResolutionAttempt,
+  requireBookingBindingIndex, retainLateBookingAck, retainLateBookingReview } from './residency-7291-booking-resolution';
 
-type Stage = 'UNPRICED' | 'ADMISSION_PREPARED' | 'ADMISSION_DISPATCHED' | 'REFUSED' | 'PREPARED' | 'BOOKING_DISPATCHED' | 'BOOKING_LINKED' | 'PAYMENT_DISPATCHED' | 'PAYMENT_LINKED' | 'ZERO_CONFIRM_DISPATCHED';
+type Stage = 'UNPRICED' | 'ADMISSION_PREPARED' | 'ADMISSION_DISPATCHED' | 'REFUSED' | 'PREPARED' | 'BOOKING_DISPATCHED' | 'BOOKING_LINKED' | typeof BOOKING_EXPIRED | 'PAYMENT_DISPATCHED' | 'PAYMENT_LINKED' | 'ZERO_CONFIRM_DISPATCHED';
 export type Residency7291Attempt = { _id: string; command: ResidencyEntryCommand; amountMinor?: number; visitsBefore: number;
   stage: Stage; organizationId: string; bookingId?: string; transactionId?: string; bookingDispatch?: BookingDispatchSnapshot };
-type Result = { state: 'PENDING_CONFIRMATION' } | { state: 'QUOTE_CHANGED' } | { state: 'ADMISSION_REFUSED' }
+type Result = { state: 'PENDING_CONFIRMATION'; bookingState?: typeof BOOKING_EXPIRED | 'BOOKING_CONFLICT' } | { state: 'QUOTE_CHANGED' } | { state: 'ADMISSION_REFUSED' }
   | { state: 'PAYMENT_REQUIRED' | 'CONFIRMED'; bookingId: string; transactionId: string; amountMinor: number; paymentUrl?: string };
 type Row = Record<string, any>;
 const pending: Result = { state: 'PENDING_CONFIRMATION' };
@@ -39,12 +41,23 @@ export async function settleResidency7291(input: {
   newDispatchEnabled: boolean;
   bookingDispatchReviewEnabled?: boolean;
   bookingDispatchReviewOnly?: boolean;
+  bookingRecoveryV2?: boolean;
   expectedAmountMinor?: number;
 }): Promise<Result> {
   const { command, provider, attempts, quota, visitsNow, expectedAmountMinor } = input;
   const _id = attemptId(command.tenantId, command.clientId, command.requestOperationId);
   let attempt = await attempts.findOne({ _id }, readOptions);
-  const studio = input.newDispatchEnabled && !input.bookingDispatchReviewOnly
+  if (attempt && JSON.stringify(attempt.command) === JSON.stringify(command) && bookingLinkConflicts(attempt)) {
+    return { state: 'PENDING_CONFIRMATION', bookingState: 'BOOKING_CONFLICT' };
+  }
+  if (attempt?.stage === BOOKING_EXPIRED && JSON.stringify(attempt.command) === JSON.stringify(command)) {
+    if (attempt.amountMinor === 0) await quota.expireUnverifiedBooking(command);
+    return { state: 'PENDING_CONFIRMATION', bookingState: BOOKING_EXPIRED };
+  }
+  const recoveryV2 = input.bookingRecoveryV2 === true;
+  const recoveryClosed = attempt?.bookingDispatch?.recoveryVersion === 2 && !recoveryV2;
+  if (recoveryV2 && input.newDispatchEnabled && !input.bookingDispatchReviewOnly) await requireBookingBindingIndex(attempts);
+  const studio = input.newDispatchEnabled && !input.bookingDispatchReviewOnly && !recoveryClosed
     ? await provider.readResidency7291Studio(command.target.studioId).catch(() => undefined) : undefined;
   if (!attempt) {
     if (!studio || visitsNow === undefined || (expectedAmountMinor && !studio.onlinePaymentEnabled)) return pending;
@@ -62,11 +75,25 @@ export async function settleResidency7291(input: {
   const { visitsBefore, organizationId } = attempt;
   let { amountMinor, stage, bookingId, transactionId } = attempt;
   if (input.bookingDispatchReviewOnly
-    || (input.bookingDispatchReviewEnabled && stage === 'BOOKING_DISPATCHED' && attempt.bookingDispatch)) {
-    if (!input.bookingDispatchReviewEnabled || stage !== 'BOOKING_DISPATCHED' || bookingId
+    || ((input.bookingDispatchReviewEnabled || recoveryClosed) && stage === 'BOOKING_DISPATCHED' && attempt.bookingDispatch)) {
+    if (recoveryClosed || !input.bookingDispatchReviewEnabled || stage !== 'BOOKING_DISPATCHED' || bookingId
       || amountMinor === undefined || !attempt.bookingDispatch) return pending;
+    if (recoveryV2) {
+      await expireBookingDispatch(attempts, attempt);
+      const current = await readBookingResolutionAttempt(attempts, _id);
+      if (current?.stage === BOOKING_EXPIRED) {
+        if (amountMinor === 0) await quota.expireUnverifiedBooking(command);
+        return { state: 'PENDING_CONFIRMATION', bookingState: BOOKING_EXPIRED };
+      }
+      if (current?.stage !== 'BOOKING_DISPATCHED') return pending;
+    }
     if (expectedAmountMinor !== undefined && expectedAmountMinor !== amountMinor) return { state: 'QUOTE_CHANGED' };
-    await observeBookingDispatch(command, attempt.bookingDispatch, _id, provider, attempts);
+    await observeBookingDispatch(command, attempt.bookingDispatch, _id, provider, attempts, recoveryV2);
+    if (recoveryV2 && Date.now() >= command.target.startsAt) await expireBookingDispatch(attempts, attempt);
+    if (recoveryV2 && (await readBookingResolutionAttempt(attempts, _id))?.stage === BOOKING_EXPIRED) {
+      if (amountMinor === 0) await quota.expireUnverifiedBooking(command);
+      return { state: 'PENDING_CONFIRMATION', bookingState: BOOKING_EXPIRED };
+    }
     return pending;
   }
   const canDispatch = studio?.organizationId === organizationId && visitsBefore === visitsNow;
@@ -124,7 +151,8 @@ export async function settleResidency7291(input: {
   if (included && (stage === 'BOOKING_DISPATCHED' || stage === 'PAYMENT_DISPATCHED')) {
     const original = await quota.reserve(command);
     if (original.kind !== 'INCLUDED') return pending;
-    if (stage === 'BOOKING_DISPATCHED' && original.attempt.phase === 'BOOKING_LINKED' && original.attempt.bookingId
+    if (stage === 'BOOKING_DISPATCHED' && attempt.bookingDispatch?.recoveryVersion !== 2
+      && original.attempt.phase === 'BOOKING_LINKED' && original.attempt.bookingId
       && await advance(stage, 'BOOKING_LINKED', { bookingId: original.attempt.bookingId })) {
       bookingId = original.attempt.bookingId;
       stage = 'BOOKING_LINKED';
@@ -142,6 +170,7 @@ export async function settleResidency7291(input: {
       const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
       bookingDispatch = history && captureBookingDispatchSnapshot(command, [...history.values()], Date.now());
       if (!bookingDispatch) return pending;
+      if (recoveryV2) bookingDispatch.recoveryVersion = 2;
     }
     try {
       if (!await input.claimAdmissionDispatch()) return pending;
@@ -157,20 +186,51 @@ export async function settleResidency7291(input: {
     const booking = await provider.createExerciseBooking({ exerciseId: command.target.exerciseId,
       clientId: command.clientId, phone: input.phone, forbidRedirect: true,
       ...(dispatchBeforeMs !== undefined ? { dispatchBeforeMs } : {}) });
-    if (booking.outcome !== 'CREATED' || !dispatchWindowOpen()) return pending;
+    if (booking.outcome !== 'CREATED') return pending;
     bookingId = booking.bookingId;
-    if (included && !await quota.recordBooking(command, bookingId)) return pending;
-    if (!await advance('BOOKING_DISPATCHED', 'BOOKING_LINKED', { bookingId })) return pending;
+    if (recoveryV2 && bookingDispatch) {
+      const checkedAt = Date.now();
+      const dispatched = { ...attempt, stage: 'BOOKING_DISPATCHED' as const, bookingDispatch };
+      if (!await linkBookingAcknowledgement(attempts, dispatched, bookingId)) {
+        await retainLateBookingAck(attempts, dispatched, bookingId, checkedAt);
+        const current = await readBookingResolutionAttempt(attempts, _id);
+        if (current?.stage === BOOKING_EXPIRED) {
+          if (included) await quota.expireUnverifiedBooking(command);
+          return { state: 'PENDING_CONFIRMATION', bookingState: BOOKING_EXPIRED };
+        }
+        return pending;
+      }
+    } else {
+      if (!dispatchWindowOpen()) return pending;
+      if (included && !await quota.recordBooking(command, bookingId)) return pending;
+      if (!await advance('BOOKING_DISPATCHED', 'BOOKING_LINKED', { bookingId })) return pending;
+    }
     stage = 'BOOKING_LINKED';
   }
   if (stage === 'BOOKING_LINKED' && bookingId) {
-    if (!canDispatch || (!included && !studio?.onlinePaymentEnabled)
-      || (included && !await quota.ensurePaymentDispatchClaim(command, bookingId))
-      || !await advance(stage, 'PAYMENT_DISPATCHED')) return pending;
+    if (!canDispatch || (!included && !studio?.onlinePaymentEnabled)) return pending;
+    if (attempt.bookingDispatch?.resolution?.source === 'OPERATOR') {
+      const snapshot = attempt.bookingDispatch;
+      const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
+      if (!history) return pending;
+      const current = classifyBookingDispatch(command, snapshot, [...history.values()], Date.now());
+      if (current.state !== 'CANDIDATE' || current.candidateIds[0] !== bookingId) return pending;
+    }
+    if (included && (recoveryV2 || attempt.bookingDispatch?.resolution)
+      && !await quota.ensureRecordedBooking(command, bookingId)) return pending;
+    if (included && !await quota.ensurePaymentDispatchClaim(command, bookingId)) return pending;
+    const enforceCutoff = recoveryV2 || attempt.bookingDispatch?.resolution !== undefined;
+    if (enforceCutoff) {
+      const dispatched = await attempts.updateOne({ _id, stage, bookingId,
+        $expr: { $lt: [{ $toLong: '$$NOW' }, '$command.target.startsAt'] }
+      }, { $set: { stage: 'PAYMENT_DISPATCHED' } }, { writeConcern });
+      if (dispatched.modifiedCount !== 1) return pending;
+    } else if (!await advance(stage, 'PAYMENT_DISPATCHED')) return pending;
     const checkout = await provider.createBookingPaymentCheckout({ clientId: command.clientId, clientPhone: input.phone,
       studioId: command.target.studioId, bookingIds: [bookingId], paymentMethod: included ? 'NO_PAYMENT' : 'SMS',
       amountMinor, baseAmountMinor: command.target.basePriceMinor, discountAmountMinor: command.target.basePriceMinor - amountMinor,
-      discountReason, productId: VIVA_RESIDENT_DAY_SERVICE, exactResidencyService: true }).catch(() => undefined);
+      discountReason, productId: VIVA_RESIDENT_DAY_SERVICE, exactResidencyService: true,
+      ...(enforceCutoff ? { dispatchBeforeMs: command.target.startsAt } : {}) }).catch(() => undefined);
     if (!checkout?.transactionId) return pending;
     if (included && !await quota.recordPayment(command, bookingId, checkout.transactionId)) return pending;
     if (!await advance('PAYMENT_DISPATCHED', 'PAYMENT_LINKED', { transactionId: checkout.transactionId })) return pending;
@@ -242,14 +302,16 @@ export async function settleResidency7291(input: {
     ? { state: 'CONFIRMED', ...receipt } : pending;
 }
 
-async function observeBookingDispatch(command: ResidencyEntryCommand, snapshot: BookingDispatchSnapshot,
-  _id: string, provider: VivaAdminService, attempts: Collection<Residency7291Attempt>) {
+export async function observeBookingDispatch(command: ResidencyEntryCommand, snapshot: BookingDispatchSnapshot,
+  _id: string, provider: Pick<VivaAdminService, 'readResidency7291BookingHistory'>,
+  attempts: Collection<Residency7291Attempt>, recoveryV2 = false) {
   const now = Date.now();
   const slot = bookingDispatchReviewSlot(command, snapshot, now);
   if (!slot) return;
   const field = `bookingDispatch.${slot}`;
   const guard = { _id, stage: 'BOOKING_DISPATCHED' as const, bookingId: { $exists: false },
     'bookingDispatch.preDigest': snapshot.preDigest, [field]: { $exists: false },
+    ...(recoveryV2 ? { $expr: { $lt: [{ $toLong: '$$NOW' }, '$command.target.startsAt'] } } : {}),
     ...(slot === 'followupReview' ? { 'bookingDispatch.review.checkedAt': snapshot.review?.checkedAt,
       'bookingDispatch.review.state': 'ABSENT_SUSPECTED' } : {})
   };
@@ -261,10 +323,20 @@ async function observeBookingDispatch(command: ResidencyEntryCommand, snapshot: 
   if (claimed.modifiedCount !== 1) return;
   const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
   const checkedAt = Date.now();
+  const attempt = { _id, stage: 'BOOKING_DISPATCHED' as const, command, bookingDispatch: snapshot };
+  if (recoveryV2 && checkedAt >= command.target.startsAt) {
+    if (history) await retainLateBookingReview(attempts, attempt, classifyBookingDispatch(command, snapshot, [...history.values()], checkedAt));
+    else await expireBookingDispatch(attempts, attempt);
+    return;
+  }
   const review = history && checkedAt < lease
     && reviewBookingDispatch(command, snapshot, [...history.values()], checkedAt);
-  if (review) await attempts.updateOne({ ...guard, 'bookingDispatch.reviewLeaseUntil': lease },
-    { $set: { [field]: review } }, { writeConcern });
+  if (!review) return;
+  const stored = await attempts.updateOne({ ...guard, 'bookingDispatch.reviewLeaseUntil': lease },
+    { $set: { [field]: review }, $push: { 'bookingDispatch.unknownHistory': {
+      state: review.state, checkedAt: new Date(review.checkedAt), readDigest: review.candidateSetDigest
+    } } }, { writeConcern });
+  if (recoveryV2 && stored.modifiedCount !== 1) await retainLateBookingReview(attempts, attempt, review);
 }
 
 function isAuthoritativeAdmissionRefusal(failure: unknown): boolean {
