@@ -23,9 +23,6 @@ on:
       - 'package*.json'
       - 'tsconfig*.json'
       - '.github/workflows/training-restrictions.yml'
-  push:
-    branches:
-      - 'agent/level-03-training-restrictions'
 permissions:
   contents: read
 jobs:
