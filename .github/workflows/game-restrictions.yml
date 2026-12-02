@@ -1,0 +1,72 @@
+name: game-restrictions
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'src/game-restrictions/**'
+      - 'src/training-restrictions/game-eligibility.controller.ts'
+      - 'src/training-restrictions/dto/evaluate-game-eligibility.dto.ts'
+      - 'src/training-restrictions/training-restrictions.module.ts'
+      - 'src/player-ratings/**'
+      - 'src/common/rbac/permissions.ts'
+      - 'client-sdk/phab-training-restrictions-admin.js'
+      - 'scripts/game-restrictions-indexes.mjs'
+      - 'scripts/check-installable-tree.mjs'
+      - 'scripts/build-portable-cup-package.mjs'
+      - 'test/game-restrictions*'
+      - 'test/game-corridor*'
+      - 'test/game-level-eligibility*'
+      - 'test/game-d04-wire*'
+      - 'test/training-restrictions-admin-ui.test.mjs'
+      - 'docs/game-restrictions.md'
+      - 'package*.json'
+      - 'tsconfig*.json'
+      - '.github/workflows/game-restrictions.yml'
+permissions:
+  contents: read
+jobs:
+  game-restrictions:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Installable tree gate (no external node_modules)
+        run: node scripts/check-installable-tree.mjs
+      - run: npm ci --ignore-scripts
+      - name: Typecheck
+        run: npx tsc -p tsconfig.build.json --noEmit --incremental false
+      - name: GAME switch, corridor preview and LEVEL-D04 enforcement
+        run: |
+          npx ts-node test/game-restrictions.service.test.ts
+          npx ts-node test/game-level-eligibility.test.ts
+          npx ts-node test/game-corridor-enforcement.test.ts
+          npx ts-node test/game-d04-wire.test.ts
+          node --test test/game-restrictions-admin-ui.test.mjs
+          node --test test/training-restrictions-admin-ui.test.mjs
+      - name: Start disposable Mongo replica set
+        run: |
+          docker run --detach --name phab-game-mongo --publish 127.0.0.1:27021:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for attempt in $(seq 1 60); do
+            if docker exec phab-game-mongo mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok' | grep -q 1; then break; fi
+            sleep 1
+          done
+          docker exec phab-game-mongo mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
+          for attempt in $(seq 1 60); do
+            if docker exec phab-game-mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true; then break; fi
+            sleep 1
+          done
+          docker exec phab-game-mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true
+      - name: Physical Mongo settings, journal and internal API integration
+        run: |
+          export GAME_RESTRICTIONS_TEST_MONGODB_URI='mongodb://127.0.0.1:27021/?replicaSet=rs0&directConnection=true'
+          export GAME_RESTRICTIONS_TEST_MONGODB_DB="phab_game_ci_$$_$(openssl rand -hex 16)"
+          npx ts-node test/game-restrictions.integration.test.ts
+      - name: Stop disposable Mongo
+        if: always()
+        run: docker rm --force --volumes phab-game-mongo || true

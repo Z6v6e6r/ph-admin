@@ -86,6 +86,25 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
         .listIndexes({ timeoutMS: residencyRemainingMS(deadline) }).toArray(), deadline);
       if (required.some(index => !indexes.some(actual => subscriptionIndexMatches(actual, index)))) residencyFailure('CATALOG_INDEXES_NOT_READY');
     }
+    return this.readBinding(tenantId, deadline);
+  }
+
+  async quoteBinding(tenantId: string, deadline: number): Promise<ResidencyBindingSnapshot> {
+    await this.connect(false, deadline);
+    return this.readBinding(tenantId, deadline);
+  }
+
+  async quoteObservation(identity: Pick<StoredResidencyObservation, 'tenantId' | 'providerClientId' | 'clientSubscriptionId'>,
+    deadline: number): Promise<StoredResidencyObservation | null> {
+    await this.connect(false, deadline);
+    const rows = await this.database().collection<StoredResidencyObservation>(RESIDENCY_OBSERVATION_COLLECTION)
+      .find(identity, { projection: { _id: 0 }, timeoutMS: residencyRemainingMS(deadline),
+        readPreference: 'primary', readConcern: { level: 'majority' } }).limit(2).toArray();
+    if (rows.length > 1) residencyFailure('OBSERVATION_NOT_UNIQUE');
+    return rows[0] ?? null;
+  }
+
+  private async readBinding(tenantId: string, deadline: number): Promise<ResidencyBindingSnapshot> {
     const mappings = await this.database().collection<StoredSubscriptionProviderMapping>('subscription_provider_mappings')
       .find({ tenantId, provider: 'VIVA', providerProductId: RESIDENCY_PRODUCT_ID, state: 'VERIFIED' },
         { projection: { _id: 0 }, timeoutMS: residencyRemainingMS(deadline), readPreference: 'primary', readConcern: { level: 'majority' } }).limit(2).maxTimeMS(5000).toArray();
@@ -96,10 +115,11 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
       .find({ subscriptionTypeId: mapping.subscriptionTypeId },
         { projection: { _id: 0 }, timeoutMS: residencyRemainingMS(deadline), readPreference: 'primary', readConcern: { level: 'majority' } }).maxTimeMS(5000).toArray();
     publications.forEach(validateStoredSubscriptionPolicyPublication);
-    const fence = await this.database().collection<StoredSubscriptionProjectionFence>('subscription_projection_fences')
-      .findOne({ subscriptionTypeId: mapping.subscriptionTypeId },
-        { projection: { _id: 0 }, timeoutMS: residencyRemainingMS(deadline), maxTimeMS: 5000, readPreference: 'primary', readConcern: { level: 'majority' } });
-    if (!fence) residencyFailure('FENCE_MISSING');
+    const fences = await this.database().collection<StoredSubscriptionProjectionFence>('subscription_projection_fences')
+      .find({ subscriptionTypeId: mapping.subscriptionTypeId },
+        { projection: { _id: 0 }, timeoutMS: residencyRemainingMS(deadline), readPreference: 'primary', readConcern: { level: 'majority' } }).limit(2).maxTimeMS(5000).toArray();
+    if (fences.length !== 1) residencyFailure(fences.length ? 'FENCE_NOT_UNIQUE' : 'FENCE_MISSING');
+    const fence = fences[0];
     validateStoredSubscriptionProjectionFence(fence);
     const current = publications.find(p => p.publicationId === fence.binding.publicationId);
     if (!current || current.state !== 'PUBLISHED' || current.mappingId !== mapping.mappingId

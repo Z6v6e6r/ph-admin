@@ -20,6 +20,7 @@ import { SubscriptionRuntimeContextService } from './subscription-runtime-contex
 import { ResidencyObservationRepository } from './residency-observation.repository';
 import { ResidencyPublicPaymentWorker } from './residency-public-payment.worker';
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
+import { ResidencyQuoteContextService } from './residency-quote-context.service';
 import { SubscriptionPolicyRegistryService } from './subscription-policy-registry.service';
 import { SubscriptionActivationService } from './subscription-activation.service';
 import { SubscriptionActivationDeadlineWorker } from './subscription-activation-deadline.worker';
@@ -68,6 +69,7 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
     ResidencyObservationRepository,
     ResidencyProviderSyncService,
     ResidencyPublicPaymentWorker,
+    ResidencyQuoteContextService,
     SubscriptionPolicyRegistryService,
     SubscriptionActivationService,
     SubscriptionActivationDeadlineWorker,
