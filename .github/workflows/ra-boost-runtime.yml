@@ -4,11 +4,14 @@ on:
   pull_request:
     paths:
       - 'src/subscriptions/ra-boost-runtime.*.ts'
+      - 'src/subscriptions/ra-boost-writer*.ts'
+      - 'src/integrations/viva/viva-admin.service.ts'
       - 'src/subscriptions/ra-boost/**'
       - 'src/subscriptions/subscription-runtime-context.service.ts'
       - 'src/subscriptions/subscriptions.module.ts'
       - 'src/subscriptions/subscriptions.repository.ts'
       - 'test/ra-boost-runtime.test.ts'
+      - 'test/ra-boost-writer*.test.ts'
       - '.github/workflows/ra-boost-runtime.yml'
 
 permissions:
@@ -17,7 +20,14 @@ permissions:
 jobs:
   runtime-readback:
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    services:
+      mongo:
+        image: mongo:8.0.5
+        ports: ['127.0.0.1:27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'"
+          --health-interval 5s --health-timeout 5s --health-retries 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,8 +36,31 @@ jobs:
         with:
           node-version: '22'
           cache: npm
+      - name: Record exact source SHA
+        run: git rev-parse HEAD > exact-source-sha.txt
       - run: npm ci --ignore-scripts
       - name: Exact candidate typecheck
         run: npx tsc -p tsconfig.build.json --noEmit --incremental false
       - name: RA Boost trusted runtime readback
         run: npx ts-node test/ra-boost-runtime.test.ts
+      - name: RA Boost trusted writer and recovery
+        run: npx ts-node test/ra-boost-writer.test.ts
+      - name: RA Boost real Mongo unique indexes and majority CAS
+        env:
+          RA_BOOST_TEST_MONGO_URI: mongodb://127.0.0.1:27017/ra_boost_fixture
+        run: npx ts-node test/ra-boost-writer.mongodb.test.ts
+      - name: Build Linux CUP candidate
+        run: |
+          npm run build
+          npm prune --omit=dev --ignore-scripts
+          node -e 'require("sharp")'
+          cp exact-source-sha.txt sourceCommit.txt
+          tar -czf ph-admin-linux-x64.tar.gz dist node_modules package.json package-lock.json sourceCommit.txt
+          sha256sum ph-admin-linux-x64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ph-admin-ra-boost-linux-x64
+          path: |
+            ph-admin-linux-x64.tar.gz
+            SHA256SUMS
+          if-no-files-found: error

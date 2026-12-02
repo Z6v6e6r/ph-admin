@@ -97,6 +97,22 @@ export class SubscriptionRuntimeContextService {
     return this.verifiedIdentity(authorizationHeader, integrationToken);
   }
 
+  async authorizeRaBoostWriter(authorizationHeader?: string, integrationToken?: string, writerToken?: string) {
+    if (process.env.SUBSCRIPTIONS_RA_BOOST_WRITER_ENABLED !== 'true') {
+      throw new ServiceUnavailableException({ code: 'RA_BOOST_WRITER_DISABLED' });
+    }
+    this.assertEnabled();
+    const expected = Buffer.from(process.env.SUBSCRIPTIONS_RA_BOOST_WRITER_TOKEN ?? '');
+    const supplied = Buffer.from(writerToken ?? '');
+    if (expected.length < 32 || expected.toString() === process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN?.trim()) {
+      throw new ServiceUnavailableException({ code: 'RA_BOOST_WRITER_NOT_CONFIGURED' });
+    }
+    if (supplied.length !== expected.length || !timingSafeEqual(expected, supplied)) {
+      throw new ForbiddenException({ code: 'RA_BOOST_WRITER_FORBIDDEN' });
+    }
+    return this.verifiedIdentity(authorizationHeader, integrationToken);
+  }
+
   /** Internal identity boundary for the separately named, explicitly mutating refresh route. */
   async authorizeResidencyRefresh(authorizationHeader?: string, integrationToken?: string): Promise<SubscriptionRuntimeIdentity> {
     this.assertEnabled();

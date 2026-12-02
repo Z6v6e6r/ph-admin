@@ -676,6 +676,32 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return null;
   }
 
+  async readRaBoostExercise(exerciseId: string) {
+    exactProviderId([exerciseId]);
+    const read = await this.residencyAdminReader(Date.now() + 8000, 'ra-boost');
+    return read(`/api/v1/exercises/${encodeURIComponent(exerciseId)}`);
+  }
+
+  async readRaBoostPaymentInstance(clientId: string, transactionId: string) {
+    exactProviderId([clientId]);
+    exactProviderId([transactionId]);
+    const read = await this.residencyAdminReader(Date.now() + 8000, 'ra-boost');
+    const [transaction, subscriptions] = await Promise.all([
+      read(`/api/v1/transactions/${encodeURIComponent(transactionId)}`),
+      this.residencyOwnedSubscriptions(read, clientId)
+    ]);
+    const matches = this.residencyTransactionMatches(subscriptions, transactionId);
+    if (matches.length !== 1) residencyFailure('PAYMENT_INSTANCE_AMBIGUOUS');
+    return { transaction, subscription: matches[0][1], observedAt: new Date().toISOString() };
+  }
+
+  async readRaBoostOwnedBookings(clientId: string) {
+    exactProviderId([clientId]);
+    const read = await this.residencyAdminReader(Date.now() + 8000, 'ra-boost');
+    return this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/bookings`,
+      { includeCanceled: 'true' }, 100, 25, row => exactProviderId([row.id, row.bookingId]));
+  }
+
   /** GET-only, exact owned-client coverage. Never exports an admin token or unrelated subscriptions. */
   async readResidencySubscriptionEvidence(input: {
     clientId: string; clientSubscriptionId: string; studioId: string; deadline?: number; requireUniqueTransaction?: boolean;
@@ -808,9 +834,11 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return residencyFailure('PAGINATION_LIMIT');
   }
 
-  private async residencyAdminReader(deadline: number): Promise<ResidencyAdminReader> {
+  private async residencyAdminReader(deadline: number, scope: 'residency' | 'ra-boost' = 'residency'): Promise<ResidencyAdminReader> {
     const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
-    if (!['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED ?? '').toLowerCase())) return fail();
+    const enabled = scope === 'ra-boost' ? process.env.SUBSCRIPTIONS_RA_BOOST_WRITER_ENABLED === 'true'
+      : ['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED ?? '').toLowerCase());
+    if (!enabled) return fail();
     const bounded = async <T>(work: () => Promise<T>): Promise<T> => {
       const remaining = Math.floor(deadline - Date.now());
       if (!Number.isFinite(remaining) || remaining <= 0) return fail();
@@ -1061,6 +1089,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     clientId: string;
     phone: string;
     forbidRedirect?: boolean;
+    dispatchBeforeMs?: number;
   }): Promise<
     | { outcome: 'CREATED'; bookingId: string }
     | { outcome: 'REJECTED'; reasonCode: string }
@@ -1073,6 +1102,10 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const token = await this.resolveAccessToken();
     if (!token) return { outcome: 'REJECTED', reasonCode: 'VIVA_ADMIN_TOKEN_NOT_CONFIGURED' };
     const resolved = await this.getResolvedSettings();
+    if (input.dispatchBeforeMs !== undefined
+      && (!Number.isSafeInteger(input.dispatchBeforeMs) || Date.now() >= input.dispatchBeforeMs)) {
+      return { outcome: 'UNKNOWN', reasonCode: 'BOOKING_DISPATCH_WINDOW_CLOSED' };
+    }
     let payload: unknown;
     try {
       payload = await this.fetchAdminJsonWithBody(
@@ -1913,9 +1946,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }): Promise<Record<string, unknown> | undefined> {
     const { clientId, exerciseId, bookingId } = input;
     [clientId, exerciseId, bookingId].forEach(value => exactProviderId([value]));
-    const read = await this.residencyAdminReader(Date.now() + 8000);
-    const rows = await this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/bookings`,
-      { includeCanceled: 'true' }, 100, 25, row => exactProviderId([row.id, row.bookingId]));
+    const rows = await this.readResidency7291BookingHistory(clientId);
     const booking = rows.get(bookingId);
     if (!booking || booking.id !== bookingId) return undefined;
     const client = this.isRecord(booking.client) ? booking.client : undefined;
@@ -1925,6 +1956,13 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const direction = this.isRecord(booking.exerciseDirection) ? booking.exerciseDirection : undefined;
     const type = this.isRecord(booking.exerciseType) ? booking.exerciseType : undefined;
     return direction?.id === 7291 && type?.id === 839 ? booking : undefined;
+  }
+
+  async readResidency7291BookingHistory(clientId: string): Promise<Map<string, Record<string, unknown>>> {
+    exactProviderId([clientId]);
+    const read = await this.residencyAdminReader(Date.now() + 8000);
+    return this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/bookings`,
+      { includeCanceled: 'true' }, 100, 25, row => exactProviderId([row.id, row.bookingId]));
   }
 
   async findResidency7291Transaction(input: {
