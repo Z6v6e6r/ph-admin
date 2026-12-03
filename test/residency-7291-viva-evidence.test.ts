@@ -1,6 +1,9 @@
 import * as assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer, request } from 'node:http';
 import { test } from 'node:test';
+import { Logger } from '@nestjs/common';
 import { MongoClient } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import {
@@ -10,6 +13,7 @@ import {
 import { readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from '../src/tournaments/residency-7291-viva-evidence';
 import { settleResidency7291, type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
+import { TournamentsController } from '../src/tournaments/tournaments.controller';
 
 const uri = process.env.TEST_MONGODB_URI;
 const now = Date.parse('2026-11-30T02:00:00Z');
@@ -176,7 +180,9 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
           readResidency7291Studio: async () => studioAuthority,
           readResidency7291Booking: async () => providerBooking,
           readResidencySubscriptionEvidence: async () => ({ subscription: { visitsLeft: 30 } }),
-          confirmResidencyZeroTransaction: async (id: string) => {
+          confirmResidencyZeroTransaction: async (id: string, _deadline: unknown, _gate: unknown,
+            dispatch: { claim: () => Promise<boolean> }) => {
+            assert.equal(await dispatch.claim(), true);
             confirms.push(id);
             throw new Error('Synthetic provider stopped before confirm');
           }
@@ -191,6 +197,194 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
       assert.equal(result.state, scenario.state ?? 'PENDING_CONFIRMATION');
       if (result.state === 'PAYMENT_REQUIRED') assert.equal(result.paymentUrl, 'https://pay.vivacrm.ru/fixture');
     });
+  }
+});
+
+test('zero preflight can resume the same booking, but a claimed create or confirm is never resent', { timeout: 15_000 }, async (t) => {
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri), 'requires disposable loopback Mongo');
+  const [first, second] = await Promise.all([MongoClient.connect(uri), MongoClient.connect(uri)]);
+  const db = first.db('residency_7291_payment_fence_' + randomUUID().replaceAll('-', ''));
+  const otherDb = second.db(db.databaseName);
+  const entries = db.collection<ResidencyEntryDocument>('residency_included_entries');
+  const attempts = db.collection<Residency7291Attempt>('attempts');
+  const _id = createHash('sha256').update(JSON.stringify([manual.tenantId, manual.clientId, manual.requestOperationId])).digest('hex');
+  const pending = { state: 'PENDING_CONFIRMATION' };
+  const confirmed = { state: 'CONFIRMED', bookingId, transactionId, amountMinor: 0 };
+  const { transaction, booking } = providerReadback(manual);
+  const exactTransaction = {
+    ...transaction, discountReason: `Residency 7291 ${_id}`,
+    products: [{ ...transaction.products[0], count: 1 }]
+  };
+  const waitingTransaction = { ...exactTransaction, status: 'WAITING', purchasedServices: [] };
+  const unpaidBooking = { ...booking, paymentType: 'ON_PLACE', settled: false, transactionId: null,
+    clientOneTimeId: null, bookingSettlement: { status: 'UNPAID', outstanding: 0 } };
+  let contractStatus = 503;
+  let gateOpen = true;
+  let confirmTokenAvailable = true;
+  let settlement: 'MISSING' | 'WAITING' | 'PAID' = 'MISSING';
+  let creates = 0;
+  let confirms = 0;
+  let releaseCreate: (() => void) | undefined;
+  let signalCreate: (() => void) | undefined;
+  const createStarted = new Promise<void>(resolve => { signalCreate = resolve; });
+  const diagnostics: unknown[] = [];
+  t.mock.method(Logger.prototype, 'log', (entry: unknown) => diagnostics.push(entry));
+  t.mock.method(Logger.prototype, 'warn', (entry: unknown) => diagnostics.push(entry));
+  t.mock.method(Date, 'now', () => now);
+  const previousConfirmFlag = process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED;
+  process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED = 'true';
+  t.after(() => {
+    if (previousConfirmFlag === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED = previousConfirmFlag;
+  });
+  const viva = Object.assign(new VivaAdminService(), {
+    resolveAccessToken: async () => 'synthetic-only-token',
+    requireAccessToken: async () => {
+      if (!confirmTokenAvailable) throw new Error('synthetic token outage');
+      return 'synthetic-only-token';
+    },
+    getResolvedSettings: async () => ({ config: { baseUrl: 'https://api.vivacrm.ru' } }),
+    readResidency7291Studio: async () => studioAuthority,
+    readResidency7291Booking: async () => settlement === 'PAID' ? booking : unpaidBooking,
+    readTournamentCopayTransaction: async (id: string) => {
+      assert.equal(id, transactionId);
+      return settlement === 'PAID' ? exactTransaction : waitingTransaction;
+    },
+    readResidencySubscriptionEvidence: async () => ({ subscription: { visitsLeft: 30 } })
+  }) as VivaAdminService;
+  t.mock.method(globalThis, 'fetch', async (address: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = new URL(String(address));
+    switch (`${init.method ?? 'GET'} ${url.pathname}`) {
+      case 'GET /api/v2/search/clients': return Response.json({ content: [{ id: manual.clientId, phone }] });
+      case 'POST /api/v1/products/available/by-booking':
+        return Response.json([{ id: VIVA_RESIDENT_DAY_SERVICE, productType: 'SERVICE', cost: manual.target.basePriceMinor,
+          pricingDetails: [{ clientBookingId: bookingId }] }]);
+      case `GET /api/v1/contracts/clients/${manual.clientId}`:
+        return Response.json(contractStatus === 200 ? [] : { internal: 'synthetic private provider response' }, { status: contractStatus });
+      case 'POST /api/v1/transactions': {
+        assert.equal((await attempts.findOne({ _id }))?.stage, 'PAYMENT_DISPATCHED');
+        assert.equal(init.redirect, 'error');
+        assert.ok(init.signal && !init.signal.aborted);
+        const request = JSON.parse(String(init.body));
+        assert.deepEqual(request.products[0].bookingIds, [bookingId]);
+        assert.equal(request.discountReason, exactTransaction.discountReason);
+        assert.equal(request.paymentMethod, 'NO_PAYMENT');
+        creates++;
+        await new Promise<void>(resolve => {
+          releaseCreate = resolve;
+          signalCreate?.();
+        });
+        assert.ok(!init.signal?.aborted, 'ingress close must not cancel the provider timeout signal');
+        return new Response('synthetic private malformed body', { status: 201 });
+      }
+      case 'GET /api/v1/transactions': {
+        const content = settlement === 'MISSING' ? [] : [waitingTransaction];
+        return Response.json({ content, number: 0, totalPages: 1, totalElements: content.length });
+      }
+      case `POST /api/v2/transactions/${transactionId}/confirm-payment`:
+        assert.equal((await attempts.findOne({ _id }))?.stage, 'ZERO_CONFIRM_DISPATCHED');
+        assert.equal(init.redirect, 'error');
+        confirms++;
+        throw new DOMException('synthetic lost upstream ACK', 'TimeoutError');
+      default: assert.fail('Unexpected provider request');
+    }
+  });
+  try {
+    await entries.createIndexes(RESIDENCY_ENTRY_INDEXES);
+    const [quota, peerQuota] = await Promise.all([ResidencyIncludedEntry.connect(entries),
+      ResidencyIncludedEntry.connect(otherDb.collection<ResidencyEntryDocument>(entries.collectionName))]);
+    await quota.registerHistory(manual, { status: 'UNUSED', evidenceRef: 'synthetic-unused-history' });
+    assert.equal((await quota.reserve(manual, now)).kind, 'INCLUDED');
+    assert.equal(await quota.claimBookingDispatch(manual, now), true);
+    assert.equal(await quota.recordBooking(manual, bookingId), true);
+    await attempts.insertOne({ _id, command: manual, organizationId, stage: 'BOOKING_LINKED',
+      amountMinor: 0, bookingId, visitsBefore: 30 });
+    const readStage = async () => (await attempts.findOne({ _id }))?.stage;
+    const quotaPhase = async () => (await entries.findOne({}))?.entry?.phase;
+    const run = (store = quota, operations = attempts, enabled = true) => settleResidency7291({
+      command: manual, phone, visitsNow: enabled ? 30 : undefined, newDispatchEnabled: enabled,
+      dispatchDeadlineMs: manual.target.startsAt, beforeProviderDispatch: async () => gateOpen,
+      provider: viva, quota: store, attempts: operations, expectedAmountMinor: 0,
+      formAdmission: async () => assert.fail('Must never recreate the admission'),
+      claimAdmissionDispatch: async () => assert.fail('Must never recreate the booking'),
+      canContinueDispatch: async () => true
+    });
+
+    assert.deepEqual(await run(), pending, 'the contract failure occurs before the durable dispatch');
+    contractStatus = 200;
+    gateOpen = false;
+    assert.deepEqual(await run(), pending, 'a refusal before claim neither dispatches nor blocks the original booking');
+    assert.deepEqual([creates, await readStage(), await quotaPhase()], [0, 'BOOKING_LINKED', 'BOOKING_LINKED']);
+
+    gateOpen = true;
+    const peer = otherDb.collection<Residency7291Attempt>(attempts.collectionName);
+    // Let the real controller receive headers from a loopback HTTP request, then drop
+    // the client socket while the original provider call has no response.
+    const controller = new TournamentsController(undefined!, undefined!, undefined!, undefined,
+      { residency7291: () => run() } as unknown as TournamentCheckoutService);
+    const server = createServer((incoming, outgoing) => {
+      outgoing.once('close', () => server.emit('checkout-client-closed'));
+      void controller.residency7291(manual.target.exerciseId, incoming as Parameters<TournamentsController['residency7291']>[1], {})
+        .then(result => { server.emit('checkout-result', result); outgoing.end(); })
+        .catch(error => server.emit('error', error));
+    });
+    const listening = once(server, 'listening');
+    server.listen(0, '127.0.0.1');
+    await listening;
+    try {
+      const location = server.address();
+      assert.ok(location && typeof location !== 'string');
+      const routeResult = once(server, 'checkout-result');
+      const client = request({ host: '127.0.0.1', port: location.port, method: 'POST' });
+      client.on('error', () => undefined);
+      client.end();
+      assert.equal(await Promise.race([createStarted.then(() => true), routeResult.then(() => false)]), true);
+      const disconnected = once(server, 'checkout-client-closed');
+      client.destroy();
+      await disconnected;
+      assert.deepEqual(await run(peerQuota, peer), pending);
+      releaseCreate?.();
+      assert.deepEqual(await routeResult, [pending]);
+    } finally {
+      releaseCreate?.();
+      await new Promise<void>(resolve => { server.close(() => resolve()); });
+    }
+    assert.deepEqual([creates, await readStage(), await quotaPhase()], [1, 'PAYMENT_DISPATCHED', 'PAYMENT_DISPATCHED']);
+    assert.deepEqual(await run(peerQuota, peer), pending, 'missing readback cannot authorize a second POST');
+    assert.equal(creates, 1);
+    assert.equal((await quota.reserve(later(manual), now)).kind, 'ENTRY_PENDING');
+
+    settlement = 'WAITING';
+    assert.deepEqual(await run(peerQuota, peer, false), pending, 'readback alone links the original transaction');
+    assert.deepEqual([await readStage(), await quotaPhase()], ['PAYMENT_LINKED', 'PAYMENT_LINKED']);
+    confirmTokenAvailable = false;
+    assert.deepEqual(await run(peerQuota, peer), pending);
+    assert.deepEqual([confirms, await readStage()], [0, 'PAYMENT_LINKED']);
+    confirmTokenAvailable = true;
+    assert.deepEqual(await Promise.all([run(), run(peerQuota, peer)]), [pending, pending]);
+    assert.deepEqual([confirms, await readStage()], [1, 'ZERO_CONFIRM_DISPATCHED']);
+    assert.deepEqual(await run(peerQuota, peer), pending, 'a lost confirm ACK cannot be retried');
+    assert.equal(confirms, 1);
+
+    settlement = 'PAID';
+    assert.deepEqual(await run(peerQuota, peer, false), confirmed);
+    assert.deepEqual(await run(peerQuota, peer, false), confirmed);
+    assert.equal(await quotaPhase(), 'CONSUMED');
+    assert.deepEqual(await quota.reserve(later(manual), now), { kind: 'HALF_PRICE', amountMinor: 79000 });
+    assert.deepEqual([creates, confirms, await entries.countDocuments(), await attempts.countDocuments()], [1, 1, 1, 1]);
+    const logs = diagnostics.filter(entry => typeof entry === 'object' && entry !== null
+      && 'activity' in entry && entry.activity === 'residency_7291_zero_payment');
+    const output = JSON.stringify(logs);
+    assert.doesNotMatch(output, /synthetic private|synthetic-only-token|synthetic-transaction|synthetic-client|70000000000/);
+    assert.match(output, /"step":"CONTRACT","event":"FAILED","httpStatus":503/);
+    assert.match(output, /"step":"ADMISSION","event":"FAILED"/);
+    assert.match(output, /"step":"READ_RESPONSE","event":"FAILED","httpStatus":201,"reason":"UNUSABLE_RESPONSE"/);
+    assert.match(output, /"operation":"CONFIRM_TRANSACTION","step":"TOKEN","event":"FAILED"/);
+    assert.match(output, /"operation":"CONFIRM_TRANSACTION","step":"FETCH","event":"FAILED","reason":"TIMEOUT_OR_ABORT"/);
+    assert.ok(logs.every(entry => (entry as { attemptId: string }).attemptId === _id));
+  } finally {
+    await db.dropDatabase();
+    await Promise.all([first.close(), second.close()]);
   }
 });
 
