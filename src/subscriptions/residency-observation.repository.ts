@@ -112,7 +112,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
 
   async persist(
     snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
-    deadline = Date.now() + 5000, paidOrder = false, publicPayment?: { confirmedCard: boolean }
+    deadline = Date.now() + 5000, paidOrder = false, publicPayment: false | { confirmedCard: boolean } = false
   ): Promise<StoredResidencyObservation> {
     const times = [observation.evidence.productObservedAt, observation.evidence.instanceObservedAt, observation.updatedAt].map(Date.parse);
     if (observation.schemaVersion !== 1 || observation.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'

@@ -421,7 +421,7 @@ export class ResidencyProviderSyncService {
           instanceObservedAt: source.instanceObservedAt, productObservedAt: source.productObservedAt,
           mappingRevision: snapshot.mapping.revision }) };
       let stored: StoredResidencyObservation;
-      const publicPaymentProof = publicPayment ? { confirmedCard: hasConfirmedResidencyCard(source.transaction) } : undefined;
+      const publicPaymentProof = publicPayment ? { confirmedCard: hasConfirmedResidencyCard(source.transaction) } : false;
       try { stored = await this.repository.persist(snapshot, observation, deadline, paidOrder, publicPaymentProof); }
       catch (error) {
         const code = error instanceof ServiceUnavailableException ? (error.getResponse() as { code?: string }).code : null;
