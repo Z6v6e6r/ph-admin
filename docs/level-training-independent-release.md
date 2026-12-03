@@ -24,6 +24,38 @@ SHADOW и ENFORCE фиксируются отдельными решениями
   независимость **флагов и данных**, а не отдельный деплой. При выпуске нужно явно
   подтвердить, что GAME-флаги остаются OFF и GAME-маршрут не получает трафик.
 
+## 1a. Своя часть T01 и T04 — что закрывается этим документом
+
+**T01 (каталог типов и устойчивая привязка), закрываемая часть:**
+
+- принятый каталог: SHA-256 `364d9965f31a87098cf442e5ba9d4b99f97bc6af140f456c37e1142ef928d657`,
+  22 ID (18 GROUP / 4 PERSONAL), исходный `observedAt` `2026-12-03T11:32:34.800Z`,
+  провенанс: `releaseSha d09c7a59`, `clientSha256 fc025c50`, auth `password_grant 200`,
+  страницы 10+10+2 и контроль `size=500` (22 строки, все совпали);
+- `typeId` — только провайдерский `id`; `directionId` читается отдельным полем и не подменяет тип;
+  правила хранятся по `typeId`, поэтому переименование не перепривязывает правило
+  (`test/training-restrictions.service.test.ts:304-310`), а удалённый тип получает
+  `TRAINING_TYPE_DELETED` и не переиспользуется по имени;
+- каналы: ЦУП-страница настроек, `internal/training-eligibility/evaluate`, импортёр каталога —
+  все читают один снимок `training_type_catalog`; Viva при этом не читается.
+- **Остаётся открытым (не закрывается сам собой):** прямой провайдерский `organizationId`
+  не подтверждён (`organization.directProviderIdStatus=UNVERIFIED`); сопоставление идёт по
+  `tenantId iSkq6G` и кабинету «СТРУНА 66». Это отдельный серверный binding, а не T04/T05.
+
+**T04 (новый тип без ограничения — NONE):**
+
+- тип, успешно разрешённый в каталоге, но без правила, даёт `UNRESTRICTED`/`ALLOW`
+  (`training-restrictions.service.ts:460-470`, тест `...service.test.ts:163`), в том числе
+  при отсутствии уровня игрока;
+- недоступность провайдера/каталога — `SOURCE_UNAVAILABLE` (не ALLOW, не «нет правила»),
+  неизвестный/удалённый тип — отказ (в enforce — HTTP-ошибка); проверено тестами
+  (`...service.test.ts:200,246,259`);
+- негативы «переименование», «удаление», «outage» входят в T04 и покрыты тестами;
+  позитивный контроль «новый тип + отсутствие правила» — тоже.
+
+Обе части закрыты **компонентно** на исходниках кандидата; перенос на фактический target
+подтверждается только матрицей `level-training-acceptance-matrix.md` (M2, M3, M11, M12).
+
 ## 2. Предусловия выпуска
 
 1. T05 закрыт независимой приёмкой (серверное разрешение/отказ на границах), #70.
@@ -45,6 +77,17 @@ SHADOW и ENFORCE фиксируются отдельными решениями
 Перед SHADOW обязателен refresh/импорт каталога: пустой или stale каталог даёт
 `SOURCE_UNAVAILABLE` на всех evaluate, и окно не даёт распределения.
 
+Точные флаги по этапам (значения — единственное изменение конфигурации):
+
+| Этап | `TRAINING_RESTRICTIONS_ADMIN_ENABLED` | `TRAINING_LEVEL_GUARD_ENABLED` | `TRAINING_LEVEL_GUARD_SHADOW` | Ожидаемый код evaluate |
+| --- | --- | --- | --- | --- |
+| INSTALL | `true` | `false` | `false` | `GUARD_DISABLED` |
+| SHADOW | `true` | `true` | `true` | ELIGIBLE/OUT_OF_RANGE/LEVEL_UNKNOWN/SOURCE_UNAVAILABLE, `enforced=false` |
+| ENFORCE | `true` | `true` | `false` | те же коды, `enforced=true`, отказ на writer |
+
+Всё остальное (GAME-флаги, каталог, правила) на этапах не меняется. Установка кандидата —
+`install-request.md` пакета `ff76895` (PR #221), импорт каталога — `catalog-preservation-package.md`.
+
 ## 4. Откат
 
 - SHADOW → INSTALL: `TRAINING_LEVEL_GUARD_SHADOW=false` (или guard=false).
@@ -53,6 +96,13 @@ SHADOW и ENFORCE фиксируются отдельными решениями
   `GUARD_DISABLED`; каталог и правила остаются для повторного включения.
 - Каталог не откатывается автоматически: предыдущий снимок сохраняется, восстановление —
   отдельное подтверждённое действие.
+
+## 4a. Передача
+
+- Требования T05 для writer-стороны ЛК1: `level-training-t05-requirements.md` (Codex #69).
+- Минимальная матрица независимой приёмки: `level-training-acceptance-matrix.md` (Hermes #70).
+- Пакет-кандидат, preflight и rollback: PR #221, кандидат `ff768957621c`, tarball
+  `ph-admin-ff768957621c-202612031636.tar.gz` (SHA-256 `c95b0ea2…88bb`).
 
 ## 5. Вне scope
 
