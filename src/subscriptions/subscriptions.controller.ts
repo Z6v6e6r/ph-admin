@@ -27,7 +27,7 @@ import { CreateReleaseProgramDto } from './dto/create-release-program.dto';
 import { CreateSubscriptionTypeDto } from './dto/create-subscription-type.dto';
 import { SubscriptionProviderMappingPreviewDto } from './dto/subscription-provider-mapping-preview.dto';
 import { SubscriptionShadowQuoteAdapterDto } from './dto/subscription-shadow-quote-adapter.dto';
-import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
+import { ResidencyActivationReadbackDto, ResidencyGroupFirstDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import {
   ConfirmSubscriptionEntitlementDto,
   PreflightSubscriptionEntitlementDto,
@@ -473,6 +473,34 @@ export class SubscriptionTrustedShadowController {
   ) {
     if (!this.residencySync) throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_DISABLED' });
     return this.residencySync.activatePaidOrder(authorization, integrationToken, dto);
+  }
+
+  @Post('residency-group-first-activate')
+  @SkipAdminMutationAudit()
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @Header('Referrer-Policy', 'no-referrer')
+  activateGroupFirst(
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-subscriptions-integration-token') integrationToken: string | undefined,
+    @Body() dto: ResidencyGroupFirstDto
+  ) {
+    if (!this.residencySync) throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_DISABLED' });
+    return this.residencySync.groupFirstContext(authorization, integrationToken, dto, true);
+  }
+
+  @Post('residency-group-first-context')
+  @SkipAdminMutationAudit()
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @Header('Referrer-Policy', 'no-referrer')
+  readGroupFirstContext(
+    @Headers('authorization') authorization: string | undefined,
+    @Headers('x-subscriptions-integration-token') integrationToken: string | undefined,
+    @Body() dto: ResidencyGroupFirstDto
+  ) {
+    if (!this.residencySync) throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_DISABLED' });
+    return this.residencySync.groupFirstContext(authorization, integrationToken, dto, false);
   }
 
   @Post('residency-worker-activate')

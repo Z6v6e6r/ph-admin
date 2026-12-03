@@ -249,6 +249,7 @@ export interface StoredResidencyObservation {
   createdAt: string;
   updatedAt: string;
   refreshId: string;
+  groupPurchaseFingerprint?: string;
 }
 
 export const RESIDENCY_OBSERVATION_COLLECTION = 'subscription_residency_provider_observations';

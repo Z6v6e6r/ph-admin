@@ -4,10 +4,11 @@ import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
-import { residencyAdmissionOpen, residencyPaidRecoveryFingerprint } from './residency-admission-control';
+import { residencyAdmissionOpen, residencyGroupFirstAdmitted, residencyGroupFirstFingerprint, residencyPaidRecoveryFingerprint,
+  type ResidencyGroupFirstTarget } from './residency-admission-control';
 import { RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
-import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
+import { ResidencyActivationReadbackDto, ResidencyGroupFirstDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import { ResidencyBindingSnapshot, ResidencyObservationRepository } from './residency-observation.repository';
 import { normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
   PAID_RESIDENCY_ORDER_AMOUNT_MINOR, ResidencyProviderFacts, StoredResidencyObservation, validateResidencyPublicPayment } from './residency-provider-observation';
@@ -77,6 +78,50 @@ export class ResidencyProviderSyncService {
       || typeof providerTransactionId !== 'string' || !id.test(providerTransactionId)) residencyFailure('ACTIVATION_ID_INVALID');
     const actor = await this.identity.authorizeResidencyRefresh(authorization, integrationToken);
     return this.activateExact(actor, dto);
+  }
+
+  async groupFirstContext(
+    authorization: string | undefined, integrationToken: string | undefined, dto: ResidencyGroupFirstDto, activate: boolean
+  ) {
+    if (process.env.SUBSCRIPTIONS_RESIDENCY_GROUP_FIRST_ENABLED !== 'true') residencyFailure('GROUP_FIRST_DISABLED');
+    if (!dto || typeof dto !== 'object' || Array.isArray(dto)) residencyFailure('GROUP_FIRST_SCOPE_INVALID');
+    const { clientSubscriptionId, providerTransactionId, orderId, exerciseId } = dto;
+    const providerId = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/;
+    const orderUuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+    if (Object.keys(dto).length !== 4
+      || ![clientSubscriptionId, providerTransactionId].every(value => typeof value === 'string' && providerId.test(value))
+      || typeof orderId !== 'string' || !orderUuid.test(orderId)
+      || typeof exerciseId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(exerciseId)) residencyFailure('GROUP_FIRST_SCOPE_INVALID');
+
+    const actor = await this.identity.authorizeResidencyRefresh(authorization, integrationToken);
+    const group = { orderId, exerciseId };
+    const exact = { clientSubscriptionId, providerTransactionId };
+    const fingerprint = residencyGroupFirstFingerprint({ ...actor, ...exact }, group);
+    const projected = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, clientSubscriptionId);
+    const readback = () => this.readBoundObservation(actor, clientSubscriptionId, projected, {
+      providerTransactionId, publicPayment: true, groupPurchaseFingerprint: fingerprint
+    });
+
+    let observed = await readback();
+    if (!observed && activate) {
+      if (!await withinResidencyDeadline(() => residencyGroupFirstAdmitted(fingerprint), Date.now() + 3000)) {
+        throw new ForbiddenException({ code: 'RESIDENCY_GROUP_FIRST_NOT_ADMITTED' });
+      }
+      try {
+        await this.refreshOwned(actor, clientSubscriptionId, providerTransactionId, false, group);
+      } catch (error) {
+        if (error instanceof ServiceUnavailableException
+          && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_GROUP_FIRST_ADMISSION_STOPPED') {
+          throw new ForbiddenException({ code: 'RESIDENCY_GROUP_FIRST_NOT_ADMITTED' });
+        }
+        throw error;
+      }
+      // Even an acknowledged refresh is not the GROUP result. Re-read persisted
+      // evidence and revalidate the exact payment, instance and policy.
+      observed = await readback();
+    }
+    if (!observed) residencyFailure('GROUP_FIRST_CONTEXT_NOT_VERIFIED');
+    return { ...observed, groupFirst: { ...exact, ...group } };
   }
 
   async settleBackground(workerToken: string | undefined, dto: ResidencyWorkerActivationDto, readback: boolean) {
@@ -172,7 +217,7 @@ export class ResidencyProviderSyncService {
   private async readBoundObservation(
     actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string, projectionExists: () => Promise<boolean>,
     proof: { pilotAllowed: () => Promise<boolean>; providerTransactionId?: never }
-      | { providerTransactionId: string; pilotAllowed?: never; publicPayment?: boolean }
+      | { providerTransactionId: string; pilotAllowed?: never; publicPayment?: boolean; groupPurchaseFingerprint?: string }
   ): Promise<ResidencyBookingContextResult | null> {
     const observationId = residencyInstanceId(actor.tenantId, clientSubscriptionId);
     const { studioId, ttl } = this.readConfig();
@@ -186,6 +231,7 @@ export class ResidencyProviderSyncService {
       || !saved.facts || saved.facts.providerClientId !== actor.providerClientId
       || saved.facts.clientSubscriptionId !== clientSubscriptionId || saved.facts.providerProductId !== RESIDENCY_PRODUCT_ID
       || saved.facts.eligible !== true || saved.facts.denialReason !== null
+      || ('groupPurchaseFingerprint' in proof && saved.groupPurchaseFingerprint !== proof.groupPurchaseFingerprint)
       || (proof.providerTransactionId !== undefined && (saved.facts.transactionId !== proof.providerTransactionId
         || saved.facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR))) return null;
 
@@ -364,7 +410,8 @@ export class ResidencyProviderSyncService {
     actor: SubscriptionRuntimeIdentity,
     clientSubscriptionId: string,
     providerTransactionId?: string,
-    publicPayment = false
+    publicPayment = false,
+    groupFirst?: ResidencyGroupFirstTarget
   ): Promise<ResidencyBookingContextResult> {
     const exactPublicPayment = providerTransactionId === undefined && residencyPublicExactPaymentEnabled();
     const { studioId, ttl } = this.readConfig();
@@ -372,7 +419,7 @@ export class ResidencyProviderSyncService {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (Date.now() >= deadline) residencyFailure('DEADLINE');
       const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
-      const evidence = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline, publicPayment, exactPublicPayment);
+      const evidence = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline, publicPayment || Boolean(groupFirst), exactPublicPayment);
       const { source, facts, earliest } = evidence;
       if (exactPublicPayment && facts.eligible && facts.purchaseAmountMinor === 0) {
         return this.readLegacyZeroRight(actor, evidence, ttl, deadline);
@@ -398,9 +445,17 @@ export class ResidencyProviderSyncService {
         refreshId: residencyDigest({ actor, clientSubscriptionId, binding, sourceDigest: facts.sourceDigest,
           instanceObservedAt: source.instanceObservedAt, productObservedAt: source.productObservedAt,
           mappingRevision: snapshot.mapping.revision }) };
+      if (groupFirst && providerTransactionId) {
+        observation.groupPurchaseFingerprint = residencyGroupFirstFingerprint({
+          ...actor, clientSubscriptionId, providerTransactionId,
+        }, groupFirst);
+      }
       let stored: StoredResidencyObservation;
-      try { stored = await this.repository.persist(snapshot, observation, deadline, paidOrder, publicPayment); }
-      catch (error) {
+      try {
+        stored = groupFirst
+          ? await this.repository.persist(snapshot, observation, deadline, paidOrder, publicPayment, groupFirst)
+          : await this.repository.persist(snapshot, observation, deadline, paidOrder, publicPayment);
+      } catch (error) {
         const code = error instanceof ServiceUnavailableException ? (error.getResponse() as { code?: string }).code : null;
         if (code === 'RESIDENCY_SYNC_BINDING_CHANGED' && attempt === 0) continue;
         throw error;

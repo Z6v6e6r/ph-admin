@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute } from 'node:path';
 import { RESIDENCY_PRODUCT_ID } from './residency-booking-policy';
 import { residencyDigest } from './residency-provider-observation';
 
@@ -20,6 +20,42 @@ export function residencyPaidRecoveryFingerprint(purchase: {
     purchase.providerTransactionId, purchase.clientSubscriptionId]);
 }
 
+export interface ResidencyGroupFirstTarget {
+  orderId: string;
+  exerciseId: string;
+}
+
+export function residencyGroupFirstFingerprint(purchase: Parameters<typeof residencyPaidRecoveryFingerprint>[0], target: ResidencyGroupFirstTarget): string {
+  return residencyDigest(['GROUP_FIRST_V1', residencyPaidRecoveryFingerprint(purchase), target.orderId, target.exerciseId]);
+}
+
+/** A root-owned, short-lived permit for one exact paid GROUP order. */
+export async function residencyGroupFirstAdmitted(fingerprint: string): Promise<boolean> {
+  const filename = process.env.SUBSCRIPTIONS_RESIDENCY_GROUP_FIRST_CONTROL_FILE;
+  if (!filename || !isAbsolute(filename) || !fingerprintPattern.test(fingerprint)) return false;
+  try {
+    const directory = dirname(filename);
+    const stat = await lstat(directory);
+    if (!stat.isDirectory() || stat.uid !== 0 || (stat.mode & 0o022) !== 0 || await realpath(directory) !== directory) return false;
+    const control = await readTrustedControl(filename);
+    if (!control?.rootOnly) return false;
+    const permit = JSON.parse(control.contents);
+    if (!permit || Object.keys(permit).length !== 5 || permit.version !== 1 || permit.mode !== 'group-first'
+      || permit.purchaseFingerprint !== fingerprint) return false;
+    return currentRecoveryWindow(permit.issuedAt, permit.expiresAt);
+  } catch {
+    return false;
+  }
+}
+
+function currentRecoveryWindow(issuedAt: unknown, expiresAt: unknown): boolean {
+  if (typeof issuedAt !== 'string' || typeof expiresAt !== 'string'
+    || !utcTimestampPattern.test(issuedAt) || !utcTimestampPattern.test(expiresAt)) return false;
+  const start = Date.parse(issuedAt), end = Date.parse(expiresAt), now = Date.now();
+  return start <= now && now < end && end - start <= maxRecoveryDurationMs
+    && new Date(start).toISOString() === issuedAt && new Date(end).toISOString() === expiresAt;
+}
+
 function isRecoveryAdmitted(contents: string, fingerprint: string): boolean {
   const control = JSON.parse(contents);
   if (!control || Object.keys(control).length !== 5 || control.version !== 1 || control.mode !== 'reconcile-paid'
@@ -27,13 +63,7 @@ function isRecoveryAdmitted(contents: string, fingerprint: string): boolean {
     || control.purchases.length > maxRecoveryPurchases
     || !control.purchases.every((value: unknown) => typeof value === 'string' && fingerprintPattern.test(value))
     || new Set(control.purchases).size !== control.purchases.length) return false;
-  const { issuedAt, expiresAt } = control;
-  if (typeof issuedAt !== 'string' || typeof expiresAt !== 'string'
-    || !utcTimestampPattern.test(issuedAt) || !utcTimestampPattern.test(expiresAt)) return false;
-  const start = Date.parse(issuedAt), end = Date.parse(expiresAt), now = Date.now();
-  return start <= now && now < end && end - start <= maxRecoveryDurationMs
-    && new Date(start).toISOString() === issuedAt && new Date(end).toISOString() === expiresAt
-    && control.purchases.includes(fingerprint);
+  return currentRecoveryWindow(control.issuedAt, control.expiresAt) && control.purchases.includes(fingerprint);
 }
 
 /**
