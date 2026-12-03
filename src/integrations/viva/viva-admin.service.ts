@@ -143,12 +143,48 @@ export interface VivaAdminBookingPaymentCheckoutInput {
   exactResidencyService?: boolean;
   dispatchBeforeMs?: number;
   beforeResidencyDispatch?: () => Promise<boolean>;
+  residencyZeroDispatch?: VivaResidencyZeroDispatch;
   amountMinor: number;
   baseAmountMinor: number;
   discountAmountMinor: number;
   discountReason: string;
   productId?: string;
   productName?: string;
+}
+
+interface VivaResidencyZeroDispatch {
+  attemptId: string;
+  claim: () => Promise<boolean>;
+  recordNotStarted: () => Promise<void>;
+}
+
+type ResidencyZeroOperation = 'CREATE_TRANSACTION' | 'CONFIRM_TRANSACTION';
+type ResidencyZeroStep = 'VALIDATE_REQUEST' | 'TOKEN' | 'CLIENT' | 'PRODUCT' | 'CONTRACT'
+  | 'ADMISSION' | 'CLAIM' | 'ADMISSION_AFTER_CLAIM' | 'FETCH' | 'READ_RESPONSE';
+type ResidencyZeroTrace = ReturnType<typeof residencyZeroTrace>;
+
+function residencyZeroTrace(logger: Logger, attemptId: string, operation: ResidencyZeroOperation) {
+  let step: ResidencyZeroStep = 'VALIDATE_REQUEST';
+  let httpStatus: number | undefined;
+  const record = (event: 'POST_STARTED' | 'HTTP_RESPONSE' | 'ACKNOWLEDGED' | 'FAILED', reason?: string) => {
+    const data = { activity: 'residency_7291_zero_payment', attemptId, operation, step, event, httpStatus, reason };
+    if (event === 'FAILED') logger.warn(data);
+    else logger.log(data);
+  };
+  return {
+    enter: (next: ResidencyZeroStep) => { step = next; },
+    startPost: () => { step = 'FETCH'; record('POST_STARTED'); },
+    onResponse: (status: number) => { step = 'READ_RESPONSE'; httpStatus = status; record('HTTP_RESPONSE'); },
+    ack: () => record('ACKNOWLEDGED'),
+    fail: (error: unknown) => {
+      if (error instanceof VivaAdminHttpError) httpStatus = error.status;
+      if (error instanceof VivaAdminRequestRejectedError) httpStatus = error.providerStatus;
+      const reason = error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name)
+        ? 'TIMEOUT_OR_ABORT' : step === 'FETCH' ? 'TRANSPORT_ERROR'
+          : step === 'READ_RESPONSE' && httpStatus && httpStatus < 300 ? 'UNUSABLE_RESPONSE' : 'REJECTED_OR_FAILED';
+      record('FAILED', reason);
+    }
+  };
 }
 
 export interface VivaAdminBookingPaymentCheckoutResult {
@@ -1112,6 +1148,20 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   async createBookingPaymentCheckout(
     input: VivaAdminBookingPaymentCheckoutInput
   ): Promise<VivaAdminBookingPaymentCheckoutResult> {
+    const dispatch = input.residencyZeroDispatch;
+    if (input.paymentMethod !== 'NO_PAYMENT' || !dispatch) return this.createBookingPaymentCheckoutInternal(input);
+    const trace = this.createResidencyZeroTrace(dispatch, 'CREATE_TRANSACTION');
+    try {
+      return await this.createBookingPaymentCheckoutInternal(input, trace);
+    } catch (error) {
+      trace.fail(error);
+      throw error;
+    }
+  }
+
+  private async createBookingPaymentCheckoutInternal(
+    input: VivaAdminBookingPaymentCheckoutInput, trace?: ResidencyZeroTrace
+  ): Promise<VivaAdminBookingPaymentCheckoutResult> {
     const clientPhone = this.normalizePhone(input.clientPhone);
     const studioId = this.normalizeOptional(input.studioId);
     const discountReason = this.normalizeOptional(input.discountReason);
@@ -1158,12 +1208,14 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('No-payment checkout requires one exact Residency booking and full discount');
     }
 
+    trace?.enter('TOKEN');
     const token = await this.resolveAccessToken();
     if (!token) {
       throw new InternalServerErrorException('Viva admin API token is not configured');
     }
 
     const resolved = await this.getResolvedSettings();
+    trace?.enter('CLIENT');
     const client = await this.resolveAdminClient({
       token,
       baseUrl: resolved.config.baseUrl,
@@ -1175,6 +1227,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Viva client was not found by checkout phone');
     }
 
+    trace?.enter('PRODUCT');
     const product = await this.resolveAvailableBookingProduct({
       token,
       baseUrl: resolved.config.baseUrl,
@@ -1197,6 +1250,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Viva booking payment product must be SERVICE');
     }
 
+    trace?.enter('CONTRACT');
     try {
       await this.fetchAdminJson(
         `/api/v1/contracts/clients/${encodeURIComponent(client.id)}?productIds=${encodeURIComponent(product.id)}`,
@@ -1204,6 +1258,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         resolved.config.baseUrl
       );
     } catch (error) {
+      if (trace) throw error;
       throw new BadRequestException(`Viva contract check failed: ${String(error)}`);
     }
 
@@ -1227,20 +1282,31 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       deposit: 0
     };
 
-    if (input.beforeResidencyDispatch) await this.assertResidency7291Open(input.beforeResidencyDispatch);
-    this.assertResidency7291DispatchWindow(input.dispatchBeforeMs);
-    const responsePayload = await this.fetchAdminJsonWithBody(
+    const createTransaction = () => this.fetchAdminJsonWithBody(
       '/api/v1/transactions',
       token,
       resolved.config.baseUrl,
       payload,
-      exactResidencyCheckout ? 'error' : undefined
+      exactResidencyCheckout ? 'error' : undefined,
+      trace?.onResponse
     );
+    let responsePayload: unknown;
+    if (trace && input.residencyZeroDispatch) {
+      responsePayload = await this.postResidencyZeroDispatch(
+        input.residencyZeroDispatch, input.dispatchBeforeMs, input.beforeResidencyDispatch, trace, createTransaction);
+    } else {
+      if (input.beforeResidencyDispatch) await this.assertResidency7291Open(input.beforeResidencyDispatch);
+      this.assertResidency7291DispatchWindow(input.dispatchBeforeMs);
+      responsePayload = await createTransaction();
+    }
     if (zeroResidencyCheckout) {
       // A create response identifies the attempt. Only independent booking, transaction
       // and visit readbacks may settle the included-entry journal.
       const transactionId = this.pickString(this.unwrapRecord(responsePayload)?.id);
-      if (!transactionId) throw new ServiceUnavailableException('Viva no-payment transaction outcome is unknown');
+      if (!transactionId || !/^[A-Za-z0-9._:-]{1,200}$/.test(transactionId)) {
+        throw new ServiceUnavailableException('Viva no-payment transaction outcome is unknown');
+      }
+      trace?.ack();
       return { clientId: client.id, productId: product.id, bookingIds, transactionId, raw: responsePayload };
     }
 
@@ -1989,19 +2055,63 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }
 
   async confirmResidencyZeroTransaction(
-    transactionId: string, dispatchBeforeMs?: number, beforeResidencyDispatch?: () => Promise<boolean>
+    transactionId: string, dispatchBeforeMs?: number, beforeResidencyDispatch?: () => Promise<boolean>,
+    dispatch?: VivaResidencyZeroDispatch
   ): Promise<void> {
-    const { config } = await this.getResolvedSettings();
-    if (process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED !== 'true'
-      || !/^[A-Za-z0-9._:-]{1,200}$/.test(transactionId)
-      || new URL(config.baseUrl).origin !== 'https://api.vivacrm.ru') {
-      throw new ServiceUnavailableException({ code: 'RESIDENCY_7291_CONFIRM_UNAVAILABLE' });
+    const trace = dispatch && this.createResidencyZeroTrace(dispatch, 'CONFIRM_TRANSACTION');
+    try {
+      const { config } = await this.getResolvedSettings();
+      if (process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED !== 'true'
+        || !/^[A-Za-z0-9._:-]{1,200}$/.test(transactionId)
+        || new URL(config.baseUrl).origin !== 'https://api.vivacrm.ru') {
+        throw new ServiceUnavailableException({ code: 'RESIDENCY_7291_CONFIRM_UNAVAILABLE' });
+      }
+      trace?.enter('TOKEN');
+      const token = await this.requireAccessToken();
+      const confirmTransaction = () => this.fetchAdminJsonWithBody(
+        `/api/v2/transactions/${encodeURIComponent(transactionId)}/confirm-payment`,
+        token, config.baseUrl, { kkmCommandResponses: [] }, 'error', trace?.onResponse);
+      if (dispatch && trace) {
+        await this.postResidencyZeroDispatch(dispatch, dispatchBeforeMs, beforeResidencyDispatch, trace, confirmTransaction);
+      } else {
+        if (beforeResidencyDispatch) await this.assertResidency7291Open(beforeResidencyDispatch);
+        this.assertResidency7291DispatchWindow(dispatchBeforeMs);
+        await confirmTransaction();
+      }
+      trace?.ack();
+    } catch (error) {
+      trace?.fail(error);
+      throw error;
     }
-    const token = await this.requireAccessToken();
+  }
+
+  private createResidencyZeroTrace(dispatch: VivaResidencyZeroDispatch, operation: ResidencyZeroOperation) {
+    if (!/^[a-f0-9]{64}$/.test(dispatch.attemptId)) throw new BadRequestException('Invalid Residency attempt reference');
+    return residencyZeroTrace(this.logger, dispatch.attemptId, operation);
+  }
+
+  private async postResidencyZeroDispatch(
+    dispatch: VivaResidencyZeroDispatch, dispatchBeforeMs: number | undefined,
+    beforeResidencyDispatch: (() => Promise<boolean>) | undefined, trace: ResidencyZeroTrace,
+    post: () => Promise<unknown>
+  ): Promise<unknown> {
+    trace.enter('ADMISSION');
     if (beforeResidencyDispatch) await this.assertResidency7291Open(beforeResidencyDispatch);
     this.assertResidency7291DispatchWindow(dispatchBeforeMs);
-    await this.fetchAdminJsonWithBody(`/api/v2/transactions/${encodeURIComponent(transactionId)}/confirm-payment`,
-      token, config.baseUrl, { kkmCommandResponses: [] }, 'error');
+    trace.enter('CLAIM');
+    if (!await dispatch.claim()) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_7291_DISPATCH_NOT_CLAIMED' });
+    }
+    trace.enter('ADMISSION_AFTER_CLAIM');
+    try {
+      if (beforeResidencyDispatch) await this.assertResidency7291Open(beforeResidencyDispatch);
+      this.assertResidency7291DispatchWindow(dispatchBeforeMs);
+    } catch (error) {
+      await dispatch.recordNotStarted().catch(() => undefined);
+      throw error;
+    }
+    trace.startPost();
+    return post();
   }
 
   private async assertResidency7291Open(beforeResidencyDispatch: () => Promise<boolean>): Promise<void> {
@@ -2058,7 +2168,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     token: string,
     baseUrl: string,
     payload: unknown,
-    redirect?: RequestRedirect
+    redirect?: RequestRedirect,
+    onResponse?: (status: number) => void
   ): Promise<unknown> {
     const cleanPath = String(path || '').replace(/^\/+/, '');
     const response = await fetch(new URL(`/${cleanPath}`, `${baseUrl}/`).toString(), {
@@ -2072,6 +2183,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       body: JSON.stringify(payload),
       signal: this.buildAbortSignal()
     });
+    onResponse?.(response.status);
     const responsePayload = await response.json().catch(() => null);
 
     if (!response.ok) {
