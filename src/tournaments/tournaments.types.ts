@@ -40,6 +40,8 @@ export type TournamentAccessCheckCode =
 
 export interface TournamentParticipant {
   id?: string;
+  /** Internal Viva booking identity. Omitted from public participant responses. */
+  vivaBookingId?: string;
   name: string;
   phone?: string;
   levelLabel?: string;

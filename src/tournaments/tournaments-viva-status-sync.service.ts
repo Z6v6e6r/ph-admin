@@ -1,4 +1,5 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
+import { TournamentCheckoutService } from './tournament-checkout.service';
 import { isProductionRuntime } from '../common/mongo-index.guard';
 import { TournamentsService } from './tournaments.service';
 
@@ -60,7 +61,10 @@ export class TournamentsVivaStatusSyncService implements OnModuleInit, OnModuleD
   private lastResult?: VivaTournamentSyncResultSnapshot;
   private readonly runLog: VivaTournamentSyncRunLogEntry[] = [];
 
-  constructor(private readonly tournamentsService: TournamentsService) {}
+  constructor(
+    private readonly tournamentsService: TournamentsService,
+    @Optional() private readonly tournamentCheckout?: TournamentCheckoutService
+  ) {}
 
   onModuleInit(): void {
     if (this.intervalMs <= 0) {
@@ -237,7 +241,15 @@ export class TournamentsVivaStatusSyncService implements OnModuleInit, OnModuleD
         }
       });
     } finally {
-      this.inFlight = false;
+      try {
+        const copays = trigger === 'interval'
+          ? await this.tournamentCheckout?.reconcilePendingSubscriptionCopays() : undefined;
+        if (copays?.checked) this.logger.log(`Tournament copays: checked=${copays.checked}, completed=${copays.completed}, cancelled=${copays.cancelled}`);
+      } catch {
+        this.logger.warn('Tournament copay reconciliation batch failed');
+      } finally {
+        this.inFlight = false;
+      }
     }
   }
 
