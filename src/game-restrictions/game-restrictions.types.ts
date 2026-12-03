@@ -180,32 +180,74 @@ export type GameEligibilityCode =
   | 'LEVEL_IDENTITY_CONFLICT'
   | 'SOURCE_UNAVAILABLE'
   | 'GUARD_DISABLED'
-  /** The canonical organizer level of the game could not be resolved, so the mandatory
-   *  network corridor cannot be computed. Fail closed instead of admitting silently. */
+  /** Legacy branch only: the live organizer level could not be resolved. */
   | 'LEVEL_ANCHOR_UNAVAILABLE'
-  /** The individual game rule does not intersect the network corridor. */
+  /** Legacy branch only: the individual game rule does not intersect the old corridor. */
   | 'RULE_OUTSIDE_CORRIDOR';
 
 export type GameEligibilityNetworkRange = {
-  organizerLevel: number;
+  /** v2 has no organizer anchor; this is always null for a range-expansion decision. */
+  organizerLevel: number | null;
   minLevel: number;
   maxLevel: number;
   clampedLower: boolean;
   clampedUpper: boolean;
 };
 
-/** LEVEL-D04: the trusted organizer snapshot captured when the game was created. */
-export type GameEligibilityAnchor = {
-  organizerClientId: string;
-  ratingNumeric: number;
-  scale: 'padel-rating-grade-v1';
-  capturedAt: string;
-  source: 'CUP_CANONICAL';
+/**
+ * LEVEL-D04 (owner correction 03.12.2026): the policy base is the range the
+ * organizer saved when the game was created, never the organizer's personal rating.
+ * The network offsets widen that saved range; the canonical scale clamps it.
+ */
+export type GameRangeExpansion = {
+  gameMin: number;
+  gameMax: number;
+  minLevel: number;
+  maxLevel: number;
+  minGrade: PlayerRatingGrade;
+  maxGrade: PlayerRatingGrade;
+  clampedLower: boolean;
+  clampedUpper: boolean;
+  corridor: GameLevelCorridor;
 };
 
-export const LEVEL_GAME_POLICY_CONTRACT = 'level-game-corridor-v1' as const;
+/**
+ * v2 is the only binding D04 contract. v1 was the organizer-rating-anchor
+ * interpretation and is retired explicitly (HTTP 400), so an old writer can never
+ * receive a v2 answer while believing it sent the v1 semantics.
+ */
+export const LEVEL_GAME_POLICY_CONTRACT = 'level-game-range-expansion-v2' as const;
+export const LEVEL_GAME_POLICY_CONTRACT_V1 = 'level-game-corridor-v1' as const;
 export const LEVEL_GAME_SCALE = 'padel-rating-grade-v1' as const;
-export type LevelGameIndividualRuleState = 'RESOLVED' | 'UNRESOLVED';
+export type LevelGamePolicyContract = typeof LEVEL_GAME_POLICY_CONTRACT;
+export type LevelGamePolicyContractV1 = typeof LEVEL_GAME_POLICY_CONTRACT_V1;
+export type LevelGameRangeState = 'RESOLVED' | 'UNRESOLVED';
+/** Legacy v1 name kept only so a retired v1 envelope can be parsed and rejected. */
+export type LevelGameIndividualRuleState = LevelGameRangeState;
+
+/**
+ * D05 (owner 03.12.2026): the only LEVEL exceptions are a verified personal invitation
+ * and the promotion of an already-accepted WAITLIST record. Both are asserted by the
+ * trusted LK1 admission owner and proved to CUP with an HMAC over the exact attempt, so
+ * an invitation id, a normal link or a client boolean grants nothing by itself.
+ */
+export type GameAdmissionKind = 'PERSONAL_INVITE' | 'ACCEPTED_WAITLIST_PROMOTION';
+
+export type GameAdmissionContext = {
+  kind: GameAdmissionKind;
+  /** Opaque server-side invitation/queue reference, never a client-provided flag. */
+  reference: string;
+  /** When the trusted writer verified the grant or the accepted queue record. */
+  verifiedAt: string;
+  /** HMAC-SHA256 over the canonical attempt tuple; never echoed back. */
+  proof: string;
+};
+
+/** The response echo intentionally omits the proof. */
+export type GameAdmissionEcho = Omit<GameAdmissionContext, 'proof'>;
+
+/** Domain-separation prefix for the D05 admission proof. */
+export const LEVEL_GAME_ADMISSION_PROOF_CONTRACT = 'level-game-admission-v1' as const;
 
 export type GameEligibilityResult = {
   schemaVersion: 1;
@@ -218,11 +260,11 @@ export type GameEligibilityResult = {
   retryable: boolean;
   enforced: boolean;
   shadow: boolean;
-  /** LEVEL-D04: for a D04 caller this is the effective range, never the raw input. */
+  /** v2: the effective expanded range (same values as networkRange below). */
   rule: { minLevel: number; maxLevel: number } | null;
-  /** The mandatory network corridor computed from the immutable anchor (LEVEL-D04). */
+  /** v2: diagnostic representation of the same expanded range; organizerLevel is null. */
   networkRange: GameEligibilityNetworkRange | null;
-  /** Intersection of the network corridor and the individual rule, when one applies. */
+  /** Alias of rule, kept for existing consumers. */
   effectiveRange: { minLevel: number; maxLevel: number } | null;
   networkScope: 'ALL_STATIONS';
   /** Legacy policy revision echo; D04 callers also receive policyRevision. */
@@ -237,9 +279,14 @@ export type GameEligibilityResult = {
   mode?: GameRestrictionMode;
   policySource?: 'SETTINGS';
   corridorApplied?: boolean;
-  anchor?: GameEligibilityAnchor | null;
+  /** v2: the saved organizer range exactly as received; null for G02/unresolved. */
   individualRange?: { minLevel: number; maxLevel: number } | null;
-  individualRuleState?: LevelGameIndividualRuleState;
+  /** v2: RESOLVED (range known) or UNRESOLVED (persisted range unreadable). */
+  individualRuleState?: LevelGameRangeState;
+  /** v2: legacy anchor is not used; always null when present. */
+  anchor?: null;
+  /** D05: present only for a proved personal-invite or accepted-WAITLIST exception. */
+  admission?: GameAdmissionEcho;
   reason?: string;
 };
 
@@ -289,9 +336,9 @@ export function sameCorridor(
 }
 
 /**
- * Calculates the mandatory network corridor around the canonical organizer level
- * (LEVEL-D04). The corridor is the outer bound for every station and every managed
- * channel; an individual game rule can only narrow it, never widen or cancel it.
+ * Legacy/preview calculation around the organizer level. It is no longer the LEVEL-D04
+ * policy base: keep it only for the pre-existing admin preview and the legacy branch.
+ * The binding v2 policy uses expandGameRange() over the saved game range.
  */
 export function gameCorridorRange(
   organizerLevel: unknown,
@@ -318,9 +365,47 @@ export function gameCorridorRange(
 }
 
 /**
- * LEVEL-D04: the effective level window is the intersection of the mandatory network
- * corridor and the optional individual game rule. A narrower individual rule is allowed;
- * a wider one is clamped. A disjoint pair admits nobody instead of silently widening.
+ * LEVEL-D04 v2: widen the organizer-saved game range by the configured network offsets and
+ * clamp the result to the canonical scale. Boundaries are inclusive.
+ *
+ * effectiveMin = max(canonicalMin, gameMin - lowerOffset)
+ * effectiveMax = min(canonicalMax, gameMax + upperOffset)
+ *
+ * No organizer rating and no historical anchor participate in this calculation.
+ * Returns null for an absent/invalid corridor or an invalid range; callers must treat that
+ * as an explicit unavailable state, never as an unrestricted game.
+ */
+export function expandGameRange(
+  gameMin: unknown,
+  gameMax: unknown,
+  corridor: GameLevelCorridor | null
+): GameRangeExpansion | null {
+  const min = normalizeGameLevel(gameMin);
+  const max = normalizeGameLevel(gameMax);
+  if (min === null || max === null || min > max || corridor === null) return null;
+  const lowerOffset = normalizeCorridorOffset(corridor.lowerOffset);
+  const upperOffset = normalizeCorridorOffset(corridor.upperOffset);
+  if (lowerOffset === null || upperOffset === null) return null;
+  const rawMin = Number((min - lowerOffset).toFixed(GAME_LEVEL_PRECISION));
+  const rawMax = Number((max + upperOffset).toFixed(GAME_LEVEL_PRECISION));
+  const minLevel = Math.max(GAME_LEVEL_MIN, rawMin);
+  const maxLevel = Math.min(GAME_LEVEL_MAX, rawMax);
+  return {
+    gameMin: min,
+    gameMax: max,
+    minLevel,
+    maxLevel,
+    minGrade: ratingNumericToGrade(minLevel) as PlayerRatingGrade,
+    maxGrade: ratingNumericToGrade(maxLevel) as PlayerRatingGrade,
+    clampedLower: rawMin < GAME_LEVEL_MIN,
+    clampedUpper: rawMax > GAME_LEVEL_MAX,
+    corridor: { lowerOffset, upperOffset }
+  };
+}
+
+/**
+ * Legacy v1 intersection helper. Kept only for the explicitly non-D04 legacy branch and
+ * its compatibility tests; the v2 evaluator must not call it.
  */
 export function intersectCorridorWithRule(
   network: { minLevel: number; maxLevel: number } | null,
