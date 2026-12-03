@@ -677,6 +677,7 @@ export class TournamentCheckoutService {
       || prior.command.target.exerciseId !== exerciseId || prior.command.target.studioId !== studioId)) {
       throw new ConflictException({ code: 'RESIDENCY_7291_OPERATION_MISMATCH' });
     }
+    if (prior?.stage === 'BOOKING_EXPIRED_UNVERIFIED') return { state: 'PENDING_CONFIRMATION', ...request };
     const refused = prior?.stage === 'REFUSED';
     const bookingDispatchReviewEnabled = process.env.SUBSCRIPTIONS_RESIDENCY_7291_BOOKING_REVIEW_ENABLED === 'true';
     const bookingReadbackOnly = bookingDispatchReviewEnabled && prior?.stage === 'BOOKING_DISPATCHED'
