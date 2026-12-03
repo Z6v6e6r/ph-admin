@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Collection, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { ResidencyEntryCommand, ResidencyIncludedEntry } from './residency-included-entry';
@@ -7,8 +7,11 @@ import { BOOKING_REVIEW_BACKOFF_MS, bookingDispatchReviewSlot, captureBookingDis
   type BookingDispatchSnapshot } from './residency-7291-booking-review';
 
 type Stage = 'UNPRICED' | 'ADMISSION_PREPARED' | 'ADMISSION_DISPATCHED' | 'REFUSED' | 'PREPARED' | 'BOOKING_DISPATCHED' | 'BOOKING_LINKED' | 'PAYMENT_DISPATCHED' | 'PAYMENT_LINKED' | 'ZERO_CONFIRM_DISPATCHED';
+type ZeroClaimStage = 'PAYMENT_DISPATCHED' | 'ZERO_CONFIRM_DISPATCHED';
+type ZeroClaim = { id: string; stage: ZeroClaimStage; outcome: 'CLAIMED' | 'NOT_STARTED' };
 export type Residency7291Attempt = { _id: string; command: ResidencyEntryCommand; amountMinor?: number; visitsBefore: number;
-  stage: Stage; organizationId: string; bookingId?: string; transactionId?: string; bookingDispatch?: BookingDispatchSnapshot };
+  stage: Stage; organizationId: string; bookingId?: string; transactionId?: string; bookingDispatch?: BookingDispatchSnapshot;
+  zeroClaim?: ZeroClaim };
 type Result = { state: 'PENDING_CONFIRMATION' } | { state: 'QUOTE_CHANGED' } | { state: 'ADMISSION_REFUSED' }
   | { state: 'PAYMENT_REQUIRED' | 'CONFIRMED'; bookingId: string; transactionId: string; amountMinor: number; paymentUrl?: string };
 type Row = Record<string, any>;
@@ -85,6 +88,27 @@ export async function settleResidency7291(input: {
     const result = await attempts.updateOne({ _id, stage }, { $set: { stage: next, ...fields } }, { writeConcern });
     return result.modifiedCount === 1;
   };
+  const zeroDispatch = (dispatched: ZeroClaimStage, bookingId: string, transactionId?: string) => {
+    const binding = { _id, bookingId, ...(transactionId !== undefined ? { transactionId } : {}) };
+    const from = dispatched === 'PAYMENT_DISPATCHED' ? 'BOOKING_LINKED' : 'PAYMENT_LINKED';
+    const zeroClaim: ZeroClaim = { id: randomUUID(), stage: dispatched, outcome: 'CLAIMED' };
+    return {
+      attemptId: _id,
+      claim: async () => {
+        if (!await input.canContinueDispatch() || !dispatchDeadlineOpen()) return false;
+        if (from === 'BOOKING_LINKED' && !await quota.ensurePaymentDispatchClaim(command, bookingId)) return false;
+        if (!dispatchDeadlineOpen()) return false;
+        const result = await attempts.updateOne({ ...binding, stage: from },
+          { $set: { stage: dispatched, zeroClaim } }, { writeConcern });
+        return result.modifiedCount === 1;
+      },
+      recordNotStarted: async () => {
+        await attempts.updateOne({ ...binding, stage: dispatched, 'zeroClaim.id': zeroClaim.id,
+          'zeroClaim.stage': dispatched, 'zeroClaim.outcome': 'CLAIMED' },
+        { $set: { 'zeroClaim.outcome': 'NOT_STARTED' } }, { writeConcern });
+      }
+    };
+  };
   const readBookingSnapshot = async () => {
     const history = await provider.readResidency7291BookingHistory(command.clientId).catch(() => undefined);
     const snapshot = history && captureBookingDispatchSnapshot(command, [...history.values()], Date.now());
@@ -122,6 +146,19 @@ export async function settleResidency7291(input: {
     return { state: 'ADMISSION_REFUSED' };
   }
   if (expectedAmountMinor !== undefined && amountMinor !== expectedAmountMinor) return { state: 'QUOTE_CHANGED' };
+  const noSend = attempt.zeroClaim;
+  if (included && bookingId && noSend?.outcome === 'NOT_STARTED' && noSend.stage === stage
+    && (stage === 'PAYMENT_DISPATCHED' || (stage === 'ZERO_CONFIRM_DISPATCHED' && transactionId))
+    && canDispatch && dispatchDeadlineOpen() && await input.canContinueDispatch()
+    && (!input.beforeProviderDispatch || await input.beforeProviderDispatch().catch(() => false)) && dispatchDeadlineOpen()) {
+    // Keep the quota/booking binding. Only this checkout claim has evidence of no wire call.
+    const previous = stage === 'PAYMENT_DISPATCHED' ? 'BOOKING_LINKED' : 'PAYMENT_LINKED';
+    const reopened = await attempts.updateOne({ _id, stage, bookingId, ...(transactionId ? { transactionId } : {}),
+      'zeroClaim.id': noSend.id, 'zeroClaim.stage': stage, 'zeroClaim.outcome': 'NOT_STARTED' },
+    { $set: { stage: previous } }, { writeConcern });
+    if (reopened.modifiedCount !== 1) return pending;
+    stage = previous;
+  }
   const refuseWithoutDispatch = async (stage: Stage) => {
     if (!input.releaseAdmissionBeforeDispatch || !await advance(stage, 'REFUSED')) return false;
     await releaseRefused();
@@ -204,12 +241,7 @@ export async function settleResidency7291(input: {
       || !await input.canContinueDispatch() || !dispatchDeadlineOpen()) return pending;
     // The zero path claims its original booking only after the Viva preflight.
     // Once the checkout CAS wins, even a lost HTTP response is reconciliation only.
-    const residencyZeroDispatch = included ? {
-      attemptId: _id,
-      claim: async () => await input.canContinueDispatch() && dispatchDeadlineOpen()
-        && await quota.ensurePaymentDispatchClaim(command, originalBookingId)
-        && dispatchDeadlineOpen() && await advance('BOOKING_LINKED', 'PAYMENT_DISPATCHED')
-    } : undefined;
+    const residencyZeroDispatch = included ? zeroDispatch('PAYMENT_DISPATCHED', originalBookingId) : undefined;
     if (!included && (!await advance(stage, 'PAYMENT_DISPATCHED') || !dispatchDeadlineOpen())) return pending;
     const checkout = await provider.createBookingPaymentCheckout({ clientId: command.clientId, clientPhone: input.phone,
       studioId: command.target.studioId, bookingIds: [originalBookingId], paymentMethod: included ? 'NO_PAYMENT' : 'SMS',
@@ -269,11 +301,8 @@ export async function settleResidency7291(input: {
     && await input.canContinueDispatch()
     && dispatchDeadlineOpen()) {
     try {
-      await provider.confirmResidencyZeroTransaction(transactionId, input.dispatchDeadlineMs, input.beforeProviderDispatch, {
-        attemptId: _id,
-        claim: async () => await input.canContinueDispatch() && dispatchDeadlineOpen()
-          && await advance('PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED')
-      });
+      await provider.confirmResidencyZeroTransaction(transactionId, input.dispatchDeadlineMs, input.beforeProviderDispatch,
+        zeroDispatch('ZERO_CONFIRM_DISPATCHED', bookingId, transactionId));
     } catch { return pending; }
     observed = await read().catch(() => undefined);
   }

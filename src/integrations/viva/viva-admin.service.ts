@@ -155,6 +155,7 @@ export interface VivaAdminBookingPaymentCheckoutInput {
 interface VivaResidencyZeroDispatch {
   attemptId: string;
   claim: () => Promise<boolean>;
+  recordNotStarted: () => Promise<void>;
 }
 
 type ResidencyZeroOperation = 'CREATE_TRANSACTION' | 'CONFIRM_TRANSACTION';
@@ -1281,14 +1282,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       deposit: 0
     };
 
-    if (trace && input.residencyZeroDispatch) {
-      await this.claimResidencyZeroDispatch(input.residencyZeroDispatch, input.dispatchBeforeMs, input.beforeResidencyDispatch, trace);
-    } else if (input.beforeResidencyDispatch) {
-      await this.assertResidency7291Open(input.beforeResidencyDispatch);
-    }
-    this.assertResidency7291DispatchWindow(input.dispatchBeforeMs);
-    trace?.startPost();
-    const responsePayload = await this.fetchAdminJsonWithBody(
+    const createTransaction = () => this.fetchAdminJsonWithBody(
       '/api/v1/transactions',
       token,
       resolved.config.baseUrl,
@@ -1296,6 +1290,15 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       exactResidencyCheckout ? 'error' : undefined,
       trace?.onResponse
     );
+    let responsePayload: unknown;
+    if (trace && input.residencyZeroDispatch) {
+      responsePayload = await this.postResidencyZeroDispatch(
+        input.residencyZeroDispatch, input.dispatchBeforeMs, input.beforeResidencyDispatch, trace, createTransaction);
+    } else {
+      if (input.beforeResidencyDispatch) await this.assertResidency7291Open(input.beforeResidencyDispatch);
+      this.assertResidency7291DispatchWindow(input.dispatchBeforeMs);
+      responsePayload = await createTransaction();
+    }
     if (zeroResidencyCheckout) {
       // A create response identifies the attempt. Only independent booking, transaction
       // and visit readbacks may settle the included-entry journal.
@@ -2065,15 +2068,16 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       }
       trace?.enter('TOKEN');
       const token = await this.requireAccessToken();
-      if (dispatch && trace) {
-        await this.claimResidencyZeroDispatch(dispatch, dispatchBeforeMs, beforeResidencyDispatch, trace);
-      } else if (beforeResidencyDispatch) {
-        await this.assertResidency7291Open(beforeResidencyDispatch);
-      }
-      this.assertResidency7291DispatchWindow(dispatchBeforeMs);
-      trace?.startPost();
-      await this.fetchAdminJsonWithBody(`/api/v2/transactions/${encodeURIComponent(transactionId)}/confirm-payment`,
+      const confirmTransaction = () => this.fetchAdminJsonWithBody(
+        `/api/v2/transactions/${encodeURIComponent(transactionId)}/confirm-payment`,
         token, config.baseUrl, { kkmCommandResponses: [] }, 'error', trace?.onResponse);
+      if (dispatch && trace) {
+        await this.postResidencyZeroDispatch(dispatch, dispatchBeforeMs, beforeResidencyDispatch, trace, confirmTransaction);
+      } else {
+        if (beforeResidencyDispatch) await this.assertResidency7291Open(beforeResidencyDispatch);
+        this.assertResidency7291DispatchWindow(dispatchBeforeMs);
+        await confirmTransaction();
+      }
       trace?.ack();
     } catch (error) {
       trace?.fail(error);
@@ -2086,10 +2090,11 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return residencyZeroTrace(this.logger, dispatch.attemptId, operation);
   }
 
-  private async claimResidencyZeroDispatch(
+  private async postResidencyZeroDispatch(
     dispatch: VivaResidencyZeroDispatch, dispatchBeforeMs: number | undefined,
-    beforeResidencyDispatch: (() => Promise<boolean>) | undefined, trace: ResidencyZeroTrace
-  ): Promise<void> {
+    beforeResidencyDispatch: (() => Promise<boolean>) | undefined, trace: ResidencyZeroTrace,
+    post: () => Promise<unknown>
+  ): Promise<unknown> {
     trace.enter('ADMISSION');
     if (beforeResidencyDispatch) await this.assertResidency7291Open(beforeResidencyDispatch);
     this.assertResidency7291DispatchWindow(dispatchBeforeMs);
@@ -2098,7 +2103,15 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       throw new ServiceUnavailableException({ code: 'RESIDENCY_7291_DISPATCH_NOT_CLAIMED' });
     }
     trace.enter('ADMISSION_AFTER_CLAIM');
-    if (beforeResidencyDispatch) await this.assertResidency7291Open(beforeResidencyDispatch);
+    try {
+      if (beforeResidencyDispatch) await this.assertResidency7291Open(beforeResidencyDispatch);
+      this.assertResidency7291DispatchWindow(dispatchBeforeMs);
+    } catch (error) {
+      await dispatch.recordNotStarted().catch(() => undefined);
+      throw error;
+    }
+    trace.startPost();
+    return post();
   }
 
   private async assertResidency7291Open(beforeResidencyDispatch: () => Promise<boolean>): Promise<void> {

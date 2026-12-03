@@ -200,6 +200,107 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
   }
 });
 
+test('zero dispatch can resume only a durable post-claim no-send for the same booking', { timeout: 30_000 }, async (t) => {
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri), 'requires disposable loopback Mongo');
+  const connection = await MongoClient.connect(uri);
+  t.after(() => connection.close());
+  for (const phase of ['CREATE', 'CONFIRM'] as const) {
+    for (const refusal of ['CLOSED', 'DEADLINE'] as const) {
+      await t.test(`${phase} records ${refusal} without repeating a provider effect`, async (branch) => {
+        const db = connection.db('residency_7291_no_send_' + randomUUID().replaceAll('-', ''));
+        const entries = db.collection<ResidencyEntryDocument>('entries');
+        const attempts = db.collection<Residency7291Attempt>('attempts');
+        branch.after(() => db.dropDatabase());
+        await entries.createIndexes(RESIDENCY_ENTRY_INDEXES);
+        const quota = await ResidencyIncludedEntry.connect(entries);
+        await quota.registerHistory(manual, { status: 'UNUSED', evidenceRef: 'synthetic-unused-history' });
+        assert.equal((await quota.reserve(manual, now)).kind, 'INCLUDED');
+        assert.equal(await quota.ensureBookingDispatchClaim(manual, now), true);
+        assert.equal(await quota.recordBooking(manual, bookingId), true);
+        if (phase === 'CONFIRM') {
+          assert.equal(await quota.ensurePaymentDispatchClaim(manual, bookingId), true);
+          assert.equal(await quota.recordPayment(manual, bookingId, transactionId), true);
+        }
+        const _id = createHash('sha256').update(JSON.stringify([manual.tenantId, manual.clientId, manual.requestOperationId])).digest('hex');
+        const upstreamStage = phase === 'CREATE' ? 'PAYMENT_DISPATCHED' : 'ZERO_CONFIRM_DISPATCHED';
+        await attempts.insertOne({ _id, command: manual, amountMinor: 0, organizationId, visitsBefore: 30,
+          stage: phase === 'CREATE' ? 'BOOKING_LINKED' : 'PAYMENT_LINKED', bookingId,
+          ...(phase === 'CONFIRM' ? { transactionId } : {}) });
+        let currentTime = now;
+        branch.mock.method(Date, 'now', () => currentTime);
+        const previousFlag = process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED;
+        process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED = 'true';
+        branch.after(() => {
+          if (previousFlag === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED;
+          else process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED = previousFlag;
+        });
+        const facts = providerReadback(manual);
+        const waiting = { ...facts.transaction, status: 'WAITING', purchasedServices: [], discountReason: `Residency 7291 ${_id}`,
+          products: [{ ...facts.transaction.products[0], count: 1 }] };
+        let posts = 0;
+        const provider = Object.assign(new VivaAdminService(), {
+          logger: { log() {}, warn() {} },
+          resolveAccessToken: async () => 'synthetic-only-token', requireAccessToken: async () => 'synthetic-only-token',
+          getResolvedSettings: async () => ({ config: { baseUrl: 'https://api.vivacrm.ru' } }),
+          readResidency7291Studio: async () => studioAuthority,
+          readResidency7291Booking: async () => ({ ...facts.booking, paymentType: 'ON_PLACE', settled: false,
+            transactionId: null, clientOneTimeId: null }),
+          readTournamentCopayTransaction: async () => waiting,
+          findResidency7291Transaction: async () => undefined,
+          readResidencySubscriptionEvidence: async () => ({ subscription: { visitsLeft: 30 } })
+        }) as VivaAdminService;
+        branch.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL, options: RequestInit = {}) => {
+          const route = `${options.method ?? 'GET'} ${new URL(String(url)).pathname}`;
+          if (route === 'GET /api/v2/search/clients') return Response.json({ content: [{ id: manual.clientId, phone }] });
+          if (route === 'POST /api/v1/products/available/by-booking') {
+            return Response.json([{ id: VIVA_RESIDENT_DAY_SERVICE, productType: 'SERVICE', cost: manual.target.basePriceMinor,
+              pricingDetails: [{ clientBookingId: bookingId }] }]);
+          }
+          if (route === `GET /api/v1/contracts/clients/${manual.clientId}`) return Response.json([]);
+          if (phase === 'CREATE' && route === 'POST /api/v1/transactions') {
+            posts++;
+            return Response.json({ id: transactionId }, { status: 201 });
+          }
+          if (phase === 'CONFIRM' && route === `POST /api/v2/transactions/${transactionId}/confirm-payment`) {
+            posts++;
+            return new Response(null, { status: 204 });
+          }
+          assert.fail(`Unmapped synthetic request: ${route}`);
+        });
+        const run = (beforeProviderDispatch: () => Promise<boolean>, newDispatchEnabled = true) => settleResidency7291({
+          command: manual, phone, visitsNow: 30, provider, quota, attempts, newDispatchEnabled, expectedAmountMinor: 0,
+          dispatchDeadlineMs: now + 1000, beforeProviderDispatch, claimAdmissionDispatch: async () => false,
+          formAdmission: async () => assert.fail('Cannot replace the original admission'),
+          canContinueDispatch: async () => phase === 'CONFIRM' || (await attempts.findOne({ _id }))?.stage !== 'PAYMENT_LINKED'
+        });
+        const pending = { state: 'PENDING_CONFIRMATION' };
+        const withheld = await run(async () => {
+          if ((await attempts.findOne({ _id }))?.stage !== upstreamStage) return true;
+          if (refusal === 'CLOSED') return false;
+          currentTime = now + 1000;
+          return true;
+        });
+        assert.deepEqual(withheld, pending);
+        const held = await attempts.findOne({ _id });
+        assert.equal(held?.stage, upstreamStage);
+        assert.equal(held?.bookingId, bookingId);
+        assert.equal(held?.zeroClaim?.outcome, 'NOT_STARTED');
+        assert.equal(posts, 0);
+        assert.deepEqual(await run(async () => refusal !== 'CLOSED'), pending);
+        currentTime = now;
+        assert.deepEqual(await run(async () => true, false), pending);
+        assert.equal(posts, 0);
+        assert.equal((await quota.reserve(later(manual), now)).kind, 'ENTRY_PENDING');
+        await Promise.all([run(async () => true), run(async () => true)]);
+        assert.equal(posts, 1);
+        assert.equal((await attempts.findOne({ _id }))?.bookingId, bookingId);
+        await run(async () => true);
+        assert.equal(posts, 1);
+      });
+    }
+  }
+});
+
 test('zero preflight can resume the same booking, but a claimed create or confirm is never resent', { timeout: 15_000 }, async (t) => {
   assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri), 'requires disposable loopback Mongo');
   const [first, second] = await Promise.all([MongoClient.connect(uri), MongoClient.connect(uri)]);
