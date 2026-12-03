@@ -16,7 +16,7 @@ import { EvaluateTrainingEligibilityDto } from './dto/evaluate-training-eligibil
 import { ResetTrainingRestrictionDto } from './dto/reset-training-restriction.dto';
 import { SetTrainingRestrictionDto } from './dto/set-training-restriction.dto';
 import { TrainingRestrictionsRepository } from './training-restrictions.repository';
-import { TrainingTypeCatalogService } from './training-type-catalog.service';
+import { TrainingTypeCatalogResult, TrainingTypeCatalogService } from './training-type-catalog.service';
 import {
   TRAINING_LEVEL_GRADE_BANDS,
   TRAINING_LEVEL_MAX,
@@ -78,11 +78,14 @@ export class TrainingRestrictionsService implements OnModuleInit {
   }
 
   async overview(): Promise<TrainingRestrictionsOverview> {
+    return this.buildOverview(await this.catalog.getCatalog());
+  }
+
+  private async buildOverview(catalogResult: TrainingTypeCatalogResult): Promise<TrainingRestrictionsOverview> {
     const [rules, meta] = await Promise.all([
       this.call(() => this.repository.listRules()),
       this.call(() => this.repository.meta())
     ]);
-    const catalogResult = await this.catalog.getCatalog(false);
     const rulesByType = new Map(rules.map((rule) => [rule.typeId, rule]));
     const types: TrainingRestrictionTypeView[] = catalogResult.types.map((type) => {
       const rule = rulesByType.get(type.typeId) ?? null;
@@ -131,14 +134,8 @@ export class TrainingRestrictionsService implements OnModuleInit {
     };
   }
 
-  /**
-   * LEVEL-02 RC-AUTH: «Обновить» is an explicit operator action, so it is the only
-   * catalogue entry point that may acquire a Viva credential. Reads and the admission
-   * guard stay strict and use only authorization the process already holds.
-   */
   async refreshCatalog(): Promise<TrainingRestrictionsOverview> {
-    await this.catalog.getCatalog(true, { allowCredentialIssue: true });
-    return this.overview();
+    return this.buildOverview(await this.catalog.refreshCatalog());
   }
 
   async setRange(

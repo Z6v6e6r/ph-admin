@@ -721,10 +721,10 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * LEVEL-02 RC-AUTH: the ordinary catalogue read is strict. It uses either the
-   * configured static token or an access token this process already holds, and refuses
-   * before any token POST when neither exists. Credential issuance belongs to an
-   * explicit operator refresh, never to a passive read.
+   * LEVEL-D03: the explicit operator refresh is the only caller allowed to obtain the
+   * standard Viva admin token (static token, live-process cache, then the configured
+   * password grant) before the read. The ordinary catalogue read keeps the strict
+   * existing-authorization rule and never issues a credential.
    */
   async listExerciseTypes(
     options: { allowCredentialIssue?: boolean } = {}
@@ -744,7 +744,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const types: VivaExerciseTypeCatalog['types'] = [];
     let firstQuery = '';
     let pages = 0;
-    let totalElements: number | undefined;
+    let expectedRecords = 0;
+    let expectedPages = 0;
 
     for (let page = 0; page < VIVA_EXERCISE_TYPE_CATALOG_MAX_PAGES; page += 1) {
       const query = `?page=${page}&size=${VIVA_EXERCISE_TYPE_CATALOG_PAGE_SIZE}`;
@@ -759,9 +760,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       pages += 1;
       const parsed = this.parseExerciseTypeCatalogPage(payload, path, page);
       types.push(...parsed.types);
-      if (parsed.totalElements !== undefined) {
-        totalElements = parsed.totalElements;
-      }
+      expectedRecords = Math.max(expectedRecords, parsed.totalElements ?? 0);
+      expectedPages = Math.max(expectedPages, parsed.totalPages ?? 0);
       if (parsed.last) {
         break;
       }
@@ -775,10 +775,10 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
     // A provider that reports more records than it delivered was truncated. It is not
     // a smaller catalogue: the missing rows may carry the ranges the guard depends on.
-    if (totalElements !== undefined && types.length < totalElements) {
+    if (pages < expectedPages || types.length < expectedRecords) {
       throw new VivaExerciseTypeCatalogError(
         'VIVA_CATALOG_INCOMPLETE',
-        `${path} returned ${types.length} of ${totalElements} records`
+        `${path} returned ${pages} pages and ${types.length} records, expected at least ${expectedPages} pages and ${expectedRecords} records`
       );
     }
     if (types.length === 0) {
@@ -804,8 +804,9 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     pageIndex: number
   ): {
     types: VivaExerciseTypeCatalog['types'];
-    last: boolean | undefined;
+    last: boolean;
     totalElements?: number;
+    totalPages?: number;
   } {
     const located = this.findExerciseTypeRecords(payload);
     if (!located) {
@@ -856,15 +857,22 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     }
 
     let last = readBoolean('last');
-    if (last === undefined && totalPages !== undefined) {
-      last = pageIndex >= totalPages - 1;
+    if (totalPages !== undefined) {
+      const finalPage = pageIndex + 1 >= totalPages;
+      if (last !== undefined && last !== finalPage) {
+        throw new VivaExerciseTypeCatalogError(
+          'VIVA_CATALOG_INCOMPLETE',
+          `${path} page ${pageIndex} has conflicting pagination metadata`
+        );
+      }
+      last = finalPage;
     }
     if (last === undefined) {
       // No pagination metadata: a short or empty page ends the catalogue, a full page
       // means another GET is required before the catalogue can be called complete.
       last = records.length === 0 || records.length < VIVA_EXERCISE_TYPE_CATALOG_PAGE_SIZE;
     }
-    return { types, last, totalElements };
+    return { types, last, totalElements, totalPages };
   }
 
   /**

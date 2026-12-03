@@ -66,7 +66,6 @@ TRAINING_RESTRICTIONS_MONGODB_URI=... TRAINING_RESTRICTIONS_INDEX_APPLY=CONFIRM 
 | `TRAINING_ELIGIBILITY_INTEGRATION_TOKEN` | серверный токен ЛК→ЦУП, минимум 32 символа | не задан → 503 |
 | `TRAINING_RESTRICTIONS_MONGODB_URI` | переопределение БД правил | `PLAYER_RATINGS_MONGODB_URI` → `MONGODB_URI` |
 | `TRAINING_RESTRICTIONS_MONGODB_DB` | имя БД | `PLAYER_RATINGS_MONGODB_DB` → `GAMES_MONGODB_DB` → `games` |
-| `TRAINING_TYPE_CATALOG_TTL_MS` | TTL кэша каталога Viva | `600000` |
 | `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` | максимальный возраст LIVE-наблюдения для admission; старше — `SOURCE_UNAVAILABLE` | `86400000` |
 | `VIVA_TENANT_ID` | ключ тенанта Viva | `iSkq6G` |
 
@@ -119,7 +118,8 @@ Base: `/api/admin/training-restrictions`.
 }
 ```
 
-`catalog.source`: `LIVE` (свежий ответ Viva), `CACHED` (последний сохранённый снимок, `stale=true`),
+`catalog.source`: `LIVE` (сохранённый успешный ответ Viva в пределах срока свежести),
+`CACHED` (снимок устарел или последнее обновление завершилось ошибкой, `stale=true`),
 `UNAVAILABLE` (нет ни ответа, ни снимка). Правила по сохранённым ID видны в админке при
 `CACHED`; при `UNAVAILABLE` страница показывает ошибку, а создание/изменение правила отклоняется.
 Для admission authority — **только `LIVE`**: CACHED (даже свежий) и UNAVAILABLE дают
@@ -178,14 +178,16 @@ LIVE-наблюдения ограничен `TRAINING_TYPE_CATALOG_MAX_STALENES
 
 ### `POST /api/admin/training-restrictions/catalog/refresh`
 
-Принудительно перечитывает каталог Viva и возвращает `200` + overview. Viva только читается
+Принудительно перечитывает каталог Viva и возвращает `200` + overview. Каталог только читается
 (`GET /api/v1/exercises/types?page=N&size=500`, страницы читаются до `last`/полного
-`totalElements`), snapshot сохраняется в ЦУП. Неполный, пустой или некорректный ответ
-**не** становится `LIVE`: возвращается `CACHED`/`UNAVAILABLE` с
+`totalElements`), snapshot сохраняется в ЦУП. При отсутствии действующего токена кнопка
+получает его штатным password grant ЦУП; это единственная операция, которой разрешён token POST.
+Неполный, пустой или некорректный ответ **не** становится `LIVE`: возвращается `CACHED`/`UNAVAILABLE` с
 `errorCode=VIVA_CATALOG_INCOMPLETE|VIVA_CATALOG_INVALID|VIVA_CATALOG_EMPTY|VIVA_CATALOG_REDIRECT|VIVA_CATALOG_AUTH_UNAVAILABLE`.
 Редирект провайдера не преследуется (`VIVA_CATALOG_REDIRECT`), номер доставленной страницы
-сверяется с запрошенным, а токен Viva выпускается только этим явным действием оператора:
-пассивное чтение и admission-guard используют лишь уже действующую авторизацию.
+сверяется с запрошенным. Неудачная авторизация отказывает до GET и сохраняет прежний снимок.
+Пассивное чтение и admission читают только снимок ЦУП. Записывается только отметка сбоя,
+если полное обновление не состоялось.
 
 ## 6. Интеграционный API для ЛК1/ЛК2 (server guard)
 

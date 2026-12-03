@@ -121,7 +121,6 @@ async function main(): Promise<void> {
   process.env.TRAINING_RESTRICTIONS_ADMIN_ENABLED = 'true';
   process.env.TRAINING_ELIGIBILITY_INTEGRATION_TOKEN = INTEGRATION_TOKEN;
   process.env.VIVA_TENANT_ID = 'iSkq6G';
-  process.env.TRAINING_TYPE_CATALOG_TTL_MS = '600000';
 
   let app: INestApplication | null = null;
   try {
@@ -164,8 +163,13 @@ async function main(): Promise<void> {
       });
     const collections = () => admin.db(dbName);
 
-    // 1. Live catalog + empty ruleset.
-    const initial = await request('/admin/training-restrictions');
+    // 1. The admin page is passive, then its Refresh button publishes a live catalog.
+    const beforeRefresh = await request('/admin/training-restrictions');
+    assert.equal(beforeRefresh.status, 200);
+    assert.equal(beforeRefresh.json.catalog.source, 'UNAVAILABLE');
+    assert.equal(viva.calls, 0);
+    const initial = await request('/admin/training-restrictions/catalog/refresh', jsonInit('POST', {}));
+    assert.equal(viva.calls, 1);
     assert.equal(initial.status, 200);
     assert.equal(initial.json.catalog.source, 'LIVE');
     assert.equal(initial.json.revision, 0);
@@ -439,6 +443,34 @@ async function main(): Promise<void> {
     }));
     assert.equal(unavailableSet.status, 503);
     assert.equal(unavailableSet.json.code, 'TRAINING_TYPE_CATALOG_UNAVAILABLE');
+
+    // A concurrent older response cannot supersede a newer failed refresh, even on first load.
+    const failedAt = new Date(Date.now() - 2_000).toISOString();
+    const olderAt = new Date(Date.now() - 3_000).toISOString();
+    const newerAt = new Date(Date.now() - 1_000).toISOString();
+    const replicaSnapshot = {
+      tenantId: 'replica-order-test',
+      observedAt: olderAt,
+      fetchedAt: olderAt,
+      source: 'VIVA' as const,
+      providerRequest: { method: 'GET' as const, path: '/api/v1/exercises/types', query: '?page=0&size=500' },
+      types: viva.types
+    };
+    await repository.markCatalogRefreshFailed(replicaSnapshot.tenantId, { at: failedAt, errorCode: 'VIVA_HTTP_503' });
+    await repository.saveCatalog(replicaSnapshot);
+    const failedFirst = await repository.latestCatalog(replicaSnapshot.tenantId);
+    assert.equal(failedFirst?.source, undefined);
+    assert.deepEqual(failedFirst?.types, [], 'an older reader sees an empty, readable failure marker');
+    await repository.saveCatalog({ ...replicaSnapshot, fetchedAt: failedAt });
+    assert.equal((await repository.latestCatalog(replicaSnapshot.tenantId))?.source, undefined, 'failure wins a timestamp tie');
+    await repository.saveCatalog({ ...replicaSnapshot, fetchedAt: newerAt });
+    await repository.markCatalogRefreshFailed(replicaSnapshot.tenantId, { at: failedAt, errorCode: 'VIVA_HTTP_503' });
+    await repository.saveCatalog(replicaSnapshot);
+    const committed = await repository.latestCatalog(replicaSnapshot.tenantId);
+    assert.equal(committed?.source, 'VIVA');
+    if (committed?.source !== 'VIVA') throw new Error('Expected the newest success');
+    assert.equal(committed.fetchedAt, newerAt);
+    assert.equal(committed.refreshFailure, undefined);
 
     // Restore live catalogue for the UI wiring check.
     viva.fail = false;

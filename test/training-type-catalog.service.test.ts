@@ -14,14 +14,18 @@ function makeHarness(observedAt = new Date().toISOString()) {
     saveCalls: 0,
     vivaCalls: 0,
     failViva: false,
-    failStore: false
+    failStore: false,
+    failWrite: false
   };
   const repository: any = {
     connect: async () => undefined,
     saveCatalog: async (snapshot: any) => {
-      if (state.failStore) throw new Error('store down');
+      if (state.failStore || state.failWrite) throw new Error('store down');
       state.stored = snapshot;
       state.saveCalls += 1;
+    },
+    markCatalogRefreshFailed: async (_tenantId: string, failure: any) => {
+      if (state.stored) state.stored = { ...state.stored, refreshFailure: failure };
     },
     latestCatalog: async () => (state.failStore ? Promise.reject(new Error('store down')) : state.stored)
   };
@@ -47,17 +51,26 @@ async function main(): Promise<void> {
   {
     const { state, repository, viva } = makeHarness();
     const service = new TrainingTypeCatalogService(repository, viva);
-    const first = await service.getCatalog(false);
+    const before = await service.getCatalog();
+    assert.equal(before.view.source, 'UNAVAILABLE');
+    assert.equal(before.view.errorCode, 'TRAINING_CATALOG_NOT_REFRESHED');
+    await assert.rejects(() => service.requireAdmissionGroupType(605), (e: any) => e?.getStatus?.() === 503);
+    assert.equal(state.vivaCalls, 0, 'page reads and admission never fetch Viva');
+    assert.equal(state.saveCalls, 0);
+
+    const pending = service.refreshCatalog();
+    assert.equal(service.refreshCatalog(), pending, 'overlapping operator clicks share one refresh');
+    const first = await pending;
     assert.equal(first.view.source, 'LIVE');
     assert.equal(first.view.stale, false);
     assert.equal(first.types.length, 3);
-    assert.equal(state.saveCalls, 1, 'a live catalog is persisted as the trusted snapshot');
-    const second = await service.getCatalog(false);
-    assert.equal(second.view.source, 'LIVE');
-    assert.equal(state.vivaCalls, 1, 'the in-memory TTL cache prevents duplicate Viva calls');
-    const forced = await service.getCatalog(true);
+    assert.equal(state.saveCalls, 1, 'a successful refresh persists a complete snapshot once');
+    const second = await new TrainingTypeCatalogService(repository, viva).getCatalog();
+    assert.equal(second.view.source, 'LIVE', 'the persisted observation remains fresh after restart');
+    assert.equal(state.vivaCalls, 1);
+    const forced = await service.refreshCatalog();
     assert.equal(forced.view.source, 'LIVE');
-    assert.equal(state.vivaCalls, 2, 'explicit refresh bypasses the cache');
+    assert.equal(state.vivaCalls, 2, 'the next button click fetches again while the snapshot is still fresh');
   }
 
   {
@@ -75,7 +88,7 @@ async function main(): Promise<void> {
       })
     };
     const service = new TrainingTypeCatalogService(repository, viva);
-    const result = await service.getCatalog(false);
+    const result = await service.refreshCatalog();
     assert.equal(result.types.length, 3, 'a repeated provider id never duplicates a CUP row');
     const entries = result.types.filter((type) => type.typeId === 605);
     assert.equal(entries.length, 1);
@@ -85,9 +98,9 @@ async function main(): Promise<void> {
   {
     const { state, repository, viva } = makeHarness();
     const service = new TrainingTypeCatalogService(repository, viva);
-    await service.getCatalog(false);
+    await service.refreshCatalog();
     state.failViva = true;
-    const cached = await new TrainingTypeCatalogService(repository, viva).getCatalog(false);
+    const cached = await new TrainingTypeCatalogService(repository, viva).refreshCatalog();
     assert.equal(cached.view.source, 'CACHED');
     assert.equal(cached.view.stale, true);
     assert.equal(cached.view.errorCode, 'VIVA_HTTP_503');
@@ -99,7 +112,7 @@ async function main(): Promise<void> {
     const { state, repository, viva } = makeHarness();
     const service = new TrainingTypeCatalogService(repository, viva);
     state.failViva = true;
-    const unavailable = await service.getCatalog(false);
+    const unavailable = await service.refreshCatalog();
     assert.equal(unavailable.view.source, 'UNAVAILABLE');
     assert.equal(unavailable.types.length, 0);
     assert.equal(unavailable.view.errorCode, 'VIVA_HTTP_503');
@@ -108,7 +121,7 @@ async function main(): Promise<void> {
   {
     const { state, repository } = makeHarness();
     const service = new TrainingTypeCatalogService(repository, undefined);
-    const unavailable = await service.getCatalog(false);
+    const unavailable = await service.refreshCatalog();
     assert.equal(unavailable.view.source, 'UNAVAILABLE');
     assert.equal(unavailable.view.errorCode, 'VIVA_NOT_CONFIGURED');
     state.stored = {
@@ -119,7 +132,7 @@ async function main(): Promise<void> {
       providerRequest: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=500' },
       types
     };
-    const cached = await new TrainingTypeCatalogService(repository, undefined).getCatalog(false);
+    const cached = await new TrainingTypeCatalogService(repository, undefined).getCatalog();
     assert.equal(cached.view.source, 'CACHED');
     assert.equal(cached.types.length, 3);
   }
@@ -127,6 +140,7 @@ async function main(): Promise<void> {
   {
     const { repository, viva } = makeHarness();
     const service = new TrainingTypeCatalogService(repository, viva);
+    await service.refreshCatalog();
     const group = await service.requireGroupType(605);
     assert.equal(group.name, 'Падел групповая тренировка');
     await assert.rejects(() => service.requireGroupType(599), (error: any) => error?.getStatus?.() === 400);
@@ -144,18 +158,24 @@ async function main(): Promise<void> {
   {
     const { state, repository, viva } = makeHarness();
     const service = new TrainingTypeCatalogService(repository, viva);
-    state.failStore = true;
-    const live = await service.getCatalog(false);
-    assert.equal(live.view.source, 'LIVE', 'a snapshot store failure must not hide the live catalog');
-    assert.equal(live.types.length, 3);
+    await service.refreshCatalog();
+    const previous = state.stored;
+    state.failWrite = true;
+    const failed = await service.refreshCatalog();
+    assert.equal(failed.view.source, 'CACHED', 'an uncommitted fetch is not a successful refresh');
+    assert.equal(failed.view.errorCode, 'TRAINING_CATALOG_STORE_UNAVAILABLE');
+    assert.equal(failed.view.fetchedAt, previous.fetchedAt);
+    assert.equal(state.saveCalls, 1);
   }
 
   {
     // F1/C06: a cached snapshot is never admission authority, even when it is fresh.
     const { state, repository, viva } = makeHarness();
     const warm = new TrainingTypeCatalogService(repository, viva);
-    await warm.getCatalog(false);
+    await warm.refreshCatalog();
     state.failViva = true;
+    const failed = await warm.refreshCatalog();
+    assert.equal(failed.view.source, 'CACHED');
     const service = new TrainingTypeCatalogService(repository, viva);
     await assert.rejects(
       () => service.requireAdmissionGroupType(605),
@@ -164,12 +184,17 @@ async function main(): Promise<void> {
     );
     const adminRead = await service.requireGroupType(605);
     assert.equal(adminRead.typeId, 605, 'the admin read keeps the cached display fallback');
+    assert.equal(state.vivaCalls, 2, 'passive reads do not retry an unsuccessful refresh');
+    state.failViva = false;
+    assert.equal((await service.refreshCatalog()).view.source, 'LIVE');
+    assert.equal((await service.requireAdmissionGroupType(605)).typeId, 605);
   }
 
   {
     // F1/C06 positive control: a fresh LIVE observation still resolves the target.
     const { repository, viva } = makeHarness();
     const live = new TrainingTypeCatalogService(repository, viva);
+    await live.refreshCatalog();
     assert.equal((await live.requireAdmissionGroupType(605)).typeId, 605);
   }
 
@@ -177,9 +202,11 @@ async function main(): Promise<void> {
     // The LIVE observation age bound is configurable.
     const previous = process.env.TRAINING_TYPE_CATALOG_MAX_STALENESS_MS;
     try {
-      process.env.TRAINING_TYPE_CATALOG_MAX_STALENESS_MS = '3600000';
       const twoHoursAgo = new Date(Date.now() - 2 * 3_600_000).toISOString();
       const stale = makeHarness(twoHoursAgo);
+      process.env.TRAINING_TYPE_CATALOG_MAX_STALENESS_MS = '10800000';
+      await new TrainingTypeCatalogService(stale.repository, stale.viva).refreshCatalog();
+      process.env.TRAINING_TYPE_CATALOG_MAX_STALENESS_MS = '3600000';
       const service = new TrainingTypeCatalogService(stale.repository, stale.viva);
       await assert.rejects(
         () => service.requireAdmissionGroupType(605),
@@ -209,7 +236,7 @@ async function main(): Promise<void> {
       })
     };
     const service = new TrainingTypeCatalogService(repository, emptyViva);
-    const result = await service.getCatalog(false);
+    const result = await service.refreshCatalog();
     assert.equal(result.view.source, 'UNAVAILABLE');
     assert.equal(result.view.errorCode, 'VIVA_CATALOG_EMPTY');
     assert.equal(result.types.length, 0);
@@ -229,7 +256,7 @@ async function main(): Promise<void> {
       })
     };
     const service = new TrainingTypeCatalogService(repository, malformedViva);
-    const result = await service.getCatalog(false);
+    const result = await service.refreshCatalog();
     assert.notEqual(result.view.source, 'LIVE');
     assert.equal(result.view.errorCode, 'VIVA_CATALOG_INVALID');
   }
@@ -245,7 +272,7 @@ async function main(): Promise<void> {
       })
     };
     const service = new TrainingTypeCatalogService(repository, postViva);
-    const result = await service.getCatalog(false);
+    const result = await service.refreshCatalog();
     assert.notEqual(result.view.source, 'LIVE');
     assert.equal(result.view.errorCode, 'VIVA_CATALOG_INVALID');
   }
@@ -261,7 +288,7 @@ async function main(): Promise<void> {
       })
     };
     const service = new TrainingTypeCatalogService(repository, unstampedViva);
-    const result = await service.getCatalog(false);
+    const result = await service.refreshCatalog();
     assert.notEqual(result.view.source, 'LIVE');
     assert.equal(result.view.errorCode, 'VIVA_CATALOG_INVALID');
   }
@@ -270,7 +297,7 @@ async function main(): Promise<void> {
     // A broken answer with a stored snapshot falls back to CACHED, never to LIVE.
     const { repository } = makeHarness();
     const warm = new TrainingTypeCatalogService(repository, makeHarness().viva);
-    await warm.getCatalog(false);
+    await warm.refreshCatalog();
     const emptyViva: any = {
       listExerciseTypes: async () => ({
         observedAt: new Date().toISOString(),
@@ -279,7 +306,7 @@ async function main(): Promise<void> {
       })
     };
     const service = new TrainingTypeCatalogService(repository, emptyViva);
-    const result = await service.getCatalog(true);
+    const result = await service.refreshCatalog();
     assert.equal(result.view.source, 'CACHED');
     assert.equal(result.view.stale, true);
     assert.equal(result.view.errorCode, 'VIVA_CATALOG_EMPTY');
