@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 1,
+  "release": "level-cup-release-20261203",
+  "components": {
+    "level": {
+      "backend": "agent/level-cup-release-20261203",
+      "base": "installed CUP #206 source (pin recorded in MANIFEST.pins)"
+    },
+    "catalog": "accepted Viva catalog import (no Viva read)"
+  },
+  "modules": [
+    {
+      "name": "GameRestrictionsModule",
+      "path": "src/game-restrictions/game-restrictions.module.ts",
+      "registration": "AppModule.imports"
+    },
+    {
+      "name": "TrainingRestrictionsModule",
+      "path": "src/training-restrictions/training-restrictions.module.ts",
+      "registration": "AppModule.imports"
+    }
+  ],
+  "routes": [
+    "admin/game-restrictions",
+    "internal/game-restrictions",
+    "admin/training-restrictions",
+    "internal/game-eligibility",
+    "internal/training-eligibility"
+  ],
+  "permissions": [
+    "training-restrictions:read",
+    "training-restrictions:write",
+    "game-restrictions:read",
+    "game-restrictions:write"
+  ],
+  "collections": [
+    {
+      "name": "game_restrictions_event",
+      "kind": "new"
+    },
+    {
+      "name": "training_level_rule",
+      "kind": "new"
+    },
+    {
+      "name": "training_level_rule_event",
+      "kind": "new"
+    },
+    {
+      "name": "training_type_catalog",
+      "kind": "new"
+    },
+    {
+      "name": "training_restrictions_meta",
+      "kind": "new"
+    }
+  ],
+  "indexes": [
+    {
+      "collection": "game_restrictions_event",
+      "name": "game_restrictions_event_idem_uq",
+      "keys": {
+        "idempotencyKey": 1
+      },
+      "unique": true
+    },
+    {
+      "collection": "game_restrictions_event",
+      "name": "game_restrictions_event_time_id",
+      "keys": {
+        "occurredAt": -1,
+        "id": -1
+      },
+      "unique": false
+    },
+    {
+      "collection": "training_level_rule",
+      "name": "training_level_rule_type_uq",
+      "keys": {
+        "typeId": 1
+      },
+      "unique": true
+    },
+    {
+      "collection": "training_level_rule_event",
+      "name": "training_level_rule_event_idem_uq",
+      "keys": {
+        "idempotencyKey": 1
+      },
+      "unique": true
+    },
+    {
+      "collection": "training_level_rule_event",
+      "name": "training_level_rule_event_time_id",
+      "keys": {
+        "occurredAt": -1,
+        "id": -1
+      },
+      "unique": false
+    },
+    {
+      "collection": "training_level_rule_event",
+      "name": "training_level_rule_event_type_time_id",
+      "keys": {
+        "typeId": 1,
+        "occurredAt": -1,
+        "id": -1
+      },
+      "unique": false
+    },
+    {
+      "collection": "training_type_catalog",
+      "name": "training_type_catalog_tenant_uq",
+      "keys": {
+        "tenantId": 1
+      },
+      "unique": true
+    }
+  ],
+  "preservedRuntimePrefixes": [
+    "subscriptions/",
+    "resident-services/",
+    "residency-check/",
+    "tournaments/",
+    "games/",
+    "integrations/viva/",
+    "player-ratings/",
+    "traffic/",
+    "support/",
+    "messenger/",
+    "communities/",
+    "web-push/",
+    "qr-links/",
+    "referral-links/",
+    "advertising/",
+    "ui/",
+    "auth/",
+    "lk-identity/",
+    "padlhub-admin-proxy/",
+    "quick-replies/",
+    "system/",
+    "client-script/"
+  ],
+  "preservedClientSdk": [
+    "phab-training-restrictions-admin.js"
+  ],
+  "removedRuntimeFiles": [],
+  "flags": {
+    "gameRestrictions": "OFF",
+    "trainingRestrictions": "OFF",
+    "admissionEnforce": "OFF"
+  }
+}
