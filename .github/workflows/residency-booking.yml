@@ -47,6 +47,9 @@ jobs:
       - run: node --test test/residency-index-maintenance.test.mjs
         env:
           RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
+      - run: npx ts-node test/residency-7291-booking-custody.mongodb.test.ts
+        env:
+          BOOKING_RECOVERY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
       - run: |
           npx ts-node test/residency-7291-viva-evidence.test.ts
           npx ts-node test/residency-included-entry.mongodb.test.ts
