@@ -720,9 +720,18 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return response.json().catch(() => null);
   }
 
-  /** Catalogue refresh uses existing authorization, including when initiated by an operator. */
-  async listExerciseTypes(): Promise<VivaExerciseTypeCatalog> {
-    const token = await this.resolveExistingAccessToken();
+  /**
+   * LEVEL-D03: the explicit operator refresh is the only caller allowed to obtain the
+   * standard Viva admin token (static token, live-process cache, then the configured
+   * password grant) before the read. The ordinary catalogue read keeps the strict
+   * existing-authorization rule and never issues a credential.
+   */
+  async listExerciseTypes(
+    options: { allowCredentialIssue?: boolean } = {}
+  ): Promise<VivaExerciseTypeCatalog> {
+    const token = options.allowCredentialIssue === true
+      ? await this.resolveAccessToken()
+      : await this.resolveExistingAccessToken();
     if (!token) {
       throw new VivaExerciseTypeCatalogError(
         'VIVA_CATALOG_AUTH_UNAVAILABLE',

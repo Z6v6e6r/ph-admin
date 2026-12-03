@@ -201,8 +201,10 @@ entitlement reserve, создания exercise/booking, покупки прав�
   `totalElements`; Viva не изменяется. Неполный, пустой или некорректный ответ даёт
   `VIVA_CATALOG_INCOMPLETE`/`VIVA_CATALOG_INVALID`/`VIVA_CATALOG_EMPTY` и никогда не `LIVE`.
   Транспорт дополнительно отказывает на редиректе (`VIVA_CATALOG_REDIRECT`) и при
-  отсутствии действующей авторизации до token POST (`VIVA_CATALOG_AUTH_UNAVAILABLE`);
-  кнопка никогда не выпускает токен Viva, а admission и пассивное чтение используют Mongo без вызовов Viva.
+  недоступной авторизации (`VIVA_CATALOG_AUTH_UNAVAILABLE`). Кнопка «Обновить» использует
+  действующий токен, а при его отсутствии — штатный password grant ЦУП; это единственная
+  ручная операция, которой разрешён token POST. Admission и пассивное чтение используют Mongo
+  без вызовов Viva.
 - Тип без правила = unrestricted только если тип найден в каталоге, не deleted и GROUP.
 - Переименование типа не меняет правило (ключ typeId). Удалённый тип не переносит правило
   на другой ID; правило остаётся видимым в админке как orphan.

@@ -111,21 +111,87 @@ test('RC-AUTH: existing static authorization still reads the catalogue', async (
   assert.equal(catalog.request.method, 'GET');
 });
 
-test('D03: the operator refresh uses a warm credential and never issues one when cold', async () => {
+test('D03: a cold operator refresh obtains the standard token, then reads every page', async () => {
   configure({ base: 'https://viva.test', dynamic: true });
-  const calls = stubProvider([{ content: [row()], number: 0, last: true, totalElements: 1 }]);
-  const adapter = new VivaAdminService();
-  const catalogue = new TrainingTypeCatalogService(memoryRepository().repository, adapter);
+  const calls = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    const method = String(init.method ?? 'GET').toUpperCase();
+    calls.push({ path: url.pathname, method });
+    if (url.pathname === '/synthetic-token') {
+      return Response.json({ access_token: 'synthetic-cold-access', expires_in: 3600 });
+    }
+    const page = Number(url.searchParams.get('page'));
+    const pages = [
+      { content: [row(605)], number: 0, last: false, totalPages: 2, totalElements: 2 },
+      { content: [row(847)], number: 1, last: true, totalPages: 2, totalElements: 2 }
+    ];
+    return Response.json(pages[page]);
+  };
+
+  const stored = memoryRepository();
+  const catalogue = new TrainingTypeCatalogService(stored.repository, new VivaAdminService());
+
+  const passive = await catalogue.getCatalog();
+  assert.equal(passive.view.source, 'UNAVAILABLE');
+  assert.deepEqual(calls, [], 'opening the page obtains no token and calls no provider');
 
   const cold = await catalogue.refreshCatalog();
-  assert.equal(cold.view.source, 'UNAVAILABLE');
-  assert.equal(cold.view.errorCode, 'VIVA_CATALOG_AUTH_UNAVAILABLE');
-  assert.deepEqual(calls, [], 'an explicit cold refresh attempts no token POST or other provider call');
+  assert.equal(cold.view.source, 'LIVE');
+  assert.deepEqual(
+    cold.types.map((type) => type.typeId),
+    [605, 847],
+    'the full catalogue is saved after the token is obtained'
+  );
+  assert.deepEqual(
+    calls,
+    [
+      { path: '/synthetic-token', method: 'POST' },
+      { path: '/api/v1/exercises/types', method: 'GET' },
+      { path: '/api/v1/exercises/types', method: 'GET' }
+    ],
+    'the only POST is the configured token endpoint; every catalogue request stays GET'
+  );
 
-  adapter.tokenCache = { value: 'synthetic-access', expiresAt: Date.now() + 60_000 };
-  const refreshed = await catalogue.refreshCatalog();
-  assert.equal(refreshed.view.source, 'LIVE');
-  assert.deepEqual(calls, [{ path: '/api/v1/exercises/types', method: 'GET', page: 0 }]);
+  const warm = await catalogue.refreshCatalog();
+  assert.equal(warm.view.source, 'LIVE');
+  assert.deepEqual(
+    calls.slice(3),
+    [
+      { path: '/api/v1/exercises/types', method: 'GET' },
+      { path: '/api/v1/exercises/types', method: 'GET' }
+    ],
+    'a live-process token is reused without another token POST'
+  );
+});
+
+test('D03: a failed token request keeps the previous snapshot and never reads the catalogue', async () => {
+  configure({ base: 'https://viva.test', dynamic: true });
+  const calls = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    calls.push({ path: url.pathname, method: String(init.method ?? 'GET').toUpperCase() });
+    if (url.pathname === '/synthetic-token') {
+      return new Response('denied', { status: 401 });
+    }
+    throw new Error('SYNTHETIC_CATALOG_READ_AFTER_FAILED_TOKEN');
+  };
+
+  const stored = memoryRepository({
+    tenantId: 'iSkq6G',
+    observedAt: '2026-11-10T00:00:00Z',
+    fetchedAt: '2026-11-10T00:00:01Z',
+    source: 'VIVA',
+    providerRequest: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=500' },
+    types: [{ typeId: 605, name: 'retained', format: 'GROUP', deleted: false, showToUser: true, directionCount: 2 }]
+  });
+  const result = await new TrainingTypeCatalogService(stored.repository, new VivaAdminService()).refreshCatalog();
+
+  assert.deepEqual(calls, [{ path: '/synthetic-token', method: 'POST' }], 'no GET without a token');
+  assert.equal(result.view.source, 'CACHED');
+  assert.equal(result.view.errorCode, 'VIVA_CATALOG_AUTH_UNAVAILABLE');
+  assert.deepEqual(result.types.map((type) => type.typeId), [605], 'the previous successful snapshot is retained');
+  assert.equal(stored.state.saves, 0);
 });
 
 test('RC-REDIRECT: a same-origin redirect to another path is refused without a second request', async () => {

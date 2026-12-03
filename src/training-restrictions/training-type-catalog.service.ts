@@ -135,7 +135,9 @@ export class TrainingTypeCatalogService {
       if (!this.vivaAdminService) {
         return await this.recordRefreshFailure('VIVA_NOT_CONFIGURED');
       }
-      const live = await this.vivaAdminService.listExerciseTypes();
+      // LEVEL-D03: refreshCatalog is reachable only from the staff "Обновить" action, so
+      // it may obtain the configured admin token through the standard Viva auth path.
+      const live = await this.vivaAdminService.listExerciseTypes({ allowCredentialIssue: true });
       this.assertUsableLiveCatalog(live);
       snapshot = {
         tenantId: this.tenantId,
