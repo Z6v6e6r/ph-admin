@@ -12,6 +12,8 @@ export type BookingDispatchReview = {
   candidateSetDigest: string;
 };
 
+export type BookingAcknowledgementSource = 'VIVA_ACK' | 'QUOTA_ACK';
+
 export type BookingDispatchSnapshot = {
   startedAt: number;
   leaseUntil: number;
@@ -20,6 +22,11 @@ export type BookingDispatchSnapshot = {
   review?: BookingDispatchReview;
   followupReview?: BookingDispatchReview;
   reviewLeaseUntil?: number;
+  custodyVersion?: 2;
+  linkedAt?: Date;
+  acknowledgementSource?: BookingAcknowledgementSource;
+  expiredAt?: Date;
+  unlinkedAcknowledgement?: { bookingId: string; source: BookingAcknowledgementSource; recordedAt: Date };
 };
 
 const LEASE_MS = 120_000;
@@ -67,16 +74,20 @@ export function captureBookingDispatchSnapshot(command: ResidencyEntryCommand,
     preDigest: snapshotDigest(command, startedAt, preBookingIds) };
 }
 
-export function bookingDispatchReviewSlot(command: ResidencyEntryCommand,
-  snapshot: BookingDispatchSnapshot, now: number): 'review' | 'followupReview' | undefined {
-  const valid = Number.isSafeInteger(snapshot.startedAt)
+export function validBookingDispatchSnapshot(command: ResidencyEntryCommand, snapshot: BookingDispatchSnapshot): boolean {
+  return Number.isSafeInteger(snapshot.startedAt)
+    && snapshot.startedAt < command.target.startsAt
     && snapshot.leaseUntil === snapshot.startedAt + LEASE_MS
-    && snapshot.leaseUntil <= now && now < command.target.startsAt
     && Array.isArray(snapshot.preBookingIds) && snapshot.preBookingIds.length <= MAX_TARGET_ROWS
     && snapshot.preBookingIds.every(id)
     && new Set(snapshot.preBookingIds).size === snapshot.preBookingIds.length
     && snapshot.preDigest === snapshotDigest(command, snapshot.startedAt, snapshot.preBookingIds);
-  if (!valid || snapshot.followupReview) return;
+}
+
+export function bookingDispatchReviewSlot(command: ResidencyEntryCommand,
+  snapshot: BookingDispatchSnapshot, now: number): 'review' | 'followupReview' | undefined {
+  if (!validBookingDispatchSnapshot(command, snapshot) || now < snapshot.leaseUntil
+    || now >= command.target.startsAt || snapshot.followupReview) return;
   if (!snapshot.review) return 'review';
   if (snapshot.review.state === 'ABSENT_SUSPECTED' && Number.isSafeInteger(snapshot.review.checkedAt)
     && snapshot.review.checkedAt + BOOKING_REVIEW_BACKOFF_MS <= now) return 'followupReview';

@@ -7,6 +7,7 @@ import { residentDayEventAdmissionOpen } from '../src/subscriptions/residency-ad
 import { RESIDENCY_ENTRY_INDEXES } from '../src/tournaments/residency-included-entry';
 import { VIVA_RESIDENT_DAY_SERVICE } from '../src/tournaments/residency-7291-viva-evidence';
 import { type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
+import { RESIDENCY_7291_BOOKING_INDEX } from '../src/tournaments/residency-7291-booking-custody';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { TournamentsService } from '../src/tournaments/tournaments.service';
 
@@ -108,13 +109,25 @@ function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: num
         }
       },
       attempts: {
+        listIndexes: () => ({ toArray: async () => [RESIDENCY_7291_BOOKING_INDEX] }),
         findOne: async () => attempt,
         insertOne: async (candidate: Residency7291Attempt) => {
           effects.attemptWrites++;
           attempt = structuredClone(candidate);
         },
-        updateOne: async (query: { _id: string; stage: string }, update: { $set: Partial<Residency7291Attempt> }) => {
+        updateOne: async (query: { _id: string; stage: unknown },
+          update: { $set: Partial<Residency7291Attempt> } | { $set: Record<string, unknown> }[]) => {
           assert.equal(attempt?._id, query._id);
+          if (Array.isArray(update)) {
+            const fields = update[0].$set;
+            if (fields.stage === 'BOOKING_LINKED') {
+              assert.equal(attempt?.stage, query.stage);
+              assert.ok(Date.now() < attempt!.command.target.startsAt);
+              Object.assign(attempt!.bookingDispatch!, { linkedAt: new Date(Date.now()), acknowledgementSource: 'VIVA_ACK' });
+              Object.assign(attempt!, { stage: fields.stage, bookingId: (fields.bookingId as { $literal: string }).$literal });
+            }
+            return { modifiedCount: fields.stage === 'BOOKING_EXPIRED_UNVERIFIED' ? 0 : 1 };
+          }
           assert.equal(attempt?.stage, query.stage);
           effects.attemptWrites++;
           for (const [field, value] of Object.entries(update.$set)) {
@@ -274,6 +287,15 @@ test('7291 rechecks a lost booking after pilot STOP with no repeat booking or ch
   assert.equal(f.effects.admissions, 1);
   assert.equal(f.effects.bookings, 1);
   assert.equal(f.effects.payments, 0);
+});
+
+test('7291 returns the expired original without reading Viva or reserving it again', async t => {
+  const f = fixture(t);
+  assert.equal((await f.start()).state, 'PENDING_CONFIRMATION');
+  f.currentAttempt()!.stage = 'BOOKING_EXPIRED_UNVERIFIED';
+  const before = { ...f.effects };
+  assert.equal((await f.start()).state, 'PENDING_CONFIRMATION');
+  assert.deepEqual(f.effects, before);
 });
 
 test('7291 does not create a transaction if the acknowledged original booking is cancelled', async t => {
