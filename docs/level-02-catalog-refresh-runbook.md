@@ -122,6 +122,63 @@ node scripts/training-catalog-readonly-check.mjs --live \
 2. Проверить, что правила по сохранённым ID не изменились (overview `types[].rule`).
 3. Записать accepted receipt/артефакт с SHA снимка.
 
+## 5a. Сохранение принятого снимка без повторного чтения Viva
+
+Решение владельца 03.12.2026 (ECP #64/7381996131): ранее независимо принятый каталог
+(22 ID, 18 GROUP / 4 PERSONAL) сохраняется в целевой ЦУП **без нового обращения к Viva**
+(B1 не повторяется) и **без изменения существующих настроек ограничений**.
+
+Импорт выполняет только запись документа `training_type_catalog` для одного тенанта.
+Коллекции `training_level_rule`, `training_level_rule_event` и
+`training_restrictions_meta` скрипт не пишет; их отпечаток и ревизия сверяются до и после.
+
+Предусловия:
+
+1. Принятый артефакт каталога (например `operator-catalog.json` из B1) с 22 типами и
+   `observedAt` — вход `--from`.
+2. Подтверждённый доступ к **целевому** хранилищу ЦУП и проверенное имя БД/тенанта.
+3. `TRAINING_CATALOG_IMPORT_TARGET=CONFIRM` для любого удалённого target и для `--apply`.
+
+Проверка хранилища (read-only, по умолчанию):
+
+```sh
+MONGODB_URI='<целевой ЦУП>' \
+node scripts/training-type-catalog-import.mjs \
+  --from <operator-catalog.json> --tenant iSkq6G --check --report /tmp/catalog-check.json
+```
+
+Запись (одно адресное обновление с оптимистической блокировкой):
+
+```sh
+TRAINING_CATALOG_IMPORT_TARGET=CONFIRM \
+MONGODB_URI='<целевой ЦУП>' \
+node scripts/training-type-catalog-import.mjs \
+  --from <operator-catalog.json> --tenant iSkq6G --apply --report /tmp/catalog-apply.json
+```
+
+Поведение:
+
+- `directionCount` не выдумывается: значение берётся из уже сохранённого снимка целевого
+  ЦУП по `typeId`; при отсутствии — отказ `DIRECTION_COUNT_UNRESOLVED`. Явный
+  `--unresolved-direction-count zero` допустим только как осознанное решение оператора
+  (поле влияет лишь на отображение, не на допуск).
+- Снимок не перезаписывается, если сохранённый `fetchedAt` не старше нового.
+- Между проверкой и записью повторно сверяются отпечаток правил и строка каталога; при
+  параллельном изменении запись отклоняется (`CONCURRENT_RULE_CHANGE` /
+  `CONCURRENT_CATALOG_CHANGE`).
+- После записи выполняется readback и повторная сверка отпечатка правил, ревизии meta и
+  SHA-256 снимка; расхождение — `VERIFY` (код 5), а не «успех».
+- Отчёт содержит `rules.sha256`, `rules.revision`, `rules.unchanged`, дифф каталога,
+  `snapshotSha256`, `readbackSha256` и провенанс входного артефакта.
+- URI в отчёте и выводе редактируется, секреты не печатаются.
+
+Коды выхода: `0` — проверка/запись и readback успешны; `2` — аргументы; `3` — отказ
+предусловия (нет подтверждения target, тенант, неизвестный `directionCount`, снимок не
+новее); `4` — хранилище недоступно или неверная схема; `5` — расхождение после записи или
+параллельное изменение.
+
+Локальная проверка логики без Mongo: `npm run test:training-type-catalog-import`.
+
 ## 6. Реакция на diff
 
 | Diff | Действие |
