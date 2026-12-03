@@ -268,8 +268,9 @@ export class GameRestrictionsService implements OnModuleInit {
       modeSource: settings ? 'SETTINGS' : 'ENVIRONMENT',
       enforced: mode === 'ENFORCE',
       shadow: mode === 'SHADOW',
-      // LEVEL-D04: a configured corridor participates in every decision unless the guard
-      // is OFF; it vetoes only under ENFORCE and is observed under SHADOW.
+      // LEVEL-D04 cabinet flag: a configured corridor is part of the enabled policy unless
+      // the guard is OFF. The evaluator applies it to games with a saved range; an
+      // unrestricted game (G02) keeps corridorApplied=false in its own response.
       corridorApplied: corridor !== null && mode !== 'OFF',
       corridorEnforced: corridor !== null && mode === 'ENFORCE',
       corridor,
