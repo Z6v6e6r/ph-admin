@@ -196,20 +196,29 @@ export async function settleResidency7291(input: {
   }
   if (stage === 'BOOKING_LINKED' && bookingId) {
     if (!canDispatch || !dispatchDeadlineOpen() || (!included && !studio?.onlinePaymentEnabled)) return pending;
+    const originalBookingId = bookingId;
     const booking = await provider.readResidency7291Booking({ clientId: command.clientId,
-      exerciseId: command.target.exerciseId, bookingId }).catch(() => undefined);
-    if (!booking || !matchesActiveBooking(command, bookingId, booking)
+      exerciseId: command.target.exerciseId, bookingId: originalBookingId }).catch(() => undefined);
+    if (!booking || !matchesActiveBooking(command, originalBookingId, booking)
       || booking.settled !== false || booking.transactionId != null
-      || !await input.canContinueDispatch()
-      || (included && !await quota.ensurePaymentDispatchClaim(command, bookingId))
-      || !dispatchDeadlineOpen() || !await advance(stage, 'PAYMENT_DISPATCHED') || !dispatchDeadlineOpen()) return pending;
+      || !await input.canContinueDispatch() || !dispatchDeadlineOpen()) return pending;
+    // The zero path claims its original booking only after the Viva preflight.
+    // Once the checkout CAS wins, even a lost HTTP response is reconciliation only.
+    const residencyZeroDispatch = included ? {
+      attemptId: _id,
+      claim: async () => await input.canContinueDispatch() && dispatchDeadlineOpen()
+        && await quota.ensurePaymentDispatchClaim(command, originalBookingId)
+        && dispatchDeadlineOpen() && await advance('BOOKING_LINKED', 'PAYMENT_DISPATCHED')
+    } : undefined;
+    if (!included && (!await advance(stage, 'PAYMENT_DISPATCHED') || !dispatchDeadlineOpen())) return pending;
     const checkout = await provider.createBookingPaymentCheckout({ clientId: command.clientId, clientPhone: input.phone,
-      studioId: command.target.studioId, bookingIds: [bookingId], paymentMethod: included ? 'NO_PAYMENT' : 'SMS',
+      studioId: command.target.studioId, bookingIds: [originalBookingId], paymentMethod: included ? 'NO_PAYMENT' : 'SMS',
       amountMinor, baseAmountMinor: command.target.basePriceMinor, discountAmountMinor: command.target.basePriceMinor - amountMinor,
       discountReason, productId: VIVA_RESIDENT_DAY_SERVICE, exactResidencyService: true,
-      dispatchBeforeMs: input.dispatchDeadlineMs, beforeResidencyDispatch: input.beforeProviderDispatch }).catch(() => undefined);
+      residencyZeroDispatch, dispatchBeforeMs: input.dispatchDeadlineMs,
+      beforeResidencyDispatch: input.beforeProviderDispatch }).catch(() => undefined);
     if (!checkout?.transactionId) return pending;
-    if (included && !await quota.recordPayment(command, bookingId, checkout.transactionId)) return pending;
+    if (included && !await quota.recordPayment(command, originalBookingId, checkout.transactionId)) return pending;
     if (!await advance('PAYMENT_DISPATCHED', 'PAYMENT_LINKED', { transactionId: checkout.transactionId })) return pending;
     transactionId = checkout.transactionId;
     stage = 'PAYMENT_LINKED';
@@ -258,8 +267,14 @@ export async function settleResidency7291(input: {
   if (observed.transaction.status === 'WAITING' && stage === 'PAYMENT_LINKED' && canDispatch
     && matchesWire(command, linked, observed.transaction, observed.booking, true)
     && await input.canContinueDispatch()
-    && dispatchDeadlineOpen() && await advance('PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED') && dispatchDeadlineOpen()) {
-    try { await provider.confirmResidencyZeroTransaction(transactionId, input.dispatchDeadlineMs, input.beforeProviderDispatch); } catch { return pending; }
+    && dispatchDeadlineOpen()) {
+    try {
+      await provider.confirmResidencyZeroTransaction(transactionId, input.dispatchDeadlineMs, input.beforeProviderDispatch, {
+        attemptId: _id,
+        claim: async () => await input.canContinueDispatch() && dispatchDeadlineOpen()
+          && await advance('PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED')
+      });
+    } catch { return pending; }
     observed = await read().catch(() => undefined);
   }
   if (!observed || !record(observed.transaction) || !record(observed.booking)
