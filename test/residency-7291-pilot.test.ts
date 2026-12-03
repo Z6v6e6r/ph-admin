@@ -3,6 +3,7 @@ import { test, type TestContext } from 'node:test';
 import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { residentDayEventAdmissionOpen } from '../src/subscriptions/residency-admission-control';
 import { RESIDENCY_ENTRY_INDEXES } from '../src/tournaments/residency-included-entry';
 import { VIVA_RESIDENT_DAY_SERVICE } from '../src/tournaments/residency-7291-viva-evidence';
 import { type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
@@ -26,7 +27,7 @@ const transactionId = 'fixture-transaction';
 const organizationId = 'fixture-organization';
 const paymentUrl = 'https://pay.vivacrm.ru/fixture';
 
-function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: number; linkedBooking?: boolean; cancelled?: boolean; expiresAfterBooking?: boolean; hasHistory?: boolean; otherType?: boolean; dispatchDeadlineMs?: number; stopBeforePost?: () => Promise<void> } = {}) {
+function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: number; linkedBooking?: boolean; cancelled?: boolean; expiresAfterBooking?: boolean; hasHistory?: boolean; otherType?: boolean; otherDirection?: boolean; dispatchDeadlineMs?: number; stopBeforePost?: () => Promise<void> } = {}) {
   const now = Date.now();
   let timeShift = 0;
   t.mock.method(Date, 'now', () => now + timeShift);
@@ -55,7 +56,7 @@ function fixture(t: TestContext, options: { used?: boolean; remapOnRefresh?: num
     tournament: { id: pilot.tournamentId }, mappingChecks: []
   };
   const exercise = {
-    id: pilot.exerciseId, studio: { id: pilot.studioId }, direction: { id: 7291 }, type: { id: options.otherType ? 840 : 839 },
+    id: pilot.exerciseId, studio: { id: pilot.studioId }, direction: { id: options.otherDirection ? 7292 : 7291 }, type: { id: options.otherType ? 840 : 839 },
     timeFrom: new Date(now + 3_600_000).toISOString(), timeTo: new Date(now + 9_000_000).toISOString()
   };
   const effects = { providerReads: 0, rightReads: 0, ledgerReads: 0, attemptWrites: 0, admissions: 0, claims: 0, bookings: 0, payments: 0, historyReads: 0 };
@@ -387,6 +388,77 @@ test('public 7291 checks the exact Viva type before resolving a right or creatin
     === 'RESIDENCY_7291_TARGET_UNVERIFIED');
   assert.equal(f.effects.admissions, 0);
   assert.equal(f.effects.bookings, 0);
+});
+
+function tenantOpen(tenantKey = pilot.tenantKey) {
+  return JSON.stringify({ version: 1, mode: 'open-all-resident-day', tenantKey });
+}
+
+test('tenant-wide 7291 opens distinct events in the approved tenant and fails closed', async t => {
+  const control = await publicControl(t);
+  const { tenantKey, tournamentId, exerciseId, studioId } = pilot;
+  const first = { tenantKey, tournamentId, exerciseId, studioId };
+  const second = { tenantKey, tournamentId: 'other-tournament', exerciseId: 'other-exercise', studioId: 'other-studio' };
+  const foreign = { ...second, tenantKey: 'foreign-tenant' };
+
+  await control.write(publicOpen());
+  assert.equal(await residentDayEventAdmissionOpen(control.path, first), true);
+  assert.equal(await residentDayEventAdmissionOpen(control.path, second), false);
+  await control.write(tenantOpen());
+  assert.equal(await residentDayEventAdmissionOpen(control.path, first), true);
+  assert.equal(await residentDayEventAdmissionOpen(control.path, second), true);
+  assert.equal(await residentDayEventAdmissionOpen(control.path, foreign), false);
+  assert.equal(await residentDayEventAdmissionOpen(control.path, { ...second, exerciseId: '' }), false);
+
+  await chmod(control.path, 0o644);
+  assert.equal(await residentDayEventAdmissionOpen(control.path, second), false);
+  await chmod(control.path, 0o600);
+  for (const closed of ['stop', 'open', '{', tenantOpen('*'), tenantOpen(''),
+    JSON.stringify({ ...JSON.parse(tenantOpen()), extra: true }),
+    JSON.stringify({ ...JSON.parse(tenantOpen()), version: 2 })]) {
+    await control.write(closed);
+    assert.equal(await residentDayEventAdmissionOpen(control.path, first), false);
+    assert.equal(await residentDayEventAdmissionOpen(control.path, second), false);
+  }
+
+  const alternate = join(control.directory, 'valid-control');
+  await writeFile(alternate, tenantOpen(), { mode: 0o600 });
+  await rm(control.path);
+  await symlink(alternate, control.path);
+  assert.equal(await residentDayEventAdmissionOpen(control.path, second), false);
+});
+
+test('tenant-wide 7291 rejects other Viva directions and types without writes', async t => {
+  for (const options of [{ otherType: true }, { otherDirection: true }]) {
+    await t.test(JSON.stringify(options), async child => {
+      const f = fixture(child, options);
+      const control = await publicControl(child);
+      await control.write(tenantOpen());
+      const rejected = (error: unknown) => (error as { getResponse(): { code: string } }).getResponse().code
+        === 'RESIDENCY_7291_TARGET_UNVERIFIED';
+      await assert.rejects(() => f.quote(), rejected);
+      assert.equal(f.effects.rightReads, 0);
+      await assert.rejects(() => f.start(), rejected);
+      assert.equal(f.effects.admissions, 0);
+      assert.equal(f.effects.attemptWrites, 0);
+      assert.equal(f.effects.bookings, 0);
+      assert.equal(f.effects.payments, 0);
+    });
+  }
+});
+
+test('tenant-wide 7291 preserves the amount, existing receipt and STOP before a new link', async t => {
+  const control = await publicControl(t);
+  const f = fixture(t, { linkedBooking: true, dispatchDeadlineMs: 3_600_000 });
+  await control.write(tenantOpen());
+  assert.deepEqual(await f.quote(), { state: 'READY', amountMinor: 79000, included: false });
+  assert.equal((await f.start()).paymentUrl, paymentUrl);
+  await control.write('stop');
+  assert.equal((await f.quote()).state, 'PENDING_CONFIRMATION');
+  assert.equal((await f.start()).paymentUrl, undefined);
+  assert.equal((await f.reconcile()).state, 'PAYMENT_PENDING');
+  assert.equal(f.effects.bookings, 1);
+  assert.equal(f.effects.payments, 1);
 });
 
 test('public 7291 gives the included price for unused quota and rejects a stale discounted request', async t => {
