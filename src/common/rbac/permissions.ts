@@ -70,6 +70,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<Role, string[]> = {
     'audit:read',
     'player-ratings:read',
     'player-ratings:write',
+    'training-restrictions:read',
+    'game-restrictions:read',
     'advertising:read',
     'advertising:write'
   ],
