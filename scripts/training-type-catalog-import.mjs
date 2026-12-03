@@ -87,7 +87,15 @@ async function main() {
     });
   }
 
-  const payload = JSON.parse(await readFile(fromPath, 'utf8'));
+  let payload;
+  try {
+    payload = JSON.parse(await readFile(fromPath, 'utf8'));
+  } catch (error) {
+    return refusal('CATALOG_FILE_INVALID', 'cannot read the accepted catalog as JSON', {
+      from: fromPath,
+      cause: error instanceof Error ? error.message : String(error)
+    });
+  }
   const accepted = normalizeAcceptedCatalog(payload, { tenantId });
 
   const { MongoClient } = await import('mongodb');
@@ -240,7 +248,21 @@ try {
       'SNAPSHOT_NOT_NEWER',
       'DIRECTION_COUNT_UNRESOLVED',
       'TENANT_MISMATCH',
-      'FORMAT_UNKNOWN'
+      'TENANT_INVALID',
+      'FORMAT_UNKNOWN',
+      'STORED_SNAPSHOT_INVALID',
+      'CATALOG_EMPTY',
+      'CATALOG_NOT_OBJECT',
+      'CATALOG_OBSERVED_AT_INVALID',
+      'CATALOG_TYPE_ID_INVALID',
+      'CATALOG_TYPE_ID_DUPLICATE',
+      'CATALOG_TYPE_NAME_INVALID',
+      'CATALOG_TYPE_FORMAT_INVALID',
+      'CATALOG_TYPE_MALFORMED',
+      'CATALOG_NOT_GET_ONLY',
+      'SNAPSHOT_INVALID',
+      'UNRESOLVED_POLICY_INVALID',
+      'FETCHED_AT_INVALID'
     ].includes(error.code)
       ? EXIT.REFUSED
       : EXIT.STORAGE;
