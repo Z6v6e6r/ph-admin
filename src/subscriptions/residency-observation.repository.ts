@@ -1,7 +1,7 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { MongoClient, Db } from 'mongodb';
 import { isDeepStrictEqual } from 'node:util';
-import { residencyAdmissionOpen, residencyPaidRecoveryFingerprint } from './residency-admission-control';
+import { residencyAdmissionOpen, residencyPublicPaymentAdmitted } from './residency-admission-control';
 import { RESIDENCY_PRODUCT_ID, residencyBookingPolicyBlockers } from './residency-booking-policy';
 import { validateStoredSubscriptionPolicyPublication, validateStoredSubscriptionProviderMapping,
   validateStoredSubscriptionProjectionFence } from './subscription-runtime-contracts';
@@ -222,16 +222,16 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           createdAt: existing?.createdAt ?? observation.createdAt };
         // Keep exact replays and existing denials/refunds usable. Check again on
         // each MongoDB transaction attempt, immediately before its first write.
-        const recoveryFingerprint = !existing && publicPayment && paidOrder && observation.facts.eligible
+        const newPublicPayment = !existing && publicPayment && paidOrder && observation.facts.eligible
           && observation.facts.paymentStatus === 'PAID'
-          && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR
-          && process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE === 'activate'
-          ? residencyPaidRecoveryFingerprint({ tenantId: observation.tenantId,
-            providerClientId: observation.providerClientId, providerTransactionId: observation.facts.transactionId,
-            clientSubscriptionId: observation.clientSubscriptionId })
-          : undefined;
+          && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
         if ((!existing || observation.facts.eligible)
-          && !await withinResidencyDeadline(() => residencyAdmissionOpen(recoveryFingerprint), deadline)) {
+          && !await withinResidencyDeadline(() => newPublicPayment
+            ? residencyPublicPaymentAdmitted({
+              tenantId: observation.tenantId, providerClientId: observation.providerClientId,
+              providerTransactionId: observation.facts.transactionId, clientSubscriptionId: observation.clientSubscriptionId
+            }, { phase: 'persist', activeFrom: observation.facts.activeFrom, policyDigest: observation.binding.policyDigest })
+            : residencyAdmissionOpen(), deadline)) {
           residencyFailure('ADMISSION_STOPPED');
         }
         const m = await db.collection('subscription_provider_mappings').replaceOne(
