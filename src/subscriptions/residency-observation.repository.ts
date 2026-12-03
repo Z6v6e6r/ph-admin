@@ -112,8 +112,10 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
 
   async persist(
     snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
-    deadline = Date.now() + 5000, paidOrder = false, publicPayment: false | { confirmedCard: boolean } = false
+    deadline = Date.now() + 5000, paidOrder = false,
+    paymentAdmission: false | { confirmedFunding: boolean } | 'deposit-readback' = false
   ): Promise<StoredResidencyObservation> {
+    const publicPayment = paymentAdmission && paymentAdmission !== 'deposit-readback' ? paymentAdmission : false;
     const times = [observation.evidence.productObservedAt, observation.evidence.instanceObservedAt, observation.updatedAt].map(Date.parse);
     if (observation.schemaVersion !== 1 || observation.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
       || times.some(t => !Number.isFinite(t) || t > Date.now()) || Date.now() - Math.min(...times) >= 30000
@@ -222,7 +224,8 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           createdAt: existing?.createdAt ?? observation.createdAt };
         // Keep exact replays and existing denials/refunds usable. Check again on
         // each MongoDB transaction attempt, immediately before its first write.
-        if (publicPayment && observation.facts.eligible && publicPayment.confirmedCard !== true) {
+        if (observation.facts.eligible && (publicPayment && publicPayment.confirmedFunding !== true
+          || paymentAdmission === 'deposit-readback' && existing?.facts.eligible !== true)) {
           residencyFailure('ADMISSION_STOPPED');
         }
         const newPublicPayment = !existing && publicPayment && paidOrder && observation.facts.eligible

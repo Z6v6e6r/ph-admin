@@ -54,6 +54,11 @@ const confirmedCardEvidence = () => ({ deposit: 0,
   cardPaymentInfo: { status: 'CONFIRMED' }
 });
 
+const depositEvidence = () => ({
+  paymentMethod: 'NO_PAYMENT', toPay: 0, deposit: 79000,
+  paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 79000 }], cardPaymentInfo: undefined
+});
+
 function fixturePayment(paidAt = Date.now() - 12 * 60_000, providerClientId = randomUUID()) {
   const { subscription, transaction } = providerFixture();
   const providerTransactionId = randomUUID();
@@ -530,8 +535,6 @@ async function main() {
       ['OTHER despite confirmed acquiring', { paymentLegs: [{ source: 'OTHER', amountKopecks: 79000 }] }],
       ['cash', { paymentLegs: [{ source: 'CASH', amountKopecks: 79000 }] }],
       ['deposit leg', { paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 79000 }] }],
-      ['real deposit shape', { toPay: 0, deposit: 79000, paymentMethod: 'NO_PAYMENT',
-        paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 79000 }], cardPaymentInfo: undefined }],
       ['zero paid amount', { toPay: 0, paymentMethod: 'NO_PAYMENT', paymentLegs: [], cardPaymentInfo: undefined }],
       ['mixed funding', { paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 39000 }, { source: 'DEPOSIT', amountKopecks: 40000 }] }],
       ['positive deposit contradicts card leg', { deposit: 1 }],
@@ -589,6 +592,91 @@ async function main() {
       assert.deepEqual(await read(canary), autoIssued);
     } finally { await restartedRepo.onModuleDestroy(); }
     assert.deepEqual(await revisions(), { mapping: 12, count: 10 });
+
+    const depositNow = Date.now();
+    const deposited = fixturePayment(depositNow - 1000);
+    const olderDeposit = fixturePayment(depositNow - 60_000);
+    const refundedDeposit = fixturePayment(depositNow - 1000);
+    const unpaidDeposit = fixturePayment(depositNow - 1000);
+    for (const item of [deposited, olderDeposit, refundedDeposit, unpaidDeposit]) {
+      Object.assign(item.transaction, depositEvidence());
+      fixtures.push(item);
+    }
+    refundedDeposit.transaction.refundSum = 79000;
+    unpaidDeposit.transaction.status = 'UNPAID';
+    Object.assign(deposited.subscription, { status: 'ACTIVE', visitsLeft: 30 });
+    const depositBuyer = 'Bearer synthetic-deposit';
+    buyerByBearer.set(depositBuyer, deposited.ids.providerClientId);
+    identity.authorizeResidencyTournamentRead = async () => identity.residencyBackgroundIdentity(deposited.ids.providerClientId);
+    const readDayRight = () => service.readTournamentRight(depositBuyer, {
+      tenantId: actor.tenantId, clientId: deposited.ids.providerClientId, clientSubscriptionId: deposited.ids.clientSubscriptionId
+    });
+    const untouched = await revisions();
+    assert.equal((await scan()).activated, 0, 'STOP preserves the unpaid activation state');
+    await assert.rejects(readDayRight(), httpError('RESIDENCY_7291_INSTANCE_UNVERIFIED'));
+    await publishControl('open\n');
+    await assert.rejects(buyerRefresh(depositBuyer, deposited), stoppedError);
+    await assert.rejects(controller.activatePaidResidencyOrder(depositBuyer, syntheticKey, deposited.ids), stoppedError);
+    await assert.rejects(controller.activateResidencyBackground(syntheticKey, deposited.ids), stoppedError);
+    assert.deepEqual(await revisions(), untouched);
+    await setAuto({
+      scope: 'tenant', issuedAt: new Date(depositNow - 2000).toISOString(),
+      paidFrom: new Date(depositNow - 2000).toISOString(), expiresAt: new Date(depositNow + 120000).toISOString()
+    });
+    const depositCases: [string, Record<string, unknown>][] = [
+      ['deposit marker absent', { deposit: undefined }],
+      ['deposit without funding line', { paymentLegs: [] }],
+      ['partial deposit', { deposit: 40000, paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 40000 }] }],
+      ['wrong deposit leg amount', { paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 78999 }] }],
+      ['unknown funding', { paymentLegs: [{ source: 'UNKNOWN', amountKopecks: 79000 }] }],
+      ['pending leg', { paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 79000, status: 'PENDING' }] }],
+      ['mixed funding', { paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 40000 }, { source: 'CARD_ONLINE', amountKopecks: 39000 }] }],
+      ['card confirmation conflicts with deposit', { cardPaymentInfo: { status: 'CONFIRMED' } }],
+      ['card acquiring reference conflicts with deposit', { acquiringRrnCode: 'synthetic-rrn' }],
+      ['other currency', { organization: { currency: 'USD' } }],
+      ['free promotion', { deposit: 0, discount: 79000, paymentLegs: [],
+        products: [{ ...deposited.transaction.products[0], discount: 79000 }] }],
+    ];
+    for (const [label, patch] of depositCases) {
+      transactionDetail = transaction => transaction === deposited.transaction ? { ...transaction, ...patch } : transaction;
+      assert.equal((await scan()).activated, 0, label);
+      assert.equal(await read(deposited), null, label);
+      assert.deepEqual(await revisions(), untouched, label);
+    }
+    let depositReads = 0;
+    transactionDetail = transaction => {
+      if (transaction !== deposited.transaction || ++depositReads === 1) return transaction;
+      return { ...transaction, paymentLegs: [] };
+    };
+    assert.equal((await scan()).activated, 0, 'the worker rechecks deposit funding before writing');
+    assert.ok(depositReads >= 2);
+    assert.deepEqual(await revisions(), untouched);
+    transactionDetail = undefined;
+
+    assert.equal((await scan()).activated, 1);
+    for (const item of [olderDeposit, refundedDeposit, unpaidDeposit]) assert.equal(await read(item), null);
+    const depositRight = await read(deposited);
+    assert.ok(depositRight);
+    assert.equal(depositRight.facts.purchaseAmountMinor, 79000);
+    assert.equal(depositRight.facts.activeFrom, deposited.transaction.paymentDate);
+    assert.equal(depositRight.facts.activeTo, deposited.subscription.expirationDate);
+    assert.equal((await scan()).activated, 0);
+    await publishControl('stop\n');
+    assert.equal(await residencyAdmissionOpen(), false);
+    assert.equal(await residentDayEventAdmissionOpen(dayControl, dayScope), true);
+    assert.equal((await controller.residencyActivationReadback(depositBuyer, syntheticKey, deposited.ids)).state, 'ACTIVE');
+    assert.equal((await buyerRefresh(depositBuyer, deposited)).context.instance.subscriptionInstanceId, depositRight.subscriptionInstanceId);
+    assert.deepEqual(await readDayRight(), {
+      activeFrom: Date.parse(depositRight.facts.activeFrom!), activeTo: Date.parse(depositRight.facts.activeTo!), visits: 30
+    });
+    if (consumer) assert.equal((await consumer.quote(controller, deposited, false, depositBuyer)).amount, 86_420);
+    assert.deepEqual(await read(deposited), depositRight);
+    assert.deepEqual(await revisions(), { mapping: 13, count: 11 });
+    deposited.transaction.refundSum = 79000;
+    await assert.rejects(buyerRefresh(depositBuyer, deposited), httpError('RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND'));
+    assert.equal((await read(deposited))?.facts.eligible, false);
+    assert.deepEqual(await read(canary), autoIssued);
+    assert.deepEqual(await revisions(), { mapping: 14, count: 11 });
     assert.equal(await db.collection('subscription_instances').countDocuments(), 0);
 
     console.log(JSON.stringify({ result: 'PASS', amountMinor: 79000, currency: 'RUB',
@@ -597,9 +685,11 @@ async function main() {
         scopedRecoveryIssuedSevenExactlyOnce: true, eighthBlocked: true, ordinaryWriterBlocked: true,
         preCutoffCommitWithLostAckRecovered: true, retryAfterCutoffBlocked: true },
       autoactivation: { exactCanary: true, tenantCutoff: true, policyPinned: true, onlyWorker: true,
-        noUnpaidOrRefunded: true, cardOnly: true, deniedCardCases: cardCases.length, freshCardEvidence: true,
+        noUnpaidOrRefunded: true, confirmedCard: true, deniedCardCases: cardCases.length, freshCardEvidence: true,
         alternateAdmissionModesFailClosed: true, ineligibleObservationPreserved: true,
         originalTerm: true, restartReplay: true, restoredStop: true },
+      deposit: { originalTerm: true, deniedCases: depositCases.length, freshEvidence: true, noHistoricalGrant: true,
+        workerOnly: true, buyerAndResidentDayReadbackInStop: true, durableRefund: true },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));
   } finally {

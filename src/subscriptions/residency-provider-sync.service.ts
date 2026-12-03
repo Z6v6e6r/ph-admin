@@ -9,7 +9,7 @@ import { RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './re
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
 import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import { ResidencyBindingSnapshot, ResidencyObservationRepository } from './residency-observation.repository';
-import { normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
+import { hasResidencyDepositFunding, normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
   PAID_RESIDENCY_ORDER_AMOUNT_MINOR, ResidencyProviderFacts, StoredResidencyObservation, validateResidencyPublicPayment } from './residency-provider-observation';
 import { resolveSubscriptionSalePeriod } from './subscription-sale-period-resolver';
 
@@ -80,6 +80,12 @@ export class ResidencyProviderSyncService {
     }
     if (facts.purchaseAmountMinor === 0) {
       await this.readLegacyZeroProof(actor, evidence, deadline);
+    } else if (evidence.depositFunded) {
+      const projected = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, expected.clientSubscriptionId);
+      if (!await this.readBoundObservation(actor, expected.clientSubscriptionId, projected,
+        { providerTransactionId: facts.transactionId }, { evidence, deadline })) {
+        throw new ConflictException({ code: 'RESIDENCY_7291_INSTANCE_UNVERIFIED' });
+      }
     } else {
       if (facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
         || !validateResidencyPublicPayment(source.transaction, this.now().getTime())) {
@@ -195,11 +201,12 @@ export class ResidencyProviderSyncService {
   private async readBoundObservation(
     actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string, projectionExists: () => Promise<boolean>,
     proof: { pilotAllowed: () => Promise<boolean>; providerTransactionId?: never }
-      | { providerTransactionId: string; pilotAllowed?: never; publicPayment?: boolean }
+      | { providerTransactionId: string; pilotAllowed?: never; publicPayment?: boolean },
+    verified?: { evidence: Awaited<ReturnType<ResidencyProviderSyncService['readEvidence']>>; deadline: number }
   ): Promise<ResidencyBookingContextResult | null> {
     const observationId = residencyInstanceId(actor.tenantId, clientSubscriptionId);
     const { studioId, ttl } = this.readConfig();
-    const deadline = Date.now() + 6000;
+    const deadline = verified?.deadline ?? Date.now() + 6000;
     const readStored = () => this.repository.read(actor.tenantId, clientSubscriptionId, deadline);
     const saved = await withinResidencyDeadline(readStored, deadline);
     if (!saved || saved.schemaVersion !== 1 || saved.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
@@ -214,7 +221,7 @@ export class ResidencyProviderSyncService {
 
     if (!this.hasValidStoredEvidence(saved, actor)) residencyFailure('STORED_OBSERVATION_INVALID');
 
-    const { source, facts, earliest } = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline,
+    const { source, facts, earliest } = verified?.evidence ?? await this.readEvidence(actor, clientSubscriptionId, studioId, deadline,
       'publicPayment' in proof && proof.publicPayment === true);
     const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
     const { publication, binding } = this.bindPurchase(snapshot, facts);
@@ -324,7 +331,7 @@ export class ResidencyProviderSyncService {
     const earliest = Math.min(...observationTimes);
     if (!Number.isFinite(earliest) || Math.max(...observationTimes) > now.getTime()
       || now.getTime() - earliest >= 30000) residencyFailure('OBSERVATION_EXPIRED');
-    return { source, facts, earliest };
+    return { source, facts, earliest, depositFunded: hasResidencyDepositFunding(source.transaction) };
   }
 
   private bindPurchase(snapshot: ResidencyBindingSnapshot, facts: ResidencyProviderFacts) {
@@ -396,7 +403,7 @@ export class ResidencyProviderSyncService {
       if (Date.now() >= deadline) residencyFailure('DEADLINE');
       const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
       const evidence = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline, publicPayment, exactPublicPayment);
-      const { source, facts, earliest } = evidence;
+      const { source, facts, earliest, depositFunded } = evidence;
       if (exactPublicPayment && facts.eligible && facts.purchaseAmountMinor === 0) {
         return this.readLegacyZeroRight(actor, evidence, ttl, deadline);
       }
@@ -422,8 +429,9 @@ export class ResidencyProviderSyncService {
           instanceObservedAt: source.instanceObservedAt, productObservedAt: source.productObservedAt,
           mappingRevision: snapshot.mapping.revision }) };
       let stored: StoredResidencyObservation;
-      const publicPaymentProof = publicPayment ? { confirmedCard: hasConfirmedResidencyCard(source.transaction) } : false;
-      try { stored = await this.repository.persist(snapshot, observation, deadline, paidOrder, publicPaymentProof); }
+      const paymentAdmission = publicPayment ? { confirmedFunding: depositFunded || hasConfirmedResidencyCard(source.transaction) }
+        : depositFunded ? 'deposit-readback' : false;
+      try { stored = await this.repository.persist(snapshot, observation, deadline, paidOrder, paymentAdmission); }
       catch (error) {
         const code = error instanceof ServiceUnavailableException ? (error.getResponse() as { code?: string }).code : null;
         if (code === 'RESIDENCY_SYNC_BINDING_CHANGED' && attempt === 0) continue;
