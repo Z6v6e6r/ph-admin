@@ -10,6 +10,8 @@ import {
   MongoServerError,
   TransactionOptions
 } from 'mongodb';
+import type { RaBoostWriterBinding } from './ra-boost-writer.service';
+import type { RaBoostRuntimeBinding } from './ra-boost-runtime.service';
 import { ensureMongoIndex } from '../common/mongo-index.guard';
 import type { SubscriptionInstanceProjectionPlan } from './subscription-provider-instance-projector.service';
 import { subscriptionPublicationHistoryMatchesResolution } from './subscription-instance-policy-resolution';
@@ -74,6 +76,19 @@ const projectionCanonical = (value: unknown): unknown => {
 };
 const projectionDigest = (value: unknown): string => `sha256:${createHash('sha256')
   .update(JSON.stringify(projectionCanonical(value))).digest('hex')}`;
+
+const raBoostUnique = (name: string, field: string, optional = true) => ({
+  name, unique: true, key: { tenantId: 1, [field]: 1 },
+  ...(optional ? { partialFilterExpression: { [field]: { $type: 'string' } } } : {})
+});
+
+export const RA_BOOST_WRITER_INDEXES = [
+  raBoostUnique('ra_boost_purchase_key', 'purchaseKey', false),
+  raBoostUnique('ra_boost_source_transaction', 'writer.sourceTransactionId'),
+  raBoostUnique('ra_boost_issued_instance', 'instance.instanceId'),
+  raBoostUnique('ra_boost_claimed_target', 'writer.claim.targetKey'),
+  raBoostUnique('ra_boost_receipt_booking', 'receipt.bookingId')
+];
 
 const SUBSCRIPTION_FENCED_TRANSACTION_OPTIONS: TransactionOptions = {
   readConcern: { level: 'snapshot' },
@@ -2963,6 +2978,53 @@ export class SubscriptionsRepository {
       providerProductId: checkpoint.providerProductId,
       subscriptionTypeId: checkpoint.binding.subscriptionTypeId
     };
+  }
+
+  async verifyRaBoostWriterIndexes() {
+    await this.connectReadOnly();
+    const installed = await this.raBoostIntents().listIndexes().toArray();
+    if (!RA_BOOST_WRITER_INDEXES.every(expected => installed.some(actual => actual.name === expected.name
+      && actual.unique === true && !actual.sparse && !actual.collation
+      && isDeepStrictEqual(Object.entries(actual.key), Object.entries(expected.key))
+      && isDeepStrictEqual(actual.partialFilterExpression, expected.partialFilterExpression)))) {
+      throw new SubscriptionRuntimeContractError('RA_BOOST_WRITER_INDEXES_UNAVAILABLE');
+    }
+  }
+
+  async readRaBoostRuntimeBinding(_id: string, tenantId: string, clientRefHash: string) {
+    await this.connectReadOnly();
+    return this.raBoostIntents().findOne({ _id, tenantId, clientRefHash }, { readConcern: { level: 'majority' } });
+  }
+
+  async insertRaBoostIntent(row: RaBoostWriterBinding) {
+    try {
+      const result = await this.raBoostIntents().insertOne(row, { writeConcern: { w: 'majority', j: true } });
+      return result.acknowledged;
+    } catch (error) {
+      if (error instanceof MongoServerError && error.code === 11000) return false;
+      throw error;
+    }
+  }
+
+  async advanceRaBoostIntent(row: RaBoostWriterBinding, fields: Partial<Pick<RaBoostRuntimeBinding, 'payment' | 'instance' | 'receipt'> & {
+    'writer.sourceTransactionId': string;
+    'writer.paymentDispatchStartedAt': string;
+    'writer.claim': NonNullable<RaBoostWriterBinding['writer']['claim']>;
+    'intent.purchasedAt': string;
+  }>) {
+    try {
+      const result = await this.raBoostIntents().updateOne({ _id: row._id, tenantId: row.tenantId,
+        clientRefHash: row.clientRefHash, 'writer.revision': row.writer.revision },
+      { $set: fields, $inc: { 'writer.revision': 1 } }, { writeConcern: { w: 'majority', j: true } });
+      return result.acknowledged && result.modifiedCount === 1;
+    } catch (error) {
+      if (error instanceof MongoServerError && error.code === 11000) return false;
+      throw error;
+    }
+  }
+
+  private raBoostIntents(): Collection<RaBoostRuntimeBinding> {
+    return this.requireDb().collection<RaBoostRuntimeBinding>('subscription_ra_boost_intents');
   }
 
   private types(): Collection<StoredSubscriptionType> {
