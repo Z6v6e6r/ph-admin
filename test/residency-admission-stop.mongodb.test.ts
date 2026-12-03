@@ -612,7 +612,7 @@ async function main() {
       tenantId: actor.tenantId, clientId: deposited.ids.providerClientId, clientSubscriptionId: deposited.ids.clientSubscriptionId
     });
     const untouched = await revisions();
-    assert.equal((await scan()).activated, 0, 'STOP preserves the unpaid activation state');
+    assert.equal((await scan()).activated, 0, 'STOP leaves deposit rights unissued');
     await assert.rejects(readDayRight(), httpError('RESIDENCY_7291_INSTANCE_UNVERIFIED'));
     await publishControl('open\n');
     await assert.rejects(buyerRefresh(depositBuyer, deposited), stoppedError);
@@ -627,7 +627,9 @@ async function main() {
         process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE = control;
         await publishControl(mode);
       }
-      assert.equal((await scan()).activated, 0, label);
+      for (const item of [olderDeposit, deposited]) {
+        assert.deepEqual(await service.reconcilePublicPayment(item.ids, true), { active: false, activated: false }, label);
+      }
       assert.equal(await read(olderDeposit), null, label);
       assert.equal(await read(deposited), null, label);
       assert.deepEqual(await revisions(), untouched, label);
