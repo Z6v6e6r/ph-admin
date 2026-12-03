@@ -171,3 +171,37 @@ bash deploy/server-147/update.sh
 ```bash
 sudo journalctl -u phab-api -f
 ```
+
+## 7) LEVEL / TRAINING (Ограничения тренировок)
+
+Точный пакет установки (репозиторий ЦУП): `docs/level-03-cup-training-install-packet.md`.
+Индексы применяются из checkout'а, где есть `scripts/`; переносимый пакет `deploy/portable`
+MongoDB не касается. Порядок:
+
+1. собрать ЦУП из точного кандидата (`aec045e`, дерево `77278f51`) и проверить
+   `git rev-parse HEAD` / `HEAD^{tree}`;
+2. применить индексы TRAINING до включения флагов (production runtime их только проверяет):
+
+```bash
+cd /opt/ph-admin
+read -rsp 'Mongo URI: ' TRAINING_RESTRICTIONS_MONGODB_URI; echo
+export TRAINING_RESTRICTIONS_MONGODB_URI TRAINING_RESTRICTIONS_MONGODB_DB=games NODE_ENV=production
+# на чистой БД ожидается exit 1 и список missing
+node scripts/training-restrictions-indexes.mjs --check
+TRAINING_RESTRICTIONS_INDEX_APPLY=CONFIRM node scripts/training-restrictions-indexes.mjs --apply
+node scripts/training-restrictions-indexes.mjs --check
+unset TRAINING_RESTRICTIONS_MONGODB_URI
+```
+
+Ожидаемый вывод и exit-коды — в пакете. На чистой БД первый `--check` штатно возвращает
+exit 1 со списком отсутствующих индексов; после `--apply` и повторного `--check` — exit 0.
+
+3. выставить в `/opt/ph-admin/.env` строки этапа INSTALL из
+   `deploy/server-147/env.147.example` (`PLAYER_RATING_ADMIN_ENABLED=true`,
+   `TRAINING_RESTRICTIONS_ADMIN_ENABLED=true`, guard/shadow = `false`,
+   `TRAINING_RESTRICTIONS_MONGODB_DB=games`) и перезапустить сервис;
+4. проверить health, отсутствие `MONGO_INDEX_NOT_READY` в журнале и страницу
+   «Уровни → Ограничения тренировок».
+
+Откат — выключить флаги и перезапустить сервис; индексы, правила и каталог сохраняются.
+SHADOW/ENFORCE и запись каталога — отдельные решения владельца, не часть этого шага.
