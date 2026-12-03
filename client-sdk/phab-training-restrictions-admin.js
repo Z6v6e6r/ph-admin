@@ -300,6 +300,7 @@
       loaded: false,
       error: '',
       refreshing: false,
+      refreshRequest: null,
       refreshError: '',
       overview: null,
       search: '',
@@ -559,8 +560,8 @@
           '<option value="restricted"' + (state.filter === 'restricted' ? ' selected' : '') + '>С ограничением</option>' +
           '<option value="unrestricted"' + (state.filter === 'unrestricted' ? ' selected' : '') + '>Без ограничения</option>' +
           '</select>' +
-          '<button type="button" class="phab-tr-btn" data-tr-refresh-catalog aria-label="Обновить каталог типов Viva"' + (canWriteTraining && !state.refreshing ? '' : ' disabled') + (state.refreshing ? ' aria-busy="true"' : '') + '>' + (state.refreshing ? 'Обновляем…' : 'Обновить') + '</button>' +
-          '<button type="button" class="phab-tr-btn secondary" data-tr-reload>Перечитать</button>' +
+          '<button type="button" class="phab-tr-btn" data-tr-refresh-catalog aria-label="Обновить каталог типов Viva"' + (canWriteTraining && !state.refreshing && !state.loading ? '' : ' disabled') + (state.refreshing ? ' aria-busy="true"' : '') + '>' + (state.refreshing ? 'Обновляем…' : 'Обновить') + '</button>' +
+          '<button type="button" class="phab-tr-btn secondary" data-tr-reload' + (state.refreshing ? ' disabled' : '') + '>Перечитать</button>' +
           '</div>';
         var table = '<div class="phab-tr-card">' + (state.loading ? '<div class="phab-tr-state">Обновляем…</div>' : renderRows()) + '</div>';
         body = catalogWarning + toolbar + renderCatalogStatus(overview) + table + renderAudit();
@@ -1098,6 +1099,10 @@
     }
 
     async function loadOverview(silent) {
+      if (state.refreshRequest) {
+        if (!silent) return;
+        await state.refreshRequest.catch(function () {});
+      }
       if (state.loading) return;
       state.loading = true;
       state.error = '';
@@ -1119,14 +1124,15 @@
     }
 
     async function refreshCatalogAction() {
-      if (!canWriteTraining || state.refreshing) return;
+      if (!canWriteTraining || state.refreshing || state.loading) return;
       // The refresh only re-reads the catalogue and the persisted rules: an error here
       // must never clear state.overview, so saved ranges stay visible and intact.
       state.refreshing = true;
       state.refreshError = '';
       render();
       try {
-        var overview = await apiRequest('/admin/training-restrictions/catalog/refresh', { method: 'POST', body: {} });
+        state.refreshRequest = apiRequest('/admin/training-restrictions/catalog/refresh', { method: 'POST', body: {} });
+        var overview = await state.refreshRequest;
         state.overview = overview;
         state.loaded = true;
         state.error = '';
@@ -1140,6 +1146,7 @@
         state.refreshError = error && error.message ? error.message : 'Не удалось обновить каталог';
         showToast(state.refreshError);
       } finally {
+        state.refreshRequest = null;
         state.refreshing = false;
         render();
       }

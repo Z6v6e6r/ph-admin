@@ -12,6 +12,8 @@ import {
   TrainingLevelRuleDocument,
   TrainingLevelRuleEventDocument,
   TrainingRestrictionsMetaDocument,
+  TrainingTypeCatalogRecord,
+  TrainingTypeCatalogRefreshFailure,
   TrainingTypeCatalogSnapshotDocument
 } from './training-restrictions.types';
 
@@ -191,14 +193,47 @@ export class TrainingRestrictionsRepository {
   }
 
   async saveCatalog(snapshot: TrainingTypeCatalogSnapshotDocument): Promise<void> {
-    await this.catalog().replaceOne(
+    await this.catalog().updateOne(
       { tenantId: snapshot.tenantId },
-      snapshot,
+      [{
+        $replaceWith: {
+          $cond: [
+            { $and: [
+              { $gte: [snapshot.fetchedAt, '$fetchedAt'] },
+              { $gt: [snapshot.fetchedAt, '$refreshFailure.at'] }
+            ] },
+            { $mergeObjects: [{ _id: '$_id' }, { $literal: snapshot }] },
+            '$$ROOT'
+          ]
+        }
+      }],
       { upsert: true }
     );
   }
 
-  async latestCatalog(tenantId: string): Promise<TrainingTypeCatalogSnapshotDocument | null> {
+  async markCatalogRefreshFailed(tenantId: string, failure: TrainingTypeCatalogRefreshFailure): Promise<void> {
+    await this.catalog().updateOne(
+      { tenantId },
+      [{
+        $set: {
+          // A failure before the first successful load still reads as an empty catalogue after rollback.
+          observedAt: { $ifNull: ['$observedAt', null] },
+          fetchedAt: { $ifNull: ['$fetchedAt', null] },
+          types: { $ifNull: ['$types', []] },
+          refreshFailure: {
+            $cond: [
+              { $gte: [failure.at, { $max: ['$fetchedAt', '$refreshFailure.at'] }] },
+              { $literal: failure },
+              '$refreshFailure'
+            ]
+          }
+        }
+      }],
+      { upsert: true }
+    );
+  }
+
+  async latestCatalog(tenantId: string): Promise<TrainingTypeCatalogRecord | null> {
     return this.catalog().findOne({ tenantId }, { projection: { _id: 0 } });
   }
 
@@ -222,8 +257,8 @@ export class TrainingRestrictionsRepository {
     );
   }
 
-  private catalog(): Collection<TrainingTypeCatalogSnapshotDocument> {
-    return this.requireDb().collection<TrainingTypeCatalogSnapshotDocument>(
+  private catalog(): Collection<TrainingTypeCatalogRecord> {
+    return this.requireDb().collection<TrainingTypeCatalogRecord>(
       'training_type_catalog'
     );
   }
@@ -241,7 +276,7 @@ export class TrainingRestrictionsRepository {
   private async ensureIndexes(db: Db): Promise<void> {
     const rules = db.collection<TrainingLevelRuleDocument>('training_level_rule');
     const events = db.collection<TrainingLevelRuleEventDocument>('training_level_rule_event');
-    const catalog = db.collection<TrainingTypeCatalogSnapshotDocument>('training_type_catalog');
+    const catalog = db.collection<TrainingTypeCatalogRecord>('training_type_catalog');
     await Promise.all([
       ensureMongoIndex(rules, { typeId: 1 }, { unique: true, name: 'training_level_rule_type_uq' }),
       ensureMongoIndex(

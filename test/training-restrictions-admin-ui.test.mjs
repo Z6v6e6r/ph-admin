@@ -108,7 +108,7 @@ test('keyboard, modal and mobile behaviour follow the existing admin patterns', 
 
 test('write actions are disabled without training-restrictions:write', () => {
   assert.match(source, /canWriteTraining \? '' : ' disabled'/);
-  assert.match(source, /data-tr-refresh-catalog[^']*' \+ \(canWriteTraining && !state\.refreshing \? '' : ' disabled'\)/);
+  assert.match(source, /data-tr-refresh-catalog[^']*' \+ \(canWriteTraining && !state\.refreshing && !state\.loading \? '' : ' disabled'\)/);
   assert.match(source, /if \(!canWriteTraining \|\| state\.refreshing\) return;/);
 });
 
@@ -130,6 +130,8 @@ test('the refresh control reports loading, the last successful update and errors
   );
   assert.ok(action.length > 0, 'the refresh action stays a single documented unit');
   assert.match(action, /'\/admin\/training-restrictions\/catalog\/refresh', \{ method: 'POST', body: \{\} \}/);
+  assert.match(action, /state\.refreshing \|\| state\.loading/);
+  assert.match(source, /await state\.refreshRequest\.catch/);
   assert.doesNotMatch(action, /state\.overview\s*=\s*(null|undefined)/, 'a failed refresh never clears the rules');
   assert.doesNotMatch(action, /state\.events\s*=\s*\[\]/, 'a failed refresh never clears the audit');
 });

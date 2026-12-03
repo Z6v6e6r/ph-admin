@@ -45,7 +45,7 @@ type Harness = {
   duplicateWrites: boolean;
 };
 
-function makeHarness(): Harness {
+async function makeHarness(): Promise<Harness> {
   const rules = new Map<number, TrainingLevelRuleDocument>();
   const events: TrainingLevelRuleEventDocument[] = [];
   let revision = 0;
@@ -98,6 +98,10 @@ function makeHarness(): Harness {
     saveCatalog: async (snapshot: any) => {
       snapshots.set(snapshot.tenantId, snapshot);
     },
+    markCatalogRefreshFailed: async (tenantId: string, failure: any) => {
+      const snapshot = snapshots.get(tenantId);
+      if (snapshot) snapshots.set(tenantId, { ...snapshot, refreshFailure: failure });
+    },
     latestCatalog: async (tenantId: string) => snapshots.get(tenantId) ?? null,
     isDuplicateKey: () => false
   };
@@ -120,6 +124,7 @@ function makeHarness(): Harness {
 
   const catalog = new TrainingTypeCatalogService(repo, viva);
   const service = new TrainingRestrictionsService(repo, catalog, playerRatings);
+  await catalog.refreshCatalog();
   return {
     service,
     catalog,
@@ -144,7 +149,7 @@ function baseRange(idempotencyKey: string, expectedRevision: number) {
 
 async function main(): Promise<void> {
   await withEnv({ TRAINING_LEVEL_GUARD_ENABLED: undefined, TRAINING_LEVEL_GUARD_SHADOW: undefined }, async () => {
-    const h = makeHarness();
+    const h = await makeHarness();
     const result = await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' });
     assert.equal(result.decision, 'ALLOW');
     assert.equal(result.code, 'GUARD_DISABLED');
@@ -152,7 +157,7 @@ async function main(): Promise<void> {
   });
 
   await withEnv({ TRAINING_LEVEL_GUARD_ENABLED: 'true', TRAINING_LEVEL_GUARD_SHADOW: undefined }, async () => {
-    const h = makeHarness();
+    const h = await makeHarness();
     const unrestricted = await h.service.evaluate({ vivaTypeId: 605, clientId: 'client-1' });
     assert.equal(unrestricted.decision, 'ALLOW');
     assert.equal(unrestricted.code, 'UNRESTRICTED', 'new Viva type without a rule stays unrestricted');
@@ -323,7 +328,7 @@ async function main(): Promise<void> {
     // which every type was deleted. It must never become a LIVE snapshot and it must
     // not erase the last accepted snapshot (which keeps the visible rules intact).
     h.setTypes([]);
-    const emptyRefresh = await h.catalog.getCatalog(true);
+    const emptyRefresh = await h.catalog.refreshCatalog();
     assert.notEqual(emptyRefresh.view.source, 'LIVE');
     assert.equal(emptyRefresh.view.errorCode, 'VIVA_CATALOG_EMPTY');
     assert.ok(
@@ -401,7 +406,7 @@ async function main(): Promise<void> {
   });
 
   await withEnv({ TRAINING_LEVEL_GUARD_ENABLED: undefined, TRAINING_LEVEL_GUARD_SHADOW: 'true' }, async () => {
-    const h = makeHarness();
+    const h = await makeHarness();
     await withEnv({ TRAINING_LEVEL_GUARD_ENABLED: undefined }, async () => {
       await h.service.setRange(605, baseRange('shadow-key-0001', 0), actor as any);
     });
@@ -451,7 +456,7 @@ async function main(): Promise<void> {
   });
 
   await withEnv({ TRAINING_ELIGIBILITY_INTEGRATION_TOKEN: undefined }, async () => {
-    const h = makeHarness();
+    const h = await makeHarness();
     await assert.rejects(
       () => h.service.assertIntegrationToken('anything'),
       (error: any) => error?.getStatus?.() === 503
@@ -459,7 +464,7 @@ async function main(): Promise<void> {
   });
 
   await withEnv({ TRAINING_ELIGIBILITY_INTEGRATION_TOKEN: 'x'.repeat(32) }, async () => {
-    const h = makeHarness();
+    const h = await makeHarness();
     await h.service.assertIntegrationToken('x'.repeat(32));
     await assert.rejects(
       () => h.service.assertIntegrationToken('y'.repeat(32)),
@@ -472,7 +477,7 @@ async function main(): Promise<void> {
   });
 
   await withEnv({ TRAINING_LEVEL_GUARD_ENABLED: 'true' }, async () => {
-    const h = makeHarness();
+    const h = await makeHarness();
     await assert.rejects(
       () => h.service.evaluate({ vivaTypeId: 605 }),
       (error: any) => error?.getStatus?.() === 400
@@ -493,7 +498,7 @@ async function main(): Promise<void> {
     assert.throws(() => readTrainingRestrictionsFlags(), /TRAINING_LEVEL_GUARD_ENABLED_INVALID/);
   });
   await withEnv({ TRAINING_LEVEL_GUARD_ENABLED: 'true' }, async () => {
-    const h = makeHarness();
+    const h = await makeHarness();
     h.duplicateWrites = true;
     const replay = await h.service.setRange(847, baseRange('dup-key-0001', 0), actor as any);
     assert.equal(replay.replayed, true, 'a duplicate-key race is resolved as an idempotent replay');
