@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { type Collection, type Document, MongoServerError } from 'mongodb';
+import { type Collection, type Document, type Filter, MongoServerError } from 'mongodb';
 
 export const RESIDENCY_INCLUDED_TOURNAMENT_DIRECTION = '7291';
 const DAY = 86_400_000;
@@ -362,6 +362,28 @@ export class ResidencyIncludedEntry {
     return validId(bookingId) && this.transition(command, 'BOOKING_DISPATCHED', 'BOOKING_LINKED', { 'entry.bookingId': bookingId });
   }
 
+  /** Called after the original attempt has durably accepted this exact booking ACK. */
+  async ensureAcknowledgedBookingBeforeStart(command: ResidencyEntryCommand, bookingId: string): Promise<boolean> {
+    if (!validCommand(command) || !validId(bookingId)) return false;
+    const original = { tenantId: command.tenantId, clientSubscriptionId: command.clientSubscriptionId,
+      'history.status': 'UNUSED', $expr: { $lt: [{ $toLong: '$$NOW' }, '$entry.target.startsAt'] } };
+    let writeError: unknown;
+    try {
+      if (await this.transition(command, 'BOOKING_DISPATCHED', 'BOOKING_LINKED',
+        { 'entry.bookingId': bookingId }, { ...original, 'entry.bookingId': { $exists: false } })) return true;
+    } catch (error) {
+      writeError = error;
+    }
+    // A prior invocation can lose the write acknowledgment or stop just after claiming payment.
+    const current = await this.entries.findOne({
+      ...this.where(command, 'BOOKING_LINKED'), ...original, 'entry.bookingId': bookingId,
+      'entry.phase': { $in: ['BOOKING_LINKED', 'PAYMENT_DISPATCHED'] }
+    }, readOptions);
+    if (current) return true;
+    if (writeError !== undefined) throw writeError;
+    return false;
+  }
+
   async claimPaymentDispatch(command: ResidencyEntryCommand, bookingId: string): Promise<boolean> {
     return validId(bookingId) && this.transition(command, 'BOOKING_LINKED', 'PAYMENT_DISPATCHED', {}, { 'entry.bookingId': bookingId });
   }
@@ -416,7 +438,7 @@ export class ResidencyIncludedEntry {
   }
 
   private async transition(command: ResidencyEntryCommand, before: EntryPhase, after: EntryPhase,
-    fields: Record<string, string> = {}, bound: Record<string, string> = {}): Promise<boolean> {
+    fields: Record<string, string> = {}, bound: Filter<ResidencyEntryDocument> = {}): Promise<boolean> {
     if (!validCommand(command)) return false;
     try {
       const result = await this.entries.updateOne({ ...this.where(command, before), ...bound },

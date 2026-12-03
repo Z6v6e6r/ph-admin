@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { settleResidency7291, type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
+import { RESIDENCY_7291_BOOKING_INDEX } from '../src/tournaments/residency-7291-booking-custody';
 import { captureBookingDispatchSnapshot, reviewBookingDispatch } from '../src/tournaments/residency-7291-booking-review';
 import { RESIDENCY_ENTRY_INDEXES, type ResidencyEntryCommand } from '../src/tournaments/residency-included-entry';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
@@ -54,10 +55,23 @@ function fixture(stage: Residency7291Attempt['stage'] = 'PREPARED') {
     findResidency7291Transaction: async () => assert.fail('Unexpected payment recovery')
   };
   const attempts = {
+    listIndexes: () => ({ toArray: async () => [RESIDENCY_7291_BOOKING_INDEX] }),
     findOne: async () => structuredClone(attempt),
-    updateOne: async (query: Record<string, unknown>, update: { $set: Record<string, unknown> }, options: any) => {
+    updateOne: async (query: Record<string, unknown>, update: { $set: Record<string, unknown> } | { $set: Record<string, unknown> }[], options: any) => {
       assert.equal(query._id, _id);
       assert.equal(options.writeConcern.w, 'majority');
+      if (Array.isArray(update)) {
+        if (query.stage === 'BOOKING_DISPATCHED') {
+          assert.ok(Date.now() < command.target.startsAt);
+          return { modifiedCount: 0 };
+        }
+        assert.deepEqual(query.stage, { $in: ['BOOKING_DISPATCHED', 'BOOKING_EXPIRED_UNVERIFIED'] });
+        const ack = update[0].$set['bookingDispatch.unlinkedAcknowledgement'] as { bookingId: { $literal: string } };
+        attempt.bookingDispatch!.unlinkedAcknowledgement = {
+          bookingId: ack.bookingId.$literal, source: 'VIVA_ACK', recordedAt: new Date(Date.now())
+        };
+        return { modifiedCount: 1 };
+      }
       if (query.stage !== attempt.stage) return { modifiedCount: 0 };
       if ('bookingDispatch.preDigest' in query) {
         assert.deepEqual(query.bookingId, { $exists: false });
@@ -206,6 +220,7 @@ test('a late successful ACK stays unlinked and cannot start payment', async (t) 
   assert.equal(f.attempt.stage, 'BOOKING_DISPATCHED');
   assert.equal(f.attempt.bookingId, undefined);
   assert.equal(f.attempt.transactionId, undefined);
+  assert.equal(f.attempt.bookingDispatch?.unlinkedAcknowledgement?.bookingId, 'booking-after');
 });
 
 test('Viva adapter denies a dispatch which expires while resolving its settings', async (t) => {
