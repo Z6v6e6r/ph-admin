@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { compileFunction } from 'node:vm';
 import { Db, MongoClient, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
-import { residencyAdmissionOpen, residencyAutoactivationOrderFingerprint, residencyPaidRecoveryFingerprint,
+import { residencyAdmissionOpen, residencyAutoactivationOrderFingerprint, residencyGroupFirstFingerprint, residencyPaidRecoveryFingerprint,
   residencyPublicPaymentAdmitted, residentDayEventAdmissionOpen } from '../src/subscriptions/residency-admission-control';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { ResidencyObservationRepository } from '../src/subscriptions/residency-observation.repository';
@@ -697,6 +697,211 @@ async function main() {
     assert.deepEqual(await revisions(), { mapping: 14, count: 11 });
     assert.equal(await db.collection('subscription_instances').countDocuments(), 0);
 
+    const group = fixturePayment();
+    fixtures.push(group);
+    const groupBearer = 'Bearer synthetic-group-first';
+    buyerByBearer.set(groupBearer, group.ids.providerClientId);
+    const { clientSubscriptionId, providerTransactionId } = group.ids;
+    const groupCommand = { clientSubscriptionId, providerTransactionId, orderId: randomUUID(), exerciseId: 'group-first-fixture' };
+    const activateGroup = () => controller.activateGroupFirst(groupBearer, syntheticKey, groupCommand);
+    const readGroup = () => controller.readGroupFirstContext(groupBearer, syntheticKey, groupCommand);
+    await assert.rejects(activateGroup(), httpError('RESIDENCY_SYNC_GROUP_FIRST_DISABLED'));
+    const groupControl = join(temp, 'group-first');
+    Object.assign(process.env, {
+      SUBSCRIPTIONS_RESIDENCY_GROUP_FIRST_ENABLED: 'true',
+      SUBSCRIPTIONS_RESIDENCY_GROUP_FIRST_CONTROL_FILE: groupControl,
+      SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE: 'observe',
+    });
+    const deny = httpError('RESIDENCY_GROUP_FIRST_NOT_ADMITTED');
+    const notVerified = httpError('RESIDENCY_SYNC_GROUP_FIRST_CONTEXT_NOT_VERIFIED');
+    await assert.rejects(activateGroup(), deny);
+    await assert.rejects(readGroup(), notVerified);
+    const groupFingerprint = residencyGroupFirstFingerprint({ ...group.ids, tenantId: actor.tenantId }, groupCommand);
+    const groupManifest = (expiresOffset: number) => JSON.stringify({
+      version: 1, mode: 'group-first', purchaseFingerprint: groupFingerprint,
+      issuedAt: new Date(Date.now() - 3000).toISOString(), expiresAt: new Date(Date.now() + expiresOffset).toISOString(),
+    });
+    await writeFile(groupControl, groupManifest(-1000), { mode: 0o600 });
+    await assert.rejects(activateGroup(), deny);
+    await writeFile(groupControl, groupManifest(60000));
+    await chmod(groupControl, 0o644);
+    await assert.rejects(activateGroup(), deny);
+    await chmod(groupControl, 0o600);
+
+    await assert.rejects(controller.activateGroupFirst(groupBearer, 'bad-credential', groupCommand));
+    await assert.rejects(controller.activateGroupFirst(buyerBearer, syntheticKey, groupCommand), deny);
+    for (const [key, other] of Object.entries({
+      orderId: randomUUID(), exerciseId: 'different-training', providerTransactionId: randomUUID(), clientSubscriptionId: randomUUID(),
+    })) {
+      await assert.rejects(controller.activateGroupFirst(groupBearer, syntheticKey, { ...groupCommand, [key]: other }), deny);
+    }
+    await assert.rejects(controller.activatePaidResidencyOrder(groupBearer, syntheticKey, groupCommand), stoppedError);
+    const beforeGroup = await revisions();
+    let groupWriteAttempts = 0;
+    repo.beforeMappingWrite = async () => {
+      groupWriteAttempts++;
+      await writeFile(groupControl, groupManifest(-1000));
+      const error = new MongoServerError({ message: 'Synthetic retry after GROUP permit expires', code: 112 });
+      error.addErrorLabel('TransientTransactionError');
+      throw error;
+    };
+    await assert.rejects(activateGroup(), deny);
+    repo.beforeMappingWrite = undefined;
+    assert.equal(groupWriteAttempts, 1, 'a retried Mongo transaction rechecks the GROUP permit');
+    assert.deepEqual(await revisions(), beforeGroup);
+    await writeFile(groupControl, groupManifest(60000));
+    const originalCardProof = group.transaction.cardPaymentInfo;
+    group.transaction.cardPaymentInfo = undefined;
+    await assert.rejects(activateGroup(), httpError('RESIDENCY_SYNC_GROUP_FIRST_FUNDING'));
+    group.transaction.cardPaymentInfo = originalCardProof;
+    for (const funding of [depositEvidence(), { deposit: 100,
+      paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 78900 }, { source: 'DEPOSIT', amountKopecks: 100 }] }]) {
+      transactionDetail = transaction => transaction === group.transaction ? { ...transaction, ...funding } : transaction;
+      await assert.rejects(activateGroup(), error =>
+        ['RESIDENCY_SYNC_GROUP_FIRST_FUNDING', 'RESIDENCY_SYNC_PUBLIC_PAYMENT_INELIGIBLE'].some(code => httpError(code)(error)));
+    }
+    transactionDetail = undefined;
+    group.transaction.refundSum = 79000;
+    await assert.rejects(activateGroup(), httpError('RESIDENCY_SYNC_PUBLIC_PAYMENT_INELIGIBLE'));
+    delete group.transaction.refundSum;
+    assert.deepEqual(await revisions(), beforeGroup);
+
+    await db.collection('subscription_instances').insertOne({ tenantId: actor.tenantId, clientSubscriptionId });
+    await assert.rejects(activateGroup(), httpError('RESIDENCY_SYNC_PUBLIC_PROJECTOR_STATE'));
+    await db.collection('subscription_instances').deleteOne({ tenantId: actor.tenantId, clientSubscriptionId });
+    assert.deepEqual(await revisions(), beforeGroup);
+
+    const injectedAckLoss = 'Synthetic loss of GROUP response after Mongo commit';
+    repo.persist = async (...args) => {
+      await persist(...args);
+      throw new Error(injectedAckLoss);
+    };
+    const lkProvider = process.env.RESIDENCY_TEST_LK_GROUP_PROVIDER;
+    let lkRoutes: string[] | undefined;
+    if (lkProvider) {
+      // The exact LK adapter runs here against the real CUP handler and Mongo.
+      const { createVivaCupResidencyPorts } = require(lkProvider);
+      lkRoutes = [];
+      const ports = createVivaCupResidencyPorts({
+        fetch: async (url: string, options: RequestInit) => {
+          assert.equal(new URL(url).origin, 'https://cup.fixture.invalid');
+          const route = new URL(url).pathname;
+          lkRoutes!.push(route);
+          assert.equal(options.method, 'POST');
+          const input = JSON.parse(String(options.body));
+          assert.deepEqual(input, groupCommand);
+          try {
+            const result = route.endsWith('/residency-group-first-activate')
+              ? await controller.activateGroupFirst(groupBearer, syntheticKey, input)
+              : await controller.readGroupFirstContext(groupBearer, syntheticKey, input);
+            return new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
+          } catch (error) {
+            assert.equal((error as Error).message, injectedAckLoss);
+            throw error;
+          }
+        },
+        config: { vivaBaseUrl: 'https://viva.fixture.invalid', cupBaseUrl: 'https://cup.fixture.invalid/api',
+          tenantKey: actor.tenantId, cupIntegrationToken: syntheticKey, successUrl: 'https://lk.fixture.invalid/ok',
+          failUrl: 'https://lk.fixture.invalid/fail', groupFirstCup: true },
+        actorToken: groupBearer.slice(7), getAdminToken: () => { throw new Error('LK must not call Viva to read this CUP context'); },
+      });
+      const lkInput = { clientSubscriptionId, providerTransactionId, groupFirst: {
+        orderId: groupCommand.orderId, exerciseId: groupCommand.exerciseId, paidAt: group.transaction.paymentDate,
+      } };
+      await assert.rejects(ports.activation.activate(lkInput), { code: 'RESIDENCY_UPSTREAM_UNAVAILABLE' });
+      await writeFile(groupControl, 'stop\n');
+      const lk = await ports.activation.readForGroupQuote(lkInput);
+      assert.equal(lk.state, 'ACTIVE');
+      assert.deepEqual(lk.quoteEvidence.groupFirst, groupCommand);
+      assert.equal(lk.quoteEvidence.context.clientSubscriptionId, clientSubscriptionId);
+      assert.equal(lk.quoteEvidence.context.evidence.publicationId, publication.publicationId);
+      assert.deepEqual(lkRoutes, [
+        '/api/internal/subscriptions/residency-group-first-activate', '/api/internal/subscriptions/residency-group-first-context',
+      ]);
+    } else {
+      await assert.rejects(activateGroup(), new RegExp(injectedAckLoss));
+      await writeFile(groupControl, 'stop\n');
+    }
+    repo.persist = persist;
+    const groupReadback = await readGroup();
+    assert.deepEqual(groupReadback.groupFirst, groupCommand);
+    assert.equal(groupReadback.context.clientSubscriptionId, clientSubscriptionId);
+    assert.equal(groupReadback.context.instance.state, 'ACTIVE');
+    assert.equal(groupReadback.context.evidence.publicationId, publication.publicationId);
+    assert.equal((await read(group))?.groupPurchaseFingerprint, groupFingerprint);
+    assert.equal(await residencyAdmissionOpen(), false);
+    assert.equal((await activateGroup()).context.subscriptionInstanceId, groupReadback.context.subscriptionInstanceId);
+    await assert.rejects(controller.readGroupFirstContext(groupBearer, syntheticKey,
+      { ...groupCommand, exerciseId: 'different-training' }), notVerified);
+    await assert.rejects(controller.readGroupFirstContext(buyerBearer, syntheticKey, groupCommand), notVerified);
+    group.transaction.refundSum = 79000;
+    await assert.rejects(readGroup(), httpError('RESIDENCY_SYNC_PUBLIC_PAYMENT_INELIGIBLE'));
+    assert.deepEqual(await revisions(), { mapping: beforeGroup.mapping + 1, count: beforeGroup.count + 1 });
+
+    const concurrentPurchase = fixturePayment();
+    fixtures.push(concurrentPurchase);
+    const concurrentBearer = 'Bearer synthetic-concurrent-group';
+    buyerByBearer.set(concurrentBearer, concurrentPurchase.ids.providerClientId);
+    const concurrentCommand = { clientSubscriptionId: concurrentPurchase.ids.clientSubscriptionId,
+      providerTransactionId: concurrentPurchase.ids.providerTransactionId, orderId: randomUUID(), exerciseId: 'concurrent-fixture' };
+    const concurrentFingerprint = residencyGroupFirstFingerprint({
+      ...concurrentPurchase.ids, tenantId: actor.tenantId,
+    }, concurrentCommand);
+    await writeFile(groupControl, groupManifest(60000).replace(groupFingerprint, concurrentFingerprint));
+    const beforeConcurrent = await revisions();
+    const [left, right] = await Promise.all([
+      controller.activateGroupFirst(concurrentBearer, syntheticKey, concurrentCommand),
+      controller.activateGroupFirst(concurrentBearer, syntheticKey, concurrentCommand),
+    ]);
+    assert.deepEqual(left.groupFirst, concurrentCommand);
+    assert.deepEqual(right.groupFirst, concurrentCommand);
+    assert.equal(left.context.subscriptionInstanceId, right.context.subscriptionInstanceId);
+    assert.deepEqual(await revisions(), { mapping: beforeConcurrent.mapping + 1, count: beforeConcurrent.count + 1 });
+    assert.equal(await residencyAdmissionOpen(), false);
+
+    const coexistAt = Date.now();
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
+    await setAuto({ scope: 'tenant', issuedAt: new Date(coexistAt - 1000).toISOString(),
+      paidFrom: new Date(coexistAt - 3600000).toISOString(), expiresAt: new Date(coexistAt + 60000).toISOString() });
+    const workerControlBefore = await readFile(control, 'utf8');
+    assert.equal(await residencyAdmissionOpen(), false, 'tenant worker admission does not open the general writer');
+    assert.equal(await preflight(), true);
+    const adoptedBearer = 'Bearer synthetic-worker-before-group';
+    buyerByBearer.set(adoptedBearer, canary.ids.providerClientId);
+    const adoptedCommand = { clientSubscriptionId: canary.ids.clientSubscriptionId,
+      providerTransactionId: canary.ids.providerTransactionId, orderId: randomUUID(), exerciseId: 'worker-before-group' };
+    const adoptedFingerprint = residencyGroupFirstFingerprint({
+      ...canary.ids, tenantId: actor.tenantId,
+    }, adoptedCommand);
+    const adopt = () => controller.activateGroupFirst(adoptedBearer, syntheticKey, adoptedCommand);
+    const beforeAdoption = await revisions();
+    const projectionFences = db.collection('subscription_projection_fences');
+    const beforeAdoptionFence = await projectionFences.findOne({});
+    assert.ok(beforeAdoptionFence);
+    await assert.rejects(adopt(), deny);
+    await writeFile(groupControl, groupManifest(60000).replace(groupFingerprint, adoptedFingerprint));
+    const adopted = await adopt();
+    assert.equal(adopted.context.subscriptionInstanceId, autoIssued.subscriptionInstanceId);
+    assert.equal(adopted.context.evidence.instanceRevision, autoIssued.revision + 1);
+    assert.deepEqual(await revisions(), beforeAdoption);
+    assert.deepEqual(await projectionFences.findOne({}), beforeAdoptionFence);
+    const wrongTarget = { ...adoptedCommand, exerciseId: 'alternate-training' };
+    const wrongFingerprint = residencyGroupFirstFingerprint({
+      ...canary.ids, tenantId: actor.tenantId,
+    }, wrongTarget);
+    await writeFile(groupControl, groupManifest(60000).replace(groupFingerprint, wrongFingerprint));
+    await assert.rejects(controller.activateGroupFirst(adoptedBearer, syntheticKey, wrongTarget),
+      httpError('RESIDENCY_SYNC_GROUP_FIRST_EXISTING_OBSERVATION'));
+    await writeFile(groupControl, 'stop\n');
+    const adoptedRead = await controller.readGroupFirstContext(adoptedBearer, syntheticKey, adoptedCommand);
+    assert.equal(adoptedRead.context.subscriptionInstanceId, autoIssued.subscriptionInstanceId);
+    assert.equal(await residencyAdmissionOpen(), false);
+    assert.deepEqual(await revisions(), beforeAdoption);
+    assert.deepEqual(await projectionFences.findOne({}), beforeAdoptionFence);
+    assert.equal(await readFile(control, 'utf8'), workerControlBefore);
+    assert.equal(await preflight(), true);
+    await publishControl('stop\n');
+
     console.log(JSON.stringify({ result: 'PASS', amountMinor: 79000, currency: 'RUB',
       source: 'synthetic Viva DTO via real VivaAdminService GET reader', buyerBeforeQuotes: 'worker observation',
       stop: { pendingPreserved: true, noNewAdmissionWrites: true, existingQuoteAndReadback: true, durableRefund: true,
@@ -709,6 +914,9 @@ async function main() {
       deposit: { originalTerm: true, deniedCases: depositCases.length, freshEvidence: true, noHistoricalGrant: true,
         workerOnly: true, scopedAutoactivationOnly: true, buyerAndResidentDayReadbackInStop: true,
         buyerReadbackWithLegacyFlag: true, durableRefund: true },
+      groupFirst: { exactReceipt: true, stopped: true, commitRetryRecheckedPermit: true, persistedExactlyOnce: true,
+        recoveredLostResponse: true, deniedRefund: true, deniedForeignTarget: true, concurrentExactReplay: true,
+        confirmedCardOnly: true, existingWorkerRightPreserved: true, workerFencePreserved: true, workerOnlyControlPreserved: true, lkRoutes: lkRoutes ?? null },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));
   } finally {

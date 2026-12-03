@@ -22,3 +22,13 @@ export class ResidencyWorkerActivationDto extends ResidencyActivationReadbackDto
   @IsUUID()
   providerClientId!: string;
 }
+
+
+export class ResidencyGroupFirstDto extends ResidencyActivationReadbackDto {
+  @IsUUID()
+  orderId!: string;
+
+  @IsString()
+  @Matches(/^[a-zA-Z0-9_-]{1,128}$/)
+  exerciseId!: string;
+}

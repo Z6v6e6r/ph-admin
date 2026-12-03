@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute } from 'node:path';
 import { RESIDENCY_PRODUCT_ID } from './residency-booking-policy';
 import { residencyDigest } from './residency-provider-observation';
 
@@ -36,6 +36,35 @@ function utcTimestamp(value: unknown): number {
   if (typeof value !== 'string' || !utcTimestampPattern.test(value)) return NaN;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) && new Date(parsed).toISOString() === value ? parsed : NaN;
+}
+
+export interface ResidencyGroupFirstTarget {
+  orderId: string;
+  exerciseId: string;
+}
+
+export function residencyGroupFirstFingerprint(purchase: Parameters<typeof residencyPaidRecoveryFingerprint>[0], target: ResidencyGroupFirstTarget): string {
+  return residencyDigest(['GROUP_FIRST_V1', residencyPaidRecoveryFingerprint(purchase), target.orderId, target.exerciseId]);
+}
+
+/** A root-owned, short-lived permit for one exact paid GROUP order. */
+export async function residencyGroupFirstAdmitted(fingerprint: string): Promise<boolean> {
+  const filename = process.env.SUBSCRIPTIONS_RESIDENCY_GROUP_FIRST_CONTROL_FILE;
+  if (!filename || !isAbsolute(filename) || !fingerprintPattern.test(fingerprint)) return false;
+  try {
+    const directory = dirname(filename);
+    const stat = await lstat(directory);
+    if (!stat.isDirectory() || stat.uid !== 0 || (stat.mode & 0o022) !== 0 || await realpath(directory) !== directory) return false;
+    const control = await readTrustedControl(filename);
+    if (!control?.rootOnly) return false;
+    const permit = JSON.parse(control.contents);
+    if (!permit || Object.keys(permit).length !== 5 || permit.version !== 1 || permit.mode !== 'group-first'
+      || permit.purchaseFingerprint !== fingerprint) return false;
+    const start = utcTimestamp(permit.issuedAt), end = utcTimestamp(permit.expiresAt), now = Date.now();
+    return start <= now && now < end && end - start <= maxRecoveryDurationMs;
+  } catch {
+    return false;
+  }
 }
 
 function isAutoactivationAdmitted(
