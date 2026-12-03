@@ -16,6 +16,13 @@ import { PLAYER_RATING_MAX, PLAYER_RATING_MIN, PLAYER_RATING_PRECISION } from '.
  */
 const GAME_CONTEXT_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 
+/**
+ * D05 admission proofs sign the timestamp string, so the wire form must be unique:
+ * exactly three millisecond digits and a literal Z. The writer uses
+ * Date.prototype.toISOString(), which is already in this form.
+ */
+const GAME_ADMISSION_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
 /** Legacy anchor shape; accepted for compatibility and ignored by the v2 policy. */
 export class GameContextAnchorDto {
   @IsNumber({ maxDecimalPlaces: PLAYER_RATING_PRECISION })
@@ -70,7 +77,7 @@ export class GameAdmissionContextDto {
   @Matches(/^[A-Za-z0-9._:-]{1,200}$/)
   reference!: string;
 
-  @Matches(GAME_CONTEXT_TIMESTAMP)
+  @Matches(GAME_ADMISSION_TIMESTAMP)
   verifiedAt!: string;
 
   @Matches(/^[a-f0-9]{64}$/)

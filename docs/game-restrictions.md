@@ -437,7 +437,10 @@ D05 не меняет формулу D04, шкалу, настройки, storag
   `ACCEPTED_WAITLIST_PROMOTION` (только `PROMOTE_GAME_WAITLIST`).
 - `reference`: opaque server-side ссылка на приглашение/принятую запись очереди, не флаг и не
   browser-значение.
-- `verifiedAt`: канонический UTC timestamp server-проверки.
+- `verifiedAt`: канонический UTC timestamp server-проверки в единственной форме
+  `YYYY-MM-DDTHH:MM:SS.sssZ` (результат `Date.prototype.toISOString()`). Timestamp входит в
+  подпись, поэтому 20-символьная форма отклоняется: иначе один момент времени давал бы две
+  разные подписи.
 - `proof`: `hex(HMAC-SHA256(integration token, canonicalTuple))`, где
 
 ```text
@@ -458,7 +461,7 @@ canonicalTuple = JSON.stringify([
 | Ситуация | Ответ |
 | --- | --- |
 | `admissionContext` без v2 marker | `400 POLICY_CONTRACT_REQUIRED`; legacy branch не оценивает |
-| `PROMOTE_GAME_WAITLIST` без `admissionContext` | `400 ADMISSION_CONTEXT_REQUIRED`; голый action не даёт continuity |
+| `PROMOTE_GAME_WAITLIST` без `admissionContext` | `400 ADMISSION_CONTEXT_REQUIRED`; голый action не даёт continuity. Для v2 это wire-требование, оно имеет приоритет и над `OFF`, и над G02: promotion обязан доказать принятую запись, даже когда LEVEL-вето в данный момент не действует |
 | `kind` не соответствует action, `CREATE_GAME` с контекстом, invite без `phone` | `400 ADMISSION_CONTEXT_INVALID` |
 | proof отсутствует/не совпал/принадлежит другому attempt | `400 ADMISSION_PROOF_INVALID`; fallback в обычную оценку нет |
 | валидный invite/promotion | `ALLOW/ELIGIBLE`, `player=null`, `admission={kind,reference,verifiedAt}`, reason `PERSONAL_INVITE_LEVEL_EXEMPT` или `ACCEPTED_WAITLIST_CONTINUITY` |
@@ -471,6 +474,23 @@ canonicalTuple = JSON.stringify([
 `503`, а не превращается в `OFF`. Комбинация «приглашение + WAITLIST» в CUP не описывается:
 LEVEL-исключение применяется, очередь/вместимость остаются у writer'а; неописанная граница
 передаётся владельцу, а не выдаётся за PASS.
+
+Дополнительные границы D05:
+
+- **Отсутствующий коридор при доказанном исключении.** Для нормального JOIN диапазон без
+  коридора — `SOURCE_UNAVAILABLE`. Для доказанного персонального приглашения или accepted
+  promotion D05 применяет LEVEL-исключение/continuity: ответ `ALLOW/ELIGIBLE`, `rule=null`,
+  `corridorApplied=false`, повторного LEVEL-veto нет. Это continuity-правило, а не обход
+  настроек: сохранение настроек по-прежнему запрещает `ENFORCE` без коридора, а
+  `policyRevision`/mode echo остаются в ответе.
+- **Replay.** Proof привязан к точному attempt (`requestId` + actor/game/range) и не является
+  transferable capability; evaluator stateless. Повтор того же запроса даёт тот же ответ, а
+  идемпотентность операции обеспечивает writer. CUP не проверяет возраст proof: writer
+  обязан проверить действующий grant/принятую запись в момент выпуска proof и не кэшировать
+  proof между операциями. Отдельный ключ proof вместо transport-токена — возможное
+  последующее усиление, не часть этого минимального контракта.
+- **Audit.** Endpoint остаётся read-only (`@SkipAdminMutationAudit`); решение и `admission`
+  echo должен аудировать writer вместе с операцией. Настройки/аудит/RBAC ЦУП не меняются.
 
 ### Integration binding D04/D05 для #66/#69
 

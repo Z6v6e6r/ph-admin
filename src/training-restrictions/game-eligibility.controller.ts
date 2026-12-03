@@ -107,7 +107,10 @@ export class GameEligibilityController {
       if (!d04Context) throw new BadRequestException({ code: 'GAME_CONTEXT_REQUIRED' });
       this.assertRangeContext(input, d04Context);
       admission = this.verifyAdmissionContext(input, d04Context, expected);
-    } else if (input.gameContext !== undefined || input.admissionContext !== undefined) {
+    } else if (
+      input.gameContext !== undefined ||
+      (input.admissionContext !== undefined && input.admissionContext !== null)
+    ) {
       // A D04/admission context without the explicit contract marker must not be answered
       // by the legacy branch: that would silently ignore the saved range and the D05
       // exception. This also prevents an admission context from reaching the legacy path.
@@ -408,12 +411,13 @@ export class GameEligibilityController {
         message: 'admissionContext.verifiedAt must be a canonical UTC timestamp'
       });
     }
-    const canonicalVerifiedAt = admission.verifiedAt.length === 20
-      ? admission.verifiedAt.replace('Z', '.000Z')
-      : admission.verifiedAt;
+    // The timestamp participates in the signed tuple, so accept only the single
+    // milliseconds form emitted by Date.prototype.toISOString(). Allowing both 20- and
+    // 24-character encodings of one instant would create two valid proofs for one attempt.
     if (
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(admission.verifiedAt) ||
       !Number.isFinite(Date.parse(admission.verifiedAt)) ||
-      new Date(admission.verifiedAt).toISOString() !== canonicalVerifiedAt
+      new Date(admission.verifiedAt).toISOString() !== admission.verifiedAt
     ) {
       throw new BadRequestException({
         code: 'ADMISSION_CONTEXT_INVALID',

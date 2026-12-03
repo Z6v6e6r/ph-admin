@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import assert = require('node:assert/strict');
+import { createHmac } from 'node:crypto';
 import { beforeEach, test } from 'node:test';
 import { ConflictException, Module, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -124,6 +125,32 @@ function legacy(extra: Record<string, unknown> = {}) {
     maxLevel: null,
     ...extra
   } as any;
+}
+
+const admissionVerifiedAt = '2026-12-03T10:00:00.000Z';
+
+function admission(
+  body: any,
+  kind: 'PERSONAL_INVITE' | 'ACCEPTED_WAITLIST_PROMOTION',
+  reference: string
+) {
+  body.admissionContext = { kind, reference, verifiedAt: admissionVerifiedAt, proof: '' };
+  body.admissionContext.proof = createHmac('sha256', token).update(JSON.stringify([
+    'level-game-admission-v1',
+    body.tenantId,
+    body.activityId,
+    body.action,
+    body.clientId,
+    body.phone ?? '',
+    body.minLevel,
+    body.maxLevel,
+    body.gameContext.revision,
+    kind,
+    reference,
+    body.admissionContext.verifiedAt,
+    body.requestId
+  ])).digest('hex');
+  return body;
 }
 
 beforeEach(reset);
@@ -426,4 +453,74 @@ void test('the legacy envelope remains explicitly non-D04 and keeps its document
   assert.equal(later.status, 200);
   assert.equal(later.data.networkRange.organizerLevel, 5);
   assert.equal(later.data.revision, first.data.revision);
+});
+
+void test('D05 wire: a proved personal invitation admits outside the range without a level read', async () => {
+  state.participantLevel = 7;
+  ratingCalls.length = 0;
+  const result = await evaluate(admission(v2(), 'PERSONAL_INVITE', 'invite:wire'));
+  assert.equal(result.status, 200, JSON.stringify(result.data));
+  assert.equal(result.data.code, 'ELIGIBLE');
+  assert.equal(result.data.decision, 'ALLOW');
+  assert.equal(result.data.player, null);
+  assert.equal(result.data.reason, 'PERSONAL_INVITE_LEVEL_EXEMPT');
+  assert.deepEqual(result.data.admission, {
+    kind: 'PERSONAL_INVITE',
+    reference: 'invite:wire',
+    verifiedAt: admissionVerifiedAt
+  });
+  assert.deepEqual(ratingCalls, []);
+});
+
+void test('D05 wire: accepted WAITLIST promotion continues without a level read', async () => {
+  state.participantLevel = 7;
+  ratingCalls.length = 0;
+  const body = admission(
+    v2({ action: 'PROMOTE_GAME_WAITLIST' }),
+    'ACCEPTED_WAITLIST_PROMOTION',
+    'waitlist:wire-record'
+  );
+  const result = await evaluate(body);
+  assert.equal(result.status, 200, JSON.stringify(result.data));
+  assert.equal(result.data.code, 'ELIGIBLE');
+  assert.equal(result.data.player, null);
+  assert.equal(result.data.reason, 'ACCEPTED_WAITLIST_CONTINUITY');
+  assert.deepEqual(ratingCalls, []);
+});
+
+void test('D05 wire: a bare PROMOTE and malformed admission payloads are typed 400s', async () => {
+  const bare = await evaluate(v2({ action: 'PROMOTE_GAME_WAITLIST' }));
+  assert.equal(bare.status, 400);
+  assert.equal(bare.data.code, 'ADMISSION_CONTEXT_REQUIRED');
+
+  const unknownField = await evaluate(v2({
+    admissionContext: {
+      kind: 'PERSONAL_INVITE',
+      reference: 'invite:wire',
+      verifiedAt: admissionVerifiedAt,
+      proof: '0'.repeat(64),
+      clientFlag: true
+    }
+  }));
+  assert.equal(unknownField.status, 400);
+
+  const body = admission(v2(), 'PERSONAL_INVITE', 'invite:wire');
+  body.admissionContext.verifiedAt = '2026-12-03T10:00:00Z';
+  const short = await evaluate(body);
+  assert.equal(short.status, 400);
+
+  const forged = admission(v2(), 'PERSONAL_INVITE', 'invite:wire');
+  forged.admissionContext.proof = 'f'.repeat(64);
+  const wrongProof = await evaluate(forged);
+  assert.equal(wrongProof.status, 400);
+  assert.equal(wrongProof.data.code, 'ADMISSION_PROOF_INVALID');
+
+  const nullJoin = await evaluate(v2({ admissionContext: null }));
+  assert.equal(nullJoin.status, 200);
+  assert.equal(nullJoin.data.code, 'ELIGIBLE');
+  assert.equal(nullJoin.data.admission, undefined);
+
+  const nullPromote = await evaluate(v2({ action: 'PROMOTE_GAME_WAITLIST', admissionContext: null }));
+  assert.equal(nullPromote.status, 400);
+  assert.equal(nullPromote.data.code, 'ADMISSION_CONTEXT_REQUIRED');
 });

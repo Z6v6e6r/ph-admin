@@ -305,6 +305,120 @@ void test('D05: a forged, replayed or cross-attempt proof is refused', async () 
   });
 });
 
+void test('D05: the proof is bound to the opaque reference and the game revision', async () => {
+  await withEnvironment(async () => {
+    const controller = controllerFor('ENFORCE', oneStep, { participant: 7 });
+
+    const otherReference = admitted('PERSONAL_INVITE');
+    otherReference.admissionContext!.reference = 'invite:different';
+    assert.equal(
+      await rejectedCode(controller.evaluate(token, otherReference)),
+      'ADMISSION_PROOF_INVALID'
+    );
+
+    const otherRevision = admitted('PERSONAL_INVITE');
+    otherRevision.gameContext!.revision = '3';
+    assert.equal(
+      await rejectedCode(controller.evaluate(token, otherRevision)),
+      'ADMISSION_PROOF_INVALID'
+    );
+
+    // Same body twice is a replay of one bound attempt, not a reusable capability. The
+    // evaluator is stateless and the writer owns operation idempotency.
+    const replay = admitted('PERSONAL_INVITE');
+    const first = await controller.evaluate(token, replay);
+    const second = await controller.evaluate(token, replay);
+    assert.equal(first.code, 'ELIGIBLE');
+    assert.equal(second.code, 'ELIGIBLE');
+    assert.deepEqual(first.admission, second.admission);
+  });
+});
+
+void test('D05: verifiedAt must be the single canonical millisecond form', async () => {
+  await withEnvironment(async () => {
+    const body = command();
+    body.admissionContext = {
+      kind: 'PERSONAL_INVITE',
+      reference: inviteReference,
+      // A 20-character timestamp is the same instant but a different signed string.
+      verifiedAt: '2026-12-03T10:00:00Z',
+      proof: ''
+    };
+    body.admissionContext.proof = proofFor(
+      body,
+      'PERSONAL_INVITE',
+      inviteReference,
+      '2026-12-03T10:00:00Z'
+    );
+    assert.equal(
+      await rejectedCode(controllerFor('ENFORCE', oneStep, { participant: 7 }).evaluate(token, body)),
+      'ADMISSION_CONTEXT_INVALID'
+    );
+  });
+});
+
+void test('D05: a proved exception still works with an unreadable range or missing corridor', async () => {
+  await withEnvironment(async () => {
+    const inviteUnresolved = command({
+      minLevel: null,
+      maxLevel: null,
+      gameContext: { revision: '2', individualRuleState: 'UNRESOLVED' }
+    });
+    inviteUnresolved.admissionContext = {
+      kind: 'PERSONAL_INVITE',
+      reference: inviteReference,
+      verifiedAt,
+      proof: proofFor(inviteUnresolved, 'PERSONAL_INVITE', inviteReference)
+    };
+    const unresolvedCalls: string[] = [];
+    const unresolved = await controllerFor('ENFORCE', oneStep, { participant: 7 }, unresolvedCalls)
+      .evaluate(token, inviteUnresolved);
+    assert.equal(unresolved.code, 'ELIGIBLE');
+    assert.equal(unresolved.rule, null);
+    assert.equal(unresolved.reason, 'PERSONAL_INVITE_LEVEL_EXEMPT');
+    assert.deepEqual(unresolvedCalls, []);
+
+    const inviteNoCorridor = admitted('PERSONAL_INVITE');
+    const corridorCalls: string[] = [];
+    const noCorridor = await controllerFor('ENFORCE', null, { participant: 7 }, corridorCalls)
+      .evaluate(token, inviteNoCorridor);
+    assert.equal(noCorridor.code, 'ELIGIBLE');
+    assert.equal(noCorridor.rule, null);
+    assert.equal(noCorridor.corridorApplied, false);
+    assert.deepEqual(corridorCalls, []);
+
+    // The same missing corridor is still a fail-closed error for a normal JOIN.
+    const normal = await controllerFor('ENFORCE', null, { participant: 3 })
+      .evaluate(token, command());
+    assert.equal(normal.code, 'SOURCE_UNAVAILABLE');
+    assert.equal(normal.reason, 'GAME_CONTEXT_UNRESOLVED');
+  });
+});
+
+void test('D05: a bare PROMOTE remains refused under OFF and G02', async () => {
+  await withEnvironment(async () => {
+    const offCalls: string[] = [];
+    const off = await rejectedCode(
+      controllerFor('OFF', oneStep, { participant: 7 }, offCalls)
+        .evaluate(token, command({ action: 'PROMOTE_GAME_WAITLIST' }))
+    );
+    assert.equal(off, 'ADMISSION_CONTEXT_REQUIRED');
+    assert.deepEqual(offCalls, []);
+
+    const g02Calls: string[] = [];
+    const g02 = await rejectedCode(
+      controllerFor('ENFORCE', oneStep, { participant: 7 }, g02Calls)
+        .evaluate(token, command({
+          action: 'PROMOTE_GAME_WAITLIST',
+          minLevel: null,
+          maxLevel: null
+        }))
+    );
+    assert.equal(g02, 'ADMISSION_CONTEXT_REQUIRED');
+    assert.deepEqual(g02Calls, []);
+  });
+});
+
 void test('D05: admission kind must match the action and the invite must bind a phone', async () => {
   await withEnvironment(async () => {
     const controller = controllerFor('ENFORCE', oneStep, { participant: 3 });
