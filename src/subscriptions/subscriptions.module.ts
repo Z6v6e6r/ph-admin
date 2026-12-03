@@ -29,6 +29,10 @@ import { SubscriptionSaleBindingService } from './subscription-sale-binding.serv
 import { CanonicalTargetIntakeController } from './canonical-target-intake.controller';
 import { CanonicalTargetIntakeService } from './canonical-target-intake.service';
 import { SubscriptionShadowQuoteJournalService } from './subscription-shadow-quote-journal.service';
+import { RaBoostWriterController } from './ra-boost-writer.controller';
+import { RaBoostWriterService } from './ra-boost-writer.service';
+import { RaBoostRuntimeController } from './ra-boost-runtime.controller';
+import { RaBoostRuntimeService } from './ra-boost-runtime.service';
 import { Lk2QuoteController } from './lk2-runtime/lk2-quote.controller';
 import {
   MongoLk2QuoteDecisionJournalStore,
@@ -45,7 +49,9 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
     SubscriptionTestController,
     SubscriptionTrustedShadowController,
     Lk2QuoteController,
-    CanonicalTargetIntakeController
+    CanonicalTargetIntakeController,
+    RaBoostRuntimeController,
+    RaBoostWriterController
   ],
   providers: [
     SubscriptionsService,
@@ -55,6 +61,8 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
     SubscriptionTrustedShadowAdapterService,
     SubscriptionEntitlementLifecycleService,
     SubscriptionRuntimeContextService,
+    RaBoostRuntimeService,
+    RaBoostWriterService,
     ResidencyObservationRepository,
     ResidencyProviderSyncService,
     ResidencyPublicPaymentWorker,
