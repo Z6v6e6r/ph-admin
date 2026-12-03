@@ -1,0 +1,41 @@
+# Standalone Viva Residency autoactivation
+
+The release is a CUP-only delta against installed CUP #200 (`30920ee38e8b89dffe6b8e557198878c4fde9de6`). It uses the existing Viva reader and the CUP observation owner. Keep the existing checkout, LK1 bundles and Node-RED graph pinned for qualification. Capture their actual versions at the start of the window.
+
+## Admission
+
+Keep the configured `SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE` set to `stop` at installation. The existing public-payment worker must be in `activate` mode with Residency sync and booking context enabled. The worker must have verified tenant-wide Viva read access. Verify the exact SKU, 790 RUB payment, the sale-period policy and its digest, the tenant mapping and fence, observation indexes, and the absence of an instance projection or Projector checkpoint.
+
+The operator may atomically replace `stop` with a version 1 `autoactivate-paid` manifest. The file must have owner root and mode 0600. The containing directories must be under root control and inaccessible for modification by other users. Verify the file through the active writer before proceeding.
+
+| Key | Required value |
+| --- | --- |
+| `version` | `1` |
+| `mode` | `autoactivate-paid` |
+| `tenantId` | The trusted configured CUP tenant |
+| `scope` | A canary order fingerprint, or `tenant` after separate commercial approval |
+| `policyDigest` | The approved published Residency policy digest |
+| `issuedAt`, `expiresAt` | Canonical UTC timestamps with milliseconds. The window is at most 15 minutes for one canary order and 24 hours for tenant scope |
+| `paidFrom` | The lower bound on the verified Viva payment instant. The canary requires the value of `issuedAt`. Commercial renewals reuse the exact original approved paid cutoff |
+
+Derive the canary fingerprint with `residencyAutoactivationOrderFingerprint` using the exact tenant, Viva holder and transaction ID independently read back before funding. Use the existing `reconcile-paid` manifest for separately granted recovery of known historical tuples. Ordinary refresh and legacy HTTP activation use general admission. The worker admits only a missing, eligible, exact paid observation. It rechecks admission immediately before the first write in each Mongo transaction attempt. The original Viva term and the paid-sale publication are authoritative. Majority readback must confirm one matching observation.
+
+## A04 and A06
+
+A04 evidence consists of the exact 790 RUB payment, unique issued Viva instance, CUP observation and readback of its original active term and policy. Capture the normal owner-authenticated readback if it is enabled. On an installation with the HTTP readback flag disabled, record the installed resolver result and record HTTP coverage as pending. The separate buyer-readback flag protects the owner-bound read route. Enabling the generic worker HTTP flag also enables its write entry point and is unnecessary for the in-process worker.
+
+For A06 use an owner-approved, already authorized production LK1 session with a verified paid right. Before interacting with quotes, check the exact 790 RUB observation and holder. Use ordinary game 60-minute and ordinary group-training quotes with active price targets. Capture base price, quoted price, GAME −30%, GROUP −50%, selected right, policy digest, freshness and unchanged booking, charge and visit counters. Stop before the booking or checkout action.
+
+## A07 canary and commercial switch
+
+1. Obtain separate authorization to install the immutable CUP artifact in STOP, and separate authorization for one identified operator, account, Viva channel and station, one payment of 790 RUB and a bounded MSK window. Appoint the STOP operator and alert recipient. Verify A04, A06, ingress availability, STOP, an exact baseline and tested alert delivery. The buyer must have no current right or unresolved attempt for this SKU.
+2. The authorized operator prepares one ordinary Viva order. Before payment, verify it is `UNPAID`, belongs to the approved holder and SKU, and has an exact stable transaction ID. If this checkout exposes a stable transaction ID only after payment, stop the canary. Publish the exact order manifest first, confirm its hash and verify that the unrelated writer gate stays closed.
+3. The authorized operator pays once. Mark T0 from Viva's confirmed payment instant. Before opening LK1, verify one exact paid nonreversed transaction, one uniquely issued instance, and one matching CUP observation from the background worker with the original 30-day term and approved policy. Use the agreed timing bound with an operational limit of 10 minutes from T0. Allow room in the 15-minute authorization window for the scan and stop on expiry. A provider `NEW` instance can be eligible for ordinary quotes when its other verified facts establish the term.
+4. Verify the next complete scan and majority readback. The identical observation, immutable purchase, term and revisions prove idempotency even if a worker acknowledgement was lost. Confirm no other observation, charge, booking or consumed visit attributable to the canary. Capture the two ordinary quotes on this right after the background proof. Restore STOP and send the scoped result to Hermes.
+5. After canary acceptance, require a new explicit decision on tenant scope, immutable first `paidFrom`, approved policy, rollout window, alert ownership and renewal. Keep the cutoff stable. This manifest handles new payments only. Late operations from before the cutoff retain their individually approved recovery route. Sales perimeter approval remains an independent business decision.
+
+## Monitoring and return to STOP
+
+Monitor the admission file's digest, scope and expiration independently of the worker. Alert on unexpected gate contents or loss, expiry risk, host/runtime drift, missing completed-cycle heartbeat, new missing rights beyond the agreed grace period, `noIssuedInstance`, `unverified`, competing windows and any unexpected change outside the authorized cohort. Use the known tail as baseline and compare exact cohort deltas. Page the STOP operator for degraded scans beyond the agreed SLA. Worker aggregate counts alone do not prove exact cardinality or isolate the approved cohort.
+
+On unexpected pricing, identity, status, amount, binding, publication, duplicates, timeout, refund, competing writer activity or scope drift, atomically restore `stop` and verify the active process reads it. Let already-admitted Mongo transactions finish or time out, then reconcile the exact original operation by majority readback and fresh Viva evidence. Preserve valid observations, the original transaction and its original payment link. An uncertain payment or commit requires readback before any retry. The ordinary LK1 and other CUP routes retain their own gates. Reverting the CUP artifact is a separate authorized operation after STOP and target compatibility checks.

@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { compileFunction } from 'node:vm';
 import { Db, MongoClient, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
-import { residencyAdmissionOpen, residencyPaidRecoveryFingerprint } from '../src/subscriptions/residency-admission-control';
+import { residencyAdmissionOpen, residencyAutoactivationOrderFingerprint, residencyPaidRecoveryFingerprint,
+  residencyPublicPaymentAdmitted } from '../src/subscriptions/residency-admission-control';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { ResidencyObservationRepository } from '../src/subscriptions/residency-observation.repository';
 import { RESIDENCY_OBSERVATION_COLLECTION, RESIDENCY_OBSERVATION_INDEXES } from '../src/subscriptions/residency-provider-observation';
@@ -48,12 +49,11 @@ class FixtureRepository extends ResidencyObservationRepository {
   }
 }
 
-function fixturePayment() {
+function fixturePayment(paidAt = Date.now() - 12 * 60_000, providerClientId = randomUUID()) {
   const { subscription, transaction } = providerFixture();
-  const providerClientId = randomUUID();
   const providerTransactionId = randomUUID();
   const clientSubscriptionId = randomUUID();
-  const paymentDate = new Date(Date.now() - 12 * 60_000).toISOString();
+  const paymentDate = new Date(paidAt).toISOString();
   Object.assign(transaction, { id: providerTransactionId, client: { id: providerClientId }, paymentDate,
     createDate: paymentDate, paymentMethod: 'SMS', currency: 'RUB' });
   Object.assign(transaction.products[0], { type: 'SUBSCRIPTION', currency: 'RUB' });
@@ -144,6 +144,7 @@ async function main() {
   const savedFetch = globalThis.fetch;
   const paid = fixturePayment(), pending = fixturePayment();
   const fixtures = [paid];
+  const notYetIssued = new Set<string>();
   const buyerByBearer = new Map([
     [buyerBearer, paid.ids.providerClientId], ['Bearer synthetic-pending', pending.ids.providerClientId]
   ]);
@@ -217,7 +218,8 @@ async function main() {
       else if (path === '/api/v1/transactions') body = page(fixtures.map(item => item.transaction));
       else if (path.startsWith('/api/v1/transactions/')) body = fixtures.find(item => path.endsWith(item.ids.providerTransactionId))?.transaction;
       else if (path.endsWith('/subscriptions') && path.startsWith('/api/v1/clients/')) {
-        body = page(fixtures.filter(item => path.includes(item.ids.providerClientId)).map(item => item.subscription));
+        body = page(fixtures.filter(item => path.includes(item.ids.providerClientId)
+          && !notYetIssued.has(item.ids.clientSubscriptionId)).map(item => item.subscription));
       } else if (path === '/api/v1/products/subscriptions/' + RESIDENCY_PRODUCT_ID) {
         body = { id: RESIDENCY_PRODUCT_ID, productType: 'SUBSCRIPTION', validityDays: 30,
           hasStudioLimitation: false, availableStudios: [] };
@@ -381,7 +383,7 @@ async function main() {
     assert.deepEqual(await revisions(), { mapping: 4, count: 2 });
     assert.equal((await scan()).activated, 0);
 
-    const remaining = Array.from({ length: 6 }, fixturePayment);
+    const remaining = Array.from({ length: 6 }, () => fixturePayment());
     const unlisted = fixturePayment();
     fixtures.push(...remaining, unlisted);
     const allowed = [pending, ...remaining];
@@ -405,6 +407,96 @@ async function main() {
     }
     assert.deepEqual(await revisions(), { mapping: 10, count: 8 });
     assert.equal((await scan()).activated, 0);
+
+    // Authorize an exact transaction before its issued instance is known.
+    const now = Date.now();
+    const canary = fixturePayment(now - 1000);
+    const otherOrder = fixturePayment(now - 1000, canary.ids.providerClientId);
+    const refunded = fixturePayment(now - 1000);
+    const unpaid = fixturePayment(now - 1000);
+    refunded.transaction.refundSum = 79_000;
+    unpaid.transaction.status = 'UNPAID';
+    const buyer = 'Bearer synthetic-autoactivation';
+    buyerByBearer.set(buyer, canary.ids.providerClientId);
+    const exactPurchase = { ...canary.ids, tenantId: actor.tenantId };
+    const timestamp = (offset: number) => new Date(now + offset).toISOString();
+    const manifest = {
+      version: 1, mode: 'autoactivate-paid', tenantId: actor.tenantId,
+      scope: residencyAutoactivationOrderFingerprint(exactPurchase), policyDigest: publication.policyDigest,
+      issuedAt: timestamp(-2000), expiresAt: timestamp(60_000), paidFrom: timestamp(-2000)
+    };
+    const setAuto = (overrides = {}) => publishControl(JSON.stringify({ ...manifest, ...overrides }));
+    const preflight = () => residencyPublicPaymentAdmitted(exactPurchase, { phase: 'preflight' });
+    for (const invalid of [
+      { expiresAt: timestamp(-1500) }, { expiresAt: timestamp(900_000) },
+      { tenantId: randomUUID() }, { paidFrom: timestamp(-2001) }, { extra: 'unexpected' }
+    ]) {
+      await setAuto(invalid);
+      assert.equal(await preflight(), false);
+    }
+    await setAuto();
+    await chmod(control, 0o644);
+    assert.equal(await preflight(), false);
+    await setAuto();
+    await chown(control, 65534, 65534);
+    assert.equal(await preflight(), false);
+    await setAuto();
+    assert.equal(await preflight(), true);
+    assert.equal(await residencyAdmissionOpen(), false);
+    assert.equal(await residencyAdmissionOpen(fingerprint(canary)), false);
+    canary.transaction.status = 'UNPAID';
+    notYetIssued.add(canary.ids.clientSubscriptionId);
+    fixtures.push(canary, otherOrder, refunded, unpaid);
+    assert.equal((await scan()).activated, 0, 'arming an unpaid order grants nothing');
+    const paidAt = new Date();
+    Object.assign(canary.transaction, { status: 'PAID', paymentDate: paidAt.toISOString() });
+    Object.assign(canary.subscription, { purchaseDate: paidAt.toISOString(), activationDate: paidAt.toISOString(),
+      expirationDate: new Date(paidAt.getTime() + 30 * 86400000).toISOString() });
+    const waitingForViva = await scan();
+    assert.equal(waitingForViva.activated, 0);
+    assert.equal(waitingForViva.noIssuedInstance, 1);
+    notYetIssued.delete(canary.ids.clientSubscriptionId);
+    await assert.rejects(buyerRefresh(buyer, canary), stoppedError);
+    await assert.rejects(controller.activateResidencyBackground(syntheticKey, canary.ids), stoppedError);
+    await assert.rejects(controller.activatePaidResidencyOrder(buyer, syntheticKey, canary.ids), stoppedError);
+    await setAuto({ policyDigest: 'sha256:' + '0'.repeat(64) });
+    assert.equal((await scan()).activated, 0, 'the transaction rereads the bound policy digest');
+    await setAuto();
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'monitor';
+    assert.equal((await scan()).activated, 0);
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
+    repo.persist = async (...args) => {
+      if (args[1].clientSubscriptionId === canary.ids.clientSubscriptionId) await publishControl('stop\n');
+      return persist(...args);
+    };
+    assert.equal((await scan()).activated, 0, 'the transaction rechecks STOP after preflight');
+    repo.persist = persist;
+    assert.equal(await read(canary), null);
+    await setAuto();
+    assert.equal((await scan()).activated, 1);
+    const autoIssued = await read(canary);
+    assert.ok(autoIssued);
+    assert.equal(autoIssued.facts.activeFrom, canary.transaction.paymentDate);
+    assert.equal(autoIssued.facts.activeTo, canary.subscription.expirationDate);
+    for (const item of [otherOrder, refunded, unpaid, unlisted]) assert.equal(await read(item), null);
+
+    // Re-open both service and repository against committed state, with no pending scan in memory.
+    const restartedRepo = new ResidencyObservationRepository();
+    try {
+      const restartedService = new ResidencyProviderSyncService(identity, restartedRepo, viva);
+      const restarted = new ResidencyPublicPaymentWorker(viva, restartedService);
+      const rescan = () => restarted.runCycle({ studios: 1, studioId: fixtureStudio, graceMinutes: 5, activate: true });
+      assert.equal((await rescan()).activated, 0);
+      assert.deepEqual(await read(canary), autoIssued);
+      await setAuto({ scope: 'tenant', paidFrom: timestamp(-3000) });
+      assert.equal((await rescan()).activated, 1);
+      assert.ok(await read(otherOrder));
+      for (const item of [refunded, unpaid, unlisted]) assert.equal(await read(item), null);
+      await publishControl('stop\n');
+      assert.equal((await rescan()).activated, 0);
+      assert.deepEqual(await read(canary), autoIssued);
+    } finally { await restartedRepo.onModuleDestroy(); }
+    assert.deepEqual(await revisions(), { mapping: 12, count: 10 });
     assert.equal(await db.collection('subscription_instances').countDocuments(), 0);
 
     console.log(JSON.stringify({ result: 'PASS', amountMinor: 79000, currency: 'RUB',
@@ -412,6 +504,8 @@ async function main() {
       stop: { pendingPreserved: true, noNewAdmissionWrites: true, existingQuoteAndReadback: true, durableRefund: true,
         scopedRecoveryIssuedSevenExactlyOnce: true, eighthBlocked: true, ordinaryWriterBlocked: true,
         preCutoffCommitWithLostAckRecovered: true, retryAfterCutoffBlocked: true },
+      autoactivation: { exactCanary: true, tenantCutoff: true, policyPinned: true, onlyWorker: true,
+        noUnpaidOrRefunded: true, originalTerm: true, restartReplay: true, restoredStop: true },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));
   } finally {

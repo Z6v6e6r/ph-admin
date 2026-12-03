@@ -4,7 +4,7 @@ import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
-import { residencyAdmissionOpen, residencyPaidRecoveryFingerprint } from './residency-admission-control';
+import { residencyPublicPaymentAdmitted } from './residency-admission-control';
 import { RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
 import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
@@ -102,11 +102,10 @@ export class ResidencyProviderSyncService {
       { providerTransactionId: dto.providerTransactionId, publicPayment: true });
     const existing = await readback();
     if (existing) return { active: true, activated: false };
-    const recoveryFingerprint = residencyPaidRecoveryFingerprint({ ...dto, tenantId: actor.tenantId });
-    if (!activate || !await withinResidencyDeadline(() => residencyAdmissionOpen(recoveryFingerprint), Date.now() + 3000)) {
+    if (!activate || !await withinResidencyDeadline(() =>
+      residencyPublicPaymentAdmitted({ ...dto, tenantId: actor.tenantId }, { phase: 'preflight' }), Date.now() + 3000)) {
       return { active: false, activated: false };
     }
-    if (process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate') residencyFailure('PUBLIC_ACTIVATION_DISABLED');
     let acknowledged = false;
     try {
       await this.refreshOwned(actor, dto.clientSubscriptionId, dto.providerTransactionId, true);
