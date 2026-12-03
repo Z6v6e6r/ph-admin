@@ -180,15 +180,14 @@ export type GameEligibilityCode =
   | 'LEVEL_IDENTITY_CONFLICT'
   | 'SOURCE_UNAVAILABLE'
   | 'GUARD_DISABLED'
-  /** v2 CREATE_GAME: the saved range is admissible under the policy; no participant was evaluated. */
-  | 'RANGE_VALIDATED'
   /** Legacy branch only: the live organizer level could not be resolved. */
   | 'LEVEL_ANCHOR_UNAVAILABLE'
   /** Legacy branch only: the individual game rule does not intersect the old corridor. */
   | 'RULE_OUTSIDE_CORRIDOR';
 
 export type GameEligibilityNetworkRange = {
-  organizerLevel: number;
+  /** v2 has no organizer anchor; this is always null for a range-expansion decision. */
+  organizerLevel: number | null;
   minLevel: number;
   maxLevel: number;
   clampedLower: boolean;
@@ -217,7 +216,7 @@ export type GameRangeExpansion = {
  * interpretation and is retired explicitly (HTTP 400), so an old writer can never
  * receive a v2 answer while believing it sent the v1 semantics.
  */
-export const LEVEL_GAME_POLICY_CONTRACT = 'level-game-corridor-v2' as const;
+export const LEVEL_GAME_POLICY_CONTRACT = 'level-game-range-expansion-v2' as const;
 export const LEVEL_GAME_POLICY_CONTRACT_V1 = 'level-game-corridor-v1' as const;
 export const LEVEL_GAME_SCALE = 'padel-rating-grade-v1' as const;
 export type LevelGamePolicyContract = typeof LEVEL_GAME_POLICY_CONTRACT;
@@ -237,11 +236,11 @@ export type GameEligibilityResult = {
   retryable: boolean;
   enforced: boolean;
   shadow: boolean;
-  /** Legacy branch echo; v2 returns null and uses gameRange/effectiveRange instead. */
+  /** v2: the effective expanded range (same values as networkRange below). */
   rule: { minLevel: number; maxLevel: number } | null;
-  /** Legacy branch echo; v2 never computes an organizer-anchored network range. */
+  /** v2: diagnostic representation of the same expanded range; organizerLevel is null. */
   networkRange: GameEligibilityNetworkRange | null;
-  /** v2: gameRange widened by the configured offsets (inclusive, canonical-clamped). */
+  /** Alias of rule, kept for existing consumers. */
   effectiveRange: { minLevel: number; maxLevel: number } | null;
   networkScope: 'ALL_STATIONS';
   /** Legacy policy revision echo; D04 callers also receive policyRevision. */
@@ -256,16 +255,12 @@ export type GameEligibilityResult = {
   mode?: GameRestrictionMode;
   policySource?: 'SETTINGS';
   corridorApplied?: boolean;
-  /** v2: the organizer-selected range saved with the game; null means the game is unrestricted (G02). */
-  gameRange?: { minLevel: number; maxLevel: number } | null;
-  /** v2: the configured network offsets applied to gameRange. */
-  corridor?: GameLevelCorridor | null;
-  /** v2: true when gameMin - lowerOffset fell below the canonical minimum. */
-  clampedLower?: boolean;
-  /** v2: true when gameMax + upperOffset rose above the canonical maximum. */
-  clampedUpper?: boolean;
+  /** v2: the saved organizer range exactly as received; null for G02/unresolved. */
+  individualRange?: { minLevel: number; maxLevel: number } | null;
   /** v2: RESOLVED (range known) or UNRESOLVED (persisted range unreadable). */
-  rangeState?: LevelGameRangeState;
+  individualRuleState?: LevelGameRangeState;
+  /** v2: legacy anchor is not used; always null when present. */
+  anchor?: null;
   reason?: string;
 };
 

@@ -58,9 +58,13 @@ export class GameEligibilityController {
     const tenantId = trainingRestrictionsTenantId();
     if (input.tenantId !== tenantId) throw new ForbiddenException({ code: 'GAME_ELIGIBILITY_TENANT_MISMATCH' });
     if (!input.clientId.trim()) throw new BadRequestException({ code: 'PLAYER_IDENTITY_REQUIRED' });
+    // Legacy compatibility keeps its historical 400 for a malformed individual rule.
+    // v2 uses the saved-range codes in assertRangeContext instead.
     if (
-      (input.minLevel === null) !== (input.maxLevel === null) ||
-      (input.minLevel !== null && input.maxLevel !== null && input.minLevel > input.maxLevel)
+      input.policyContract === undefined &&
+      input.gameContext === undefined &&
+      ((input.minLevel === null) !== (input.maxLevel === null) ||
+        (input.minLevel !== null && input.maxLevel !== null && input.minLevel > input.maxLevel))
     ) {
       throw new BadRequestException({ code: 'LEVEL_RULE_INVALID' });
     }
@@ -69,7 +73,7 @@ export class GameEligibilityController {
     if (input.policyContract === null) {
       throw new BadRequestException({
         code: 'POLICY_CONTRACT_REQUIRED',
-        message: 'policyContract must be level-game-corridor-v2 when the field is present'
+        message: 'policyContract must be level-game-range-expansion-v2 when the field is present'
       });
     }
     // v1 was the organizer-rating-anchor contract. It is retired explicitly: accepting it
@@ -79,7 +83,18 @@ export class GameEligibilityController {
         code: 'POLICY_CONTRACT_RETIRED',
         message:
           'level-game-corridor-v1 used the organizer rating anchor and is retired; ' +
-          'use level-game-corridor-v2 with gameContext.rangeState/gameMin/gameMax'
+          'use level-game-range-expansion-v2 with saved minLevel/maxLevel and individualRuleState'
+      });
+    }
+    if (
+      input.policyContract !== undefined &&
+      input.policyContract !== LEVEL_GAME_POLICY_CONTRACT
+    ) {
+      throw new BadRequestException({
+        code: 'POLICY_CONTRACT_UNSUPPORTED',
+        message:
+          'Unknown policyContract; the only binding contract is ' +
+          LEVEL_GAME_POLICY_CONTRACT
       });
     }
     const d04Context = input.policyContract === LEVEL_GAME_POLICY_CONTRACT
@@ -90,7 +105,7 @@ export class GameEligibilityController {
       this.assertRangeContext(input, d04Context);
     } else if (input.gameContext !== undefined) {
       // A D04 context without the explicit contract marker must not be answered by the
-      // legacy branch: that would silently ignore the range and the range state.
+      // legacy branch: that would silently ignore the saved range and the range state.
       throw new BadRequestException({ code: 'POLICY_CONTRACT_REQUIRED' });
     }
 
@@ -135,30 +150,24 @@ export class GameEligibilityController {
     corridor: { lowerOffset: number; upperOffset: number } | null,
     policyRevision: number
   ): Promise<GameEligibilityResult> {
-    const rangeState = context.rangeState as LevelGameRangeState;
+    const rangeState = context.individualRuleState as LevelGameRangeState;
     const gameRange: LevelRange | null =
-      typeof context.gameMin === 'number' && typeof context.gameMax === 'number'
-        ? { minLevel: context.gameMin, maxLevel: context.gameMax }
+      typeof input.minLevel === 'number' && typeof input.maxLevel === 'number'
+        ? { minLevel: input.minLevel, maxLevel: input.maxLevel }
         : null;
     const result = (
       code: GameEligibilityCode,
       params: {
         level?: number | null;
-        gameRange?: LevelRange | null;
-        effectiveRange?: LevelRange | null;
-        corridor?: { lowerOffset: number; upperOffset: number } | null;
-        clampedLower?: boolean;
-        clampedUpper?: boolean;
+        rule?: LevelRange | null;
+        networkRange?: GameEligibilityNetworkRange | null;
         corridorApplied?: boolean;
         reason?: string;
       } = {}
     ): GameEligibilityResult => {
       const allow =
-        code === 'GUARD_DISABLED' ||
-        code === 'UNRESTRICTED' ||
-        code === 'ELIGIBLE' ||
-        code === 'RANGE_VALIDATED';
-      const echoedRange = params.gameRange === undefined ? gameRange : params.gameRange;
+        code === 'GUARD_DISABLED' || code === 'UNRESTRICTED' || code === 'ELIGIBLE';
+      const effective = params.rule ?? null;
       return {
         schemaVersion: 1 as const,
         requestId: input.requestId,
@@ -171,11 +180,11 @@ export class GameEligibilityController {
         retryable: code === 'SOURCE_UNAVAILABLE',
         enforced: mode === 'ENFORCE',
         shadow: mode === 'SHADOW',
-        // v2 has no individual-rule intersection and no organizer network range. Both
-        // legacy fields are explicitly null so a reader cannot mistake them for v2 data.
-        rule: null,
-        networkRange: null,
-        effectiveRange: params.effectiveRange ?? null,
+        // v2 has no individual-rule intersection: rule is the effective expanded range and
+        // networkRange is the same range as the compatible diagnostic envelope.
+        rule: effective,
+        networkRange: params.networkRange ?? null,
+        effectiveRange: effective,
         networkScope: 'ALL_STATIONS' as const,
         revision: policyRevision,
         policyRevision,
@@ -188,11 +197,9 @@ export class GameEligibilityController {
         mode,
         policySource: 'SETTINGS',
         corridorApplied: params.corridorApplied === true,
-        gameRange: echoedRange,
-        corridor: params.corridor ?? null,
-        clampedLower: params.clampedLower === true,
-        clampedUpper: params.clampedUpper === true,
-        rangeState,
+        individualRange: gameRange,
+        individualRuleState: rangeState,
+        anchor: null,
         ...(params.reason ? { reason: params.reason } : {})
       };
     };
@@ -214,7 +221,7 @@ export class GameEligibilityController {
     // fallback; the participant level is not read because there is nothing to compare.
     // This is checked before the corridor: an unrestricted game does not need a corridor.
     if (gameRange === null) {
-      return result('UNRESTRICTED', { gameRange: null, corridorApplied: false });
+      return result('UNRESTRICTED', { corridorApplied: false });
     }
 
     if (corridor === null) {
@@ -230,14 +237,16 @@ export class GameEligibilityController {
       return result('SOURCE_UNAVAILABLE', { reason: 'GAME_RANGE_UNRESOLVED' });
     }
     const effectiveRange: LevelRange = { minLevel: expansion.minLevel, maxLevel: expansion.maxLevel };
-    const echoedRange: LevelRange = { minLevel: expansion.gameMin, maxLevel: expansion.gameMax };
-    const appliedCorridor = expansion.corridor;
-    const common = {
-      gameRange: echoedRange,
-      effectiveRange,
-      corridor: appliedCorridor,
+    const networkRange: GameEligibilityNetworkRange = {
+      organizerLevel: null,
+      minLevel: expansion.minLevel,
+      maxLevel: expansion.maxLevel,
       clampedLower: expansion.clampedLower,
-      clampedUpper: expansion.clampedUpper,
+      clampedUpper: expansion.clampedUpper
+    };
+    const common = {
+      rule: effectiveRange,
+      networkRange,
       corridorApplied: true
     };
 
@@ -246,7 +255,7 @@ export class GameEligibilityController {
     // the organizer-rating gate the owner removed and could deny a valid 2..3 game to an
     // organizer who is not joining. Participant evaluation starts at JOIN/PROMOTE.
     if (input.action === 'CREATE_GAME') {
-      return result('RANGE_VALIDATED', { ...common });
+      return result('ELIGIBLE', { ...common });
     }
 
     // The current canonical level of the joining participant is the only rating this
@@ -271,69 +280,51 @@ export class GameEligibilityController {
 
   /** LEVEL-D04 v2 wire validation that cannot be expressed by the flat DTO validators. */
   private assertRangeContext(input: EvaluateGameEligibilityDto, context: GameContextDto): void {
-    if (context.rangeState !== 'RESOLVED' && context.rangeState !== 'UNRESOLVED') {
-      throw new BadRequestException({
-        code: 'GAME_CONTEXT_INVALID',
-        message: 'gameContext.rangeState must be RESOLVED or UNRESOLVED'
-      });
-    }
     if (
-      context.organizerClientId !== undefined ||
-      context.anchor !== undefined ||
-      context.individualRuleState !== undefined
+      context.individualRuleState !== 'RESOLVED' &&
+      context.individualRuleState !== 'UNRESOLVED'
     ) {
       throw new BadRequestException({
         code: 'GAME_CONTEXT_INVALID',
-        message:
-          'level-game-corridor-v2 does not accept organizerClientId, anchor or individualRuleState; ' +
-          'send gameContext.rangeState with gameMin/gameMax'
+        message: 'gameContext.individualRuleState must be RESOLVED or UNRESOLVED'
       });
     }
+    // Top-level organizer fields belong to the legacy envelope; v2 uses context metadata.
     if (input.organizerClientId !== undefined || input.organizerPhone !== undefined) {
       throw new BadRequestException({
         code: 'GAME_CONTEXT_INVALID',
         message:
-          'level-game-corridor-v2 does not accept top-level organizerClientId/organizerPhone; ' +
+          'level-game-range-expansion-v2 does not accept top-level organizerClientId/organizerPhone; ' +
           'the joining participant is clientId'
       });
     }
-    if (input.minLevel !== null || input.maxLevel !== null) {
-      throw new BadRequestException({
-        code: 'GAME_CONTEXT_INVALID',
-        message:
-          'level-game-corridor-v2 carries the saved game range in gameContext.gameMin/gameMax; ' +
-          'top-level minLevel/maxLevel are legacy only'
-      });
-    }
-    if (context.gameMin === undefined || context.gameMax === undefined) {
+    if (input.minLevel === undefined || input.maxLevel === undefined) {
       throw new BadRequestException({
         code: 'GAME_RANGE_INVALID',
-        message: 'gameContext.gameMin and gameContext.gameMax are required (null when absent)'
+        message: 'minLevel and maxLevel are required saved game bounds (null when absent)'
       });
     }
-    const gameMin = context.gameMin;
-    const gameMax = context.gameMax;
-    if (gameMin === null && gameMax === null) {
+    if (input.minLevel === null && input.maxLevel === null) {
       // RESOLVED/null/null is an unrestricted game (G02); UNRESOLVED/null/null is an
       // explicitly unreadable range. Both are valid wire shapes.
       return;
     }
-    if (gameMin === null || gameMax === null) {
+    if (input.minLevel === null || input.maxLevel === null) {
       throw new BadRequestException({
         code: 'GAME_RANGE_INVALID',
-        message: 'gameMin and gameMax must both be set or both be null'
+        message: 'minLevel and maxLevel must both be set or both be null'
       });
     }
-    if (context.rangeState !== 'RESOLVED') {
+    if (context.individualRuleState !== 'RESOLVED') {
       throw new BadRequestException({
         code: 'GAME_CONTEXT_INVALID',
-        message: 'UNRESOLVED must be sent with null gameMin/gameMax'
+        message: 'UNRESOLVED must be sent with null minLevel/maxLevel placeholders'
       });
     }
-    if (gameMin > gameMax) {
+    if (input.minLevel > input.maxLevel) {
       throw new BadRequestException({
         code: 'GAME_RANGE_INVALID',
-        message: 'gameMin must be less than or equal to gameMax'
+        message: 'minLevel must be less than or equal to maxLevel'
       });
     }
   }
@@ -363,7 +354,7 @@ export class GameEligibilityController {
     corridor: { lowerOffset: number; upperOffset: number } | null,
     revision: number
   ): Promise<GameEligibilityResult> {
-    const rule = input.minLevel !== null && input.maxLevel !== null
+    const rule = input.minLevel != null && input.maxLevel != null
       ? { minLevel: input.minLevel, maxLevel: input.maxLevel } : null;
     const result = (
       code: GameEligibilityCode,

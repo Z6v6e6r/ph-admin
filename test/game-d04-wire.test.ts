@@ -94,21 +94,19 @@ function v2(extra: Record<string, unknown> = {}) {
     tenantId: tenant,
     clientId: participant,
     phone: '79999999999',
-    minLevel: null,
-    maxLevel: null,
+    minLevel: 2,
+    maxLevel: 3,
     policyContract: LEVEL_GAME_POLICY_CONTRACT,
     gameContext: {
       revision: '2',
-      rangeState: 'RESOLVED',
-      gameMin: 2,
-      gameMax: 3
+      individualRuleState: 'RESOLVED'
     },
     ...extra
   } as any;
 }
 
-function withContext(context: Record<string, unknown>) {
-  const body = v2();
+function withContext(context: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+  const body = v2(extra);
   body.gameContext = { ...body.gameContext, ...context };
   return body;
 }
@@ -184,7 +182,7 @@ test.after(async () => {
   await close?.();
 });
 
-void test('v2 expands the saved range, echoes the binding and never reads the organizer', async () => {
+void test('v2 expands the saved range, echoes the contract and never reads the organizer', async () => {
   const first = await evaluate(v2());
   assert.equal(first.status, 200);
   assert.equal(first.data.policyContract, LEVEL_GAME_POLICY_CONTRACT);
@@ -195,16 +193,21 @@ void test('v2 expands the saved range, echoes the binding and never reads the or
   assert.equal(first.data.mode, 'ENFORCE');
   assert.equal(first.data.policySource, 'SETTINGS');
   assert.equal(first.data.corridorApplied, true);
-  assert.deepEqual(first.data.gameRange, { minLevel: 2, maxLevel: 3 });
-  assert.deepEqual(first.data.corridor, corridor);
+  assert.deepEqual(first.data.individualRange, { minLevel: 2, maxLevel: 3 });
+  assert.equal(first.data.individualRuleState, 'RESOLVED');
+  assert.deepEqual(first.data.rule, { minLevel: 1, maxLevel: 4 });
   assert.deepEqual(first.data.effectiveRange, { minLevel: 1, maxLevel: 4 });
-  assert.equal(first.data.clampedLower, false);
-  assert.equal(first.data.clampedUpper, false);
-  assert.equal(first.data.rule, null);
-  assert.equal(first.data.networkRange, null);
-  assert.equal(first.data.anchor, undefined);
-  assert.equal(first.data.individualRange, undefined);
-  assert.equal(first.data.individualRuleState, undefined);
+  assert.deepEqual(first.data.networkRange, {
+    organizerLevel: null,
+    minLevel: 1,
+    maxLevel: 4,
+    clampedLower: false,
+    clampedUpper: false
+  });
+  assert.equal(first.data.anchor, null);
+  assert.equal(first.data.gameRange, undefined);
+  assert.equal(first.data.corridor, undefined);
+  assert.equal(first.data.rangeState, undefined);
   assert.equal(first.data.decision, 'ALLOW');
   assert.equal(first.data.code, 'ELIGIBLE');
   assert.deepEqual(first.data.player, { level: 3.25, grade: 'C' });
@@ -214,51 +217,76 @@ void test('v2 expands the saved range, echoes the binding and never reads the or
   state.organizerLevel = 5;
   const second = await evaluate(v2());
   assert.equal(second.status, 200);
-  assert.deepEqual(second.data.gameRange, first.data.gameRange);
-  assert.deepEqual(second.data.effectiveRange, first.data.effectiveRange);
+  assert.deepEqual(second.data.rule, first.data.rule);
+  assert.deepEqual(second.data.networkRange, first.data.networkRange);
   assert.deepEqual(ratingCalls, [participant, participant]);
+});
+
+void test('v2 ignores legacy anchor/organizer metadata instead of re-anchoring', async () => {
+  const result = await evaluate(withContext({
+    organizerClientId: organizer,
+    anchor: {
+      ratingNumeric: 7,
+      scale: 'padel-rating-grade-v1',
+      capturedAt: '2026-01-01T10:00:00.000Z'
+    }
+  }));
+  assert.equal(result.status, 200);
+  assert.equal(result.data.code, 'ELIGIBLE');
+  assert.equal(result.data.anchor, null);
+  assert.equal(result.data.networkRange.organizerLevel, null);
+  assert.deepEqual(result.data.rule, { minLevel: 1, maxLevel: 4 });
+  assert.deepEqual(ratingCalls, [participant]);
 });
 
 void test('v2 accepts asymmetric offsets and clamps only at the canonical edge', async () => {
   state.settings = storedSettings('ENFORCE', { lowerOffset: 0.25, upperOffset: 1.5 }, 8);
   state.participantLevel = 5.5;
-  const asymmetric = await evaluate(withContext({ gameMin: 3, gameMax: 4 }));
+  const asymmetric = await evaluate(v2({ minLevel: 3, maxLevel: 4 }));
   assert.equal(asymmetric.status, 200);
-  assert.deepEqual(asymmetric.data.effectiveRange, { minLevel: 2.75, maxLevel: 5.5 });
+  assert.deepEqual(asymmetric.data.rule, { minLevel: 2.75, maxLevel: 5.5 });
 
   state.settings = storedSettings('ENFORCE', corridor, 9);
   state.participantLevel = 7;
-  const clipped = await evaluate(withContext({ gameMin: 6, gameMax: 7 }));
+  const clipped = await evaluate(v2({ minLevel: 6, maxLevel: 7 }));
   assert.equal(clipped.status, 200);
-  assert.deepEqual(clipped.data.effectiveRange, { minLevel: 5, maxLevel: 7 });
-  assert.equal(clipped.data.clampedUpper, true);
-  assert.equal(clipped.data.clampedLower, false);
+  assert.deepEqual(clipped.data.rule, { minLevel: 5, maxLevel: 7 });
+  assert.equal(clipped.data.networkRange.clampedUpper, true);
+  assert.equal(clipped.data.networkRange.clampedLower, false);
 });
 
 void test('v2 keeps the agreed G02 behaviour when the saved range is absent', async () => {
   state.participantLevel = 'missing';
-  const unrestricted = await evaluate(withContext({ gameMin: null, gameMax: null }));
+  const unrestricted = await evaluate(v2({ minLevel: null, maxLevel: null }));
   assert.equal(unrestricted.status, 200);
   assert.equal(unrestricted.data.decision, 'ALLOW');
   assert.equal(unrestricted.data.code, 'UNRESTRICTED');
-  assert.equal(unrestricted.data.gameRange, null);
-  assert.equal(unrestricted.data.effectiveRange, null);
+  assert.equal(unrestricted.data.individualRange, null);
+  assert.equal(unrestricted.data.rule, null);
+  assert.equal(unrestricted.data.networkRange, null);
   assert.equal(unrestricted.data.corridorApplied, false);
   assert.deepEqual(ratingCalls, [], 'an unrestricted game is not denied by a missing level');
 });
 
 void test('v2 refuses an unreadable range and honours OFF without a participant read', async () => {
-  const unresolved = await evaluate(withContext({ rangeState: 'UNRESOLVED', gameMin: null, gameMax: null }));
+  const unresolved = await evaluate(withContext(
+    { individualRuleState: 'UNRESOLVED' },
+    { minLevel: null, maxLevel: null }
+  ));
   assert.equal(unresolved.status, 200);
   assert.equal(unresolved.data.decision, 'DENY');
   assert.equal(unresolved.data.code, 'SOURCE_UNAVAILABLE');
   assert.equal(unresolved.data.retryable, true);
   assert.equal(unresolved.data.reason, 'GAME_RANGE_UNRESOLVED');
+  assert.equal(unresolved.data.individualRuleState, 'UNRESOLVED');
   assert.deepEqual(ratingCalls, []);
 
   state.settings = storedSettings('OFF', corridor, 10);
   state.participantLevel = 'missing';
-  const off = await evaluate(withContext({ rangeState: 'UNRESOLVED', gameMin: null, gameMax: null }));
+  const off = await evaluate(withContext(
+    { individualRuleState: 'UNRESOLVED' },
+    { minLevel: null, maxLevel: null }
+  ));
   assert.equal(off.status, 200);
   assert.equal(off.data.decision, 'ALLOW');
   assert.equal(off.data.code, 'GUARD_DISABLED');
@@ -271,10 +299,10 @@ void test('v2 CREATE validates the saved range without reading the creator level
   const created = await evaluate(v2({ action: 'CREATE_GAME', clientId: organizer }));
   assert.equal(created.status, 200);
   assert.equal(created.data.decision, 'ALLOW');
-  assert.equal(created.data.code, 'RANGE_VALIDATED');
+  assert.equal(created.data.code, 'ELIGIBLE');
   assert.equal(created.data.player, null);
-  assert.deepEqual(created.data.gameRange, { minLevel: 2, maxLevel: 3 });
-  assert.deepEqual(created.data.effectiveRange, { minLevel: 1, maxLevel: 4 });
+  assert.deepEqual(created.data.individualRange, { minLevel: 2, maxLevel: 3 });
+  assert.deepEqual(created.data.rule, { minLevel: 1, maxLevel: 4 });
   assert.deepEqual(ratingCalls, [], 'CREATE never reads the creator/organizer level');
 });
 
@@ -298,8 +326,8 @@ void test('v2 keeps SHADOW as would-deny and ENFORCE as the veto', async () => {
   assert.equal(enforce.data.enforced, true);
 });
 
-void test('v1 is retired explicitly and is never silently answered by v2', async () => {
-  const v1 = evaluate({
+void test('v1 and unknown markers are refused explicitly and never answered by v2', async () => {
+  const v1 = await evaluate({
     ...v2(),
     policyContract: LEVEL_GAME_POLICY_CONTRACT_V1,
     gameContext: {
@@ -309,31 +337,41 @@ void test('v1 is retired explicitly and is never silently answered by v2', async
       individualRuleState: 'RESOLVED'
     }
   });
-  const result = await v1;
-  assert.equal(result.status, 400);
-  assert.equal(result.data.code, 'POLICY_CONTRACT_RETIRED');
+  assert.equal(v1.status, 400);
+  assert.equal(v1.data.code, 'POLICY_CONTRACT_RETIRED');
+
+  const unknown = await evaluate({
+    ...v2(),
+    policyContract: 'level-game-range-expansion-v3'
+  });
+  assert.equal(unknown.status, 400);
+  assert.equal(unknown.data.code, 'POLICY_CONTRACT_UNSUPPORTED');
   assert.deepEqual(ratingCalls, []);
 });
 
-void test('v2 rejects residual v1 fields, top-level rules and partial ranges', async () => {
+void test('v2 rejects top-level legacy organizer fields and malformed saved ranges', async () => {
   const cases: Array<[string, unknown, string]> = [
-    ['anchor', withContext({ anchor: { ratingNumeric: 4, scale: 'padel-rating-grade-v1', capturedAt: '2026-01-01T10:00:00.000Z' } }), 'GAME_CONTEXT_INVALID'],
-    ['null anchor', withContext({ anchor: null }), 'GAME_CONTEXT_INVALID'],
-    ['organizerClientId', withContext({ organizerClientId: organizer }), 'GAME_CONTEXT_INVALID'],
-    ['null organizerClientId', withContext({ organizerClientId: null }), 'GAME_CONTEXT_INVALID'],
-    ['individualRuleState', withContext({ individualRuleState: 'RESOLVED' }), 'GAME_CONTEXT_INVALID'],
-    ['null individualRuleState', withContext({ individualRuleState: null }), 'GAME_CONTEXT_INVALID'],
-    ['top-level rule', v2({ minLevel: 2, maxLevel: 3 }), 'GAME_CONTEXT_INVALID'],
     ['top-level organizer', v2({ organizerClientId: organizer, organizerPhone: '79990000000' }), 'GAME_CONTEXT_INVALID'],
-    ['one-sided lower', withContext({ gameMax: null }), 'GAME_RANGE_INVALID'],
-    ['one-sided upper', withContext({ gameMin: null }), 'GAME_RANGE_INVALID'],
-    ['inverted', withContext({ gameMin: 4, gameMax: 3 }), 'GAME_RANGE_INVALID'],
-    ['unresolved numeric', withContext({ rangeState: 'UNRESOLVED' }), 'GAME_CONTEXT_INVALID']
+    ['missing individualRuleState', (() => { const b = v2(); delete b.gameContext.individualRuleState; return b; })(), 'GAME_CONTEXT_INVALID'],
+    ['UNRESOLVED with numbers', withContext({ individualRuleState: 'UNRESOLVED' }), 'GAME_CONTEXT_INVALID'],
+    ['inverted', v2({ minLevel: 4, maxLevel: 3 }), 'GAME_RANGE_INVALID'],
+    ['unresolved numeric', withContext({ individualRuleState: 'UNRESOLVED' }), 'GAME_CONTEXT_INVALID']
   ];
   for (const [label, body, code] of cases) {
     const result = await evaluate(body);
     assert.equal(result.status, 400, label + ': ' + JSON.stringify(result.data));
     assert.equal(result.data.code, code, label + ': ' + JSON.stringify(result.data));
+  }
+
+  // One-sided or omitted bounds fail the flat DTO before the controller can emit the
+  // typed GAME_RANGE_INVALID code. The contract requires both bounds to be present.
+  for (const [label, body] of [
+    ['one-sided lower', v2({ maxLevel: null })],
+    ['one-sided upper', v2({ minLevel: null })],
+    ['missing bound', (() => { const b = v2(); delete b.minLevel; return b; })()]
+  ] as Array<[string, unknown]>) {
+    const result = await evaluate(body);
+    assert.equal(result.status, 400, label + ': ' + JSON.stringify(result.data));
   }
 });
 
@@ -344,10 +382,9 @@ void test('malformed v2 wire is rejected by the DTO instead of downgraded', asyn
     ['gameContext without policyContract', (() => { const b = v2(); delete b.policyContract; return b; })()],
     ['policyContract with null gameContext', { ...v2(), gameContext: null }],
     ['explicitly null policyContract', (() => { const b = v2(); b.policyContract = null; delete b.gameContext; return b; })()],
-    ['null rangeState', withContext({ rangeState: null })],
-    ['string gameMin', withContext({ gameMin: '2' })],
-    ['too many decimals', withContext({ gameMin: 2.123456 })],
-    ['out of scale', withContext({ gameMax: 8 })]
+    ['string minLevel', v2({ minLevel: '2' })],
+    ['too many decimals', v2({ minLevel: 2.123456 })],
+    ['out of scale', v2({ maxLevel: 8 })]
   ];
   for (const [label, body] of cases) {
     const result = await evaluate(body);
@@ -383,7 +420,7 @@ void test('the legacy envelope remains explicitly non-D04 and keeps its document
   assert.equal(first.data.gameContextRevision, undefined);
 
   // The legacy branch still resolves the organizer live; that is exactly why it is not a
-  // D04 binding and must not be presented as the v2 corridor.
+  // D04 binding and must not be presented as the v2 saved-range policy.
   state.organizerLevel = 5;
   const later = await evaluate(legacy());
   assert.equal(later.status, 200);

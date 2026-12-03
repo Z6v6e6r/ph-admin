@@ -24,8 +24,9 @@
 - Глобальный переключатель имеет ровно три значения: `OFF`, `SHADOW`, `ENFORCE`.
   `OFF` не удаляет сохранённые настройки и не отменяет подтверждённые участия; `SHADOW`
   считает решение, но не блокирует новую запись; `ENFORCE` — действующий режим проверки.
-- Основа политики — **сохранённый диапазон игры** `gameMin…gameMax`, который организатор
-  выбрал при создании (например, числовой `2…3`). Личный рейтинг организатора не участвует.
+- Основа политики — **сохранённый диапазон игры** `minLevel…maxLevel` (в формулах ниже
+  `gameMin/gameMax`), который организатор выбрал при создании (например, числовой `2…3`).
+  Личный рейтинг организатора не участвует.
 - Сетевой коридор задаётся двумя неотрицательными смещениями `lowerOffset` (вниз) и
   `upperOffset` (вверх), от `0` до `6`, точность 5 знаков, и **расширяет** сохранённый
   диапазон игры:
@@ -271,13 +272,13 @@ x-cup-game-restrictions-token: <GAME_RESTRICTIONS_INTEGRATION_TOKEN>
 `POST /api/internal/game-eligibility/evaluate` — единственная точка применения политики.
 Один и тот же endpoint обслуживает два явно разделённых контракта:
 
-- **D04 v2** — запрос с `policyContract: "level-game-corridor-v2"` и обязательным `gameContext`;
+- **D04 v2** — запрос с `policyContract: "level-game-range-expansion-v2"` и обязательным `gameContext`;
 - **legacy compatibility** — прежний envelope без `policyContract`. Он остаётся совместимым, но
   **не является D04 binding**: в ответе нет D04-маркера, а организатор по-прежнему резолвится
   live. D04-managed writer не должен использовать legacy-ответ как разрешение.
 - **v1 retired** — `policyContract: "level-game-corridor-v1"` получает
-  `400 POLICY_CONTRACT_RETIRED`. Старый anchor-based запрос не оценивается и не может быть
-  молча принят за v2.
+  `400 POLICY_CONTRACT_RETIRED`. Любой неизвестный marker получает
+  `400 POLICY_CONTRACT_UNSUPPORTED`, без downgrade в legacy.
 
 D04 v2-запрос (точный wire):
 
@@ -289,14 +290,12 @@ D04 v2-запрос (точный wire):
   "tenantId": "iSkq6G",
   "clientId": "player-123",
   "phone": "79990000000",
-  "minLevel": null,
-  "maxLevel": null,
-  "policyContract": "level-game-corridor-v2",
+  "minLevel": 2,
+  "maxLevel": 3,
+  "policyContract": "level-game-range-expansion-v2",
   "gameContext": {
     "revision": "7",
-    "rangeState": "RESOLVED",
-    "gameMin": 2,
-    "gameMax": 3
+    "individualRuleState": "RESOLVED"
   }
 }
 ```
@@ -305,16 +304,20 @@ D04 v2-запрос (точный wire):
 
 - `policyContract` и `gameContext` обязательны вместе; одно без другого — `400`.
   `gameContext.revision` — непустая server-owned версия exact game/draft.
-- `gameContext.rangeState` обязателен: `RESOLVED` (диапазон достоверен) или `UNRESOLVED`
-  (persisted диапазон нечитаем).
-- `gameContext.gameMin`/`gameMax` — сохранённый организатором диапазон на канонической шкале
-  `1…7`, точность 5 знаков. Оба поля обязаны присутствовать: числа либо `null`.
-  `null/null` — unrestricted-игра (G02); `UNRESOLVED` передаётся только с `null/null`.
-- `gameContext.organizerClientId`, `gameContext.anchor` и `gameContext.individualRuleState`
-  в v2 запрещены (`400 GAME_CONTEXT_INVALID`). Топ-level `minLevel/maxLevel` — только legacy;
-  для v2 они обязаны быть `null`.
-- Одна граница `null`, `gameMin > gameMax`, отсутствие поля или `UNRESOLVED` с числами —
-  `400 GAME_RANGE_INVALID` / `400 GAME_CONTEXT_INVALID`.
+- `minLevel/maxLevel` — **исходный сохранённый диапазон игры** на канонической шкале `1…7`,
+  точность 5 знаков. Оба поля обязаны присутствовать: числа либо `null`.
+  `null/null` — unrestricted-игра (G02). Это не legacy individual rule и не заранее
+  расширенный диапазон.
+- `gameContext.individualRuleState` обязателен: `RESOLVED` (диапазон достоверен) или
+  `UNRESOLVED` (persisted диапазон нечитаем и передан как `null/null` placeholders).
+- `gameContext.anchor` для v2 не обязателен; legacy поле может отсутствовать или быть `null`
+  и **игнорируется**. `gameContext.organizerClientId` остаётся business/ACL metadata и не
+  участвует в формуле. Response всегда отдаёт `anchor: null`; фиктивный snapshot не создаётся.
+- Топ-level `organizerClientId/organizerPhone` относятся к legacy envelope и в v2 отклоняются
+  (`400 GAME_CONTEXT_INVALID`).
+- Одна граница `null`, `minLevel > maxLevel`, отсутствие поля или `UNRESOLVED` с числами —
+  `400 GAME_RANGE_INVALID` / `400 GAME_CONTEXT_INVALID` (часть случаев с отсутствующим полем
+  отклоняется flat DTO validation до контроллера).
 
 D04 v2-ответ (успешный ENFORCE, игра `2…3`, смещения `1/1`):
 
@@ -331,22 +334,20 @@ D04 v2-ответ (успешный ENFORCE, игра `2…3`, смещения 
   "retryable": false,
   "enforced": true,
   "shadow": false,
-  "rule": null,
-  "networkRange": null,
+  "rule": { "minLevel": 1, "maxLevel": 4 },
+  "networkRange": { "organizerLevel": null, "minLevel": 1, "maxLevel": 4, "clampedLower": false, "clampedUpper": false },
   "effectiveRange": { "minLevel": 1, "maxLevel": 4 },
   "networkScope": "ALL_STATIONS",
   "revision": 7,
   "policyRevision": 7,
-  "policyContract": "level-game-corridor-v2",
+  "policyContract": "level-game-range-expansion-v2",
   "gameContextRevision": "7",
   "mode": "ENFORCE",
   "policySource": "SETTINGS",
   "corridorApplied": true,
-  "gameRange": { "minLevel": 2, "maxLevel": 3 },
-  "corridor": { "lowerOffset": 1, "upperOffset": 1 },
-  "clampedLower": false,
-  "clampedUpper": false,
-  "rangeState": "RESOLVED",
+  "individualRange": { "minLevel": 2, "maxLevel": 3 },
+  "individualRuleState": "RESOLVED",
+  "anchor": null,
   "player": { "level": 3.25, "grade": "C" },
   "evaluatedAt": "2026-12-03T10:00:00.000Z"
 }
@@ -357,17 +358,17 @@ D04 v2-ответ (успешный ENFORCE, игра `2…3`, смещения 
 - `clientId` — echo актуального участника; именно его текущий canonical level читается в момент
   запроса. Writer сравнивает clientId со связанным actor вместе с
   `tenantId/activityId/action/requestId/gameContextRevision/policyContract`.
-- `gameRange` — сохранённый диапазон игры (echo контекста), `null` для unrestricted.
-- `effectiveRange` — `gameRange`, расширенный `lowerOffset/upperOffset` и обрезанный шкалой
-  `1…7`; единственный авторитетный диапазон для сравнения с уровнем участника.
-- `corridor` — фактически применённые нормализованные смещения; `corridorApplied=false` при
-  `OFF`, unrestricted, `UNRESOLVED` или отсутствии коридора.
-- `clampedLower/clampedUpper` — была ли обрезка по канонической шкале.
-- `code=RANGE_VALIDATED` возвращается только для `CREATE_GAME` с диапазоном: диапазон и
-  `effectiveRange` допустимы, `player=null`, уровень создателя/организатора не читался.
-  Для `CREATE_GAME` без диапазона сохраняется `UNRESTRICTED`.
-- `anchor` отсутствует; `rule` и `networkRange` всегда `null` в v2. Это намеренная защита
-  от чтения старой anchor-based семантики как новой.
+- `individualRange` — исходный сохранённый диапазон (echo `minLevel/maxLevel`), `null` для G02.
+- `rule` — эффективный расширенный диапазон; `networkRange` — совместимое диагностическое
+  представление того же диапазона (не дополнительное пересечение). `effectiveRange` — alias
+  `rule` для существующих потребителей.
+- `networkRange.organizerLevel` в v2 всегда `null`: organizer anchor не используется.
+  `clampedLower/clampedUpper` показывают обрезку вычисленных границ по шкале.
+- `corridorApplied=true` при успешном расчёте диапазона, включая нулевые offsets; `false` для
+  `OFF`, G02, `UNRESOLVED` и отсутствия коридора при наличии диапазона.
+- `anchor` в v2 всегда `null`; `individualRuleState` — echo `RESOLVED/UNRESOLVED`.
+- `code=ELIGIBLE` для `CREATE_GAME` означает, что сохранённый диапазон допустим; `player=null`,
+  уровень создателя/организатора не читался. Это не participant admission.
 - `policyRevision` — revision авторитетной настройки; `revision` сохранён для совместимости.
   `policySource` у D04 v2 всегда `SETTINGS`.
 
@@ -375,35 +376,32 @@ D04 v2-ответ (успешный ENFORCE, игра `2…3`, смещения 
 
 | Состояние | Ответ D04 v2 |
 | --- | --- |
-| Свежий trusted `OFF` | `ALLOW/GUARD_DISABLED`, `enforced=false`, `shadow=false`, `corridorApplied=false`, `effectiveRange=null`; participant для LEVEL не читается. |
+| Свежий trusted `OFF` | `ALLOW/GUARD_DISABLED`, `enforced=false`, `shadow=false`, `corridorApplied=false`, `rule/networkRange=null`; participant для LEVEL не читается. |
 | Свежий trusted `SHADOW` | тот же расчёт и would-deny, `enforced=false`, `shadow=true`; LEVEL-ошибка наблюдается, но не блокирует команду. |
 | `ENFORCE`, участник без canonical уровня | `LEVEL_UNKNOWN/DENY`, `retryable=false`. |
 | `ENFORCE`, identity conflict | `LEVEL_IDENTITY_CONFLICT/DENY`, без bypass. |
-| `CREATE_GAME` с сохранённым диапазоном | `ALLOW/RANGE_VALIDATED`, `player=null`, диапазон и `effectiveRange` рассчитаны; уровень создателя/организатора не читается. |
+| `CREATE_GAME` с сохранённым диапазоном | `ALLOW/ELIGIBLE`, `player=null`, `rule/networkRange` рассчитаны; уровень создателя/организатора не читается. |
 | Нет сохранённого диапазона (оба `null`) | `ALLOW/UNRESTRICTED`, G02; participant не читается; коридор не требуется. |
 | Диапазон есть, но `UNRESOLVED` / нет corridor (SHADOW или ENFORCE) | `SOURCE_UNAVAILABLE/DENY`, `retryable=true`, reason `GAME_RANGE_UNRESOLVED` или `GAME_CONTEXT_UNRESOLVED`; новых effects 0. Защитный случай нечитаемого persisted-диапазона после валидации — тот же ответ. |
-| Невалидный wire-диапазон (одна граница, `gameMin > gameMax`, отсутствие поля, `UNRESOLVED` с числами) | HTTP `400 GAME_RANGE_INVALID` / `GAME_CONTEXT_INVALID` до любой оценки и до чтения уровня. |
+| Невалидный wire-диапазон (одна граница, `minLevel > maxLevel`, отсутствие поля, `UNRESOLVED` с числами) | HTTP `400 GAME_RANGE_INVALID` / `GAME_CONTEXT_INVALID` либо flat DTO validation 400; до любой оценки и до чтения уровня. |
 | Нет persisted настройки или storage недоступен | HTTP `503` (`GAME_RESTRICTIONS_SETTINGS_UNAVAILABLE` / `GAME_RESTRICTIONS_MODE_UNAVAILABLE`), не `OFF`. |
 
 `CREATE_GAME` использует тот же v2-контракт: writer передаёт выбранный организатором диапазон
-как `gameMin/gameMax`, а ЦУП проверяет сам диапазон под действующей политикой и возвращает
-`ALLOW/RANGE_VALIDATED` с `effectiveRange`. Уровень создателя/организатора при CREATE не
-читается: создание не является JOIN, а личный рейтинг организатора не должен ограничивать
-выбор диапазона. `JOIN_GAME` и `PROMOTE_GAME_WAITLIST` с достоверным диапазоном оценивают
-`clientId` и работают без исторического anchor; при отсутствии обеих границ сохраняется G02
-(unrestricted), без anchor fallback.
-
-Для v2 поля `minLevel/maxLevel` обязаны быть явно `null`. Если они отсутствуют, срабатывает
-DTO-валидация и возвращается HTTP 400 (validation envelope Nest, не policy-код); writer должен
-отправлять явные `null`.
+как `minLevel/maxLevel`, а ЦУП проверяет сам диапазон под действующей политикой и возвращает
+`ALLOW/ELIGIBLE` с `player=null`. Уровень создателя/организатора при CREATE не читается:
+создание не является JOIN, а личный рейтинг организатора не должен ограничивать выбор
+диапазона. Если CREATE впервые записывает организатора участником, его участие проходит
+отдельный `JOIN_GAME` evaluator с текущим уровнем. `JOIN_GAME` и `PROMOTE_GAME_WAITLIST`
+с достоверным диапазоном оценивают `clientId` и работают без исторического anchor; при
+отсутствии обеих границ сохраняется G02 (unrestricted), без anchor fallback.
 
 Обязанности writer'а Codex: передавать точный server-owned `gameContext` с сохранёнными
-`gameMin/gameMax` и `rangeState`, сохранять выбранный организатором диапазон в записи игры,
-уважать `decision` при `enforced=true`, не блокировать при `shadow=true`, не кэшировать
-решение как transferable grant, не пересчитывать уже подтверждённые участия и не подставлять
-личный рейтинг организатора вместо сохранённого диапазона. Для `CREATE_GAME` принимать
-`RANGE_VALIDATED` как разрешение диапазона, а не как проверку участника; участника оценивать
-отдельным `JOIN_GAME`/`PROMOTE_GAME_WAITLIST`.
+`minLevel/maxLevel` и `individualRuleState`, сохранять выбранный организатором диапазон в
+записи игры, уважать `decision` при `enforced=true`, не блокировать при `shadow=true`, не
+кэшировать решение как transferable grant, не пересчитывать уже подтверждённые участия и не
+подставлять личный рейтинг организатора вместо сохранённого диапазона. Для `CREATE_GAME`
+принимать `ALLOW/ELIGIBLE` как разрешение диапазона, а не как проверку участника; участника
+оценивать отдельным `JOIN_GAME`/`PROMOTE_GAME_WAITLIST`.
 
 ## 7. Журнал изменений
 
@@ -506,7 +504,7 @@ npm run build
   как и правила тренировок; `VIVA_TENANT_ID` только возвращается в ответах. Для нескольких
   организаций потребуется ключ `(tenantId)` и миграция.
 - **Исторические игры без диапазона и без якоря.** Для игры с достоверным сохранённым
-  `gameMin/gameMax` исторический рейтинг/anchor организатора не требуется. Если обе границы
+  `minLevel/maxLevel` исторический рейтинг/anchor организатора не требуется. Если обе границы
   отсутствуют, сохраняется G02: игра unrestricted, LEVEL-проверка не применяется, рейтинг
   организатора не реконструируется. Если диапазон помечен `UNRESOLVED` или нечитаем,
   `ENFORCE` отвечает `SOURCE_UNAVAILABLE` / `GAME_RANGE_UNRESOLVED` (retryable), а не
@@ -514,4 +512,4 @@ npm run build
   существующие игры и подтверждённые участия.
 - **Старый v1-контракт.** Любой writer, всё ещё отправляющий `level-game-corridor-v1`, получает
   `400 POLICY_CONTRACT_RETIRED`; это не ошибка транспорта и не повод повторять запрос как v2.
-  Writer обязан перейти на `level-game-corridor-v2` и передавать сохранённый диапазон игры.
+  Writer обязан перейти на `level-game-range-expansion-v2` и передавать сохранённый диапазон игры.
