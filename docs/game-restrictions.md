@@ -363,6 +363,9 @@ D04 v2-ответ (успешный ENFORCE, игра `2…3`, смещения 
 - `corridor` — фактически применённые нормализованные смещения; `corridorApplied=false` при
   `OFF`, unrestricted, `UNRESOLVED` или отсутствии коридора.
 - `clampedLower/clampedUpper` — была ли обрезка по канонической шкале.
+- `code=RANGE_VALIDATED` возвращается только для `CREATE_GAME` с диапазоном: диапазон и
+  `effectiveRange` допустимы, `player=null`, уровень создателя/организатора не читался.
+  Для `CREATE_GAME` без диапазона сохраняется `UNRESTRICTED`.
 - `anchor` отсутствует; `rule` и `networkRange` всегда `null` в v2. Это намеренная защита
   от чтения старой anchor-based семантики как новой.
 - `policyRevision` — revision авторитетной настройки; `revision` сохранён для совместимости.
@@ -376,21 +379,31 @@ D04 v2-ответ (успешный ENFORCE, игра `2…3`, смещения 
 | Свежий trusted `SHADOW` | тот же расчёт и would-deny, `enforced=false`, `shadow=true`; LEVEL-ошибка наблюдается, но не блокирует команду. |
 | `ENFORCE`, участник без canonical уровня | `LEVEL_UNKNOWN/DENY`, `retryable=false`. |
 | `ENFORCE`, identity conflict | `LEVEL_IDENTITY_CONFLICT/DENY`, без bypass. |
-| `ENFORCE`, нет сохранённого диапазона (оба `null`) | `ALLOW/UNRESTRICTED`, G02; participant не читается; коридор не требуется. |
-| `ENFORCE`, диапазон есть, но `UNRESOLVED` / нет corridor / невалидный диапазон | `SOURCE_UNAVAILABLE/DENY`, `retryable=true`, reason `GAME_RANGE_UNRESOLVED` или `GAME_CONTEXT_UNRESOLVED`; новых effects 0. |
+| `CREATE_GAME` с сохранённым диапазоном | `ALLOW/RANGE_VALIDATED`, `player=null`, диапазон и `effectiveRange` рассчитаны; уровень создателя/организатора не читается. |
+| Нет сохранённого диапазона (оба `null`) | `ALLOW/UNRESTRICTED`, G02; participant не читается; коридор не требуется. |
+| Диапазон есть, но `UNRESOLVED` / нет corridor (SHADOW или ENFORCE) | `SOURCE_UNAVAILABLE/DENY`, `retryable=true`, reason `GAME_RANGE_UNRESOLVED` или `GAME_CONTEXT_UNRESOLVED`; новых effects 0. Защитный случай нечитаемого persisted-диапазона после валидации — тот же ответ. |
+| Невалидный wire-диапазон (одна граница, `gameMin > gameMax`, отсутствие поля, `UNRESOLVED` с числами) | HTTP `400 GAME_RANGE_INVALID` / `GAME_CONTEXT_INVALID` до любой оценки и до чтения уровня. |
 | Нет persisted настройки или storage недоступен | HTTP `503` (`GAME_RESTRICTIONS_SETTINGS_UNAVAILABLE` / `GAME_RESTRICTIONS_MODE_UNAVAILABLE`), не `OFF`. |
 
 `CREATE_GAME` использует тот же v2-контракт: writer передаёт выбранный организатором диапазон
-как `gameMin/gameMax`, а ЦУП проверяет `clientId` (создателя/участника) против расширенного
-диапазона. Никакой organizer snapshot не создаётся и не требуется. `JOIN_GAME` и
-`PROMOTE_GAME_WAITLIST` с достоверным диапазоном работают без исторического anchor; при
-отсутствии обеих границ сохраняется G02 (unrestricted), без anchor fallback.
+как `gameMin/gameMax`, а ЦУП проверяет сам диапазон под действующей политикой и возвращает
+`ALLOW/RANGE_VALIDATED` с `effectiveRange`. Уровень создателя/организатора при CREATE не
+читается: создание не является JOIN, а личный рейтинг организатора не должен ограничивать
+выбор диапазона. `JOIN_GAME` и `PROMOTE_GAME_WAITLIST` с достоверным диапазоном оценивают
+`clientId` и работают без исторического anchor; при отсутствии обеих границ сохраняется G02
+(unrestricted), без anchor fallback.
+
+Для v2 поля `minLevel/maxLevel` обязаны быть явно `null`. Если они отсутствуют, срабатывает
+DTO-валидация и возвращается HTTP 400 (validation envelope Nest, не policy-код); writer должен
+отправлять явные `null`.
 
 Обязанности writer'а Codex: передавать точный server-owned `gameContext` с сохранёнными
 `gameMin/gameMax` и `rangeState`, сохранять выбранный организатором диапазон в записи игры,
 уважать `decision` при `enforced=true`, не блокировать при `shadow=true`, не кэшировать
 решение как transferable grant, не пересчитывать уже подтверждённые участия и не подставлять
-личный рейтинг организатора вместо сохранённого диапазона.
+личный рейтинг организатора вместо сохранённого диапазона. Для `CREATE_GAME` принимать
+`RANGE_VALIDATED` как разрешение диапазона, а не как проверку участника; участника оценивать
+отдельным `JOIN_GAME`/`PROMOTE_GAME_WAITLIST`.
 
 ## 7. Журнал изменений
 

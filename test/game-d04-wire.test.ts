@@ -266,6 +266,18 @@ void test('v2 refuses an unreadable range and honours OFF without a participant 
   assert.deepEqual(ratingCalls, []);
 });
 
+void test('v2 CREATE validates the saved range without reading the creator level', async () => {
+  state.participantLevel = 6.5;
+  const created = await evaluate(v2({ action: 'CREATE_GAME', clientId: organizer }));
+  assert.equal(created.status, 200);
+  assert.equal(created.data.decision, 'ALLOW');
+  assert.equal(created.data.code, 'RANGE_VALIDATED');
+  assert.equal(created.data.player, null);
+  assert.deepEqual(created.data.gameRange, { minLevel: 2, maxLevel: 3 });
+  assert.deepEqual(created.data.effectiveRange, { minLevel: 1, maxLevel: 4 });
+  assert.deepEqual(ratingCalls, [], 'CREATE never reads the creator/organizer level');
+});
+
 void test('v2 keeps SHADOW as would-deny and ENFORCE as the veto', async () => {
   state.participantLevel = 6.5;
   state.settings = storedSettings('SHADOW', corridor, 11);
@@ -306,9 +318,13 @@ void test('v1 is retired explicitly and is never silently answered by v2', async
 void test('v2 rejects residual v1 fields, top-level rules and partial ranges', async () => {
   const cases: Array<[string, unknown, string]> = [
     ['anchor', withContext({ anchor: { ratingNumeric: 4, scale: 'padel-rating-grade-v1', capturedAt: '2026-01-01T10:00:00.000Z' } }), 'GAME_CONTEXT_INVALID'],
+    ['null anchor', withContext({ anchor: null }), 'GAME_CONTEXT_INVALID'],
     ['organizerClientId', withContext({ organizerClientId: organizer }), 'GAME_CONTEXT_INVALID'],
+    ['null organizerClientId', withContext({ organizerClientId: null }), 'GAME_CONTEXT_INVALID'],
     ['individualRuleState', withContext({ individualRuleState: 'RESOLVED' }), 'GAME_CONTEXT_INVALID'],
+    ['null individualRuleState', withContext({ individualRuleState: null }), 'GAME_CONTEXT_INVALID'],
     ['top-level rule', v2({ minLevel: 2, maxLevel: 3 }), 'GAME_CONTEXT_INVALID'],
+    ['top-level organizer', v2({ organizerClientId: organizer, organizerPhone: '79990000000' }), 'GAME_CONTEXT_INVALID'],
     ['one-sided lower', withContext({ gameMax: null }), 'GAME_RANGE_INVALID'],
     ['one-sided upper', withContext({ gameMin: null }), 'GAME_RANGE_INVALID'],
     ['inverted', withContext({ gameMin: 4, gameMax: 3 }), 'GAME_RANGE_INVALID'],

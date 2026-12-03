@@ -140,6 +140,23 @@ void test('v2 expands the saved game range by both offsets and clamps to the can
   assert.equal(upperClamp?.clampedLower, false);
   assert.equal(upperClamp?.clampedUpper, true);
 
+  // A real fifth-decimal clip, not just a boundary touch.
+  const precisionClip = expandGameRange(1.00001, 6.99999, {
+    lowerOffset: 0.00002,
+    upperOffset: 0.00002
+  });
+  assert.equal(precisionClip?.minLevel, 1);
+  assert.equal(precisionClip?.maxLevel, 7);
+  assert.equal(precisionClip?.clampedLower, true);
+  assert.equal(precisionClip?.clampedUpper, true);
+
+  // A single-point range is valid and remains a single point with zero offsets.
+  const point = expandGameRange(3, 3, { lowerOffset: 0, upperOffset: 0 });
+  assert.deepEqual(point && { minLevel: point.minLevel, maxLevel: point.maxLevel }, {
+    minLevel: 3,
+    maxLevel: 3
+  });
+
   assert.equal(expandGameRange(3, 4, null), null);
   assert.equal(expandGameRange(4, 3, { lowerOffset: 1, upperOffset: 1 }), null);
   assert.equal(expandGameRange(3, 4, { lowerOffset: -0.5, upperOffset: 1 }), null);
@@ -189,6 +206,27 @@ void test('v2 treats both expanded boundaries as inclusive and the scale edges a
     assert.equal(atMax.code, 'ELIGIBLE');
     assert.deepEqual(atMax.effectiveRange, { minLevel: 5, maxLevel: 7 });
     assert.equal(atMax.clampedUpper, true);
+  });
+});
+
+void test('v2 validates CREATE_GAME without reading the creator or organizer level', async () => {
+  await withEnvironment(async () => {
+    const calls: string[] = [];
+    const created = await controllerFor('ENFORCE', oneStep, { participant: 6.5 }, calls)
+      .evaluate(token, command({ action: 'CREATE_GAME', clientId: 'organizer-client' } as any));
+    assert.equal(created.code, 'RANGE_VALIDATED');
+    assert.equal(created.decision, 'ALLOW');
+    assert.equal(created.player, null);
+    assert.deepEqual(created.gameRange, { minLevel: 2, maxLevel: 3 });
+    assert.deepEqual(created.effectiveRange, { minLevel: 1, maxLevel: 4 });
+    assert.deepEqual(calls, [], 'CREATE must not read the creator/organizer personal rating');
+
+    const promotedCalls: string[] = [];
+    const promoted = await controllerFor('ENFORCE', oneStep, { participant: 6.5 }, promotedCalls)
+      .evaluate(token, command({ action: 'PROMOTE_GAME_WAITLIST' }));
+    assert.equal(promoted.code, 'OUT_OF_RANGE');
+    assert.equal(promoted.decision, 'DENY');
+    assert.deepEqual(promotedCalls, ['participant-client'], 'promotion still evaluates the participant');
   });
 });
 
@@ -361,6 +399,12 @@ void test('v2 rejects any residual v1 anchor fields and a top-level individual r
 
     const withTopLevelRule = command({ minLevel: 2, maxLevel: 3 } as any);
     assert.equal(await rejectedCode(controller.evaluate(token, withTopLevelRule)), 'GAME_CONTEXT_INVALID');
+
+    const withTopLevelOrganizer = command({
+      organizerClientId: 'organizer-client',
+      organizerPhone: '79990000000'
+    } as any);
+    assert.equal(await rejectedCode(controller.evaluate(token, withTopLevelOrganizer)), 'GAME_CONTEXT_INVALID');
   });
 });
 

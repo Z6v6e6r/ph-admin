@@ -180,6 +180,8 @@ export type GameEligibilityCode =
   | 'LEVEL_IDENTITY_CONFLICT'
   | 'SOURCE_UNAVAILABLE'
   | 'GUARD_DISABLED'
+  /** v2 CREATE_GAME: the saved range is admissible under the policy; no participant was evaluated. */
+  | 'RANGE_VALIDATED'
   /** Legacy branch only: the live organizer level could not be resolved. */
   | 'LEVEL_ANCHOR_UNAVAILABLE'
   /** Legacy branch only: the individual game rule does not intersect the old corridor. */

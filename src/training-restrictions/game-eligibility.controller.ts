@@ -153,7 +153,11 @@ export class GameEligibilityController {
         reason?: string;
       } = {}
     ): GameEligibilityResult => {
-      const allow = code === 'GUARD_DISABLED' || code === 'UNRESTRICTED' || code === 'ELIGIBLE';
+      const allow =
+        code === 'GUARD_DISABLED' ||
+        code === 'UNRESTRICTED' ||
+        code === 'ELIGIBLE' ||
+        code === 'RANGE_VALIDATED';
       const echoedRange = params.gameRange === undefined ? gameRange : params.gameRange;
       return {
         schemaVersion: 1 as const,
@@ -237,6 +241,14 @@ export class GameEligibilityController {
       corridorApplied: true
     };
 
+    // CREATE_GAME validates the selected range under the network policy; it does not
+    // evaluate a participant. Using the creator's personal rating here would reintroduce
+    // the organizer-rating gate the owner removed and could deny a valid 2..3 game to an
+    // organizer who is not joining. Participant evaluation starts at JOIN/PROMOTE.
+    if (input.action === 'CREATE_GAME') {
+      return result('RANGE_VALIDATED', { ...common });
+    }
+
     // The current canonical level of the joining participant is the only rating this
     // evaluator reads. A later rating change affects a later JOIN, never a stored decision.
     const participant = await this.resolveParticipantLevel(input);
@@ -275,6 +287,14 @@ export class GameEligibilityController {
         message:
           'level-game-corridor-v2 does not accept organizerClientId, anchor or individualRuleState; ' +
           'send gameContext.rangeState with gameMin/gameMax'
+      });
+    }
+    if (input.organizerClientId !== undefined || input.organizerPhone !== undefined) {
+      throw new BadRequestException({
+        code: 'GAME_CONTEXT_INVALID',
+        message:
+          'level-game-corridor-v2 does not accept top-level organizerClientId/organizerPhone; ' +
+          'the joining participant is clientId'
       });
     }
     if (input.minLevel !== null || input.maxLevel !== null) {
