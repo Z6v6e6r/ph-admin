@@ -347,7 +347,7 @@ export class GameEligibilityController {
     token: string
   ): GameAdmissionEcho | null {
     const admission = input.admissionContext;
-    if (admission === undefined) {
+    if (admission === undefined || admission === null) {
       // A promotion must prove the accepted record; action=PROMOTE alone is not a
       // promotion. A normal JOIN may omit the exception and is evaluated by level.
       if (input.action === 'PROMOTE_GAME_WAITLIST') {
@@ -381,7 +381,7 @@ export class GameEligibilityController {
       }
       // A personal invitation is bound to the invited phone; an anonymous invite let is
       // not a personal grant and must not reach the exception.
-      if (!input.phone || !input.phone.trim()) {
+      if (typeof input.phone !== 'string' || !input.phone.trim()) {
         throw new BadRequestException({
           code: 'ADMISSION_CONTEXT_INVALID',
           message: 'PERSONAL_INVITE requires the invited phone on the request'
@@ -393,10 +393,19 @@ export class GameEligibilityController {
         message: 'ACCEPTED_WAITLIST_PROMOTION is valid only for PROMOTE_GAME_WAITLIST'
       });
     }
-    if (!/^[A-Za-z0-9._:-]{1,200}$/.test(admission.reference)) {
+    if (
+      typeof admission.reference !== 'string' ||
+      !/^[A-Za-z0-9._:-]{1,200}$/.test(admission.reference)
+    ) {
       throw new BadRequestException({
         code: 'ADMISSION_CONTEXT_INVALID',
         message: 'admissionContext.reference must be an opaque server reference'
+      });
+    }
+    if (typeof admission.verifiedAt !== 'string') {
+      throw new BadRequestException({
+        code: 'ADMISSION_CONTEXT_INVALID',
+        message: 'admissionContext.verifiedAt must be a canonical UTC timestamp'
       });
     }
     const canonicalVerifiedAt = admission.verifiedAt.length === 20

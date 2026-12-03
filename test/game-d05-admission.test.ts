@@ -350,6 +350,39 @@ void test('D05: an admission context without the v2 marker never reaches the leg
   });
 });
 
+void test('D05: explicit null or malformed context fails closed, not with a runtime error', async () => {
+  await withEnvironment(async () => {
+    const controller = controllerFor('ENFORCE', oneStep, { participant: 3 });
+
+    const joinWithoutContext = command();
+    (joinWithoutContext as { admissionContext?: unknown }).admissionContext = null;
+    const join = await controller.evaluate(token, joinWithoutContext);
+    assert.equal(join.code, 'ELIGIBLE');
+    assert.equal(join.admission, undefined);
+
+    const promoteWithoutContext = command({ action: 'PROMOTE_GAME_WAITLIST' });
+    (promoteWithoutContext as { admissionContext?: unknown }).admissionContext = null;
+    assert.equal(
+      await rejectedCode(controller.evaluate(token, promoteWithoutContext)),
+      'ADMISSION_CONTEXT_REQUIRED'
+    );
+
+    const badReference = admitted('PERSONAL_INVITE');
+    (badReference.admissionContext as { reference: unknown }).reference = null;
+    assert.equal(
+      await rejectedCode(controller.evaluate(token, badReference)),
+      'ADMISSION_CONTEXT_INVALID'
+    );
+
+    const badVerifiedAt = admitted('PERSONAL_INVITE');
+    (badVerifiedAt.admissionContext as { verifiedAt: unknown }).verifiedAt = 123;
+    assert.equal(
+      await rejectedCode(controller.evaluate(token, badVerifiedAt)),
+      'ADMISSION_CONTEXT_INVALID'
+    );
+  });
+});
+
 void test('D05: OFF and G02 keep their accepted semantics with a valid admission context', async () => {
   await withEnvironment(async () => {
     const offCalls: string[] = [];
