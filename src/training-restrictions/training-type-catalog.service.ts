@@ -9,19 +9,17 @@ import {
 } from '@nestjs/common';
 import {
   VivaAdminService,
-  VivaExerciseTypeCatalog,
   VivaExerciseTypeCatalogError
 } from '../integrations/viva/viva-admin.service';
 import { TrainingRestrictionsRepository } from './training-restrictions.repository';
 import {
   TrainingTypeCatalogEntry,
+  TrainingTypeCatalogRefreshFailure,
   TrainingTypeCatalogSnapshotDocument,
   TrainingTypeCatalogView,
   trainingRestrictionsTenantId
 } from './training-restrictions.types';
 
-const DEFAULT_CATALOG_TTL_MS = 600_000;
-const FAILED_CATALOG_TTL_MS = 30_000;
 const DEFAULT_MAX_ADMISSION_STALENESS_MS = 86_400_000;
 
 export type TrainingTypeCatalogResult = {
@@ -34,59 +32,48 @@ export type TrainingTypeCatalogResult = {
 export class TrainingTypeCatalogService {
   private readonly logger = new Logger(TrainingTypeCatalogService.name);
   private readonly tenantId = trainingRestrictionsTenantId();
-  private readonly ttlMs = this.readPositiveInteger(
-    process.env.TRAINING_TYPE_CATALOG_TTL_MS,
-    DEFAULT_CATALOG_TTL_MS
-  );
   private readonly maxAdmissionStalenessMs = this.readPositiveInteger(
     process.env.TRAINING_TYPE_CATALOG_MAX_STALENESS_MS,
     DEFAULT_MAX_ADMISSION_STALENESS_MS
   );
-  private cached: { result: TrainingTypeCatalogResult; expiresAt: number } | null = null;
-  private inflight: Promise<TrainingTypeCatalogResult> | null = null;
+  private unpublishedFailure: TrainingTypeCatalogRefreshFailure | null = null;
+  private refreshInFlight: Promise<TrainingTypeCatalogResult> | null = null;
 
   constructor(
     private readonly repository: TrainingRestrictionsRepository,
     @Optional() private readonly vivaAdminService?: VivaAdminService
   ) {}
 
-  /**
-   * LEVEL-02 RC-AUTH: the default catalogue refresh is a read, so it only uses existing
-   * Viva authorization and refuses before issuing a credential. An explicit operator
-   * refresh passes allowCredentialIssue, because that action is a deliberate, authorized
-   * request rather than a passive read.
-   */
-  async getCatalog(
-    forceRefresh = false,
-    options: { allowCredentialIssue?: boolean } = {}
-  ): Promise<TrainingTypeCatalogResult> {
-    const now = Date.now();
-    if (!forceRefresh && this.cached && this.cached.expiresAt > now) {
-      return this.cached.result;
+  async getCatalog(): Promise<TrainingTypeCatalogResult> {
+    try {
+      await this.repository.connect();
+      return await this.readStoredCatalog();
+    } catch (error) {
+      return this.unavailable(this.summarizeError(error, 'TRAINING_CATALOG_STORE_UNAVAILABLE'));
     }
-    if (!forceRefresh && this.inflight) {
-      return this.inflight;
+  }
+
+  refreshCatalog(): Promise<TrainingTypeCatalogResult> {
+    if (!this.refreshInFlight) {
+      this.refreshInFlight = this.fetchAndStoreCatalog().finally(() => {
+        this.refreshInFlight = null;
+      });
     }
-    const pending = this.resolveCatalog(forceRefresh, options).finally(() => {
-      if (this.inflight === pending) this.inflight = null;
-    });
-    this.inflight = pending;
-    return pending;
+    return this.refreshInFlight;
   }
 
   async requireGroupType(typeId: number): Promise<TrainingTypeCatalogEntry> {
-    const result = await this.getCatalog(false);
-    return this.selectGroupType(result, typeId);
+    return this.selectGroupType(await this.getCatalog(), typeId);
   }
 
-  /**
-   * Admission path used by the eligibility guard. Only a live provider response is
-   * authority: a cached snapshot is a display/admin fallback, so a missing rule is
-   * never inferred from it, and the guard fails closed until the provider answers.
-   */
   async requireAdmissionGroupType(typeId: number): Promise<TrainingTypeCatalogEntry> {
-    const result = await this.getCatalog(false);
-    this.assertLiveForAdmission(result);
+    const result = await this.getCatalog();
+    if (result.view.source !== 'LIVE') {
+      throw new ServiceUnavailableException({
+        code: 'TRAINING_TYPE_CATALOG_UNAVAILABLE',
+        message: 'Admission requires a fresh, successful Viva catalogue refresh'
+      });
+    }
     return this.selectGroupType(result, typeId);
   }
 
@@ -136,121 +123,100 @@ export class TrainingTypeCatalogService {
     return type;
   }
 
-  private assertLiveForAdmission(result: TrainingTypeCatalogResult): void {
-    if (result.view.source !== 'LIVE') {
-      this.logger.warn(
-        `Training type catalog source=${result.view.source} is not admissible; the guard fails closed`
-      );
-      throw new ServiceUnavailableException({
-        code: 'TRAINING_TYPE_CATALOG_UNAVAILABLE',
-        message: 'Admission requires a live Viva exercise type catalog response'
-      });
-    }
-    const observedAt = Date.parse(String(result.view.observedAt ?? ''));
-    const fetchedAt = Date.parse(String(result.view.fetchedAt ?? ''));
-    const timestamps = [observedAt, fetchedAt].filter((value) => Number.isFinite(value));
-    // Use the oldest known timestamp: a recent fetch of provider data stamped long
-    // ago is still stale evidence. Unknown/future age is not authority either.
-    const oldest = timestamps.length > 0 ? Math.min(...timestamps) : Number.NaN;
-    const ageMs = Number.isFinite(oldest) ? Date.now() - oldest : Number.POSITIVE_INFINITY;
-    if (ageMs >= 0 && ageMs <= this.maxAdmissionStalenessMs) return;
-    this.logger.warn(
-      `Training type catalog live observation age ${Number.isFinite(ageMs) ? ageMs + 'ms' : 'unknown'} ` +
-        `exceeds the admission bound ${this.maxAdmissionStalenessMs}ms; the guard fails closed`
-    );
-    throw new ServiceUnavailableException({
-      code: 'TRAINING_TYPE_CATALOG_UNAVAILABLE',
-      message: 'Viva exercise type catalog observation is outside the admission freshness bound'
-    });
-  }
-
-  private async resolveCatalog(
-    forceRefresh: boolean,
-    options: { allowCredentialIssue?: boolean } = {}
-  ): Promise<TrainingTypeCatalogResult> {
+  private async fetchAndStoreCatalog(): Promise<TrainingTypeCatalogResult> {
     try {
       await this.repository.connect();
     } catch (error) {
       return this.unavailable(this.summarizeError(error, 'TRAINING_CATALOG_STORE_UNAVAILABLE'));
     }
 
-    if (this.vivaAdminService) {
-      try {
-        const live = await this.vivaAdminService.listExerciseTypes({
-          allowCredentialIssue: options.allowCredentialIssue === true
-        });
-        this.assertUsableLiveCatalog(live);
-        const deduped = this.dedupeTypes(live.types);
-        if (deduped.length === 0) {
-          throw new VivaExerciseTypeCatalogError(
-            'VIVA_CATALOG_EMPTY',
-            'the live catalogue has no unambiguous exercise types'
-          );
-        }
-        const snapshot: TrainingTypeCatalogSnapshotDocument = {
-          tenantId: this.tenantId,
-          observedAt: live.observedAt,
-          fetchedAt: new Date().toISOString(),
-          source: 'VIVA',
-          providerRequest: live.request,
-          types: deduped
-        };
-        await this.repository.saveCatalog(snapshot).catch((error) => {
-          this.logger.warn(
-            `Training type catalog snapshot was not stored: ${this.summarizeError(error, 'STORE_FAILED')}`
-          );
-        });
-        return this.remember({
-          view: {
-            source: 'LIVE',
-            tenantId: this.tenantId,
-            observedAt: snapshot.observedAt,
-            fetchedAt: snapshot.fetchedAt,
-            stale: false,
-            errorCode: null
-          },
-          types: snapshot.types,
-          snapshot
-        }, this.ttlMs);
-      } catch (error) {
-        const errorCode = this.summarizeError(error, 'VIVA_UNAVAILABLE');
-        const stored = await this.repository
-          .latestCatalog(this.tenantId)
-          .catch(() => null);
-        if (stored) {
-          return this.remember({
-            view: {
-              source: 'CACHED',
-              tenantId: this.tenantId,
-              observedAt: stored.observedAt,
-              fetchedAt: stored.fetchedAt,
-              stale: true,
-              errorCode
-            },
-            types: stored.types,
-            snapshot: stored
-          }, FAILED_CATALOG_TTL_MS);
-        }
-        return this.unavailable(errorCode);
+    let snapshot: TrainingTypeCatalogSnapshotDocument;
+    try {
+      if (!this.vivaAdminService) {
+        return await this.recordRefreshFailure('VIVA_NOT_CONFIGURED');
       }
+      const live = await this.vivaAdminService.listExerciseTypes();
+      this.assertUsableLiveCatalog(live);
+      snapshot = {
+        tenantId: this.tenantId,
+        observedAt: live.observedAt,
+        fetchedAt: new Date().toISOString(),
+        source: 'VIVA',
+        providerRequest: live.request,
+        types: this.dedupeTypes(live.types)
+      };
+      if (!this.isFresh(snapshot)) {
+        return await this.recordRefreshFailure('TRAINING_CATALOG_STALE');
+      }
+    } catch (error) {
+      return this.recordRefreshFailure(this.summarizeError(error, 'VIVA_UNAVAILABLE'));
     }
 
-    const stored = await this.repository.latestCatalog(this.tenantId).catch(() => null);
-    if (stored) {
-      return this.remember({
-        view: {
-          source: 'CACHED',
-          tenantId: this.tenantId,
-          observedAt: stored.observedAt,
-          fetchedAt: stored.fetchedAt,
-          stale: true,
-          errorCode: 'VIVA_NOT_CONFIGURED'
-        },
-        types: stored.types,
-        snapshot: stored
-      }, FAILED_CATALOG_TTL_MS);
+    try {
+      await this.repository.saveCatalog(snapshot);
+      return await this.readStoredCatalog();
+    } catch (error) {
+      this.logger.warn('Could not persist or read back the Viva training catalog');
+      return this.recordRefreshFailure('TRAINING_CATALOG_STORE_UNAVAILABLE');
     }
-    return this.unavailable('VIVA_NOT_CONFIGURED');
+  }
+
+  private async recordRefreshFailure(errorCode: string): Promise<TrainingTypeCatalogResult> {
+    const failure = { at: new Date().toISOString(), errorCode };
+    try {
+      await this.repository.markCatalogRefreshFailed(this.tenantId, failure);
+      this.unpublishedFailure = null;
+    } catch {
+      this.unpublishedFailure = failure;
+      this.logger.warn('Could not persist the Viva training catalog refresh error');
+    }
+    return this.readStoredCatalog(errorCode).catch(() => this.unavailable(errorCode));
+  }
+
+  private async readStoredCatalog(refreshError?: string): Promise<TrainingTypeCatalogResult> {
+    const snapshot = await this.repository.latestCatalog(this.tenantId);
+    if (!snapshot) return this.unavailable(refreshError ?? this.unpublishedFailure?.errorCode ?? 'TRAINING_CATALOG_NOT_REFRESHED');
+    let errorCode = refreshError ?? snapshot.refreshFailure?.errorCode ?? null;
+    if (snapshot.tenantId !== this.tenantId) {
+      return this.unavailable('VIVA_CATALOG_INVALID');
+    }
+    if (snapshot.source !== 'VIVA') {
+      return this.unavailable(errorCode ?? 'VIVA_CATALOG_INVALID');
+    }
+    try {
+      this.assertUsableLiveCatalog({
+        observedAt: snapshot.observedAt,
+        request: snapshot.providerRequest,
+        types: snapshot.types
+      });
+    } catch (error) {
+      return this.unavailable(refreshError ?? this.summarizeError(error, 'VIVA_CATALOG_INVALID'));
+    }
+    if (this.unpublishedFailure) {
+      if (snapshot.fetchedAt > this.unpublishedFailure.at) this.unpublishedFailure = null;
+      else errorCode ??= this.unpublishedFailure.errorCode;
+    }
+    if (!errorCode && !this.isFresh(snapshot)) errorCode = 'TRAINING_CATALOG_STALE';
+    return {
+      view: {
+        source: errorCode ? 'CACHED' : 'LIVE',
+        tenantId: this.tenantId,
+        observedAt: snapshot.observedAt,
+        fetchedAt: snapshot.fetchedAt,
+        stale: Boolean(errorCode),
+        errorCode
+      },
+      types: snapshot.types,
+      snapshot
+    };
+  }
+
+  private isFresh(snapshot: TrainingTypeCatalogSnapshotDocument): boolean {
+    const now = Date.now();
+    return [snapshot.observedAt, snapshot.fetchedAt].every((timestamp) => {
+      const ageMs = now - Date.parse(timestamp);
+      return ageMs >= 0 && ageMs <= this.maxAdmissionStalenessMs;
+    });
   }
 
   /**
@@ -258,14 +224,18 @@ export class TrainingTypeCatalogService {
    * well-formed and stamped with a usable observation time. A partial or malformed page
    * must never be shown as a successful refresh.
    */
-  private assertUsableLiveCatalog(live: VivaExerciseTypeCatalog): void {
+  private assertUsableLiveCatalog(live: {
+    observedAt: string;
+    request: TrainingTypeCatalogSnapshotDocument['providerRequest'];
+    types: TrainingTypeCatalogEntry[];
+  }): void {
     if (!live || !Array.isArray(live.types)) {
       throw new VivaExerciseTypeCatalogError(
         'VIVA_CATALOG_INVALID',
         'the live catalogue is not a types array'
       );
     }
-    if (live.request?.method !== 'GET') {
+    if (live.request?.method !== 'GET' || live.request.path !== '/api/v1/exercises/types') {
       throw new VivaExerciseTypeCatalogError(
         'VIVA_CATALOG_INVALID',
         'the catalogue read was not GET-only'
@@ -300,7 +270,7 @@ export class TrainingTypeCatalogService {
   }
 
   private unavailable(errorCode: string): TrainingTypeCatalogResult {
-    return this.remember({
+    return {
       view: {
         source: 'UNAVAILABLE',
         tenantId: this.tenantId,
@@ -311,12 +281,7 @@ export class TrainingTypeCatalogService {
       },
       types: [],
       snapshot: null
-    }, FAILED_CATALOG_TTL_MS);
-  }
-
-  private remember(result: TrainingTypeCatalogResult, ttlMs: number): TrainingTypeCatalogResult {
-    this.cached = { result, expiresAt: Date.now() + ttlMs };
-    return result;
+    };
   }
 
   private summarizeError(error: unknown, fallback: string): string {

@@ -61,6 +61,9 @@ function createRepository(seed = null) {
         state.saves += 1;
         state.snapshot = snapshot;
       },
+      markCatalogRefreshFailed: async (tenantId, refreshFailure) => {
+        state.snapshot = { tenantId, ...state.snapshot, refreshFailure };
+      },
       latestCatalog: async () => {
         calls.push('latestCatalog');
         return state.snapshot;
@@ -134,7 +137,7 @@ test('the adapter pages through the whole catalogue and treats typeId as the sam
   // The catalogue consumes the adapter output and persists exactly one deduped snapshot.
   const fake = createRepository();
   const catalogue = new TrainingTypeCatalogService(fake.repository, adapter);
-  const result = await catalogue.getCatalog(true);
+  const result = await catalogue.refreshCatalog();
   assert.equal(result.view.source, 'LIVE');
   assert.equal(result.view.stale, false);
   assert.equal(result.view.errorCode, null);
@@ -143,7 +146,7 @@ test('the adapter pages through the whole catalogue and treats typeId as the sam
   assert.equal(fake.state.snapshot.providerRequest.method, 'GET');
   assert.equal(fake.state.snapshot.providerRequest.pages, 3);
   assert.equal(new Set(fake.state.snapshot.types.map((entry) => entry.typeId)).size, 6);
-  assert.deepEqual(fake.calls, ['connect', 'saveCatalog'], 'a catalogue refresh never touches rule storage');
+  assert.deepEqual(fake.calls, ['connect', 'saveCatalog', 'latestCatalog'], 'a catalogue refresh never touches rule storage');
   assert.equal((await catalogue.requireAdmissionGroupType(605)).name, 'Падел групповая тренировка (новое имя)');
   assert.equal((await catalogue.requireAdmissionGroupType(3002)).format, 'GROUP');
   restoreFetch();
@@ -166,7 +169,7 @@ test('a truncated provider answer fails closed instead of becoming a LIVE catalo
 
   const fake = createRepository();
   const catalogue = new TrainingTypeCatalogService(fake.repository, adapter);
-  const missing = await catalogue.getCatalog(true);
+  const missing = await catalogue.refreshCatalog();
   assert.equal(missing.view.source, 'UNAVAILABLE');
   assert.equal(missing.view.errorCode, 'VIVA_CATALOG_INCOMPLETE');
   assert.equal(fake.state.saves, 0, 'an incomplete answer never replaces the stored snapshot');
@@ -182,7 +185,7 @@ test('a truncated provider answer fails closed instead of becoming a LIVE catalo
     ]
   });
   const cached = new TrainingTypeCatalogService(seeded.repository, adapter);
-  const cachedResult = await cached.getCatalog(true);
+  const cachedResult = await cached.refreshCatalog();
   assert.equal(cachedResult.view.source, 'CACHED');
   assert.equal(cachedResult.view.errorCode, 'VIVA_CATALOG_INCOMPLETE');
   assert.equal(cachedResult.types.length, 1, 'the last accepted snapshot is preserved');
@@ -198,7 +201,7 @@ test('an empty or malformed provider answer is never a LIVE catalogue', async ()
     (error) => error?.code === 'VIVA_CATALOG_EMPTY'
   );
   const emptyCatalogue = new TrainingTypeCatalogService(createRepository().repository, emptyAdapter);
-  const emptyResult = await emptyCatalogue.getCatalog(true);
+  const emptyResult = await emptyCatalogue.refreshCatalog();
   assert.equal(emptyResult.view.source, 'UNAVAILABLE');
   assert.equal(emptyResult.view.errorCode, 'VIVA_CATALOG_EMPTY');
   assert.throws(
@@ -217,7 +220,7 @@ test('an empty or malformed provider answer is never a LIVE catalogue', async ()
     (error) => error?.code === 'VIVA_CATALOG_INVALID'
   );
   const malformedCatalogue = new TrainingTypeCatalogService(createRepository().repository, malformedAdapter);
-  const malformedResult = await malformedCatalogue.getCatalog(true);
+  const malformedResult = await malformedCatalogue.refreshCatalog();
   assert.equal(malformedResult.view.source, 'UNAVAILABLE');
   assert.equal(malformedResult.view.errorCode, 'VIVA_CATALOG_INVALID');
   assert.throws(

@@ -188,8 +188,9 @@ entitlement reserve, создания exercise/booking, покупки прав�
 - `idempotencyKey` уникален; повтор возвращает `replayed=true` без второго события.
 - Rule = `{ typeId, minLevel, maxLevel, revision, schemaVersion, updatedAt, updatedBy, lastEventId }`.
   Персональные данные и телефоны не хранятся.
-- Каталог: `LIVE` → `CACHED` (stale) → `UNAVAILABLE`. Правила по сохранённым ID
-  видны в админке при CACHED; при UNAVAILABLE admin write отклоняется.
+- `LIVE` — сохранённый успешный ответ после кнопки «Обновить» в пределах срока свежести.
+  `CACHED` — снимок после сбоя обновления или за пределами срока свежести. При `UNAVAILABLE`
+  нет пригодных данных каталога и изменение правила отклоняется. Правила по сохранённым ID видны при CACHED.
 - Admission использует **только LIVE**: CACHED (даже свежий) и UNAVAILABLE дают
   `SOURCE_UNAVAILABLE` (retryable) и никогда не выводят отсутствие правила. Дополнительно
   возраст LIVE-наблюдения (`TRAINING_TYPE_CATALOG_MAX_STALENESS_MS`, default 86400000;
@@ -201,7 +202,7 @@ entitlement reserve, создания exercise/booking, покупки прав�
   `VIVA_CATALOG_INCOMPLETE`/`VIVA_CATALOG_INVALID`/`VIVA_CATALOG_EMPTY` и никогда не `LIVE`.
   Транспорт дополнительно отказывает на редиректе (`VIVA_CATALOG_REDIRECT`) и при
   отсутствии действующей авторизации до token POST (`VIVA_CATALOG_AUTH_UNAVAILABLE`);
-  admission-guard и пассивное чтение никогда не выпускают токен Viva.
+  кнопка никогда не выпускает токен Viva, а admission и пассивное чтение используют Mongo без вызовов Viva.
 - Тип без правила = unrestricted только если тип найден в каталоге, не deleted и GROUP.
 - Переименование типа не меняет правило (ключ typeId). Удалённый тип не переносит правило
   на другой ID; правило остаётся видимым в админке как orphan.

@@ -82,6 +82,8 @@ export type TrainingTypeCatalogEntry = {
   directionCount: number;
 };
 
+export type TrainingTypeCatalogRefreshFailure = { at: string; errorCode: string };
+
 export type TrainingTypeCatalogSnapshotDocument = {
   tenantId: string;
   observedAt: string;
@@ -92,7 +94,17 @@ export type TrainingTypeCatalogSnapshotDocument = {
     path: string;
     query: string;
   };
+  refreshFailure?: TrainingTypeCatalogRefreshFailure;
   types: TrainingTypeCatalogEntry[];
+};
+
+export type TrainingTypeCatalogRecord = TrainingTypeCatalogSnapshotDocument | {
+  tenantId: string;
+  source?: never;
+  observedAt: null;
+  fetchedAt: null;
+  types: [];
+  refreshFailure: TrainingTypeCatalogRefreshFailure;
 };
 
 export type TrainingTypeCatalogSource = 'LIVE' | 'CACHED' | 'UNAVAILABLE';

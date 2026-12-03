@@ -60,6 +60,9 @@ function memoryRepository(seed = null) {
         state.saves += 1;
         state.snapshot = structuredClone(snapshot);
       },
+      markCatalogRefreshFailed: async (tenantId, refreshFailure) => {
+        state.snapshot = { tenantId, ...state.snapshot, refreshFailure };
+      },
       latestCatalog: async () => (state.snapshot ? structuredClone(state.snapshot) : null)
     }
   };
@@ -108,27 +111,21 @@ test('RC-AUTH: existing static authorization still reads the catalogue', async (
   assert.equal(catalog.request.method, 'GET');
 });
 
-test('RC-AUTH: only the explicit operator refresh may acquire a credential', async () => {
+test('D03: the operator refresh uses a warm credential and never issues one when cold', async () => {
   configure({ base: 'https://viva.test', dynamic: true });
-  const calls = [];
-  globalThis.fetch = async (input, init = {}) => {
-    const url = new URL(String(input));
-    calls.push({ path: url.pathname, method: init.method ?? 'GET' });
-    if (url.pathname === '/synthetic-token') {
-      return Response.json({ access_token: 'synthetic-access', expires_in: 3600 });
-    }
-    return Response.json({ content: [row()], number: 0, last: true, totalElements: 1 });
-  };
+  const calls = stubProvider([{ content: [row()], number: 0, last: true, totalElements: 1 }]);
+  const adapter = new VivaAdminService();
+  const catalogue = new TrainingTypeCatalogService(memoryRepository().repository, adapter);
 
-  const catalogue = new TrainingTypeCatalogService(memoryRepository().repository, new VivaAdminService());
-  const strict = await catalogue.getCatalog(true);
-  assert.equal(strict.view.source, 'UNAVAILABLE');
-  assert.equal(strict.view.errorCode, 'VIVA_CATALOG_AUTH_UNAVAILABLE');
-  assert.deepEqual(calls, [], 'a passive refresh never issues a credential');
+  const cold = await catalogue.refreshCatalog();
+  assert.equal(cold.view.source, 'UNAVAILABLE');
+  assert.equal(cold.view.errorCode, 'VIVA_CATALOG_AUTH_UNAVAILABLE');
+  assert.deepEqual(calls, [], 'an explicit cold refresh attempts no token POST or other provider call');
 
-  const refreshed = await catalogue.getCatalog(true, { allowCredentialIssue: true });
+  adapter.tokenCache = { value: 'synthetic-access', expiresAt: Date.now() + 60_000 };
+  const refreshed = await catalogue.refreshCatalog();
   assert.equal(refreshed.view.source, 'LIVE');
-  assert.deepEqual(calls.map((call) => call.method), ['POST', 'GET']);
+  assert.deepEqual(calls, [{ path: '/api/v1/exercises/types', method: 'GET', page: 0 }]);
 });
 
 test('RC-REDIRECT: a same-origin redirect to another path is refused without a second request', async () => {
@@ -211,13 +208,34 @@ test('RC-REPEATED-PAGE: two answers to page zero never become a complete catalog
     types: [{ typeId: 605, name: 'retained', format: 'GROUP', deleted: false, showToUser: true, directionCount: 2 }]
   });
   const catalogue = new TrainingTypeCatalogService(stored.repository, new VivaAdminService());
-  const result = await catalogue.getCatalog(true, { allowCredentialIssue: true });
+  const result = await catalogue.refreshCatalog();
 
   assert.equal(calls.length, 2);
   assert.notEqual(result.view.source, 'LIVE', 'two observations of page zero are not two pages');
   assert.equal(result.view.errorCode, 'VIVA_CATALOG_INCOMPLETE');
   assert.equal(stored.state.saves, 0, 'a repeated page never replaces the stored snapshot');
   assert.equal(result.types[0].typeId, 605);
+});
+
+test('a provider cannot end early or shrink its declared page or record totals', async () => {
+  configure();
+  for (const pages of [
+    [{ content: [row()], number: 0, last: true, totalPages: 2 }],
+    [
+      { content: [row()], number: 0, last: false, totalPages: 3 },
+      { content: [row(847)], number: 1, last: true, totalPages: 2 }
+    ],
+    [
+      { content: [row()], number: 0, last: false, totalElements: 3 },
+      { content: [row(847)], number: 1, last: true, totalElements: 2 }
+    ]
+  ]) {
+    stubProvider(pages);
+    const stored = memoryRepository();
+    const result = await new TrainingTypeCatalogService(stored.repository, new VivaAdminService()).refreshCatalog();
+    assert.equal(result.view.errorCode, 'VIVA_CATALOG_INCOMPLETE');
+    assert.equal(stored.state.saves, 0);
+  }
 });
 
 test('RC-DIRECTION-COUNT: the normalised direction count survives both shapes', () => {
@@ -235,7 +253,7 @@ test('the catalogue still keeps legitimate cross-page duplicates and resolves th
   ]);
   const stored = memoryRepository();
   const catalogue = new TrainingTypeCatalogService(stored.repository, new VivaAdminService());
-  const result = await catalogue.getCatalog(true);
+  const result = await catalogue.refreshCatalog();
 
   assert.equal(result.view.source, 'LIVE');
   assert.deepEqual(result.types.map((type) => type.typeId), [605, 847, 999]);
