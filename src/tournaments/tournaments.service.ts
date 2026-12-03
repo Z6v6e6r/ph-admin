@@ -1833,8 +1833,7 @@ export class TournamentsService {
       if (!gender.ok) return { ok: false, code: gender.code, message: gender.message,
         tournament: publicTournament, client: normalizedClient, access,
         missingFields: [], waitlistAllowed: false, payment };
-      const occupied = tournament.participants.length + this.getPendingJoinPayments(tournament)
-        .filter(item => this.isCapacityHoldingPendingJoinPayment(item)).length;
+      const occupied = this.occupiedTournamentSeats(tournament);
       const sourceProvider = this.resolveSourceTournamentProvider(tournament);
       const secureFreeSupported = sourceProvider === 'VIVA' && isTournamentLevelRestricted(tournament) && !!this.vivaAdminService;
       if (gender.decision.gender !== 'MIXED' && !payment.required
@@ -2116,10 +2115,7 @@ export class TournamentsService {
     });
 
     const maxPlayers = Math.max(2, Number(tournament.maxPlayers || 0) || 8);
-    const reservedPaymentSeats = this.getPendingJoinPayments(tournament).filter(
-      (item) => this.isCapacityHoldingPendingJoinPayment(item)
-    ).length;
-    if (!pendingFree && tournament.participants.length + reservedPaymentSeats >= maxPlayers) {
+    if (!pendingFree && this.occupiedTournamentSeats(tournament) >= maxPlayers) {
       this.assertTournamentOwnerNewOperationsOpen();
       const nextWaitlist: TournamentParticipant[] = [
         ...tournament.waitlist,
@@ -4600,12 +4596,25 @@ export class TournamentsService {
   }
 
   private publicTournamentDetails(details: Tournament['details']): Tournament['details'] {
-    const source = this.toRecord(details?.booking);
-    if (!details || !source) return details;
-    const booking = { ...source };
-    // Durable owner commands and receipts contain private payment/identity data.
-    delete booking.pendingJoinPayments;
-    return { ...details, booking };
+    if (!details) return details;
+    const result = { ...details };
+    const source = this.toRecord(details.booking);
+    if (source) {
+      const booking = { ...source };
+      // Durable owner commands and receipts contain private payment/identity data.
+      delete booking.pendingJoinPayments;
+      result.booking = booking;
+    }
+    const snapshot = this.toRecord(details.sourceTournamentSnapshot);
+    if (Array.isArray(snapshot?.participants)) {
+      result.sourceTournamentSnapshot = { ...snapshot, participants: snapshot.participants.map((row) => {
+        const participant = this.toRecord(row);
+        if (!participant) return row;
+        const { vivaBookingId, ...display } = participant;
+        return display;
+      }) };
+    }
+    return result;
   }
 
   private toLkCompatibleTournament(tournament: Tournament): Tournament {
@@ -4631,8 +4640,9 @@ export class TournamentsService {
       ?? this.pickNullableString(participant.avatar)
       ?? this.pickNullableString(participant.photo);
 
+    const { vivaBookingId, ...display } = participant;
     return {
-      ...participant,
+      ...display,
       levelLabel: levelLabel ?? undefined,
       level: levelLabel ?? undefined,
       ratingLabel: levelLabel ?? undefined,
@@ -5734,15 +5744,20 @@ export class TournamentsService {
     const emittedPaid = new Set<string>();
     for (const participant of sourceRoster) {
       const phone = this.normalizePhone(participant.phone);
-      const bookingId = this.pickString(this.toRecord(participant)?.vivaBookingId);
-      if (reserved.some(payment => bookingId && payment.copayBookingId
-        ? payment.copayBookingId === bookingId : payment.phone === phone)) continue;
+      const bookingId = participant.vivaBookingId;
+      if (!(bookingId && participant.paymentStatus === 'PAID') && reserved.some(payment => {
+        const reservedBookingId = payment.copayBookingId ?? payment.providerBookingId;
+        if (bookingId) return reservedBookingId === bookingId;
+        if (payment.clientId && participant.id) return payment.clientId === participant.id;
+        return Boolean(phone) && payment.phone === phone;
+      })) continue;
       const settled = paidCopay.find(player => bookingId
         ? completedCopays.get(player.id ?? '') === bookingId : this.normalizePhone(player.phone) === phone);
       if (!settled) sourceParticipants.push(participant);
       else if (!emittedPaid.has(settled.id ?? '')) {
         emittedPaid.add(settled.id ?? '');
-        sourceParticipants.push(settled);
+        sourceParticipants.push({ ...settled, name: settled.name === 'Player' ? participant.name : settled.name,
+          avatarUrl: settled.avatarUrl ?? participant.avatarUrl });
       }
     }
     const hiddenCarriers = sourceRoster.length - sourceParticipants.length;
@@ -6104,6 +6119,7 @@ export class TournamentsService {
     const status = this.pickString(record.status);
     return {
       id: this.pickString(record.id) ?? undefined,
+      ...(this.pickString(record.vivaBookingId) ? { vivaBookingId: this.pickString(record.vivaBookingId) } : {}),
       name,
       phone: this.normalizePhone(record.phone) ?? undefined,
       levelLabel: this.pickString(record.levelLabel) ?? undefined,
@@ -6305,7 +6321,7 @@ export class TournamentsService {
     return { ...target, actor };
   }
 
-  private async readCheckoutTarget(exerciseRef: string, actorTenantKey: string) {
+  async readCheckoutTarget(exerciseRef: string, actorTenantKey: string) {
     this.ensurePersistenceEnabled();
     const target = await this.tournamentsPersistence.findCheckoutTournamentByExerciseId(exerciseRef);
     if (!target) throw new NotFoundException({ code: 'TOURNAMENT_TARGET_UNMAPPED' });
@@ -7608,6 +7624,15 @@ export class TournamentsService {
       && this.isPendingJoinPaymentBoundToTournament(pending, tournament, normalizedPhone)
       && Boolean(pending.checkoutUrl && this.isHttpUrl(pending.checkoutUrl))
       && this.isFutureIsoDateTime(pending.paymentExpiresAt);
+  }
+
+  private occupiedTournamentSeats(tournament: CustomTournament): number {
+    const booked = new Set(tournament.participants.flatMap(participant =>
+      participant.vivaBookingId ? [participant.vivaBookingId] : []));
+    return tournament.participants.length + this.getPendingJoinPayments(tournament).filter(payment => {
+      const bookingId = payment.copayBookingId ?? payment.providerBookingId;
+      return this.isCapacityHoldingPendingJoinPayment(payment) && (!bookingId || !booked.has(bookingId));
+    }).length;
   }
 
   private isCapacityHoldingPendingJoinPayment(pending: PendingJoinPayment): boolean {

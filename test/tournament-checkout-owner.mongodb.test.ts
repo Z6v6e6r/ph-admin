@@ -649,6 +649,112 @@ async function main() {
       assert.equal(afterView.participants.length, 2);
       assert.equal(afterView.participants.filter((player: Row) => player.paymentStatus === 'PAID').length, 1);
     });
+    await check('server settles an exact paid copay without a user session and retires only an exactly cancelled refunded hold', async () => {
+      const now = new Date('2032-05-01T10:00:00Z');
+      const token = 'Bearer synthetic-token';
+      const integration = 'synthetic-owner-token';
+      const providerActors = new Map<string, { exerciseId: string; receipt: Row; booking: Row; transaction: Row }>();
+      for (const [name, number] of [['offline-paid', 491], ['offline-refunded', 492]] as const) {
+        const exerciseId = 'exercise-' + name;
+        const f = owner(number);
+        await seedLastSeat(name);
+        await collection.updateOne({ id: name }, { $set: { startsAt: '2032-05-01T15:00:00Z' } });
+        const grant = await f.service.subscriptionAdmission(exerciseId, token, subscription('offline-' + name));
+        const receipt = { transactionId: 'original-tx-' + name, amountMinor: 200000 };
+        const booking = { id: 'original-booking-' + name, exerciseId, clientId: actor(number).clientId,
+          isCancelled: false, transactionId: receipt.transactionId };
+        await f.service.completeSubscription(exerciseId, token, integration, {
+          ...subscription('offline-' + name), ownerOperationId: grant.operationId, bookingId: booking.id, payment: receipt
+        }, true);
+        providerActors.set(name, { exerciseId, receipt, booking, transaction: {
+          id: receipt.transactionId, status: 'WAITING', sum: 400000, discount: 200000, toPay: 200000,
+          client: { id: booking.clientId }, organization: { currency: 'RUB' },
+          products: [{ paymentBookingIds: [booking.id] }], refundSum: 0
+        } });
+      }
+      const paid = providerActors.get('offline-paid')!;
+      const refunded = providerActors.get('offline-refunded')!;
+      const replacement: Row = { ...refunded.booking, id: 'independent-paid-booking', transactionId: 'independent-tx' };
+      let activePaid = [paid.booking];
+      let history: Row = { ...refunded.booking, isCancelled: true };
+      let beforeActivePaidRead: (() => Promise<unknown>) | undefined;
+      const provider = {
+        readTournamentCopayTransaction: async (id: string) => {
+          const value = [...providerActors.values()].find(c => c.receipt.transactionId === id);
+          assert.ok(value);
+          return clone(value.transaction);
+        },
+        readActiveExerciseBookings: async (id: string) => {
+          if (id !== paid.exerciseId) return [replacement];
+          await beforeActivePaidRead?.();
+          return clone(activePaid);
+        },
+        readClientBookingHistory: async (id: string) => {
+          assert.equal(id, refunded.booking.clientId);
+          return new Map([[history.id, clone(history)]]);
+        }
+      } as unknown as VivaAdminService;
+      const c = owner(491);
+      const runner = () => {
+        const service = new TournamentCheckoutService(c.tournaments, c.repo, provider);
+        (service as any).http = async () => { throw Error('A server reconciliation must not call end-user routes'); };
+        return service.reconcilePendingSubscriptionCopays(now);
+      };
+      const roster = await c.repo.findCustomTournamentBySlug('offline-refunded');
+      assert.ok(roster);
+      const display = c.tournaments.mergeCustomWithSourceTournament(roster, { source: 'VIVA', participants: [
+        ...roster.participants, { id: replacement.clientId, name: 'New paid participant',
+          phone: actor(492).phoneNorm, vivaBookingId: replacement.id, status: 'REGISTERED', paymentStatus: 'PAID' }
+      ] });
+      assert.equal(display.participants.filter((p: Row) => p.vivaBookingId === replacement.id).length, 1);
+      const paidTournament = await c.repo.findCustomTournamentBySlug('offline-paid');
+      assert.ok(paidTournament);
+      const paidRoster = c.tournaments.mergeCustomWithSourceTournament(paidTournament, { source: 'VIVA', participants: [
+        ...paidTournament.participants, { id: paid.booking.clientId, name: 'Paid participant',
+          phone: actor(491).phoneNorm, vivaBookingId: paid.booking.id, status: 'REGISTERED', paymentStatus: 'PAID' }
+      ] });
+      assert.equal(c.tournaments.occupiedTournamentSeats(paidRoster), 2);
+      const unverifiedRoster = c.tournaments.mergeCustomWithSourceTournament(paidTournament, { source: 'VIVA', participants: [
+        ...paidTournament.participants, { id: paid.booking.clientId, name: 'Unconfirmed Viva participant',
+          phone: actor(491).phoneNorm, paymentStatus: 'PAID' }
+      ] });
+      assert.equal(unverifiedRoster.participants.filter((p: Row) => p.id === paid.booking.clientId).length, 0);
+      assert.equal(c.tournaments.occupiedTournamentSeats(unverifiedRoster), 2);
+      assert.equal(c.tournaments.toPublicView(paidRoster).participants.some((p: Row) => p.vivaBookingId), false);
+      assert.equal(c.tournaments.toLkCompatibleTournament(paidRoster).details.sourceTournamentSnapshot.participants
+        .some((p: Row) => p.vivaBookingId), false);
+
+      assert.deepEqual(await runner(), { checked: 2, completed: 0, cancelled: 0 });
+      paid.transaction.status = 'PAID';
+      activePaid = [{ ...paid.booking, transactionId: 'wrong-transaction' }];
+      refunded.transaction.status = 'REFUND';
+      refunded.transaction.refundSum = 199999;
+      assert.deepEqual(await runner(), { checked: 2, completed: 0, cancelled: 0 });
+      activePaid = [paid.booking];
+      paid.transaction.transactionRefunds = [{ status: 'REFUNDED' }];
+      assert.deepEqual(await runner(), { checked: 2, completed: 0, cancelled: 0 });
+      delete paid.transaction.transactionRefunds;
+      activePaid = [paid.booking, paid.booking];
+      refunded.transaction.refundSum = 200000;
+      history = { ...history, exerciseId: 'other-exercise' };
+      assert.deepEqual(await runner(), { checked: 2, completed: 0, cancelled: 0 });
+
+      activePaid = [paid.booking];
+      beforeActivePaidRead = () => collection.updateOne({ id: 'offline-paid' }, { $set: { archived: true } });
+      assert.deepEqual(await runner(), { checked: 2, completed: 0, cancelled: 0 });
+      await collection.updateOne({ id: 'offline-paid' }, { $unset: { archived: '' } });
+      beforeActivePaidRead = undefined;
+      history = { ...history, exerciseId: refunded.exerciseId };
+      await Promise.all([runner(), runner()]);
+      const paidResult = (await collection.findOne({ id: 'offline-paid' }))!;
+      assert.equal(paidResult.details.booking.pendingJoinPayments[0].state, 'OWNER_COMPLETED');
+      assert.equal(paidResult.participants.filter((p: Row) => p.vivaBookingId === paid.booking.id && p.paymentStatus === 'PAID').length, 1);
+      const refundResult = (await collection.findOne({ id: 'offline-refunded' }))!;
+      assert.equal(refundResult.details.booking.pendingJoinPayments[0].state, 'OWNER_CANCELLED');
+      assert.equal(refundResult.details.booking.pendingJoinPayments[0].providerBookingId, refunded.booking.id);
+      assert.equal(refundResult.participants.length, 1);
+      assert.deepEqual(await runner(), { checked: 0, completed: 0, cancelled: 0 });
+    });
     await check('exact cancelled booking with a pending payment releases its only held seat', async () => {
       const name = 'paid-cancelled-before-completion';
       await seedLastSeat(name);

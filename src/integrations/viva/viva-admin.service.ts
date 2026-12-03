@@ -1939,6 +1939,10 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }
 
   async readResidency7291BookingHistory(clientId: string): Promise<Map<string, Record<string, unknown>>> {
+    return this.readClientBookingHistory(clientId);
+  }
+
+  async readClientBookingHistory(clientId: string): Promise<Map<string, Record<string, unknown>>> {
     exactProviderId([clientId]);
     const read = await this.residencyAdminReader(Date.now() + 8000);
     return this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/bookings`,

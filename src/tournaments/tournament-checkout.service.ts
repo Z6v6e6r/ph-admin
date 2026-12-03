@@ -137,7 +137,7 @@ function residencyPaymentEvidence(value: unknown, transactionId: string, operati
     ...(deadlines.length > 0 ? { paymentExpiresAt: new Date(Math.min(...deadlines)).toISOString() } : {}) };
 }
 
-function matchesCopayTransaction(transaction: Row, operation: Row): boolean {
+function matchesCopayTransaction(transaction: Row, operation: Row, refunded = false): boolean {
   const receipt = operation.ownerReceipt;
   const products = transaction.products;
   if (products !== undefined && (!Array.isArray(products) || products.length !== 1 || !record(products[0]))) return false;
@@ -152,14 +152,20 @@ function matchesCopayTransaction(transaction: Row, operation: Row): boolean {
     : [value]);
   return agree([transaction.id, transaction.transactionId], receipt.transactionId, true)
     && agree([transaction.toPay, transaction.toPayMinor], receipt.amountMinor, true)
-    && agree([transaction.status, transaction.state, transaction.paymentStatus, transaction.transactionStatus], 'PAID', true)
-    && agree([transaction.currency], 'RUB')
+    && agree([transaction.status, transaction.state, transaction.paymentStatus, transaction.transactionStatus],
+      refunded ? 'REFUND' : 'PAID', true)
+    && agree([transaction.currency, transaction.organization?.currency], 'RUB')
     && agree([transaction.clientId, transaction.client?.id, transaction.client?.uuid,
       transaction.client?.clientId], operation.clientId)
     && agree([transaction.exerciseId, transaction.exercise?.id], operation.exerciseId)
     && agree([transaction.studioId, transaction.studio?.id], operation.studioId)
     && agree(bookings, receipt.bookingId, true)
-    && !hasCancellationOrRefund(transaction);
+    && (refunded ? transaction.refundSum === receipt.amountMinor
+      : !hasCancellationOrRefund(transaction) && !hasCancellationOrRefund(product ?? {})
+        && !/^(?:PARTIAL_)?REFUND(?:ED)?$/i.test(String(product?.refundStatus ?? ''))
+        && (transaction.transactionRefunds == null
+          || (Array.isArray(transaction.transactionRefunds) && transaction.transactionRefunds.length === 0))
+        && (transaction.refundSum == null || transaction.refundSum === 0));
 }
 
 function matchesCopayBooking(booking: Row, operation: Row, required: { client?: boolean; exercise?: boolean } = {}): boolean {
@@ -205,6 +211,7 @@ export function tournamentCheckoutReturnUrl(value: unknown): string | undefined 
 @Injectable()
 export class TournamentCheckoutService {
   private readonly logger = new Logger(TournamentCheckoutService.name);
+  private copayReconciliationOffset = 0;
 
   constructor(
     private readonly tournaments: TournamentsService,
@@ -219,6 +226,82 @@ export class TournamentCheckoutService {
       requestOperationId: operation.ownerCommand.requestOperationId };
   }
 
+  private async readCopayOutcome(operation: Row): Promise<'PAID' | 'REFUNDED' | undefined> {
+    const raw = await this.vivaAdmin?.readTournamentCopayTransaction(operation.ownerReceipt.transactionId)
+      .catch(() => undefined);
+    const transaction = record(raw) && record(raw.data) ? raw.data : raw;
+    if (!record(transaction)) return undefined;
+    if (matchesCopayTransaction(transaction, operation, true)) return 'REFUNDED';
+    if (matchesCopayTransaction(transaction, operation)
+      && !(raw !== transaction && record(raw) && hasCancellationOrRefund(raw))) return 'PAID';
+    return undefined;
+  }
+
+  /** Reconcile only an existing, exactly bound Viva payment. No provider writes. */
+  async reconcilePendingSubscriptionCopays(now = new Date()) {
+    if (!this.vivaAdmin || !this.persistence.isEnabled()) return { checked: 0, completed: 0, cancelled: 0 };
+
+    const day = 24 * 60 * 60 * 1000;
+    const from = new Date(now.getTime() - 7 * day).toISOString();
+    const to = new Date(now.getTime() + 14 * day).toISOString();
+    const limit = 20;
+    const rows = await this.persistence.listPendingSubscriptionCopays(from, to, this.copayReconciliationOffset, limit);
+    this.copayReconciliationOffset = rows.length === limit ? this.copayReconciliationOffset + rows.length : 0;
+
+    let completed = 0;
+    let cancelled = 0;
+    for (const { tournamentId, operation } of rows) {
+      try {
+        const outcome = await this.reconcileBoundSubscriptionCopay(tournamentId, operation);
+        if (outcome === 'COMPLETED') completed += 1;
+        if (outcome === 'CANCELLED') cancelled += 1;
+      } catch {
+        this.logger.warn('Tournament copay reconciliation could not verify or store a candidate');
+      }
+    }
+    return { checked: rows.length, completed, cancelled };
+  }
+
+  private async reconcileBoundSubscriptionCopay(tournamentId: string, operation: Row) {
+    const receipt = operation.ownerReceipt;
+    if (!this.vivaAdmin || operation.state !== 'PROVIDER_CREATE_PENDING' || operation.ownerCommand?.kind !== 'SUBSCRIPTION'
+      || operation.ownerCommand.version !== 1 || receipt?.kind !== 'COPAY' || receipt.residency7291BaseMinor !== undefined
+      || !id(operation.transactionId) || !id(operation.clientId) || !id(operation.exerciseId) || !id(operation.widgetId)
+      || !id(receipt.bookingId) || !id(receipt.transactionId) || operation.providerTransactionId !== receipt.transactionId
+      || operation.providerBookingId !== undefined || !Number.isSafeInteger(receipt.amountMinor) || receipt.amountMinor <= 0) {
+      return undefined;
+    }
+
+    const target = await this.tournaments.readCheckoutTarget(operation.exerciseId, operation.widgetId);
+    if (target.tournament.id !== tournamentId || target.studioId !== operation.studioId
+      || ['CANCELLED', 'CANCELED'].includes(target.tournament.status)) return undefined;
+
+    const outcome = await this.readCopayOutcome(operation);
+    if (!outcome) return undefined;
+    const active = await this.vivaAdmin.readActiveExerciseBookings(operation.exerciseId);
+    const matches = active.filter(booking => booking.id === receipt.bookingId || booking.bookingId === receipt.bookingId);
+    if (outcome === 'REFUNDED') {
+      if (matches.length) return undefined;
+      const history = await this.vivaAdmin.readClientBookingHistory(operation.clientId);
+      const old = history.get(receipt.bookingId);
+      if (!old || old.id !== receipt.bookingId || !this.bookingCancelled(old)
+        || !agree([old.clientId, this.rowId(old.client)], operation.clientId, true)
+        || !agree([old.exerciseId, this.rowId(old.exercise)], operation.exerciseId, true)
+        || !agree([old.transactionId, (record(old.transactionStatus) ? old.transactionStatus.transactionId : undefined)],
+          receipt.transactionId, true)) return undefined;
+      return await this.persistence.cancelTournamentCheckout(tournamentId, operation, receipt.bookingId, target.mappingChecks)
+        ? 'CANCELLED' : undefined;
+    }
+
+    if (matches.length !== 1 || matches[0].isCancelled !== false
+      || !matchesCopayBooking(matches[0], operation, { client: true })
+      || !agree([matches[0].transactionId, record(matches[0].transactionStatus)
+        ? matches[0].transactionStatus.transactionId : undefined], receipt.transactionId)) return undefined;
+
+    return await this.persistence.completeTournamentCheckout(tournamentId, operation, receipt.bookingId, true,
+      undefined, target.mappingChecks) ? 'COMPLETED' : undefined;
+  }
+
   private async reconcileSubscriptionPayment(context: CheckoutContext, operation: Row, auth?: string): Promise<Row> {
     const receipt = operation.ownerReceipt;
     if (operation.state === 'OWNER_COMPLETED') return this.subscriptionPaymentView(operation);
@@ -229,10 +312,7 @@ export class TournamentCheckoutService {
       const readback = await this.reconcileResidency7291(context.exerciseId, auth, receipt.bookingId);
       return this.subscriptionPaymentView(readback.state === 'COMPLETED' ? { ...operation, state: 'OWNER_COMPLETED' } : operation);
     }
-    const raw = await this.vivaAdmin?.readTournamentCopayTransaction(receipt.transactionId).catch(() => undefined);
-    const transaction = record(raw) && record(raw.data) ? raw.data : raw;
-    if (!record(transaction) || !matchesCopayTransaction(transaction, operation)
-      || (raw !== transaction && record(raw) && hasCancellationOrRefund(raw))) {
+    if (await this.readCopayOutcome(operation) !== 'PAID') {
       return this.subscriptionPaymentView(operation);
     }
     const bookings = await this.readProviderBookings(operation, auth, false, 'exact-copay-booking').catch(() => []);
@@ -811,6 +891,10 @@ export class TournamentCheckoutService {
       && (binding === 'exact-copay-booking' || ((row.exerciseId ?? row.exercise?.id) === operation.exerciseId
         && (row.clientId ?? row.client?.id) === operation.clientId))
       && (operation.ownerCommand.kind !== 'CHECKOUT' || (row.transactionId ?? row.transactionStatus?.transactionId) === tx));
+  }
+
+  private rowId(row: unknown): unknown {
+    return record(row) ? row.id : undefined;
   }
 
   private bookingCancelled(booking: Row): boolean {
