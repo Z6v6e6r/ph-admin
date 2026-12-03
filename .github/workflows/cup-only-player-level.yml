@@ -7,6 +7,8 @@ on:
       - 'client-sdk/phab-admin-panel.js'
       - 'test/*player*level*'
       - 'test/*player-rating*'
+      - 'test/*admin-role-permissions*'
+      - 'test/*training-restrictions-manager*'
       - 'package.json'
       - '.github/workflows/cup-only-player-level.yml'
 permissions:

@@ -199,6 +199,7 @@
     ['games:write', 'Игры — изменения и публикация'],
     ['tournaments:read', 'Турниры — чтение'],
     ['tournaments:write', 'Турниры — создание и изменения'],
+    ['tournaments:residency:link', 'Турниры — сверка записи Дня резидента'],
     ['settings:read', 'Настройки — просмотр'],
     ['settings:write', 'Настройки — изменение'],
     ['admin-users:read', 'Админы и управляющие — просмотр'],
@@ -207,16 +208,32 @@
     ['audit:read', 'Журнал действий — просмотр'],
     ['player-ratings:read', 'Уровни игроков — просмотр'],
     ['player-ratings:write', 'Уровни игроков — изменение'],
+    ['training-restrictions:read', 'Ограничения тренировок — просмотр'],
+    ['training-restrictions:write', 'Ограничения тренировок — изменение'],
+    ['game-restrictions:read', 'Ограничения игр — просмотр'],
+    ['game-restrictions:write', 'Ограничения игр — изменение'],
     ['advertising:read', 'Реклама — просмотр'],
     ['advertising:write', 'Реклама — изменение'],
+    ['qr:read', 'QR-коды — просмотр, статистика и выгрузка изображения'],
+    ['qr:manage', 'QR-коды — создание, изменение назначения и архивирование'],
     ['subscriptions:read', 'Подписки — просмотр'],
     ['subscriptions:catalog:write', 'Подписки — типы и правила'],
+    ['subscriptions:publication:write', 'Подписки — публикация правил'],
     ['subscriptions:release:write', 'Подписки — программы выпуска'],
+    ['subscriptions:instances:read', 'Подписки — экземпляры клиентов'],
+    ['subscriptions:instances:manage', 'Подписки — управление экземплярами'],
+    ['subscriptions:financial:write', 'Подписки — возвраты и финансовые операции'],
+    ['subscriptions:analytics:read', 'Подписки — аналитика'],
+    ['subscriptions:analytics:export', 'Подписки — экспорт аналитики и PII'],
     ['resident-services:read', 'Резидентские услуги — журнал и выдачи'],
     ['resident-services:issue', 'Резидентские услуги — проверка пропуска и выдача'],
     ['resident-services:return', 'Резидентские услуги — приём возврата'],
     ['resident-services:configure', 'Резидентские услуги — настройка преимуществ']
   ];
+  var ADMIN_PERMISSION_LABELS = {};
+  ADMIN_PERMISSION_OPTIONS.forEach(function (item) {
+    ADMIN_PERMISSION_LABELS[item[0]] = item[1];
+  });
   var PADLHUB_FAVICON_URL = 'https://padlhub.ru/favicon.ico';
   var MAX_FAVICON_URL = 'https://max.ru/favicon.ico';
   var FFC_FAVICON_URL = 'https://ffc.team/favicon.ico';
@@ -9361,6 +9378,9 @@
       getAdminRoles: function () {
         return request('/auth/roles', 'GET');
       },
+      getAdminPermissions: function () {
+        return request('/auth/permissions', 'GET');
+      },
       createAdminRole: function (payload) {
         return request('/auth/roles', 'POST', payload);
       },
@@ -14875,6 +14895,42 @@
     return chip;
   }
 
+  function normalizePermissionCatalog(catalog) {
+    if (!Array.isArray(catalog)) {
+      return [];
+    }
+    var seen = {};
+    return catalog
+      .map(function (item) {
+        var key = item && typeof item.key === 'string' ? item.key.trim() : '';
+        var label = item && typeof item.label === 'string' ? item.label.trim() : '';
+        if (!key || !label || seen[key]) {
+          return null;
+        }
+        seen[key] = true;
+        return [key, ADMIN_PERMISSION_LABELS[key] || label];
+      })
+      .filter(Boolean);
+  }
+
+  /**
+   * The editor can only render grants present in the current catalog. Preserve
+   * existing grants that are not rendered (for example during a catalog
+   * outage) instead of silently stripping them on save.
+   */
+  function mergeRolePermissions(selectedPermissions, permissionOptions, checkedPermissions) {
+    if (selectedPermissions.indexOf('*') >= 0) {
+      return ['*'];
+    }
+    var optionKeys = permissionOptions.map(function (item) {
+      return item[0];
+    });
+    var hiddenPermissions = selectedPermissions.filter(function (permission) {
+      return permission !== '*' && optionKeys.indexOf(permission) < 0;
+    });
+    return Array.from(new Set(hiddenPermissions.concat(checkedPermissions)));
+  }
+
   function formatStationScope(stationIds) {
     if (!Array.isArray(stationIds) || stationIds.length === 0) {
       return 'все станции';
@@ -16209,6 +16265,7 @@
         accessRules: [],
         adminUsers: [],
         adminRoles: [],
+        permissionCatalog: [],
         adminAudit: [],
         viva: null,
         quickReplies: [],
@@ -35719,7 +35776,11 @@
       dom.staffEditor.appendChild(permissionLabel);
       var selectedPermissions = normalizeArray(existing.permissions);
       var permissionChecks = [];
-      ADMIN_PERMISSION_OPTIONS.forEach(function (item) {
+      var permissionOptions =
+        Array.isArray(state.settings.permissionCatalog) && state.settings.permissionCatalog.length
+          ? state.settings.permissionCatalog
+          : ADMIN_PERMISSION_OPTIONS;
+      permissionOptions.forEach(function (item) {
         var option = document.createElement('label');
         option.className = 'phab-admin-settings-row-meta';
         option.style.display = 'block';
@@ -35741,9 +35802,13 @@
       }
       appendStaffEditorActions({
         save: async function () {
-          var permissions = selectedPermissions.indexOf('*') >= 0
-            ? ['*']
-            : permissionChecks.filter(function (item) { return item.checked; }).map(function (item) { return item.value; });
+          var permissions = mergeRolePermissions(
+            selectedPermissions,
+            permissionOptions,
+            permissionChecks
+              .filter(function (item) { return item.checked; })
+              .map(function (item) { return item.value; })
+          );
           var payload = {
             name: String(nameInput.value || '').trim(),
             description: String(descriptionInput.value || '').trim() || undefined,
@@ -38297,6 +38362,9 @@
       var adminRolesResponse = hasPermission(cfg, 'admin-users:read')
         ? (await api.getAdminRoles()) || {}
         : {};
+      var adminPermissionsResponse = canManageRoles(cfg)
+        ? await api.getAdminPermissions().catch(function () { return {}; })
+        : {};
       var vivaSettings =
         canManageVivaSettings(cfg) ? (await api.getVivaSettings()) || null : null;
       var splitPaymentPromoSettings = null;
@@ -38316,6 +38384,7 @@
         accessRules: settings.accessRules || [],
         adminUsers: Array.isArray(adminUsersResponse.users) ? adminUsersResponse.users : [],
         adminRoles: Array.isArray(adminRolesResponse.roles) ? adminRolesResponse.roles : [],
+        permissionCatalog: normalizePermissionCatalog(adminPermissionsResponse.catalog),
         adminAudit: state.settings && Array.isArray(state.settings.adminAudit)
           ? state.settings.adminAudit
           : [],
