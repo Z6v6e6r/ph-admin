@@ -70,9 +70,14 @@ function main(): void {
     panel.includes('normalizePermissionCatalog(adminPermissionsResponse.catalog)'),
     'settings loader must normalize the live permission catalog'
   );
-  assert.ok(
-    panel.includes('? state.settings.permissionCatalog\n          : ADMIN_PERMISSION_OPTIONS'),
+  assert.match(
+    panel,
+    /\? state\.settings\.permissionCatalog\s*\n\s*: ADMIN_PERMISSION_OPTIONS/,
     'role editor must fall back to the static list when the catalog is unavailable'
+  );
+  assert.ok(
+    panel.includes('var permissions = mergeRolePermissions('),
+    'role save must use the permission merge helper'
   );
 
   // Execute the real normalization helper: the live catalog decides which keys
