@@ -57,7 +57,7 @@ function isAutoactivationAdmitted(
 }
 
 function isRecoveryAdmitted(control: { [key: string]: unknown }, fingerprint: string): boolean {
-  if (Object.keys(control).length !== 5 || control.version !== 1
+  if (control.version !== 1
     || !Array.isArray(control.purchases) || control.purchases.length < 1
     || control.purchases.length > maxRecoveryPurchases
     || !control.purchases.every((value: unknown) => typeof value === 'string' && fingerprintPattern.test(value))
@@ -65,6 +65,27 @@ function isRecoveryAdmitted(control: { [key: string]: unknown }, fingerprint: st
   const start = utcTimestamp(control.issuedAt), end = utcTimestamp(control.expiresAt), now = Date.now();
   return start <= now && now < end && end - start <= maxRecoveryDurationMs
     && control.purchases.includes(fingerprint);
+}
+
+async function historicalPaymentAdmitted(filename: string, purchase: PublicPurchase,
+  proof: Extract<PaidProof, { phase: 'persist' }>): Promise<boolean> {
+  const recovery = await readTrustedControl(filename + '.historical-paid');
+  if (!recovery?.rootOnly) return false;
+  const grant = JSON.parse(recovery.contents);
+  const fingerprint = residencyPaidRecoveryFingerprint(purchase);
+  if (grant?.mode !== 'historical-paid' || Object.keys(grant).length !== 8
+    || grant.tenantId !== purchase.tenantId || grant.policyDigest !== proof.policyDigest
+    || !isRecoveryAdmitted(grant, fingerprint)
+    || !(utcTimestamp(proof.activeFrom) < utcTimestamp(grant.paidFrom))) return false;
+  // STOP and policy or cutoff changes revoke this grant too. A renewal of the same
+  // tenant authorization need not wait for the recovery window to finish.
+  const primary = await readTrustedControl(filename);
+  if (!primary?.rootOnly) return false;
+  const current = JSON.parse(primary.contents);
+  return current?.mode === 'autoactivate-paid' && current.scope === 'tenant'
+    && current.policyDigest === grant.policyDigest && current.paidFrom === grant.paidFrom
+    && isAutoactivationAdmitted(current, purchase, { phase: 'preflight' })
+    && isRecoveryAdmitted(grant, fingerprint);
 }
 
 /**
@@ -85,10 +106,16 @@ export async function residencyAdmissionOpen(
   try {
     const manifest = JSON.parse(control.contents);
     if (manifest?.mode === 'reconcile-paid' && recoveryFingerprint !== undefined && !depositFunded) {
-      return isRecoveryAdmitted(manifest, recoveryFingerprint);
+      return Object.keys(manifest).length === 5 && isRecoveryAdmitted(manifest, recoveryFingerprint);
     }
-    return manifest?.mode === 'autoactivate-paid' && autoactivation !== undefined
-      && isAutoactivationAdmitted(manifest, autoactivation.purchase, autoactivation.proof);
+    if (manifest?.mode !== 'autoactivate-paid' || !autoactivation) return false;
+    const { purchase, proof } = autoactivation;
+    if (isAutoactivationAdmitted(manifest, purchase, proof)) return true;
+    if (proof.phase !== 'persist' || manifest.scope !== 'tenant'
+      || manifest.policyDigest !== proof.policyDigest
+      || !(utcTimestamp(proof.activeFrom) < utcTimestamp(manifest.paidFrom))
+      || !isAutoactivationAdmitted(manifest, purchase, { phase: 'preflight' })) return false;
+    return await historicalPaymentAdmitted(filename, purchase, proof);
   } catch {
     return false;
   }

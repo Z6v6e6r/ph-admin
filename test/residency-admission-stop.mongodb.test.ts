@@ -697,6 +697,67 @@ async function main() {
     assert.deepEqual(await revisions(), { mapping: 14, count: 11 });
     assert.equal(await db.collection('subscription_instances').countDocuments(), 0);
 
+    const historicalCard = fixturePayment(depositNow - 30_000);
+    const unlistedHistoricalCard = fixturePayment(depositNow - 30_000);
+    const newCard = fixturePayment(depositNow - 1000);
+    fixtures.push(historicalCard, unlistedHistoricalCard, newCard);
+    const commercial = {
+      scope: 'tenant', issuedAt: new Date(depositNow - 2000).toISOString(),
+      paidFrom: new Date(depositNow - 2000).toISOString(),
+      expiresAt: new Date(Date.now() + 120_000).toISOString()
+    };
+    const historicalFile = control + '.historical-paid';
+    const grant = {
+      version: 1, mode: 'historical-paid', tenantId: actor.tenantId, policyDigest: publication.policyDigest,
+      paidFrom: commercial.paidFrom, issuedAt: new Date(Date.now() - 1000).toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      purchases: [fingerprint(olderDeposit), fingerprint(historicalCard)]
+    };
+    const writeHistorical = (overrides = {}) =>
+      writeFile(historicalFile, JSON.stringify({ ...grant, ...overrides }), { mode: 0o600 });
+    const historicalCandidate = { ...olderDeposit.ids, tenantId: actor.tenantId };
+    const historicalProof = { phase: 'persist' as const, activeFrom: olderDeposit.transaction.paymentDate,
+      policyDigest: publication.policyDigest, depositFunded: true };
+    await writeHistorical();
+    assert.equal(await residencyPublicPaymentAdmitted(historicalCandidate, historicalProof), false, 'primary STOP revokes recovery');
+    await setAuto(commercial);
+    for (const invalid of [
+      { tenantId: randomUUID() }, { policyDigest: 'sha256:' + '0'.repeat(64) },
+      { paidFrom: grant.issuedAt }, { expiresAt: grant.issuedAt },
+      { expiresAt: new Date(Date.now() + 900_000).toISOString() },
+      { purchases: [fingerprint(olderDeposit), fingerprint(olderDeposit)] }, { extra: 'unexpected' }
+    ]) {
+      await writeHistorical(invalid);
+      assert.equal(await residencyPublicPaymentAdmitted(historicalCandidate, historicalProof), false);
+    }
+    await writeFile(historicalFile, '{broken JSON');
+    assert.deepEqual(await service.reconcilePublicPayment(newCard.ids, true), { active: true, activated: true },
+      'malformed recovery never prevents the ordinary post-cutoff worker');
+    await writeHistorical();
+    await chmod(historicalFile, 0o644);
+    assert.equal(await residencyPublicPaymentAdmitted(historicalCandidate, historicalProof), false);
+    await chmod(historicalFile, 0o600);
+    assert.equal(await residencyAdmissionOpen(), false, 'owner and legacy entry points remain closed');
+    const historicalState = await revisions();
+    transactionDetail = transaction => transaction === olderDeposit.transaction
+      ? { ...transaction, refundSum: 79_000 } : transaction;
+    await assert.rejects(service.reconcilePublicPayment(olderDeposit.ids, true));
+    assert.deepEqual(await revisions(), historicalState, 'exact grant does not authorize a refunded payment');
+    transactionDetail = undefined;
+    assert.equal((await scan()).activated, 2, 'one historical card and one deposit from the exact list');
+    for (const item of [historicalCard, olderDeposit]) {
+      const restored = await read(item);
+      assert.ok(restored);
+      assert.equal(restored.revision, 1);
+      assert.equal(restored.facts.activeFrom, item.transaction.paymentDate);
+      assert.equal(restored.facts.activeTo, item.subscription.expirationDate);
+      assert.equal(restored.binding.policyDigest, publication.policyDigest);
+    }
+    assert.equal(await read(unlistedHistoricalCard), null);
+    assert.deepEqual(await revisions(), { mapping: historicalState.mapping + 2, count: historicalState.count + 2 });
+    assert.equal((await scan()).activated, 0, 'exact recovery replay is idempotent');
+    assert.equal(await db.collection('subscription_instances').countDocuments(), 0);
+
     console.log(JSON.stringify({ result: 'PASS', amountMinor: 79000, currency: 'RUB',
       source: 'synthetic Viva DTO via real VivaAdminService GET reader', buyerBeforeQuotes: 'worker observation',
       stop: { pendingPreserved: true, noNewAdmissionWrites: true, existingQuoteAndReadback: true, durableRefund: true,
@@ -706,9 +767,11 @@ async function main() {
         noUnpaidOrRefunded: true, confirmedCard: true, deniedCardCases: cardCases.length, freshCardEvidence: true,
         alternateAdmissionModesFailClosed: true, ineligibleObservationPreserved: true,
         originalTerm: true, restartReplay: true, restoredStop: true },
-      deposit: { originalTerm: true, deniedCases: depositCases.length, freshEvidence: true, noHistoricalGrant: true,
+      deposit: { originalTerm: true, deniedCases: depositCases.length, freshEvidence: true, historicalDefaultsToDenied: true,
         workerOnly: true, scopedAutoactivationOnly: true, buyerAndResidentDayReadbackInStop: true,
         buyerReadbackWithLegacyFlag: true, durableRefund: true },
+      historical: { exactCardAndDeposit: true, originalTerm: true, ordinaryAutoactivationPreserved: true,
+        stopRevokes: true, refundExcluded: true, replayIdempotent: true },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));
   } finally {
