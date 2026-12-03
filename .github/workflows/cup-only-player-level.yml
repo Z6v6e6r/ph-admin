@@ -26,3 +26,5 @@ jobs:
       - run: npm run test:player-ratings
       - run: npx --no-install ts-node test/cup-only-player-level.test.ts
       - run: npm run test:auth-rbac
+      - run: npx --no-install ts-node test/admin-role-permissions-ui.test.ts
+      - run: npx --no-install ts-node test/training-restrictions-manager-grant.test.ts
