@@ -264,16 +264,25 @@ async function verifyVivaStartupRequiresProductionOptIn(): Promise<void> {
   assert.equal(calls, 0);
 
   process.env.TOURNAMENTS_VIVA_STATUS_SYNC_RUN_ON_STARTUP = 'true';
+  let copayRuns = 0;
   const optedInService = new TournamentsVivaStatusSyncService({
     syncCanceledCustomTournamentsFromViva: async () => {
       calls += 1;
       return syncResult();
+    }
+  } as never, {
+    reconcilePendingSubscriptionCopays: async () => {
+      copayRuns += 1;
+      return { checked: 1, completed: 1, cancelled: 0 };
     }
   } as never);
   optedInService.onModuleInit();
   await waitForStartupTask();
   optedInService.onModuleDestroy();
   assert.equal(calls, 1, 'explicit production opt-in must preserve the operator-controlled path');
+  assert.equal(copayRuns, 0, 'cancellation startup opt-in does not start payment reconciliation');
+  await (optedInService as any).runSync('interval');
+  assert.equal(copayRuns, 1, 'payment reconciliation runs in the existing interval');
 }
 
 async function verifyDevelopmentVivaStartupCompatibility(): Promise<void> {

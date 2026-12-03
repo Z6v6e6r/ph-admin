@@ -59,16 +59,23 @@ export async function residentDayEventAdmissionOpen(filename: string, scope: {
 }): Promise<boolean> {
   const control = await readTrustedControl(filename);
   if (!control) return false;
+  const scopeEntries = Object.entries(scope);
+  if (!scopeEntries.every(([, id]) => typeof id === 'string' && id.length > 0)) return false;
   try {
     const value = JSON.parse(control.contents);
-    return value?.version === 1 && value.mode === 'open' && Object.keys(value).length === 6
-      && Object.entries(scope).every(([key, id]) => typeof id === 'string' && id.length > 0 && value[key] === id);
+    if (value?.version !== 1) return false;
+    const fieldCount = Object.keys(value).length;
+    if (value.mode === 'open-all-resident-day') {
+      return control.ownerOnly && fieldCount === 3 && value.tenantKey === scope.tenantKey;
+    }
+    return value.mode === 'open' && fieldCount === 6
+      && scopeEntries.every(([key, id]) => value[key] === id);
   } catch {
     return false;
   }
 }
 
-async function readTrustedControl(filename: string): Promise<{ contents: string; rootOnly: boolean } | null> {
+async function readTrustedControl(filename: string): Promise<{ contents: string; ownerOnly: boolean; rootOnly: boolean } | null> {
   if (!isAbsolute(filename)) return null;
   const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
   if (!file) return null;
@@ -79,7 +86,8 @@ async function readTrustedControl(filename: string): Promise<{ contents: string;
     const bytes = Buffer.alloc(stat.size + 1);
     const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
     if (bytesRead !== stat.size) return null;
-    return { contents: bytes.toString('utf8', 0, bytesRead), rootOnly: stat.uid === 0 && (stat.mode & 0o777) === 0o600 };
+    const ownerOnly = (stat.mode & 0o777) === 0o600;
+    return { contents: bytes.toString('utf8', 0, bytesRead), ownerOnly, rootOnly: stat.uid === 0 && ownerOnly };
   } catch {
     return null;
   } finally {
