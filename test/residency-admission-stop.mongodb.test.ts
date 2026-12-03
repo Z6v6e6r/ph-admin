@@ -49,13 +49,18 @@ class FixtureRepository extends ResidencyObservationRepository {
   }
 }
 
+const confirmedCardEvidence = () => ({ deposit: 0,
+  paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79000 }],
+  cardPaymentInfo: { status: 'CONFIRMED' }
+});
+
 function fixturePayment(paidAt = Date.now() - 12 * 60_000, providerClientId = randomUUID()) {
   const { subscription, transaction } = providerFixture();
   const providerTransactionId = randomUUID();
   const clientSubscriptionId = randomUUID();
   const paymentDate = new Date(paidAt).toISOString();
   Object.assign(transaction, { id: providerTransactionId, client: { id: providerClientId }, paymentDate,
-    createDate: paymentDate, paymentMethod: 'SMS', currency: 'RUB' });
+    createDate: paymentDate, paymentMethod: 'SMS', currency: 'RUB', ...confirmedCardEvidence() });
   Object.assign(transaction.products[0], { type: 'SUBSCRIPTION', currency: 'RUB' });
   Object.assign(subscription, { subscriptionId: clientSubscriptionId, transactionId: providerTransactionId,
     clientId: providerClientId, purchaseDate: paymentDate, activationDate: paymentDate,
@@ -143,8 +148,10 @@ async function main() {
   const repo = new FixtureRepository();
   const savedFetch = globalThis.fetch;
   const paid = fixturePayment(), pending = fixturePayment();
+  Object.assign(pending.transaction, { paymentLegs: undefined, cardPaymentInfo: undefined });
   const fixtures = [paid];
   const notYetIssued = new Set<string>();
+  let transactionDetail: ((transaction: typeof paid.transaction) => unknown) | undefined;
   const buyerByBearer = new Map([
     [buyerBearer, paid.ids.providerClientId], ['Bearer synthetic-pending', pending.ids.providerClientId]
   ]);
@@ -216,7 +223,10 @@ async function main() {
       let body: unknown;
       if (path === '/api/v1/studios') body = page([{ id: fixtureStudio }]);
       else if (path === '/api/v1/transactions') body = page(fixtures.map(item => item.transaction));
-      else if (path.startsWith('/api/v1/transactions/')) body = fixtures.find(item => path.endsWith(item.ids.providerTransactionId))?.transaction;
+      else if (path.startsWith('/api/v1/transactions/')) {
+        const transaction = fixtures.find(item => path.endsWith(item.ids.providerTransactionId))?.transaction;
+        body = transaction && transactionDetail ? transactionDetail(transaction) : transaction;
+      }
       else if (path.endsWith('/subscriptions') && path.startsWith('/api/v1/clients/')) {
         body = page(fixtures.filter(item => path.includes(item.ids.providerClientId)
           && !notYetIssued.has(item.ids.clientSubscriptionId)).map(item => item.subscription));
@@ -412,6 +422,7 @@ async function main() {
     const now = Date.now();
     const canary = fixturePayment(now - 1000);
     const otherOrder = fixturePayment(now - 1000, canary.ids.providerClientId);
+    Object.assign(otherOrder.transaction, { paymentMethod: 'WIDGET' });
     const refunded = fixturePayment(now - 1000);
     const unpaid = fixturePayment(now - 1000);
     refunded.transaction.refundSum = 79_000;
@@ -423,7 +434,7 @@ async function main() {
     const manifest = {
       version: 1, mode: 'autoactivate-paid', tenantId: actor.tenantId,
       scope: residencyAutoactivationOrderFingerprint(exactPurchase), policyDigest: publication.policyDigest,
-      issuedAt: timestamp(-2000), expiresAt: timestamp(60_000), paidFrom: timestamp(-2000)
+      issuedAt: timestamp(-2000), expiresAt: timestamp(120_000), paidFrom: timestamp(-2000)
     };
     const setAuto = (overrides = {}) => publishControl(JSON.stringify({ ...manifest, ...overrides }));
     const preflight = () => residencyPublicPaymentAdmitted(exactPurchase, { phase: 'preflight' });
@@ -481,11 +492,56 @@ async function main() {
     assert.equal(await residentDayEventAdmissionOpen(dayControl, { ...dayScope, tenantKey: 'foreign-tenant' }), false);
     assert.equal(await residentDayEventAdmissionOpen(control, dayScope), false);
     assert.equal(await residencyAdmissionOpen(), false);
+    const cardCases: [string, Record<string, unknown>][] = [
+      ['SMS channel alone', { paymentLegs: undefined, cardPaymentInfo: undefined }],
+      ['WIDGET channel alone', { paymentMethod: 'WIDGET', paymentLegs: [], cardPaymentInfo: undefined }],
+      ['unconfirmed', { cardPaymentInfo: { status: 'PENDING' } }],
+      ['rejected', { cardPaymentInfo: { status: 'REJECTED' } }],
+      ['unknown card status', { cardPaymentInfo: { status: 'UNKNOWN' } }],
+      ['missing acquiring', { cardPaymentInfo: undefined }],
+      ['unsupported source', { paymentLegs: [{ source: 'UNKNOWN', amountKopecks: 79000 }] }],
+      ['OTHER despite confirmed acquiring', { paymentLegs: [{ source: 'OTHER', amountKopecks: 79000 }] }],
+      ['cash', { paymentLegs: [{ source: 'CASH', amountKopecks: 79000 }] }],
+      ['deposit leg', { paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 79000 }] }],
+      ['real deposit shape', { toPay: 0, deposit: 79000, paymentMethod: 'NO_PAYMENT',
+        paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 79000 }], cardPaymentInfo: undefined }],
+      ['zero paid amount', { toPay: 0, paymentMethod: 'NO_PAYMENT', paymentLegs: [], cardPaymentInfo: undefined }],
+      ['mixed funding', { paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 39000 }, { source: 'DEPOSIT', amountKopecks: 40000 }] }],
+      ['positive deposit contradicts card leg', { deposit: 1 }],
+      ['wrong card amount', { paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 78999 }] }],
+      ['conflicting card leg type', { paymentLegs: [{ source: 'CARD_ONLINE', type: 'CASH', amountKopecks: 79000 }] }],
+      ['conflicting leg currency', { paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79000, currency: 'USD' }] }],
+      ['conflicting card currency', { cardPaymentInfo: { status: 'CONFIRMED', currency: 'USD' } }],
+      ['conflicting organization currency', { organization: { currency: 'USD' } }],
+      ['conflicting acquiring evidence', { cardPaymentInfo: { status: 'CONFIRMED', declineReason: 'DECLINED' } }],
+    ];
+    const beforeCardCases = await revisions();
+    for (const [label, patch] of cardCases) {
+      transactionDetail = transaction => transaction === canary.transaction ? { ...transaction, ...patch } : transaction;
+      assert.equal((await scan()).activated, 0, label);
+      assert.equal(await read(canary), null, label);
+      assert.deepEqual(await revisions(), beforeCardCases, label);
+    }
+    let candidateReads = 0;
+    transactionDetail = transaction => {
+      if (transaction !== canary.transaction || ++candidateReads === 1) return transaction;
+      return { ...transaction, cardPaymentInfo: { status: 'PENDING' } };
+    };
+    assert.equal((await scan()).activated, 0, 'fresh write-time evidence prevails over a confirmed scanner read');
+    assert.ok(candidateReads >= 2);
+    assert.equal(await read(canary), null);
+    assert.deepEqual(await revisions(), beforeCardCases);
+    transactionDetail = undefined;
     assert.equal((await scan()).activated, 1);
     const autoIssued = await read(canary);
     assert.ok(autoIssued);
     assert.equal(autoIssued.facts.activeFrom, canary.transaction.paymentDate);
     assert.equal(autoIssued.facts.activeTo, canary.subscription.expirationDate);
+    transactionDetail = transaction => transaction === canary.transaction
+      ? { ...transaction, paymentLegs: undefined, cardPaymentInfo: undefined } : transaction;
+    assert.deepEqual(await service.reconcilePublicPayment(canary.ids, true), { active: true, activated: false });
+    assert.deepEqual(await read(canary), autoIssued);
+    transactionDetail = undefined;
     for (const item of [otherOrder, refunded, unpaid, unlisted]) assert.equal(await read(item), null);
 
     // Re-open both service and repository against committed state, with no pending scan in memory.
@@ -514,7 +570,8 @@ async function main() {
         scopedRecoveryIssuedSevenExactlyOnce: true, eighthBlocked: true, ordinaryWriterBlocked: true,
         preCutoffCommitWithLostAckRecovered: true, retryAfterCutoffBlocked: true },
       autoactivation: { exactCanary: true, tenantCutoff: true, policyPinned: true, onlyWorker: true,
-        noUnpaidOrRefunded: true, originalTerm: true, restartReplay: true, restoredStop: true },
+        noUnpaidOrRefunded: true, cardOnly: true, deniedCardCases: cardCases.length, freshCardEvidence: true,
+        originalTerm: true, restartReplay: true, restoredStop: true },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));
   } finally {

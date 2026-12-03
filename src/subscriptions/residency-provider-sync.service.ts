@@ -26,6 +26,29 @@ function residencyPublicExactPaymentEnabled() {
 }
 
 
+/** The payment channel is not Viva's evidence of the funding instrument. */
+function hasConfirmedResidencyCard(transaction: Record<string, unknown>): boolean {
+  const amount = PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
+  const { paymentLegs, cardPaymentInfo, deposit, organization } = transaction;
+  if ((deposit != null && deposit !== 0) || !Array.isArray(paymentLegs) || paymentLegs.length !== 1
+    || !cardPaymentInfo || typeof cardPaymentInfo !== 'object' || Array.isArray(cardPaymentInfo)
+    || (organization != null && (typeof organization !== 'object' || Array.isArray(organization)))) return false;
+  const [leg] = paymentLegs;
+  if (!leg || typeof leg !== 'object' || Array.isArray(leg)) return false;
+  const card = cardPaymentInfo as Record<string, unknown>;
+  const organizationCurrency = (organization as Record<string, unknown> | null | undefined)?.currency;
+  return leg.source === 'CARD_ONLINE' && leg.amountKopecks === amount && card.status === 'CONFIRMED'
+    && (leg.type === undefined || leg.type === 'CARD')
+    && (leg.status === undefined || leg.status === 'PAID')
+    && (leg.amount === undefined || leg.amount === amount)
+    && (leg.currency == null || leg.currency === 'RUB')
+    && (card.amountKopecks == null || card.amountKopecks === amount)
+    && (card.currency == null || card.currency === 'RUB')
+    && (organizationCurrency == null || organizationCurrency === 'RUB')
+    && card.declineReason == null && card.declineOutcome == null && card.declineMessage == null;
+}
+
+
 @Injectable()
 export class ResidencyProviderSyncService {
   constructor(private readonly identity: SubscriptionRuntimeContextService,
@@ -398,7 +421,8 @@ export class ResidencyProviderSyncService {
           instanceObservedAt: source.instanceObservedAt, productObservedAt: source.productObservedAt,
           mappingRevision: snapshot.mapping.revision }) };
       let stored: StoredResidencyObservation;
-      try { stored = await this.repository.persist(snapshot, observation, deadline, paidOrder, publicPayment); }
+      const publicPaymentProof = publicPayment ? { confirmedCard: hasConfirmedResidencyCard(source.transaction) } : undefined;
+      try { stored = await this.repository.persist(snapshot, observation, deadline, paidOrder, publicPaymentProof); }
       catch (error) {
         const code = error instanceof ServiceUnavailableException ? (error.getResponse() as { code?: string }).code : null;
         if (code === 'RESIDENCY_SYNC_BINDING_CHANGED' && attempt === 0) continue;

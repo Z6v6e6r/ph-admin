@@ -112,7 +112,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
 
   async persist(
     snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
-    deadline = Date.now() + 5000, paidOrder = false, publicPayment = false
+    deadline = Date.now() + 5000, paidOrder = false, publicPayment?: { confirmedCard: boolean }
   ): Promise<StoredResidencyObservation> {
     const times = [observation.evidence.productObservedAt, observation.evidence.instanceObservedAt, observation.updatedAt].map(Date.parse);
     if (observation.schemaVersion !== 1 || observation.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
@@ -230,7 +230,8 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
             ? residencyPublicPaymentAdmitted({
               tenantId: observation.tenantId, providerClientId: observation.providerClientId,
               providerTransactionId: observation.facts.transactionId, clientSubscriptionId: observation.clientSubscriptionId
-            }, { phase: 'persist', activeFrom: observation.facts.activeFrom, policyDigest: observation.binding.policyDigest })
+            }, { phase: 'persist', activeFrom: observation.facts.activeFrom, policyDigest: observation.binding.policyDigest,
+              confirmedCard: publicPayment.confirmedCard })
             : residencyAdmissionOpen(), deadline)) {
           residencyFailure('ADMISSION_STOPPED');
         }
