@@ -40,6 +40,10 @@ jobs:
       - run: npx ts-node test/residency-provider-sync.mongodb.test.ts
         env:
           RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
+      - name: Verify root-owned activation admission with isolated MongoDB
+        run: sudo --preserve-env=RESIDENCY_TEST_MONGO_URI "$(command -v node)" node_modules/ts-node/dist/bin.js test/residency-admission-stop.mongodb.test.ts
+        env:
+          RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
       - run: node --test test/residency-index-maintenance.test.mjs
         env:
           RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test

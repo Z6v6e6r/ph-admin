@@ -1,7 +1,7 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { MongoClient, Db } from 'mongodb';
 import { isDeepStrictEqual } from 'node:util';
-import { residencyAdmissionOpen, residencyPaidRecoveryFingerprint } from './residency-admission-control';
+import { residencyAdmissionOpen, residencyPublicPaymentAdmitted } from './residency-admission-control';
 import { RESIDENCY_PRODUCT_ID, residencyBookingPolicyBlockers } from './residency-booking-policy';
 import { validateStoredSubscriptionPolicyPublication, validateStoredSubscriptionProviderMapping,
   validateStoredSubscriptionProjectionFence } from './subscription-runtime-contracts';
@@ -112,8 +112,10 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
 
   async persist(
     snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
-    deadline = Date.now() + 5000, paidOrder = false, publicPayment = false
+    deadline = Date.now() + 5000, paidOrder = false,
+    paymentAdmission: false | { funding: 'card' | 'deposit' | null } | 'deposit-readback' = false
   ): Promise<StoredResidencyObservation> {
+    const publicPayment = paymentAdmission && paymentAdmission !== 'deposit-readback' ? paymentAdmission : false;
     const times = [observation.evidence.productObservedAt, observation.evidence.instanceObservedAt, observation.updatedAt].map(Date.parse);
     if (observation.schemaVersion !== 1 || observation.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
       || times.some(t => !Number.isFinite(t) || t > Date.now()) || Date.now() - Math.min(...times) >= 30000
@@ -222,16 +224,22 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           createdAt: existing?.createdAt ?? observation.createdAt };
         // Keep exact replays and existing denials/refunds usable. Check again on
         // each MongoDB transaction attempt, immediately before its first write.
-        const recoveryFingerprint = !existing && publicPayment && paidOrder && observation.facts.eligible
+        if (observation.facts.eligible && (publicPayment && !publicPayment.funding
+          || paymentAdmission === 'deposit-readback' && existing?.facts.eligible !== true)) {
+          residencyFailure('ADMISSION_STOPPED');
+        }
+        const depositFunded = publicPayment && publicPayment.funding === 'deposit';
+        const newPublicPayment = (!existing || depositFunded) && publicPayment && paidOrder && observation.facts.eligible
           && observation.facts.paymentStatus === 'PAID'
-          && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR
-          && process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE === 'activate'
-          ? residencyPaidRecoveryFingerprint({ tenantId: observation.tenantId,
-            providerClientId: observation.providerClientId, providerTransactionId: observation.facts.transactionId,
-            clientSubscriptionId: observation.clientSubscriptionId })
-          : undefined;
+          && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
         if ((!existing || observation.facts.eligible)
-          && !await withinResidencyDeadline(() => residencyAdmissionOpen(recoveryFingerprint), deadline)) {
+          && !await withinResidencyDeadline(() => newPublicPayment
+            ? residencyPublicPaymentAdmitted({
+              tenantId: observation.tenantId, providerClientId: observation.providerClientId,
+              providerTransactionId: observation.facts.transactionId, clientSubscriptionId: observation.clientSubscriptionId
+            }, { phase: 'persist', activeFrom: observation.facts.activeFrom,
+              policyDigest: observation.binding.policyDigest, depositFunded })
+            : residencyAdmissionOpen(), deadline)) {
           residencyFailure('ADMISSION_STOPPED');
         }
         const m = await db.collection('subscription_provider_mappings').replaceOne(
