@@ -1,6 +1,7 @@
 import { Type } from 'class-transformer';
 import { IsIn, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
 import {
+  GameAdmissionKind,
   LEVEL_GAME_POLICY_CONTRACT,
   LEVEL_GAME_POLICY_CONTRACT_V1,
   LEVEL_GAME_SCALE,
@@ -57,6 +58,25 @@ export class GameContextDto {
   anchor?: GameContextAnchorDto | null;
 }
 
+/**
+ * D05: the trusted LK1 admission owner asserts that it verified a personal invitation
+ * or the acceptance of a WAITLIST record. CUP verifies the HMAC proof; it never treats
+ * the kind/reference alone as an exception. The browser must never supply this object.
+ */
+export class GameAdmissionContextDto {
+  @IsIn(['PERSONAL_INVITE', 'ACCEPTED_WAITLIST_PROMOTION'])
+  kind!: GameAdmissionKind;
+
+  @Matches(/^[A-Za-z0-9._:-]{1,200}$/)
+  reference!: string;
+
+  @Matches(GAME_CONTEXT_TIMESTAMP)
+  verifiedAt!: string;
+
+  @Matches(/^[a-f0-9]{64}$/)
+  proof!: string;
+}
+
 export class EvaluateGameEligibilityDto {
   @Matches(/^[A-Za-z0-9._:-]{1,200}$/)
   requestId!: string;
@@ -110,6 +130,16 @@ export class EvaluateGameEligibilityDto {
   @ValidateNested()
   @Type(() => GameContextDto)
   gameContext?: GameContextDto;
+
+  /**
+   * D05: optional for JOIN_GAME (personal invitation), mandatory for
+   * PROMOTE_GAME_WAITLIST (the accepted queue record). Never accepted from a browser:
+   * the trusted writer mints the proof with the integration token.
+   */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => GameAdmissionContextDto)
+  admissionContext?: GameAdmissionContextDto;
 
   /** v2: the saved game lower bound (not a legacy individual rule). */
   @ValidateIf((dto: EvaluateGameEligibilityDto) => dto.minLevel !== null || dto.maxLevel !== null)

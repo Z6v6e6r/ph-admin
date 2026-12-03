@@ -391,9 +391,11 @@ D04 v2-ответ (успешный ENFORCE, игра `2…3`, смещения 
 `ALLOW/ELIGIBLE` с `player=null`. Уровень создателя/организатора при CREATE не читается:
 создание не является JOIN, а личный рейтинг организатора не должен ограничивать выбор
 диапазона. Если CREATE впервые записывает организатора участником, его участие проходит
-отдельный `JOIN_GAME` evaluator с текущим уровнем. `JOIN_GAME` и `PROMOTE_GAME_WAITLIST`
-с достоверным диапазоном оценивают `clientId` и работают без исторического anchor; при
-отсутствии обеих границ сохраняется G02 (unrestricted), без anchor fallback.
+отдельный `JOIN_GAME` evaluator с текущим уровнем. `JOIN_GAME` (включая приём в
+WAITLIST) оценивает текущий canonical уровень `clientId` и работает без исторического
+anchor; `PROMOTE_GAME_WAITLIST` продолжает уже принятую запись без повторной LEVEL-оценки
+(см. D05 ниже). При отсутствии обеих границ сохраняется G02 (unrestricted), без anchor
+fallback.
 
 Обязанности writer'а Codex: передавать точный server-owned `gameContext` с сохранёнными
 `minLevel/maxLevel` и `individualRuleState`, сохранять выбранный организатором диапазон в
@@ -402,6 +404,85 @@ D04 v2-ответ (успешный ENFORCE, игра `2…3`, смещения 
 подставлять личный рейтинг организатора вместо сохранённого диапазона. Для `CREATE_GAME`
 принимать `ALLOW/ELIGIBLE` как разрешение диапазона, а не как проверку участника; участника
 оценивать отдельным `JOIN_GAME`/`PROMOTE_GAME_WAITLIST`.
+
+### D05 — персональное приглашение и continuity принятой очереди
+
+D05 не меняет формулу D04, шкалу, настройки, storage, RBAC/audit. Это две точечные
+исключения из **LEVEL**-veto и один запрет на повторную оценку:
+
+- обычный новый `JOIN_GAME` (включая приватную игру по обычной ссылке и приём в WAITLIST)
+  проверяет текущий canonical уровень участника против расширенного сохранённого диапазона;
+- **действительное персональное приглашение** разрешает вступление вне диапазона. Исключение
+  только из LEVEL: auth, tenant/game/actor ACL, вместимость, очередь и исходные финансовые
+  правила сохраняются. Обычная ссылка, `invitationId`/URL или клиентский boolean сами по себе
+  исключения не дают;
+- `PROMOTE_GAME_WAITLIST` для **той же уже принятой серверной записи** не перечитывает уровень
+  и не вводит повторный LEVEL-veto из-за изменённого уровня/диапазона/коридора. Проверка
+  принадлежности и факта принятия записи, capacity/CAS/оплата/идемпотентность остаются у
+  writer'а. Голый `action=PROMOTE` без подтверждённой записи не является accepted promotion;
+  выход и новое вступление — новый admission.
+
+Дополнительное поле запроса (только D04 v2):
+
+```json
+"admissionContext": {
+  "kind": "PERSONAL_INVITE",
+  "reference": "invite:opaque-server-reference",
+  "verifiedAt": "2026-12-03T10:00:00.000Z",
+  "proof": "<64 lowercase hex>"
+}
+```
+
+- `kind`: `PERSONAL_INVITE` (только `JOIN_GAME`, обязателен `phone`) или
+  `ACCEPTED_WAITLIST_PROMOTION` (только `PROMOTE_GAME_WAITLIST`).
+- `reference`: opaque server-side ссылка на приглашение/принятую запись очереди, не флаг и не
+  browser-значение.
+- `verifiedAt`: канонический UTC timestamp server-проверки.
+- `proof`: `hex(HMAC-SHA256(integration token, canonicalTuple))`, где
+
+```text
+canonicalTuple = JSON.stringify([
+  "level-game-admission-v1", tenantId, activityId, action, clientId, phone ?? "",
+  minLevel, maxLevel, gameContext.revision, kind, reference, verifiedAt, requestId
+])
+```
+
+Ключ — тот же server-only `GAME_ELIGIBILITY_INTEGRATION_TOKEN`, что и в заголовке
+`x-cup-game-eligibility-token`; proof никогда не возвращается. CUP проверяет proof и
+привязку к tenant/activity/action/clientId/phone/диапазону/revision/requestId. Приглашение или
+запись очереди проверяет trusted LK1 issuer/reader **до** выпуска proof; браузер не должен
+передавать `admissionContext` напрямую.
+
+Ошибки:
+
+| Ситуация | Ответ |
+| --- | --- |
+| `admissionContext` без v2 marker | `400 POLICY_CONTRACT_REQUIRED`; legacy branch не оценивает |
+| `PROMOTE_GAME_WAITLIST` без `admissionContext` | `400 ADMISSION_CONTEXT_REQUIRED`; голый action не даёт continuity |
+| `kind` не соответствует action, `CREATE_GAME` с контекстом, invite без `phone` | `400 ADMISSION_CONTEXT_INVALID` |
+| proof отсутствует/не совпал/принадлежит другому attempt | `400 ADMISSION_PROOF_INVALID`; fallback в обычную оценку нет |
+| валидный invite/promotion | `ALLOW/ELIGIBLE`, `player=null`, `admission={kind,reference,verifiedAt}`, reason `PERSONAL_INVITE_LEVEL_EXEMPT` или `ACCEPTED_WAITLIST_CONTINUITY` |
+| `OFF` | `ALLOW/GUARD_DISABLED`; LEVEL-исключение не требуется |
+| G02 (`null/null`, RESOLVED) | `ALLOW/UNRESTRICTED`; LEVEL-исключение не требуется |
+| `SHADOW` | тот же would-allow, `shadow=true`, `enforced=false` |
+| сохранённый диапазон стал `UNRESOLVED` при accepted promotion | continuity сохраняется: `ALLOW/ELIGIBLE`, `rule=null`; повторного LEVEL-veto нет |
+
+`admissionContext` не отменяет проверку свежих SETTINGS/mode: недоступная настройка остаётся
+`503`, а не превращается в `OFF`. Комбинация «приглашение + WAITLIST» в CUP не описывается:
+LEVEL-исключение применяется, очередь/вместимость остаются у writer'а; неописанная граница
+передаётся владельцу, а не выдаётся за PASS.
+
+### Integration binding D04/D05 для #66/#69
+
+- Выбранная CUP-реализация — **PR207 / эта ветка**: `level-game-range-expansion-v2`,
+  top-level сохранённые `minLevel/maxLevel`, `gameContext.revision/individualRuleState`,
+  ответ `individualRange/rule/networkRange/effectiveRange`, плюс `admission` из D05.
+- LK1 D04-адаптер должен использовать этот marker/envelope: принять `networkRange` как
+  диагностическое представление effective range (не требовать `null`), отправлять
+  сохранённый диапазон, проверять `admission` echo и выпускать HMAC proof для D05.
+- CUP PR208 и marker `level-game-corridor-v2` **исключены** из этого состава: это другая
+  форма ответа; LK1 pin, собранный под неё, не совместим с PR207 без адаптера. Два wire не
+  выдаются за один состав.
 
 ## 7. Журнал изменений
 

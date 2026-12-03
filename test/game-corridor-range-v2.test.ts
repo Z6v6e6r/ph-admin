@@ -226,12 +226,16 @@ void test('v2 validates CREATE_GAME without reading the creator or organizer lev
     assert.deepEqual(created.rule, { minLevel: 1, maxLevel: 4 });
     assert.deepEqual(calls, [], 'CREATE must not read the creator/organizer personal rating');
 
+    // D05: a bare action=PROMOTE is not an accepted-record promotion. The continuity
+    // exception requires the trusted writer's proved admission context; the evaluator
+    // must not silently fall back to a repeat LEVEL check.
     const promotedCalls: string[] = [];
-    const promoted = await controllerFor('ENFORCE', oneStep, { participant: 6.5 }, promotedCalls)
-      .evaluate(token, command({ action: 'PROMOTE_GAME_WAITLIST' }));
-    assert.equal(promoted.code, 'OUT_OF_RANGE');
-    assert.equal(promoted.decision, 'DENY');
-    assert.deepEqual(promotedCalls, ['participant-client'], 'promotion still evaluates the participant');
+    const promoted = await rejectedCode(
+      controllerFor('ENFORCE', oneStep, { participant: 6.5 }, promotedCalls)
+        .evaluate(token, command({ action: 'PROMOTE_GAME_WAITLIST' }))
+    );
+    assert.equal(promoted, 'ADMISSION_CONTEXT_REQUIRED');
+    assert.deepEqual(promotedCalls, [], 'a bare PROMOTE must not read the participant');
   });
 });
 

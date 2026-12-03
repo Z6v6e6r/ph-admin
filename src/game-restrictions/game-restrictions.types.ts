@@ -225,6 +225,30 @@ export type LevelGameRangeState = 'RESOLVED' | 'UNRESOLVED';
 /** Legacy v1 name kept only so a retired v1 envelope can be parsed and rejected. */
 export type LevelGameIndividualRuleState = LevelGameRangeState;
 
+/**
+ * D05 (owner 03.12.2026): the only LEVEL exceptions are a verified personal invitation
+ * and the promotion of an already-accepted WAITLIST record. Both are asserted by the
+ * trusted LK1 admission owner and proved to CUP with an HMAC over the exact attempt, so
+ * an invitation id, a normal link or a client boolean grants nothing by itself.
+ */
+export type GameAdmissionKind = 'PERSONAL_INVITE' | 'ACCEPTED_WAITLIST_PROMOTION';
+
+export type GameAdmissionContext = {
+  kind: GameAdmissionKind;
+  /** Opaque server-side invitation/queue reference, never a client-provided flag. */
+  reference: string;
+  /** When the trusted writer verified the grant or the accepted queue record. */
+  verifiedAt: string;
+  /** HMAC-SHA256 over the canonical attempt tuple; never echoed back. */
+  proof: string;
+};
+
+/** The response echo intentionally omits the proof. */
+export type GameAdmissionEcho = Omit<GameAdmissionContext, 'proof'>;
+
+/** Domain-separation prefix for the D05 admission proof. */
+export const LEVEL_GAME_ADMISSION_PROOF_CONTRACT = 'level-game-admission-v1' as const;
+
 export type GameEligibilityResult = {
   schemaVersion: 1;
   requestId: string;
@@ -261,6 +285,8 @@ export type GameEligibilityResult = {
   individualRuleState?: LevelGameRangeState;
   /** v2: legacy anchor is not used; always null when present. */
   anchor?: null;
+  /** D05: present only for a proved personal-invite or accepted-WAITLIST exception. */
+  admission?: GameAdmissionEcho;
   reason?: string;
 };
 

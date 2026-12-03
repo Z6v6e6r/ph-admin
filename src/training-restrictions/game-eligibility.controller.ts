@@ -1,13 +1,15 @@
 import { BadRequestException, Body, ConflictException, Controller, ForbiddenException,
   Header, Headers, HttpCode, HttpStatus, Post, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { SkipAdminMutationAudit } from '../common/observability/admin-audit.decorator';
 import { Roles } from '../common/rbac/roles.decorator';
 import {
+  GameAdmissionEcho,
   GameEligibilityCode,
   GameEligibilityNetworkRange,
   GameEligibilityResult,
   GameRestrictionMode,
+  LEVEL_GAME_ADMISSION_PROOF_CONTRACT,
   LEVEL_GAME_POLICY_CONTRACT,
   LEVEL_GAME_POLICY_CONTRACT_V1,
   LevelGameRangeState,
@@ -100,12 +102,15 @@ export class GameEligibilityController {
     const d04Context = input.policyContract === LEVEL_GAME_POLICY_CONTRACT
       ? input.gameContext
       : undefined;
+    let admission: GameAdmissionEcho | null = null;
     if (input.policyContract === LEVEL_GAME_POLICY_CONTRACT) {
       if (!d04Context) throw new BadRequestException({ code: 'GAME_CONTEXT_REQUIRED' });
       this.assertRangeContext(input, d04Context);
-    } else if (input.gameContext !== undefined) {
-      // A D04 context without the explicit contract marker must not be answered by the
-      // legacy branch: that would silently ignore the saved range and the range state.
+      admission = this.verifyAdmissionContext(input, d04Context, expected);
+    } else if (input.gameContext !== undefined || input.admissionContext !== undefined) {
+      // A D04/admission context without the explicit contract marker must not be answered
+      // by the legacy branch: that would silently ignore the saved range and the D05
+      // exception. This also prevents an admission context from reaching the legacy path.
       throw new BadRequestException({ code: 'POLICY_CONTRACT_REQUIRED' });
     }
 
@@ -127,7 +132,7 @@ export class GameEligibilityController {
           message: 'LEVEL-D04 requires persisted CUP game restrictions settings'
         });
       }
-      return this.evaluateRangePolicy(input, d04Context, resolved.mode, resolved.corridor, resolved.revision);
+      return this.evaluateRangePolicy(input, d04Context, resolved.mode, resolved.corridor, resolved.revision, admission);
     }
 
     return this.evaluateLegacy(input, resolved.mode, resolved.corridor, resolved.revision);
@@ -148,7 +153,8 @@ export class GameEligibilityController {
     context: GameContextDto,
     mode: GameRestrictionMode,
     corridor: { lowerOffset: number; upperOffset: number } | null,
-    policyRevision: number
+    policyRevision: number,
+    admission: GameAdmissionEcho | null
   ): Promise<GameEligibilityResult> {
     const rangeState = context.individualRuleState as LevelGameRangeState;
     const gameRange: LevelRange | null =
@@ -163,6 +169,7 @@ export class GameEligibilityController {
         networkRange?: GameEligibilityNetworkRange | null;
         corridorApplied?: boolean;
         reason?: string;
+        admission?: GameAdmissionEcho | null;
       } = {}
     ): GameEligibilityResult => {
       const allow =
@@ -200,6 +207,15 @@ export class GameEligibilityController {
         individualRange: gameRange,
         individualRuleState: rangeState,
         anchor: null,
+        ...(params.admission
+          ? {
+              admission: {
+                kind: params.admission.kind,
+                reference: params.admission.reference,
+                verifiedAt: params.admission.verifiedAt
+              }
+            }
+          : {}),
         ...(params.reason ? { reason: params.reason } : {})
       };
     };
@@ -210,18 +226,54 @@ export class GameEligibilityController {
       return result('GUARD_DISABLED', { corridorApplied: false });
     }
 
+    // G02: a game with no saved range is unrestricted and keeps that agreed behaviour.
+    // The network offsets do not invent a range and no organizer rating is used as a
+    // fallback; the participant level is not read because there is nothing to compare.
+    // Checked before the D05 exception because there is no LEVEL rule to exempt.
+    if (rangeState === 'RESOLVED' && gameRange === null) {
+      return result('UNRESTRICTED', { corridorApplied: false });
+    }
+
+    // D05 (owner 03.12.2026): a proved personal invitation and the promotion of an
+    // already-accepted WAITLIST record are the only LEVEL exceptions. The trusted LK1
+    // admission owner verified the grant/record and minted the HMAC proof; CUP confirms
+    // the proof and never re-reads the participant level or re-applies the range veto.
+    // Auth, ACL, capacity, queue order, payment and replay custody stay with the writer.
+    if (admission !== null) {
+      const expansion = rangeState === 'RESOLVED' && gameRange !== null && corridor !== null
+        ? expandGameRange(gameRange.minLevel, gameRange.maxLevel, corridor)
+        : null;
+      return result('ELIGIBLE', {
+        rule: expansion ? { minLevel: expansion.minLevel, maxLevel: expansion.maxLevel } : null,
+        networkRange: expansion
+          ? {
+              organizerLevel: null,
+              minLevel: expansion.minLevel,
+              maxLevel: expansion.maxLevel,
+              clampedLower: expansion.clampedLower,
+              clampedUpper: expansion.clampedUpper
+            }
+          : null,
+        // A zero-offset or changed corridor is echoed for audit; continuity is decided by
+        // the accepted record, not by the new range/corridor.
+        corridorApplied: expansion !== null,
+        reason: admission.kind === 'PERSONAL_INVITE'
+          ? 'PERSONAL_INVITE_LEVEL_EXEMPT'
+          : 'ACCEPTED_WAITLIST_CONTINUITY',
+        admission
+      });
+    }
+
     // An unreadable persisted range is explicitly unresolved; it is not the same as
-    // "no range" and must never be interpreted as an unrestricted game.
+    // "no range" and must never be interpreted as an unrestricted game. A proved D05
+    // exception was returned above and is not vetoed by this state.
     if (rangeState === 'UNRESOLVED') {
       return result('SOURCE_UNAVAILABLE', { reason: 'GAME_RANGE_UNRESOLVED' });
     }
 
-    // G02: a game with no saved range is unrestricted and keeps that agreed behaviour.
-    // The network offsets do not invent a range and no organizer rating is used as a
-    // fallback; the participant level is not read because there is nothing to compare.
-    // This is checked before the corridor: an unrestricted game does not need a corridor.
+    // Defensive: after the G02 and UNRESOLVED branches a null range is unreachable.
     if (gameRange === null) {
-      return result('UNRESTRICTED', { corridorApplied: false });
+      return result('SOURCE_UNAVAILABLE', { reason: 'GAME_RANGE_UNRESOLVED' });
     }
 
     if (corridor === null) {
@@ -276,6 +328,124 @@ export class GameEligibilityController {
       level: participant.level,
       ...common
     });
+  }
+
+  /**
+   * D05: confirms that the trusted LK1 admission owner verified a personal invitation or
+   * the acceptance of a WAITLIST record for exactly this attempt. The proof is an
+   * HMAC-SHA256 over a fixed canonical tuple with the server-only integration token; an
+   * invitation id, a normal link or a client boolean alone is never accepted.
+   *
+   * The writer mints proof = hex(HMAC-SHA256(token, JSON.stringify([
+   *   'level-game-admission-v1', tenantId, activityId, action, clientId, phone ?? '',
+   *   minLevel, maxLevel, gameContext.revision, kind, reference, verifiedAt, requestId
+   * ]))) with the same token as the x-cup-game-eligibility-token header.
+   */
+  private verifyAdmissionContext(
+    input: EvaluateGameEligibilityDto,
+    context: GameContextDto,
+    token: string
+  ): GameAdmissionEcho | null {
+    const admission = input.admissionContext;
+    if (admission === undefined) {
+      // A promotion must prove the accepted record; action=PROMOTE alone is not a
+      // promotion. A normal JOIN may omit the exception and is evaluated by level.
+      if (input.action === 'PROMOTE_GAME_WAITLIST') {
+        throw new BadRequestException({
+          code: 'ADMISSION_CONTEXT_REQUIRED',
+          message:
+            'PROMOTE_GAME_WAITLIST requires the accepted-waitlist admission context; ' +
+            'the action alone does not continue an accepted record'
+        });
+      }
+      return null;
+    }
+    if (input.action === 'CREATE_GAME') {
+      throw new BadRequestException({
+        code: 'ADMISSION_CONTEXT_INVALID',
+        message: 'CREATE_GAME cannot carry an admission context'
+      });
+    }
+    if (admission.kind !== 'PERSONAL_INVITE' && admission.kind !== 'ACCEPTED_WAITLIST_PROMOTION') {
+      throw new BadRequestException({
+        code: 'ADMISSION_CONTEXT_INVALID',
+        message: 'admissionContext.kind must be PERSONAL_INVITE or ACCEPTED_WAITLIST_PROMOTION'
+      });
+    }
+    if (admission.kind === 'PERSONAL_INVITE') {
+      if (input.action !== 'JOIN_GAME') {
+        throw new BadRequestException({
+          code: 'ADMISSION_CONTEXT_INVALID',
+          message: 'PERSONAL_INVITE is valid only for JOIN_GAME'
+        });
+      }
+      // A personal invitation is bound to the invited phone; an anonymous invite let is
+      // not a personal grant and must not reach the exception.
+      if (!input.phone || !input.phone.trim()) {
+        throw new BadRequestException({
+          code: 'ADMISSION_CONTEXT_INVALID',
+          message: 'PERSONAL_INVITE requires the invited phone on the request'
+        });
+      }
+    } else if (input.action !== 'PROMOTE_GAME_WAITLIST') {
+      throw new BadRequestException({
+        code: 'ADMISSION_CONTEXT_INVALID',
+        message: 'ACCEPTED_WAITLIST_PROMOTION is valid only for PROMOTE_GAME_WAITLIST'
+      });
+    }
+    if (!/^[A-Za-z0-9._:-]{1,200}$/.test(admission.reference)) {
+      throw new BadRequestException({
+        code: 'ADMISSION_CONTEXT_INVALID',
+        message: 'admissionContext.reference must be an opaque server reference'
+      });
+    }
+    const canonicalVerifiedAt = admission.verifiedAt.length === 20
+      ? admission.verifiedAt.replace('Z', '.000Z')
+      : admission.verifiedAt;
+    if (
+      !Number.isFinite(Date.parse(admission.verifiedAt)) ||
+      new Date(admission.verifiedAt).toISOString() !== canonicalVerifiedAt
+    ) {
+      throw new BadRequestException({
+        code: 'ADMISSION_CONTEXT_INVALID',
+        message: 'admissionContext.verifiedAt must be a canonical UTC timestamp'
+      });
+    }
+    const canonicalTuple = JSON.stringify([
+      LEVEL_GAME_ADMISSION_PROOF_CONTRACT,
+      input.tenantId,
+      input.activityId,
+      input.action,
+      input.clientId,
+      input.phone ?? '',
+      input.minLevel,
+      input.maxLevel,
+      context.revision,
+      admission.kind,
+      admission.reference,
+      admission.verifiedAt,
+      input.requestId
+    ]);
+    const expectedProof = createHmac('sha256', token).update(canonicalTuple).digest();
+    const providedProof =
+      typeof admission.proof === 'string' && /^[a-f0-9]{64}$/.test(admission.proof)
+        ? Buffer.from(admission.proof, 'hex')
+        : null;
+    if (
+      providedProof === null ||
+      providedProof.length !== expectedProof.length ||
+      !timingSafeEqual(providedProof, expectedProof)
+    ) {
+      throw new BadRequestException({
+        code: 'ADMISSION_PROOF_INVALID',
+        message: 'The admission proof does not match this tenant/activity/participant/attempt'
+      });
+    }
+    return {
+      kind: admission.kind,
+      reference: admission.reference,
+      verifiedAt: admission.verifiedAt
+    };
   }
 
   /** LEVEL-D04 v2 wire validation that cannot be expressed by the flat DTO validators. */

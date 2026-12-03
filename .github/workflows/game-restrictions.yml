@@ -47,6 +47,7 @@ jobs:
           npx ts-node test/game-level-eligibility.test.ts
           npx ts-node test/game-corridor-enforcement.test.ts
           npx ts-node test/game-corridor-range-v2.test.ts
+          npx ts-node test/game-d05-admission.test.ts
           npx ts-node test/game-d04-wire.test.ts
           node --test test/game-restrictions-admin-ui.test.mjs
           node --test test/training-restrictions-admin-ui.test.mjs
