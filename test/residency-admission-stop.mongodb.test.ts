@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { compileFunction } from 'node:vm';
 import { Db, MongoClient, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
-import { residencyAdmissionOpen, residencyGroupFirstFingerprint, residencyPaidRecoveryFingerprint } from '../src/subscriptions/residency-admission-control';
+import { residencyAdmissionOpen, residencyAutoactivationOrderFingerprint, residencyGroupFirstFingerprint, residencyPaidRecoveryFingerprint,
+  residencyPublicPaymentAdmitted, residentDayEventAdmissionOpen } from '../src/subscriptions/residency-admission-control';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { ResidencyObservationRepository } from '../src/subscriptions/residency-observation.repository';
 import { RESIDENCY_OBSERVATION_COLLECTION, RESIDENCY_OBSERVATION_INDEXES } from '../src/subscriptions/residency-provider-observation';
@@ -48,14 +49,23 @@ class FixtureRepository extends ResidencyObservationRepository {
   }
 }
 
-function fixturePayment() {
+const confirmedCardEvidence = () => ({ deposit: 0,
+  paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79000 }],
+  cardPaymentInfo: { status: 'CONFIRMED' }
+});
+
+const depositEvidence = () => ({
+  paymentMethod: 'NO_PAYMENT', toPay: 0, deposit: 79000,
+  paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 79000 }], cardPaymentInfo: undefined
+});
+
+function fixturePayment(paidAt = Date.now() - 12 * 60_000, providerClientId = randomUUID()) {
   const { subscription, transaction } = providerFixture();
-  const providerClientId = randomUUID();
   const providerTransactionId = randomUUID();
   const clientSubscriptionId = randomUUID();
-  const paymentDate = new Date(Date.now() - 12 * 60_000).toISOString();
+  const paymentDate = new Date(paidAt).toISOString();
   Object.assign(transaction, { id: providerTransactionId, client: { id: providerClientId }, paymentDate,
-    createDate: paymentDate, paymentMethod: 'SMS', currency: 'RUB' });
+    createDate: paymentDate, paymentMethod: 'SMS', currency: 'RUB', ...confirmedCardEvidence() });
   Object.assign(transaction.products[0], { type: 'SUBSCRIPTION', currency: 'RUB' });
   Object.assign(subscription, { subscriptionId: clientSubscriptionId, transactionId: providerTransactionId,
     clientId: providerClientId, purchaseDate: paymentDate, activationDate: paymentDate,
@@ -144,6 +154,8 @@ async function main() {
   const savedFetch = globalThis.fetch;
   const paid = fixturePayment(), pending = fixturePayment();
   const fixtures = [paid];
+  const notYetIssued = new Set<string>();
+  let transactionDetail: ((transaction: typeof paid.transaction) => unknown) | undefined;
   const buyerByBearer = new Map([
     [buyerBearer, paid.ids.providerClientId], ['Bearer synthetic-pending', pending.ids.providerClientId]
   ]);
@@ -215,9 +227,13 @@ async function main() {
       let body: unknown;
       if (path === '/api/v1/studios') body = page([{ id: fixtureStudio }]);
       else if (path === '/api/v1/transactions') body = page(fixtures.map(item => item.transaction));
-      else if (path.startsWith('/api/v1/transactions/')) body = fixtures.find(item => path.endsWith(item.ids.providerTransactionId))?.transaction;
+      else if (path.startsWith('/api/v1/transactions/')) {
+        const transaction = fixtures.find(item => path.endsWith(item.ids.providerTransactionId))?.transaction;
+        body = transaction && transactionDetail ? transactionDetail(transaction) : transaction;
+      }
       else if (path.endsWith('/subscriptions') && path.startsWith('/api/v1/clients/')) {
-        body = page(fixtures.filter(item => path.includes(item.ids.providerClientId)).map(item => item.subscription));
+        body = page(fixtures.filter(item => path.includes(item.ids.providerClientId)
+          && !notYetIssued.has(item.ids.clientSubscriptionId)).map(item => item.subscription));
       } else if (path === '/api/v1/products/subscriptions/' + RESIDENCY_PRODUCT_ID) {
         body = { id: RESIDENCY_PRODUCT_ID, productType: 'SUBSCRIPTION', validityDays: 30,
           hasStudioLimitation: false, availableStudios: [] };
@@ -321,6 +337,31 @@ async function main() {
     assert.deepEqual(await revisions(), { mapping: 3, count: 1 });
 
     const permitted = fingerprint(pending);
+    const refundedObservation = await read(paid);
+    const withoutCard = { paymentLegs: undefined, cardPaymentInfo: undefined };
+    transactionDetail = transaction => transaction === pending.transaction
+      ? { ...transaction, ...withoutCard } : transaction;
+    for (const [label, mode] of [
+      ['unset', undefined], ['open', 'open\n'], ['reconcile-paid', recoveryManifest([permitted])]
+    ] as const) {
+      if (mode === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+      else {
+        process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE = control;
+        await publishControl(mode);
+      }
+      assert.equal((await scan()).activated, 0, label);
+      assert.equal(await read(pending), null, label);
+      assert.deepEqual(await revisions(), { mapping: 3, count: 1 }, label);
+    }
+    await publishControl('open\n');
+    transactionDetail = transaction => transaction === paid.transaction
+      ? { ...transaction, ...withoutCard, refundSum: 0 } : { ...transaction, ...withoutCard };
+    assert.equal((await scan()).activated, 0, 'open cannot reactivate an ineligible observation without card proof');
+    assert.deepEqual(await read(paid), refundedObservation);
+    assert.equal(await read(pending), null);
+    assert.deepEqual(await revisions(), { mapping: 3, count: 1 });
+    transactionDetail = undefined;
+
     for (const invalid of [recoveryManifest([permitted], -3000, -1000),
       recoveryManifest([permitted], 30_000, 60_000), recoveryManifest([permitted], -1000, 900_000),
       recoveryManifest([permitted, permitted]), recoveryManifest([permitted, 'invalid']),
@@ -381,7 +422,7 @@ async function main() {
     assert.deepEqual(await revisions(), { mapping: 4, count: 2 });
     assert.equal((await scan()).activated, 0);
 
-    const remaining = Array.from({ length: 6 }, fixturePayment);
+    const remaining = Array.from({ length: 6 }, () => fixturePayment());
     const unlisted = fixturePayment();
     fixtures.push(...remaining, unlisted);
     const allowed = [pending, ...remaining];
@@ -405,6 +446,255 @@ async function main() {
     }
     assert.deepEqual(await revisions(), { mapping: 10, count: 8 });
     assert.equal((await scan()).activated, 0);
+
+    // Authorize an exact transaction before its issued instance is known.
+    const now = Date.now();
+    const canary = fixturePayment(now - 1000);
+    const otherOrder = fixturePayment(now - 1000, canary.ids.providerClientId);
+    Object.assign(otherOrder.transaction, { paymentMethod: 'WIDGET' });
+    const refunded = fixturePayment(now - 1000);
+    const unpaid = fixturePayment(now - 1000);
+    refunded.transaction.refundSum = 79_000;
+    unpaid.transaction.status = 'UNPAID';
+    const buyer = 'Bearer synthetic-autoactivation';
+    buyerByBearer.set(buyer, canary.ids.providerClientId);
+    const exactPurchase = { ...canary.ids, tenantId: actor.tenantId };
+    const timestamp = (offset: number) => new Date(now + offset).toISOString();
+    const manifest = {
+      version: 1, mode: 'autoactivate-paid', tenantId: actor.tenantId,
+      scope: residencyAutoactivationOrderFingerprint(exactPurchase), policyDigest: publication.policyDigest,
+      issuedAt: timestamp(-2000), expiresAt: timestamp(120_000), paidFrom: timestamp(-2000)
+    };
+    const setAuto = (overrides = {}) => publishControl(JSON.stringify({ ...manifest, ...overrides }));
+    const preflight = () => residencyPublicPaymentAdmitted(exactPurchase, { phase: 'preflight' });
+    for (const invalid of [
+      { expiresAt: timestamp(-1500) }, { expiresAt: timestamp(900_000) },
+      { tenantId: randomUUID() }, { paidFrom: timestamp(-2001) }, { extra: 'unexpected' }
+    ]) {
+      await setAuto(invalid);
+      assert.equal(await preflight(), false);
+    }
+    await setAuto();
+    await chmod(control, 0o644);
+    assert.equal(await preflight(), false);
+    await setAuto();
+    await chown(control, 65534, 65534);
+    assert.equal(await preflight(), false);
+    await setAuto();
+    assert.equal(await preflight(), true);
+    assert.equal(await residencyAdmissionOpen(), false);
+    assert.equal(await residencyAdmissionOpen(fingerprint(canary)), false);
+    canary.transaction.status = 'UNPAID';
+    notYetIssued.add(canary.ids.clientSubscriptionId);
+    fixtures.push(canary, otherOrder, refunded, unpaid);
+    assert.equal((await scan()).activated, 0, 'arming an unpaid order grants nothing');
+    const paidAt = new Date();
+    Object.assign(canary.transaction, { status: 'PAID', paymentDate: paidAt.toISOString() });
+    Object.assign(canary.subscription, { purchaseDate: paidAt.toISOString(), activationDate: paidAt.toISOString(),
+      expirationDate: new Date(paidAt.getTime() + 30 * 86400000).toISOString() });
+    const waitingForViva = await scan();
+    assert.equal(waitingForViva.activated, 0);
+    assert.equal(waitingForViva.noIssuedInstance, 1);
+    notYetIssued.delete(canary.ids.clientSubscriptionId);
+    await assert.rejects(buyerRefresh(buyer, canary), stoppedError);
+    await assert.rejects(controller.activateResidencyBackground(syntheticKey, canary.ids), stoppedError);
+    await assert.rejects(controller.activatePaidResidencyOrder(buyer, syntheticKey, canary.ids), stoppedError);
+    await setAuto({ policyDigest: 'sha256:' + '0'.repeat(64) });
+    assert.equal((await scan()).activated, 0, 'the transaction rereads the bound policy digest');
+    await setAuto();
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'monitor';
+    assert.equal((await scan()).activated, 0);
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
+    repo.persist = async (...args) => {
+      if (args[1].clientSubscriptionId === canary.ids.clientSubscriptionId) await publishControl('stop\n');
+      return persist(...args);
+    };
+    assert.equal((await scan()).activated, 0, 'the transaction rechecks STOP after preflight');
+    repo.persist = persist;
+    assert.equal(await read(canary), null);
+    await setAuto();
+    const dayControl = join(temp, 'resident-day');
+    const dayScope = { tenantKey: actor.tenantId, tournamentId: 'tournament', exerciseId: 'exercise', studioId: 'studio' };
+    await writeFile(dayControl, JSON.stringify({ version: 1, mode: 'open-all-resident-day', tenantKey: dayScope.tenantKey }), { mode: 0o600 });
+    assert.equal(await residentDayEventAdmissionOpen(dayControl, dayScope), true);
+    assert.equal(await residentDayEventAdmissionOpen(dayControl, { ...dayScope, exerciseId: 'another-exercise' }), true);
+    assert.equal(await residentDayEventAdmissionOpen(dayControl, { ...dayScope, tenantKey: 'foreign-tenant' }), false);
+    assert.equal(await residentDayEventAdmissionOpen(control, dayScope), false);
+    assert.equal(await residencyAdmissionOpen(), false);
+    const cardCases: [string, Record<string, unknown>][] = [
+      ['SMS channel alone', { paymentLegs: undefined, cardPaymentInfo: undefined }],
+      ['WIDGET channel alone', { paymentMethod: 'WIDGET', paymentLegs: [], cardPaymentInfo: undefined }],
+      ['unknown method despite confirmed acquiring', { paymentMethod: 'UNKNOWN' }],
+      ['cash method contradicts card evidence', { paymentMethod: 'CASH' }],
+      ['deposit method contradicts card evidence', { paymentMethod: 'DEPOSIT' }],
+      ['unconfirmed', { cardPaymentInfo: { status: 'PENDING' } }],
+      ['rejected', { cardPaymentInfo: { status: 'REJECTED' } }],
+      ['unknown card status', { cardPaymentInfo: { status: 'UNKNOWN' } }],
+      ['missing acquiring', { cardPaymentInfo: undefined }],
+      ['unsupported source', { paymentLegs: [{ source: 'UNKNOWN', amountKopecks: 79000 }] }],
+      ['OTHER despite confirmed acquiring', { paymentLegs: [{ source: 'OTHER', amountKopecks: 79000 }] }],
+      ['cash', { paymentLegs: [{ source: 'CASH', amountKopecks: 79000 }] }],
+      ['deposit leg', { paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 79000 }] }],
+      ['zero paid amount', { toPay: 0, paymentMethod: 'NO_PAYMENT', paymentLegs: [], cardPaymentInfo: undefined }],
+      ['mixed funding', { paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 39000 }, { source: 'DEPOSIT', amountKopecks: 40000 }] }],
+      ['positive deposit contradicts card leg', { deposit: 1 }],
+      ['wrong card amount', { paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 78999 }] }],
+      ['conflicting card leg type', { paymentLegs: [{ source: 'CARD_ONLINE', type: 'CASH', amountKopecks: 79000 }] }],
+      ['conflicting leg currency', { paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79000, currency: 'USD' }] }],
+      ['conflicting card currency', { cardPaymentInfo: { status: 'CONFIRMED', currency: 'USD' } }],
+      ['conflicting organization currency', { organization: { currency: 'USD' } }],
+      ['conflicting acquiring evidence', { cardPaymentInfo: { status: 'CONFIRMED', declineReason: 'DECLINED' } }],
+    ];
+    const beforeCardCases = await revisions();
+    for (const [label, patch] of cardCases) {
+      transactionDetail = transaction => transaction === canary.transaction ? { ...transaction, ...patch } : transaction;
+      assert.equal((await scan()).activated, 0, label);
+      assert.equal(await read(canary), null, label);
+      assert.deepEqual(await revisions(), beforeCardCases, label);
+    }
+    let candidateReads = 0;
+    transactionDetail = transaction => {
+      if (transaction !== canary.transaction || ++candidateReads === 1) return transaction;
+      return { ...transaction, cardPaymentInfo: { status: 'PENDING' } };
+    };
+    assert.equal((await scan()).activated, 0, 'fresh write-time evidence prevails over a confirmed scanner read');
+    assert.ok(candidateReads >= 2);
+    assert.equal(await read(canary), null);
+    assert.deepEqual(await revisions(), beforeCardCases);
+    transactionDetail = undefined;
+    assert.equal((await scan()).activated, 1);
+    const autoIssued = await read(canary);
+    assert.ok(autoIssued);
+    assert.equal(autoIssued.facts.activeFrom, canary.transaction.paymentDate);
+    assert.equal(autoIssued.facts.activeTo, canary.subscription.expirationDate);
+    transactionDetail = transaction => transaction === canary.transaction
+      ? { ...transaction, paymentLegs: undefined, cardPaymentInfo: undefined } : transaction;
+    assert.deepEqual(await service.reconcilePublicPayment(canary.ids, true), { active: true, activated: false });
+    assert.deepEqual(await read(canary), autoIssued);
+    transactionDetail = undefined;
+    for (const item of [otherOrder, refunded, unpaid, unlisted]) assert.equal(await read(item), null);
+
+    // Re-open both service and repository against committed state, with no pending scan in memory.
+    const restartedRepo = new ResidencyObservationRepository();
+    try {
+      const restartedService = new ResidencyProviderSyncService(identity, restartedRepo, viva);
+      const restarted = new ResidencyPublicPaymentWorker(viva, restartedService);
+      const rescan = () => restarted.runCycle({ studios: 1, studioId: fixtureStudio, graceMinutes: 5, activate: true });
+      assert.equal((await rescan()).activated, 0);
+      assert.deepEqual(await read(canary), autoIssued);
+      await setAuto({ scope: 'tenant', paidFrom: timestamp(-3000) });
+      assert.equal((await rescan()).activated, 1);
+      assert.ok(await read(otherOrder));
+      for (const item of [refunded, unpaid, unlisted]) assert.equal(await read(item), null);
+      await publishControl('stop\n');
+      assert.equal((await rescan()).activated, 0);
+      assert.equal(await residentDayEventAdmissionOpen(dayControl, dayScope), true);
+      assert.deepEqual(await read(canary), autoIssued);
+    } finally { await restartedRepo.onModuleDestroy(); }
+    assert.deepEqual(await revisions(), { mapping: 12, count: 10 });
+
+    const depositNow = Date.now();
+    const deposited = fixturePayment(depositNow - 1000);
+    const olderDeposit = fixturePayment(depositNow - 60_000);
+    const refundedDeposit = fixturePayment(depositNow - 1000);
+    const unpaidDeposit = fixturePayment(depositNow - 1000);
+    for (const item of [deposited, olderDeposit, refundedDeposit, unpaidDeposit]) {
+      Object.assign(item.transaction, depositEvidence());
+      fixtures.push(item);
+    }
+    refundedDeposit.transaction.refundSum = 79000;
+    unpaidDeposit.transaction.status = 'UNPAID';
+    Object.assign(deposited.subscription, { status: 'ACTIVE', visitsLeft: 30 });
+    const depositBuyer = 'Bearer synthetic-deposit';
+    buyerByBearer.set(depositBuyer, deposited.ids.providerClientId);
+    identity.authorizeResidencyTournamentRead = async () => identity.residencyBackgroundIdentity(deposited.ids.providerClientId);
+    const readDayRight = () => service.readTournamentRight(depositBuyer, {
+      tenantId: actor.tenantId, clientId: deposited.ids.providerClientId, clientSubscriptionId: deposited.ids.clientSubscriptionId
+    });
+    const untouched = await revisions();
+    assert.equal((await scan()).activated, 0, 'STOP leaves deposit rights unissued');
+    await assert.rejects(readDayRight(), httpError('RESIDENCY_7291_INSTANCE_UNVERIFIED'));
+    await publishControl('open\n');
+    await assert.rejects(buyerRefresh(depositBuyer, deposited), stoppedError);
+    await assert.rejects(controller.activatePaidResidencyOrder(depositBuyer, syntheticKey, deposited.ids), stoppedError);
+    await assert.rejects(controller.activateResidencyBackground(syntheticKey, deposited.ids), stoppedError);
+    assert.deepEqual(await revisions(), untouched);
+    for (const [label, mode] of [
+      ['unset', undefined], ['open', 'open\n'], ['reconcile-paid', recoveryManifest([fingerprint(olderDeposit)])]
+    ] as const) {
+      if (mode === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+      else {
+        process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE = control;
+        await publishControl(mode);
+      }
+      for (const item of [olderDeposit, deposited]) {
+        assert.deepEqual(await service.reconcilePublicPayment(item.ids, true), { active: false, activated: false }, label);
+      }
+      assert.equal(await read(olderDeposit), null, label);
+      assert.equal(await read(deposited), null, label);
+      assert.deepEqual(await revisions(), untouched, label);
+    }
+    await setAuto({
+      scope: 'tenant', issuedAt: new Date(depositNow - 2000).toISOString(),
+      paidFrom: new Date(depositNow - 2000).toISOString(), expiresAt: new Date(depositNow + 120000).toISOString()
+    });
+    const depositCases: [string, Record<string, unknown>][] = [
+      ['deposit marker absent', { deposit: undefined }],
+      ['deposit without funding line', { paymentLegs: [] }],
+      ['partial deposit', { deposit: 40000, paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 40000 }] }],
+      ['wrong deposit leg amount', { paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 78999 }] }],
+      ['unknown funding', { paymentLegs: [{ source: 'UNKNOWN', amountKopecks: 79000 }] }],
+      ['pending leg', { paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 79000, status: 'PENDING' }] }],
+      ['mixed funding', { paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 40000 }, { source: 'CARD_ONLINE', amountKopecks: 39000 }] }],
+      ['card confirmation conflicts with deposit', { cardPaymentInfo: { status: 'CONFIRMED' } }],
+      ['card acquiring reference conflicts with deposit', { acquiringRrnCode: 'synthetic-rrn' }],
+      ['other currency', { organization: { currency: 'USD' } }],
+      ['free promotion', { deposit: 0, discount: 79000, paymentLegs: [],
+        products: [{ ...deposited.transaction.products[0], discount: 79000 }] }],
+    ];
+    for (const [label, patch] of depositCases) {
+      transactionDetail = transaction => transaction === deposited.transaction ? { ...transaction, ...patch } : transaction;
+      assert.equal((await scan()).activated, 0, label);
+      assert.equal(await read(deposited), null, label);
+      assert.deepEqual(await revisions(), untouched, label);
+    }
+    let depositReads = 0;
+    transactionDetail = transaction => {
+      if (transaction !== deposited.transaction || ++depositReads === 1) return transaction;
+      return { ...transaction, paymentLegs: [] };
+    };
+    assert.equal((await scan()).activated, 0, 'the worker rechecks deposit funding before writing');
+    assert.ok(depositReads >= 2);
+    assert.deepEqual(await revisions(), untouched);
+    transactionDetail = undefined;
+
+    assert.equal((await scan()).activated, 1);
+    for (const item of [olderDeposit, refundedDeposit, unpaidDeposit]) assert.equal(await read(item), null);
+    const depositRight = await read(deposited);
+    assert.ok(depositRight);
+    assert.equal(depositRight.facts.purchaseAmountMinor, 79000);
+    assert.equal(depositRight.facts.activeFrom, deposited.transaction.paymentDate);
+    assert.equal(depositRight.facts.activeTo, deposited.subscription.expirationDate);
+    assert.equal((await scan()).activated, 0);
+    await publishControl('stop\n');
+    assert.equal(await residencyAdmissionOpen(), false);
+    assert.equal(await residentDayEventAdmissionOpen(dayControl, dayScope), true);
+    assert.equal((await controller.residencyActivationReadback(depositBuyer, syntheticKey, deposited.ids)).state, 'ACTIVE');
+    assert.equal((await buyerRefresh(depositBuyer, deposited)).context.instance.subscriptionInstanceId, depositRight.subscriptionInstanceId);
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT = 'false';
+    assert.equal((await buyerRefresh(depositBuyer, deposited)).context.instance.subscriptionInstanceId, depositRight.subscriptionInstanceId);
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT = 'true';
+    assert.deepEqual(await readDayRight(), {
+      activeFrom: Date.parse(depositRight.facts.activeFrom!), activeTo: Date.parse(depositRight.facts.activeTo!), visits: 30
+    });
+    if (consumer) assert.equal((await consumer.quote(controller, deposited, false, depositBuyer)).amount, 86_420);
+    assert.deepEqual(await read(deposited), depositRight);
+    assert.deepEqual(await revisions(), { mapping: 13, count: 11 });
+    deposited.transaction.refundSum = 79000;
+    await assert.rejects(buyerRefresh(depositBuyer, deposited), httpError('RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND'));
+    assert.equal((await read(deposited))?.facts.eligible, false);
+    assert.deepEqual(await read(canary), autoIssued);
+    assert.deepEqual(await revisions(), { mapping: 14, count: 11 });
     assert.equal(await db.collection('subscription_instances').countDocuments(), 0);
 
     const group = fixturePayment();
@@ -460,6 +750,17 @@ async function main() {
     assert.equal(groupWriteAttempts, 1, 'a retried Mongo transaction rechecks the GROUP permit');
     assert.deepEqual(await revisions(), beforeGroup);
     await writeFile(groupControl, groupManifest(60000));
+    const originalCardProof = group.transaction.cardPaymentInfo;
+    group.transaction.cardPaymentInfo = undefined;
+    await assert.rejects(activateGroup(), httpError('RESIDENCY_SYNC_GROUP_FIRST_FUNDING'));
+    group.transaction.cardPaymentInfo = originalCardProof;
+    for (const funding of [depositEvidence(), { deposit: 100,
+      paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 78900 }, { source: 'DEPOSIT', amountKopecks: 100 }] }]) {
+      transactionDetail = transaction => transaction === group.transaction ? { ...transaction, ...funding } : transaction;
+      await assert.rejects(activateGroup(), error =>
+        ['RESIDENCY_SYNC_GROUP_FIRST_FUNDING', 'RESIDENCY_SYNC_PUBLIC_PAYMENT_INELIGIBLE'].some(code => httpError(code)(error)));
+    }
+    transactionDetail = undefined;
     group.transaction.refundSum = 79000;
     await assert.rejects(activateGroup(), httpError('RESIDENCY_SYNC_PUBLIC_PAYMENT_INELIGIBLE'));
     delete group.transaction.refundSum;
@@ -558,13 +859,64 @@ async function main() {
     assert.deepEqual(await revisions(), { mapping: beforeConcurrent.mapping + 1, count: beforeConcurrent.count + 1 });
     assert.equal(await residencyAdmissionOpen(), false);
 
+    const coexistAt = Date.now();
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
+    await setAuto({ scope: 'tenant', issuedAt: new Date(coexistAt - 1000).toISOString(),
+      paidFrom: new Date(coexistAt - 3600000).toISOString(), expiresAt: new Date(coexistAt + 60000).toISOString() });
+    const workerControlBefore = await readFile(control, 'utf8');
+    assert.equal(await residencyAdmissionOpen(), false, 'tenant worker admission does not open the general writer');
+    assert.equal(await preflight(), true);
+    const adoptedBearer = 'Bearer synthetic-worker-before-group';
+    buyerByBearer.set(adoptedBearer, canary.ids.providerClientId);
+    const adoptedCommand = { clientSubscriptionId: canary.ids.clientSubscriptionId,
+      providerTransactionId: canary.ids.providerTransactionId, orderId: randomUUID(), exerciseId: 'worker-before-group' };
+    const adoptedFingerprint = residencyGroupFirstFingerprint({
+      ...canary.ids, tenantId: actor.tenantId,
+    }, adoptedCommand);
+    const adopt = () => controller.activateGroupFirst(adoptedBearer, syntheticKey, adoptedCommand);
+    const beforeAdoption = await revisions();
+    const projectionFences = db.collection('subscription_projection_fences');
+    const beforeAdoptionFence = await projectionFences.findOne({});
+    assert.ok(beforeAdoptionFence);
+    await assert.rejects(adopt(), deny);
+    await writeFile(groupControl, groupManifest(60000).replace(groupFingerprint, adoptedFingerprint));
+    const adopted = await adopt();
+    assert.equal(adopted.context.subscriptionInstanceId, autoIssued.subscriptionInstanceId);
+    assert.equal(adopted.context.evidence.instanceRevision, autoIssued.revision + 1);
+    assert.deepEqual(await revisions(), beforeAdoption);
+    assert.deepEqual(await projectionFences.findOne({}), beforeAdoptionFence);
+    const wrongTarget = { ...adoptedCommand, exerciseId: 'alternate-training' };
+    const wrongFingerprint = residencyGroupFirstFingerprint({
+      ...canary.ids, tenantId: actor.tenantId,
+    }, wrongTarget);
+    await writeFile(groupControl, groupManifest(60000).replace(groupFingerprint, wrongFingerprint));
+    await assert.rejects(controller.activateGroupFirst(adoptedBearer, syntheticKey, wrongTarget),
+      httpError('RESIDENCY_SYNC_GROUP_FIRST_EXISTING_OBSERVATION'));
+    await writeFile(groupControl, 'stop\n');
+    const adoptedRead = await controller.readGroupFirstContext(adoptedBearer, syntheticKey, adoptedCommand);
+    assert.equal(adoptedRead.context.subscriptionInstanceId, autoIssued.subscriptionInstanceId);
+    assert.equal(await residencyAdmissionOpen(), false);
+    assert.deepEqual(await revisions(), beforeAdoption);
+    assert.deepEqual(await projectionFences.findOne({}), beforeAdoptionFence);
+    assert.equal(await readFile(control, 'utf8'), workerControlBefore);
+    assert.equal(await preflight(), true);
+    await publishControl('stop\n');
+
     console.log(JSON.stringify({ result: 'PASS', amountMinor: 79000, currency: 'RUB',
       source: 'synthetic Viva DTO via real VivaAdminService GET reader', buyerBeforeQuotes: 'worker observation',
       stop: { pendingPreserved: true, noNewAdmissionWrites: true, existingQuoteAndReadback: true, durableRefund: true,
         scopedRecoveryIssuedSevenExactlyOnce: true, eighthBlocked: true, ordinaryWriterBlocked: true,
         preCutoffCommitWithLostAckRecovered: true, retryAfterCutoffBlocked: true },
+      autoactivation: { exactCanary: true, tenantCutoff: true, policyPinned: true, onlyWorker: true,
+        noUnpaidOrRefunded: true, confirmedCard: true, deniedCardCases: cardCases.length, freshCardEvidence: true,
+        alternateAdmissionModesFailClosed: true, ineligibleObservationPreserved: true,
+        originalTerm: true, restartReplay: true, restoredStop: true },
+      deposit: { originalTerm: true, deniedCases: depositCases.length, freshEvidence: true, noHistoricalGrant: true,
+        workerOnly: true, scopedAutoactivationOnly: true, buyerAndResidentDayReadbackInStop: true,
+        buyerReadbackWithLegacyFlag: true, durableRefund: true },
       groupFirst: { exactReceipt: true, stopped: true, commitRetryRecheckedPermit: true, persistedExactlyOnce: true,
-        recoveredLostResponse: true, deniedRefund: true, deniedForeignTarget: true, concurrentExactReplay: true, lkRoutes: lkRoutes ?? null },
+        recoveredLostResponse: true, deniedRefund: true, deniedForeignTarget: true, concurrentExactReplay: true,
+        confirmedCardOnly: true, existingWorkerRightPreserved: true, workerFencePreserved: true, workerOnlyControlPreserved: true, lkRoutes: lkRoutes ?? null },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));
   } finally {

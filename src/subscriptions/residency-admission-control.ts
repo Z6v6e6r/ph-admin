@@ -7,17 +7,35 @@ import { residencyDigest } from './residency-provider-observation';
 const maxControlBytes = 1024;
 const maxRecoveryDurationMs = 15 * 60_000;
 const maxRecoveryPurchases = 7;
+const maxAutoactivationDurationMs = 24 * 60 * 60_000;
 const fingerprintPattern = /^sha256:[a-f0-9]{64}$/;
 const utcTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
-export function residencyPaidRecoveryFingerprint(purchase: {
+type PublicPurchase = {
   tenantId: string;
   providerClientId: string;
   providerTransactionId: string;
   clientSubscriptionId: string;
-}): string {
+};
+
+type PaidProof = { phase: 'preflight' } | {
+  phase: 'persist'; activeFrom: string | null; policyDigest: string; depositFunded?: boolean;
+};
+
+export function residencyPaidRecoveryFingerprint(purchase: PublicPurchase): string {
   return residencyDigest([purchase.tenantId, RESIDENCY_PRODUCT_ID, purchase.providerClientId,
     purchase.providerTransactionId, purchase.clientSubscriptionId]);
+}
+
+export function residencyAutoactivationOrderFingerprint(purchase: Omit<PublicPurchase, 'clientSubscriptionId'>): string {
+  return residencyDigest(['autoactivate-paid', purchase.tenantId, RESIDENCY_PRODUCT_ID,
+    purchase.providerClientId, purchase.providerTransactionId]);
+}
+
+function utcTimestamp(value: unknown): number {
+  if (typeof value !== 'string' || !utcTimestampPattern.test(value)) return NaN;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && new Date(parsed).toISOString() === value ? parsed : NaN;
 }
 
 export interface ResidencyGroupFirstTarget {
@@ -42,46 +60,72 @@ export async function residencyGroupFirstAdmitted(fingerprint: string): Promise<
     const permit = JSON.parse(control.contents);
     if (!permit || Object.keys(permit).length !== 5 || permit.version !== 1 || permit.mode !== 'group-first'
       || permit.purchaseFingerprint !== fingerprint) return false;
-    return currentRecoveryWindow(permit.issuedAt, permit.expiresAt);
+    const start = utcTimestamp(permit.issuedAt), end = utcTimestamp(permit.expiresAt), now = Date.now();
+    return start <= now && now < end && end - start <= maxRecoveryDurationMs;
   } catch {
     return false;
   }
 }
 
-function currentRecoveryWindow(issuedAt: unknown, expiresAt: unknown): boolean {
-  if (typeof issuedAt !== 'string' || typeof expiresAt !== 'string'
-    || !utcTimestampPattern.test(issuedAt) || !utcTimestampPattern.test(expiresAt)) return false;
-  const start = Date.parse(issuedAt), end = Date.parse(expiresAt), now = Date.now();
-  return start <= now && now < end && end - start <= maxRecoveryDurationMs
-    && new Date(start).toISOString() === issuedAt && new Date(end).toISOString() === expiresAt;
+function isAutoactivationAdmitted(
+  control: { [key: string]: unknown }, purchase: PublicPurchase, proof: PaidProof
+): boolean {
+  if (Object.keys(control).length !== 8 || control.version !== 1 || control.tenantId !== purchase.tenantId
+    || typeof control.policyDigest !== 'string' || !fingerprintPattern.test(control.policyDigest)) return false;
+  const tenantScope = control.scope === 'tenant';
+  if (!tenantScope && control.scope !== residencyAutoactivationOrderFingerprint(purchase)) return false;
+  const now = Date.now();
+  const start = utcTimestamp(control.issuedAt), end = utcTimestamp(control.expiresAt);
+  const paidFrom = utcTimestamp(control.paidFrom);
+  if (!(start <= now && now < end && paidFrom <= start
+    && end - start <= (tenantScope ? maxAutoactivationDurationMs : maxRecoveryDurationMs))
+    || (!tenantScope && paidFrom !== start)) return false;
+  if (proof.phase === 'preflight') return true;
+  const paidAt = utcTimestamp(proof.activeFrom);
+  return proof.policyDigest === control.policyDigest && paidFrom <= paidAt && paidAt <= now;
 }
 
-function isRecoveryAdmitted(contents: string, fingerprint: string): boolean {
-  const control = JSON.parse(contents);
-  if (!control || Object.keys(control).length !== 5 || control.version !== 1 || control.mode !== 'reconcile-paid'
+function isRecoveryAdmitted(control: { [key: string]: unknown }, fingerprint: string): boolean {
+  if (Object.keys(control).length !== 5 || control.version !== 1
     || !Array.isArray(control.purchases) || control.purchases.length < 1
     || control.purchases.length > maxRecoveryPurchases
     || !control.purchases.every((value: unknown) => typeof value === 'string' && fingerprintPattern.test(value))
     || new Set(control.purchases).size !== control.purchases.length) return false;
-  return currentRecoveryWindow(control.issuedAt, control.expiresAt) && control.purchases.includes(fingerprint);
+  const start = utcTimestamp(control.issuedAt), end = utcTimestamp(control.expiresAt), now = Date.now();
+  return start <= now && now < end && end - start <= maxRecoveryDurationMs
+    && control.purchases.includes(fingerprint);
 }
 
 /**
  * The unset path retains legacy behavior. A trusted "open" file admits normal
  * writes. A recovery manifest only admits an exact paid public worker purchase.
+ * Autoactivation additionally requires the internal worker purchase and its proof.
  */
-export async function residencyAdmissionOpen(recoveryFingerprint?: string): Promise<boolean> {
+export async function residencyAdmissionOpen(
+  recoveryFingerprint?: string, autoactivation?: { purchase: PublicPurchase; proof: PaidProof }
+): Promise<boolean> {
+  const depositFunded = autoactivation?.proof.phase === 'persist' && autoactivation.proof.depositFunded === true;
   const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
-  if (filename === undefined) return true;
+  if (filename === undefined) return !depositFunded;
   const control = await readTrustedControl(filename);
   if (!control) return false;
-  if (control.contents === 'open' || control.contents === 'open\n') return true;
-  if (recoveryFingerprint === undefined || !control.rootOnly) return false;
+  if (control.contents === 'open' || control.contents === 'open\n') return !depositFunded;
+  if (!control.rootOnly) return false;
   try {
-    return isRecoveryAdmitted(control.contents, recoveryFingerprint);
+    const manifest = JSON.parse(control.contents);
+    if (manifest?.mode === 'reconcile-paid' && recoveryFingerprint !== undefined && !depositFunded) {
+      return isRecoveryAdmitted(manifest, recoveryFingerprint);
+    }
+    return manifest?.mode === 'autoactivate-paid' && autoactivation !== undefined
+      && isAutoactivationAdmitted(manifest, autoactivation.purchase, autoactivation.proof);
   } catch {
     return false;
   }
+}
+
+export async function residencyPublicPaymentAdmitted(purchase: PublicPurchase, proof: PaidProof): Promise<boolean> {
+  if (process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate') return false;
+  return residencyAdmissionOpen(residencyPaidRecoveryFingerprint(purchase), { purchase, proof });
 }
 
 export async function residentDayEventAdmissionOpen(filename: string, scope: {

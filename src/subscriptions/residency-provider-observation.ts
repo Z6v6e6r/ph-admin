@@ -116,7 +116,29 @@ function residencyRefunded(row: ProviderObject) {
     || row.transactionRefunds?.some((refund: ProviderObject | null) => refund?.status !== 'FAILED'));
 }
 
-/** Admission for the unchanged, paid public offer. Currency is implicit in the Viva tenant contract. */
+/** Viva reports fully funded deposit purchases with no balance left to collect. */
+export function hasResidencyDepositFunding(transaction: ProviderObject): boolean {
+  const amount = PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
+  const { products, paymentLegs, cardPaymentInfo, organization } = transaction;
+  if (transaction.paymentMethod !== 'NO_PAYMENT' || transaction.toPay !== 0 || transaction.deposit !== amount
+    || transaction.sum !== amount || transaction.discount !== 0 || cardPaymentInfo != null
+    || transaction.acquiringRrnCode != null || transaction.acquiringAuthCode != null
+    || !Array.isArray(products) || products.length !== 1 || !Array.isArray(paymentLegs) || paymentLegs.length !== 1
+    || (organization != null && (typeof organization !== 'object' || Array.isArray(organization)))) return false;
+  const [line] = products;
+  const [leg] = paymentLegs;
+  return Boolean(line && typeof line === 'object' && !Array.isArray(line)
+    && line.type === 'SUBSCRIPTION' && line.count === 1 && line.cost === amount && line.discount === 0
+    && leg && typeof leg === 'object' && !Array.isArray(leg) && leg.source === 'DEPOSIT'
+    && leg.amountKopecks === amount
+    && (leg.type === undefined || leg.type === 'DEPOSIT')
+    && (leg.status === undefined || leg.status === 'PAID')
+    && (leg.amount === undefined || leg.amount === amount)
+    && [transaction.currency, line.currency, leg.currency, organization?.currency]
+      .every(currency => currency == null || currency === 'RUB'));
+}
+
+/** Admission for the exact paid public offer, including Viva deposit settlement. */
 export function validateResidencyPublicPayment(transaction: ProviderObject, now: number) {
   const status = exactProviderId([transaction.status, transaction.state, transaction.paymentStatus]);
   if (!Array.isArray(transaction.products)) residencyFailure('PAYMENT_LINES');
@@ -125,17 +147,18 @@ export function validateResidencyPublicPayment(transaction: ProviderObject, now:
     || lines.some(line => residencyCancelled(line) || residencyRefunded(line))) return null;
   if (status === 'COMPLETED') residencyFailure('PAYMENT_STATUS_UNSUPPORTED');
   if (status !== 'PAID') return null;
-  if (transaction.toPay === 0 && transaction.paymentMethod === 'NO_PAYMENT') return null;
+  const depositFunded = hasResidencyDepositFunding(transaction);
+  if (!depositFunded && transaction.toPay === 0 && transaction.paymentMethod === 'NO_PAYMENT') return null;
   const [line] = lines;
   if (lines.length !== 1 || line.type !== 'SUBSCRIPTION' || line.count !== 1) residencyFailure('PAYMENT_LINES');
   exactProviderId([line.id, line.uuid, line.productId, line.product?.id, transaction.productId], RESIDENCY_PRODUCT_ID);
-  if (transaction.toPay !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+  if (!depositFunded && (transaction.toPay !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
     || !Number.isSafeInteger(line.cost) || !Number.isSafeInteger(line.discount)
     || line.discount < 0 || line.cost - line.discount !== transaction.toPay
     || transaction.sum !== line.cost || transaction.discount !== line.discount
     || typeof transaction.paymentMethod !== 'string' || !transaction.paymentMethod.trim()
     || transaction.paymentMethod === 'NO_PAYMENT'
-    || [transaction.currency, line.currency].some(currency => currency != null && currency !== 'RUB')) {
+    || [transaction.currency, line.currency].some(currency => currency != null && currency !== 'RUB'))) {
     residencyFailure('PAYMENT_AMOUNTS');
   }
   const paid = providerPaymentInstant(transaction.paymentDate);
@@ -185,9 +208,11 @@ export function normalizeResidencyProviderFacts(input: {
   if (!Array.isArray(t.products) || t.products.length !== 1) residencyFailure('PAYMENT_LINES');
   const line = providerObject(t.products[0]);
   exactProviderId([line.id, line.uuid, line.productId, line.product?.id, t.productId], RESIDENCY_PRODUCT_ID);
+  const depositFunded = hasResidencyDepositFunding(t);
   const money = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) >= 0;
   if (line.count !== 1 || !money(line.cost) || !money(line.discount) || line.discount > line.cost
-    || t.sum !== line.cost || t.discount !== line.discount || t.toPay !== line.cost - line.discount) residencyFailure('PAYMENT_AMOUNTS');
+    || t.sum !== line.cost || t.discount !== line.discount
+    || (!depositFunded && t.toPay !== line.cost - line.discount)) residencyFailure('PAYMENT_AMOUNTS');
   const paymentStatus = exactProviderId([t.status, t.state, t.paymentStatus]);
   const providerStatus = exactProviderId([s.status, s.subscriptionStatus, s.state]);
   if (!['PAID', 'UNPAID', 'REFUND', 'REFUNDED', 'WAITING', 'PARTIALLY_REFUNDED', 'PARTIALLY_PAID'].includes(paymentStatus)
@@ -202,7 +227,7 @@ export function normalizeResidencyProviderFacts(input: {
   const providerExpirationDateRaw = rawProviderDate(s.expirationDate);
   const observed = Date.parse(providerInstant(input.observedAt));
   if (issued.ceilMs > observed || paymentStatus === 'UNPAID') residencyFailure('PAYMENT_DATE');
-  if (t.paymentMethod === 'NO_PAYMENT' && (t.toPay !== 0 || line.discount !== line.cost)) {
+  if (!depositFunded && t.paymentMethod === 'NO_PAYMENT' && (t.toPay !== 0 || line.discount !== line.cost)) {
     residencyFailure('NO_PAYMENT_AMOUNT_CONTRADICTION');
   }
   for (const value of [t.refundSum, s.refundSum]) if (value != null && !money(value)) residencyFailure('REFUND_SHAPE');

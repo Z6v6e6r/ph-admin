@@ -194,6 +194,8 @@ async function main() {
       const secondTransaction = 'dddddddd-1111-4111-8111-dddddddddddd';
       const fixture = providerFixture();
       const tx = { ...fixture.transaction, id: transactionId, client: { id: clientId }, paymentMethod: 'SMS',
+        deposit: 0, paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79_000 }],
+        cardPaymentInfo: { status: 'CONFIRMED' },
         products: [{ ...fixture.transaction.products[0], type: 'SUBSCRIPTION' }],
         createDate: new Date(Date.now() - 60 * 86400000).toISOString() };
       const subscriptions: Record<string, unknown>[] = [];
@@ -321,6 +323,8 @@ async function main() {
       assert.equal(await mappingRevision(), 2); cases++;
 
       await seed();
+      Reflect.deleteProperty(tx, 'paymentLegs');
+      Reflect.deleteProperty(tx, 'cardPaymentInfo');
       identity.authorizeResidencyRefresh = async () => identity.residencyBackgroundIdentity(clientId);
       const buyerRefresh = () => newOwner().refresh('Bearer synthetic', 'synthetic', { clientSubscriptionId });
       const firstBuyerRefresh = await buyerRefresh();

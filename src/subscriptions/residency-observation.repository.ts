@@ -1,7 +1,7 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { MongoClient, Db } from 'mongodb';
 import { isDeepStrictEqual } from 'node:util';
-import { residencyAdmissionOpen, residencyGroupFirstAdmitted, residencyGroupFirstFingerprint, residencyPaidRecoveryFingerprint,
+import { residencyAdmissionOpen, residencyGroupFirstAdmitted, residencyGroupFirstFingerprint, residencyPublicPaymentAdmitted,
   type ResidencyGroupFirstTarget } from './residency-admission-control';
 import { RESIDENCY_PRODUCT_ID, residencyBookingPolicyBlockers } from './residency-booking-policy';
 import { validateStoredSubscriptionPolicyPublication, validateStoredSubscriptionProviderMapping,
@@ -113,9 +113,11 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
 
   async persist(
     snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
-    deadline = Date.now() + 5000, paidOrder = false, publicPayment = false,
+    deadline = Date.now() + 5000, paidOrder = false,
+    paymentAdmission: false | { funding: 'card' | 'deposit' | null } | 'deposit-readback' = false,
     groupFirst?: ResidencyGroupFirstTarget
   ): Promise<StoredResidencyObservation> {
+    const publicPayment = paymentAdmission && paymentAdmission !== 'deposit-readback' ? paymentAdmission : false;
     const times = [observation.evidence.productObservedAt, observation.evidence.instanceObservedAt, observation.updatedAt].map(Date.parse);
     if (observation.schemaVersion !== 1 || observation.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
       || times.some(t => !Number.isFinite(t) || t > Date.now()) || Date.now() - Math.min(...times) >= 30000
@@ -130,7 +132,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
       ...observation, providerTransactionId: observation.facts.transactionId,
     }, groupFirst);
     if (observation.groupPurchaseFingerprint !== groupFingerprint
-      || (groupFirst && (!paidOrder || publicPayment || !observation.facts.eligible
+      || (groupFirst && (!paidOrder || paymentAdmission !== false || !observation.facts.eligible
         || observation.facts.paymentStatus !== 'PAID'
         || observation.facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR))) residencyFailure('GROUP_FIRST_PROOF_INVALID');
     await this.connect(true, deadline);
@@ -170,7 +172,8 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           { subscriptionTypeId: snapshot.mapping.subscriptionTypeId }, { session, projection: { _id: 0 } }).toArray();
         const existing = await observations.findOne(identity, { session, projection: { _id: 0 } });
         // Exact replay after commit/lost response never re-applies increments.
-        if (existing?.refreshId === observation.refreshId) {
+        if (existing?.refreshId === observation.refreshId
+          && (!groupFirst || existing.groupPurchaseFingerprint === groupFingerprint)) {
           if (!sameObservation(existing)) residencyFailure('REPLAY_MISMATCH');
           committed = existing; return;
         }
@@ -199,8 +202,27 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
             'facts.transactionId': observation.facts.transactionId
           }, { session, projection: { _id: 1 } });
           if (anotherInstance) residencyFailure('ACTIVATION_TRANSACTION_ALREADY_BOUND');
-          if (groupFirst && existing && (existing.groupPurchaseFingerprint !== groupFingerprint || !samePaidPurchase(existing))) {
-            residencyFailure('GROUP_FIRST_EXISTING_OBSERVATION');
+          if (groupFingerprint && existing) {
+            if (!samePaidPurchase(existing)
+              || (existing.groupPurchaseFingerprint && existing.groupPurchaseFingerprint !== groupFingerprint)) {
+              residencyFailure('GROUP_FIRST_EXISTING_OBSERVATION');
+            }
+            if (!existing.groupPurchaseFingerprint) {
+              // The ordinary worker may have issued this exact purchase first.
+              // Attach only GROUP custody. Do not issue again or advance the policy fence.
+              if (!await withinResidencyDeadline(() => residencyGroupFirstAdmitted(groupFingerprint), deadline)) {
+                residencyFailure('GROUP_FIRST_ADMISSION_STOPPED');
+              }
+              const result = await observations.updateOne({ ...identity, revision: existing.revision,
+                groupPurchaseFingerprint: { $exists: false } }, {
+                $set: { groupPurchaseFingerprint: groupFingerprint, updatedAt: observation.updatedAt },
+                $inc: { revision: 1 },
+              }, { session });
+              if (result.modifiedCount !== 1) residencyFailure('OBSERVATION_CHANGED');
+              committed = { ...existing, groupPurchaseFingerprint: groupFingerprint,
+                updatedAt: observation.updatedAt, revision: existing.revision + 1 };
+              return;
+            }
           }
           if (existing && samePaidPurchase(existing)) {
             committed = existing;
@@ -242,20 +264,26 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           createdAt: existing?.createdAt ?? observation.createdAt };
         // Keep exact replays and existing denials/refunds usable. Check again on
         // each MongoDB transaction attempt, immediately before its first write.
-        const recoveryFingerprint = !existing && publicPayment && paidOrder && observation.facts.eligible
+        if (observation.facts.eligible && (publicPayment && !publicPayment.funding
+          || paymentAdmission === 'deposit-readback' && existing?.facts.eligible !== true)) {
+          residencyFailure('ADMISSION_STOPPED');
+        }
+        const depositFunded = publicPayment && publicPayment.funding === 'deposit';
+        const newPublicPayment = (!existing || depositFunded) && publicPayment && paidOrder && observation.facts.eligible
           && observation.facts.paymentStatus === 'PAID'
-          && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR
-          && process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE === 'activate'
-          ? residencyPaidRecoveryFingerprint({ tenantId: observation.tenantId,
-            providerClientId: observation.providerClientId, providerTransactionId: observation.facts.transactionId,
-            clientSubscriptionId: observation.clientSubscriptionId })
-          : undefined;
+          && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
         if (groupFingerprint) {
           if (!await withinResidencyDeadline(() => residencyGroupFirstAdmitted(groupFingerprint), deadline)) {
             residencyFailure('GROUP_FIRST_ADMISSION_STOPPED');
           }
         } else if ((!existing || observation.facts.eligible)
-          && !await withinResidencyDeadline(() => residencyAdmissionOpen(recoveryFingerprint), deadline)) {
+          && !await withinResidencyDeadline(() => newPublicPayment
+            ? residencyPublicPaymentAdmitted({
+              tenantId: observation.tenantId, providerClientId: observation.providerClientId,
+              providerTransactionId: observation.facts.transactionId, clientSubscriptionId: observation.clientSubscriptionId
+            }, { phase: 'persist', activeFrom: observation.facts.activeFrom,
+              policyDigest: observation.binding.policyDigest, depositFunded })
+            : residencyAdmissionOpen(), deadline)) {
           residencyFailure('ADMISSION_STOPPED');
         }
         const m = await db.collection('subscription_provider_mappings').replaceOne(
