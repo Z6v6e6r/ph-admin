@@ -404,6 +404,8 @@ export class ResidencyProviderSyncService {
       const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
       const evidence = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline, publicPayment, exactPublicPayment);
       const { source, facts, earliest } = evidence;
+      const depositFunded = hasResidencyDepositFunding(source.transaction);
+      const usePaidPublicReplay = exactPublicPayment || depositFunded;
       if (exactPublicPayment && facts.eligible && facts.purchaseAmountMinor === 0) {
         return this.readLegacyZeroRight(actor, evidence, ttl, deadline);
       }
@@ -417,7 +419,7 @@ export class ResidencyProviderSyncService {
         }
       }
       // Reuse the paid-order replay rules only for eligible purchases. Refunds must persist denial.
-      const paidOrder = providerTransactionId !== undefined || (exactPublicPayment && facts.eligible);
+      const paidOrder = providerTransactionId !== undefined || (usePaidPublicReplay && facts.eligible);
       const { publication, binding } = this.bindPurchase(snapshot, facts);
       const now = this.now().toISOString();
       const observation: StoredResidencyObservation = { schemaVersion: 1, sourceKind: 'VIVA_OWNED_SUBSCRIPTION_READ',
@@ -429,7 +431,6 @@ export class ResidencyProviderSyncService {
           instanceObservedAt: source.instanceObservedAt, productObservedAt: source.productObservedAt,
           mappingRevision: snapshot.mapping.revision }) };
       let stored: StoredResidencyObservation;
-      const depositFunded = hasResidencyDepositFunding(source.transaction);
       const paymentAdmission = publicPayment ? {
         funding: depositFunded ? 'deposit' as const : hasConfirmedResidencyCard(source.transaction) ? 'card' as const : null
       } : depositFunded ? 'deposit-readback' : false;
@@ -446,7 +447,7 @@ export class ResidencyProviderSyncService {
         && isDeepStrictEqual(this.purchaseIdentity(stored.facts), this.purchaseIdentity(facts));
       if ((!sameRefresh && !paidOrderReplay) || !isDeepStrictEqual(stored.binding, binding)
         || stored.clientRefHash !== actor.clientRefHash) residencyFailure('STORED_OBSERVATION_MISMATCH');
-      return this.contextFor(facts, publication, exactPublicPayment && paidOrderReplay && !sameRefresh ? {
+      return this.contextFor(facts, publication, usePaidPublicReplay && paidOrderReplay && !sameRefresh ? {
         subscriptionInstanceId: stored.subscriptionInstanceId, revision: stored.revision,
         evidence: { ...observation.evidence, mappingRevision: snapshot.mapping.revision }
       } : stored, earliest, ttl);

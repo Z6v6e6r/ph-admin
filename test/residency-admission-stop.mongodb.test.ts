@@ -681,6 +681,9 @@ async function main() {
     assert.equal(await residentDayEventAdmissionOpen(dayControl, dayScope), true);
     assert.equal((await controller.residencyActivationReadback(depositBuyer, syntheticKey, deposited.ids)).state, 'ACTIVE');
     assert.equal((await buyerRefresh(depositBuyer, deposited)).context.instance.subscriptionInstanceId, depositRight.subscriptionInstanceId);
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT = 'false';
+    assert.equal((await buyerRefresh(depositBuyer, deposited)).context.instance.subscriptionInstanceId, depositRight.subscriptionInstanceId);
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT = 'true';
     assert.deepEqual(await readDayRight(), {
       activeFrom: Date.parse(depositRight.facts.activeFrom!), activeTo: Date.parse(depositRight.facts.activeTo!), visits: 30
     });
@@ -704,7 +707,8 @@ async function main() {
         alternateAdmissionModesFailClosed: true, ineligibleObservationPreserved: true,
         originalTerm: true, restartReplay: true, restoredStop: true },
       deposit: { originalTerm: true, deniedCases: depositCases.length, freshEvidence: true, noHistoricalGrant: true,
-        workerOnly: true, scopedAutoactivationOnly: true, buyerAndResidentDayReadbackInStop: true, durableRefund: true },
+        workerOnly: true, scopedAutoactivationOnly: true, buyerAndResidentDayReadbackInStop: true,
+        buyerReadbackWithLegacyFlag: true, durableRefund: true },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));
   } finally {
