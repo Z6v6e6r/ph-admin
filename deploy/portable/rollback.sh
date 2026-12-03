@@ -64,16 +64,22 @@ if [ ! -d "$RELEASE_DIR" ]; then
   echo "release not found: $RELEASE_DIR" >&2
   exit 5
 fi
-if [ ! -f "$RELEASE_DIR/SHA256SUMS" ]; then
-  echo "release has no SHA256SUMS: $RELEASE_DIR" >&2
+DIGEST_FILE=""
+if [ -f "$RELEASE_DIR/SHA256SUMS" ]; then
+  DIGEST_FILE="SHA256SUMS"
+elif [ -f "$TARGET/previous.sha256" ] && [ "$(cat "$TARGET/previous.sha256.release" 2>/dev/null)" = "$TO_RELEASE" ]; then
+  # Release installed before this package: install.sh recorded a digest before switching.
+  DIGEST_FILE="$TARGET/previous.sha256"
+else
+  echo "release has no verifiable digest: $RELEASE_DIR" >&2
   exit 5
 fi
 
 log "verifying $TO_RELEASE"
 if command -v sha256sum >/dev/null 2>&1; then
-  ( cd "$RELEASE_DIR" && sha256sum -c --quiet SHA256SUMS )
+  ( cd "$RELEASE_DIR" && sha256sum -c --quiet "$DIGEST_FILE" )
 else
-  ( cd "$RELEASE_DIR" && shasum -a 256 -c SHA256SUMS >/dev/null )
+  ( cd "$RELEASE_DIR" && shasum -a 256 -c "$DIGEST_FILE" >/dev/null )
 fi
 
 switch_to() {

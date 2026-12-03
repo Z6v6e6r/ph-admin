@@ -139,7 +139,21 @@ switch_to() {
   ln -sfn "$release_path" "$TARGET/current"
 }
 
+# A release that predates this package has no SHA256SUMS of its own, and rollback refuses
+# an unverifiable release. Record a read-only digest of the active release before switching
+# so the automatic rollback stays available without modifying the running release directory.
 if [ -n "$PREVIOUS" ]; then
+  PREVIOUS_DIR="$TARGET/$PREVIOUS"
+  if [ -d "$PREVIOUS_DIR" ] && [ ! -f "$PREVIOUS_DIR/SHA256SUMS" ]; then
+    log "recording a rollback digest for $PREVIOUS"
+    if command -v sha256sum >/dev/null 2>&1; then
+      HASH_CMD="sha256sum"
+    else
+      HASH_CMD="shasum -a 256"
+    fi
+    ( cd "$PREVIOUS_DIR" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 $HASH_CMD ) > "$TARGET/previous.sha256"
+    printf '%s\n' "$(basename "$PREVIOUS")" > "$TARGET/previous.sha256.release"
+  fi
   ln -sfn "$PREVIOUS" "$TARGET/previous"
   log "previous release: $PREVIOUS"
 fi
