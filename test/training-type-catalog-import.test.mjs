@@ -3,6 +3,7 @@
 // Mongo-free; they exercise the same core the CLI uses.
 //
 // Run: node --test test/training-type-catalog-import.test.mjs
+// package.json is a media-custody source, so this test is intentionally not a package script.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {

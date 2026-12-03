@@ -177,7 +177,9 @@ node scripts/training-type-catalog-import.mjs \
 новее); `4` — хранилище недоступно или неверная схема; `5` — расхождение после записи или
 параллельное изменение.
 
-Локальная проверка логики без Mongo: `npm run test:training-type-catalog-import`.
+Локальная проверка логики без Mongo: `node --test test/training-type-catalog-import.test.mjs`
+(скрипт намеренно не добавляется в `package.json`: файл входит в 21 custody-источник
+`test/support-media-recovery-closure.test.mjs`, и его изменение ломает `receipts`).
 
 ## 6. Реакция на diff
 
