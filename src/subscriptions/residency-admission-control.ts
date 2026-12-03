@@ -18,9 +18,7 @@ type PublicPurchase = {
   clientSubscriptionId: string;
 };
 
-type PaidProof = { phase: 'preflight' } | {
-  phase: 'persist'; activeFrom: string | null; policyDigest: string; confirmedCard: boolean;
-};
+type PaidProof = { phase: 'preflight' } | { phase: 'persist'; activeFrom: string | null; policyDigest: string };
 
 export function residencyPaidRecoveryFingerprint(purchase: PublicPurchase): string {
   return residencyDigest([purchase.tenantId, RESIDENCY_PRODUCT_ID, purchase.providerClientId,
@@ -53,7 +51,7 @@ function isAutoactivationAdmitted(
     || (!tenantScope && paidFrom !== start)) return false;
   if (proof.phase === 'preflight') return true;
   const paidAt = utcTimestamp(proof.activeFrom);
-  return proof.confirmedCard === true && proof.policyDigest === control.policyDigest && paidFrom <= paidAt && paidAt <= now;
+  return proof.policyDigest === control.policyDigest && paidFrom <= paidAt && paidAt <= now;
 }
 
 function isRecoveryAdmitted(control: { [key: string]: unknown }, fingerprint: string): boolean {

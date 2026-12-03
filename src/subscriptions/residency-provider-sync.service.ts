@@ -29,8 +29,9 @@ function residencyPublicExactPaymentEnabled() {
 /** The payment channel is not Viva's evidence of the funding instrument. */
 function hasConfirmedResidencyCard(transaction: Record<string, unknown>): boolean {
   const amount = PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
-  const { paymentLegs, cardPaymentInfo, deposit, organization } = transaction;
-  if ((deposit != null && deposit !== 0) || !Array.isArray(paymentLegs) || paymentLegs.length !== 1
+  const { paymentMethod, paymentLegs, cardPaymentInfo, deposit, organization } = transaction;
+  if ((paymentMethod !== 'SMS' && paymentMethod !== 'WIDGET')
+    || (deposit != null && deposit !== 0) || !Array.isArray(paymentLegs) || paymentLegs.length !== 1
     || !cardPaymentInfo || typeof cardPaymentInfo !== 'object' || Array.isArray(cardPaymentInfo)
     || (organization != null && (typeof organization !== 'object' || Array.isArray(organization)))) return false;
   const [leg] = paymentLegs;

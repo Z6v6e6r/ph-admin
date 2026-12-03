@@ -148,7 +148,6 @@ async function main() {
   const repo = new FixtureRepository();
   const savedFetch = globalThis.fetch;
   const paid = fixturePayment(), pending = fixturePayment();
-  Object.assign(pending.transaction, { paymentLegs: undefined, cardPaymentInfo: undefined });
   const fixtures = [paid];
   const notYetIssued = new Set<string>();
   let transactionDetail: ((transaction: typeof paid.transaction) => unknown) | undefined;
@@ -333,6 +332,31 @@ async function main() {
     assert.deepEqual(await revisions(), { mapping: 3, count: 1 });
 
     const permitted = fingerprint(pending);
+    const refundedObservation = await read(paid);
+    const withoutCard = { paymentLegs: undefined, cardPaymentInfo: undefined };
+    transactionDetail = transaction => transaction === pending.transaction
+      ? { ...transaction, ...withoutCard } : transaction;
+    for (const [label, mode] of [
+      ['unset', undefined], ['open', 'open\n'], ['reconcile-paid', recoveryManifest([permitted])]
+    ] as const) {
+      if (mode === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+      else {
+        process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE = control;
+        await publishControl(mode);
+      }
+      assert.equal((await scan()).activated, 0, label);
+      assert.equal(await read(pending), null, label);
+      assert.deepEqual(await revisions(), { mapping: 3, count: 1 }, label);
+    }
+    await publishControl('open\n');
+    transactionDetail = transaction => transaction === paid.transaction
+      ? { ...transaction, ...withoutCard, refundSum: 0 } : { ...transaction, ...withoutCard };
+    assert.equal((await scan()).activated, 0, 'open cannot reactivate an ineligible observation without card proof');
+    assert.deepEqual(await read(paid), refundedObservation);
+    assert.equal(await read(pending), null);
+    assert.deepEqual(await revisions(), { mapping: 3, count: 1 });
+    transactionDetail = undefined;
+
     for (const invalid of [recoveryManifest([permitted], -3000, -1000),
       recoveryManifest([permitted], 30_000, 60_000), recoveryManifest([permitted], -1000, 900_000),
       recoveryManifest([permitted, permitted]), recoveryManifest([permitted, 'invalid']),
@@ -495,6 +519,9 @@ async function main() {
     const cardCases: [string, Record<string, unknown>][] = [
       ['SMS channel alone', { paymentLegs: undefined, cardPaymentInfo: undefined }],
       ['WIDGET channel alone', { paymentMethod: 'WIDGET', paymentLegs: [], cardPaymentInfo: undefined }],
+      ['unknown method despite confirmed acquiring', { paymentMethod: 'UNKNOWN' }],
+      ['cash method contradicts card evidence', { paymentMethod: 'CASH' }],
+      ['deposit method contradicts card evidence', { paymentMethod: 'DEPOSIT' }],
       ['unconfirmed', { cardPaymentInfo: { status: 'PENDING' } }],
       ['rejected', { cardPaymentInfo: { status: 'REJECTED' } }],
       ['unknown card status', { cardPaymentInfo: { status: 'UNKNOWN' } }],
@@ -571,6 +598,7 @@ async function main() {
         preCutoffCommitWithLostAckRecovered: true, retryAfterCutoffBlocked: true },
       autoactivation: { exactCanary: true, tenantCutoff: true, policyPinned: true, onlyWorker: true,
         noUnpaidOrRefunded: true, cardOnly: true, deniedCardCases: cardCases.length, freshCardEvidence: true,
+        alternateAdmissionModesFailClosed: true, ineligibleObservationPreserved: true,
         originalTerm: true, restartReplay: true, restoredStop: true },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));

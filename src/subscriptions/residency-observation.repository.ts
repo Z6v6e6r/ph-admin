@@ -222,6 +222,9 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           createdAt: existing?.createdAt ?? observation.createdAt };
         // Keep exact replays and existing denials/refunds usable. Check again on
         // each MongoDB transaction attempt, immediately before its first write.
+        if (publicPayment && observation.facts.eligible && publicPayment.confirmedCard !== true) {
+          residencyFailure('ADMISSION_STOPPED');
+        }
         const newPublicPayment = !existing && publicPayment && paidOrder && observation.facts.eligible
           && observation.facts.paymentStatus === 'PAID'
           && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
@@ -230,8 +233,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
             ? residencyPublicPaymentAdmitted({
               tenantId: observation.tenantId, providerClientId: observation.providerClientId,
               providerTransactionId: observation.facts.transactionId, clientSubscriptionId: observation.clientSubscriptionId
-            }, { phase: 'persist', activeFrom: observation.facts.activeFrom, policyDigest: observation.binding.policyDigest,
-              confirmedCard: publicPayment.confirmedCard })
+            }, { phase: 'persist', activeFrom: observation.facts.activeFrom, policyDigest: observation.binding.policyDigest })
             : residencyAdmissionOpen(), deadline)) {
           residencyFailure('ADMISSION_STOPPED');
         }
