@@ -1,4 +1,5 @@
 import { MongoClient } from 'mongodb';
+import { mongoIndexesAreEquivalent } from '../dist/common/mongo-index.guard.js';
 
 const mode = process.argv.includes('--apply') ? 'apply' : 'check';
 const uri = String(
@@ -50,12 +51,43 @@ if (mode === 'apply' && process.env.TRAINING_RESTRICTIONS_INDEX_APPLY !== 'CONFI
 }
 
 const client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000, maxPoolSize: 2 });
+const collectionNames = [...new Set(plan.map(([name]) => name))];
+
+async function inspect(db) {
+  const missing = [];
+  const mismatched = [];
+  for (const collectionName of collectionNames) {
+    const exists = await db.listCollections({ name: collectionName }, { nameOnly: true }).hasNext();
+    const actual = exists ? await db.collection(collectionName).listIndexes().toArray() : [];
+    for (const entry of plan.filter(([name]) => name === collectionName)) {
+      const [, key, options] = entry;
+      const index = actual.find((item) => item.name === options.name);
+      if (!index) missing.push(entry);
+      else if (!mongoIndexesAreEquivalent(index, key, options)) mismatched.push(entry);
+    }
+  }
+  return { missing, mismatched };
+}
+
+function report(state) {
+  for (const collection of collectionNames) {
+    const names = (entries) =>
+      entries.filter(([name]) => name === collection).map(([, , options]) => options.name);
+    console.log(JSON.stringify({
+      collection,
+      missing: names(state.missing),
+      mismatched: names(state.mismatched)
+    }));
+  }
+}
+
 try {
   await client.connect();
   const db = client.db(dbName);
+  let state = await inspect(db);
 
-  if (mode === 'apply') {
-    for (const [collectionName, keys, options] of plan.filter(([, , item]) => item.unique === true)) {
+  if (mode === 'apply' && !state.mismatched.length) {
+    for (const [collectionName, keys, options] of state.missing.filter(([, , item]) => item.unique === true)) {
       const groupId = Object.fromEntries(
         Object.keys(keys).map((field) => [field.replace(/\./g, '_'), '$' + field])
       );
@@ -66,26 +98,14 @@ try {
       ]).hasNext();
       if (duplicate) throw new Error('DUPLICATE_PRECHECK_FAILED:' + collectionName + ':' + options.name);
     }
-    for (const [collectionName, keys, options] of plan) {
+    for (const [collectionName, keys, options] of state.missing) {
       await db.collection(collectionName).createIndex(keys, options);
     }
+    state = await inspect(db);
   }
 
-  let mismatches = 0;
-  for (const collectionName of [...new Set(plan.map(([name]) => name))]) {
-    const exists = await db.listCollections({ name: collectionName }, { nameOnly: true }).hasNext();
-    const actual = exists ? await db.collection(collectionName).listIndexes().toArray() : [];
-    const expected = plan.filter(([name]) => name === collectionName);
-    const missing = expected.filter(([, key, options]) => {
-      const item = actual.find((index) => index.name === options.name);
-      return !item
-        || JSON.stringify(item.key) !== JSON.stringify(key)
-        || Boolean(item.unique) !== Boolean(options.unique);
-    }).map(([, , options]) => options.name);
-    mismatches += missing.length;
-    console.log(JSON.stringify({ collection: collectionName, missing }));
-  }
-  if (mismatches) process.exitCode = 1;
+  report(state);
+  if (state.missing.length || state.mismatched.length) process.exitCode = 1;
   else console.log('training restrictions indexes: ' + mode + ' OK');
 } finally {
   await client.close().catch(() => undefined);

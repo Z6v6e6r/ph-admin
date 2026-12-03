@@ -107,7 +107,7 @@ async function main() {
     const rulesCollection = db.collection(RULES_COLLECTION);
     const metaCollection = db.collection(META_COLLECTION);
 
-    const existing = await catalog.findOne({ tenantId }, { projection: { _id: 0 } });
+    const existing = await catalog.findOne({ tenantId });
     const rules = await rulesCollection.find({}, { projection: { _id: 0 } }).sort({ typeId: 1 }).toArray();
     const meta = await metaCollection.findOne({ _id: META_ID });
     const metaRevision = Number.isInteger(meta?.revision) ? meta.revision : 0;
@@ -154,8 +154,27 @@ async function main() {
       return { exitCode: EXIT.OK, body: baseReport };
     }
 
-    // Re-read immediately before the write: rules and the catalog row must still be the
-    // inspected ones, otherwise the operator must inspect again.
+    if (!existing) {
+      const { mongoIndexesAreEquivalent } = await import('../dist/common/mongo-index.guard.js');
+      const indexes = await catalog.listIndexes().toArray().catch(error => {
+        if (error?.code === 26) return [];
+        throw error;
+      });
+      if (!indexes.some(index => mongoIndexesAreEquivalent(index, { tenantId: 1 }, { unique: true }))) {
+        return {
+          exitCode: EXIT.VERIFY,
+          body: {
+            ...baseReport,
+            ok: false,
+            code: 'CATALOG_INDEX_NOT_READY',
+            message: 'the unique tenant catalog index must exist before a first import'
+          }
+        };
+      }
+    }
+
+    // Rules and meta are separate collections. Check their baseline again before
+    // writing, then report any later drift together with the actual write outcome.
     const rulesNow = await rulesCollection.find({}, { projection: { _id: 0 } }).sort({ typeId: 1 }).toArray();
     if (rulesFingerprint(rulesNow) !== rulesSha256) {
       return {
@@ -168,15 +187,44 @@ async function main() {
         }
       };
     }
-    const existingNow = await catalog.findOne({ tenantId }, { projection: { _id: 0 } });
-    const filter = existingNow ? catalogWriteFilter(tenantId, existingNow) : { tenantId };
-    let result;
+    const metaNow = await metaCollection.findOne({ _id: META_ID });
+    if ((Number.isInteger(metaNow?.revision) ? metaNow.revision : 0) !== metaRevision) {
+      return {
+        exitCode: EXIT.VERIFY,
+        body: {
+          ...baseReport,
+          ok: false,
+          code: 'CONCURRENT_META_CHANGE',
+          message: 'restriction metadata changed between inspection and write; nothing was written'
+        }
+      };
+    }
+
     try {
-      result = await catalog.updateOne(
-        filter,
-        { $set: snapshot, $unset: { refreshFailure: '' } },
-        { upsert: !existingNow }
-      );
+      if (existing) {
+        const result = await catalog.updateOne(
+          {
+            ...catalogWriteFilter(tenantId, existing),
+            _id: existing._id,
+            observedAt: existing.observedAt ?? null
+          },
+          { $set: snapshot, $unset: { refreshFailure: '' } },
+          { upsert: false }
+        );
+        if (result.matchedCount !== 1) {
+          return {
+            exitCode: EXIT.VERIFY,
+            body: {
+              ...baseReport,
+              ok: false,
+              code: 'CONCURRENT_CATALOG_CHANGE',
+              message: 'the stored catalog changed between inspection and write; the write was refused'
+            }
+          };
+        }
+      } else {
+        await catalog.insertOne({ ...snapshot });
+      }
     } catch (error) {
       if (error?.code === 11000) {
         return {
@@ -191,18 +239,6 @@ async function main() {
       }
       throw error;
     }
-    if (result.matchedCount !== 1 && !result.upsertedId) {
-      return {
-        exitCode: EXIT.VERIFY,
-        body: {
-          ...baseReport,
-          ok: false,
-          code: 'CONCURRENT_CATALOG_CHANGE',
-          message: 'the stored catalog changed between inspection and write; the write was refused'
-        }
-      };
-    }
-
     const readback = await catalog.findOne({ tenantId }, { projection: { _id: 0 } });
     const readbackSha256 = readback ? snapshotSha256(readback) : null;
     const rulesAfter = await rulesCollection.find({}, { projection: { _id: 0 } }).sort({ typeId: 1 }).toArray();

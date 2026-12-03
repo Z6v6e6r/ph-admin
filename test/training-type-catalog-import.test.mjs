@@ -195,6 +195,25 @@ test('a stored snapshot that is not newer is never overwritten', () => {
   assert.equal(assertSnapshotWritable(null, snapshot), true);
 });
 
+test('a later import timestamp cannot replace a fresher catalog observation', () => {
+  const accepted = normalizeAcceptedCatalog(acceptedPayload(), { tenantId: 'iSkq6G' });
+  const { snapshot } = mergeSnapshot({
+    accepted,
+    existing: null,
+    fetchedAt: '2026-12-03T14:00:00.000Z',
+    unresolvedDirectionCount: 'zero'
+  });
+  const existing = {
+    ...snapshot,
+    observedAt: '2026-12-03T12:00:00.000Z',
+    fetchedAt: '2026-12-03T13:00:00.000Z'
+  };
+  assert.throws(
+    () => assertSnapshotWritable(existing, snapshot),
+    (error) => error.code === 'SNAPSHOT_NOT_NEWER'
+  );
+});
+
 test('diff reports added, removed, renamed and changed types', () => {
   const accepted = normalizeAcceptedCatalog(acceptedPayload(), { tenantId: 'iSkq6G' });
   const { snapshot } = mergeSnapshot({

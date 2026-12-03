@@ -318,8 +318,12 @@ export function assertSnapshotWritable(existing, snapshot) {
     if (existing.source !== 'VIVA') {
       throw new CatalogImportError('STORED_SNAPSHOT_INVALID', 'stored catalog is not a VIVA snapshot');
     }
-    if (Number.isFinite(Date.parse(existing.fetchedAt)) &&
-        Date.parse(existing.fetchedAt) >= Date.parse(snapshot.fetchedAt)) {
+    const storedObservedAt = Date.parse(existing.observedAt);
+    if (!Number.isFinite(storedObservedAt)) {
+      throw new CatalogImportError('STORED_SNAPSHOT_INVALID', 'stored snapshot has no usable observation time');
+    }
+    if (storedObservedAt >= Date.parse(snapshot.observedAt)
+        || Date.parse(existing.fetchedAt) >= Date.parse(snapshot.fetchedAt)) {
       throw new CatalogImportError(
         'SNAPSHOT_NOT_NEWER',
         'the stored snapshot is at least as new as the imported one; refusing to overwrite'
