@@ -619,6 +619,19 @@ async function main() {
     await assert.rejects(controller.activatePaidResidencyOrder(depositBuyer, syntheticKey, deposited.ids), stoppedError);
     await assert.rejects(controller.activateResidencyBackground(syntheticKey, deposited.ids), stoppedError);
     assert.deepEqual(await revisions(), untouched);
+    for (const [label, mode] of [
+      ['unset', undefined], ['open', 'open\n'], ['reconcile-paid', recoveryManifest([fingerprint(olderDeposit)])]
+    ] as const) {
+      if (mode === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+      else {
+        process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE = control;
+        await publishControl(mode);
+      }
+      assert.equal((await scan()).activated, 0, label);
+      assert.equal(await read(olderDeposit), null, label);
+      assert.equal(await read(deposited), null, label);
+      assert.deepEqual(await revisions(), untouched, label);
+    }
     await setAuto({
       scope: 'tenant', issuedAt: new Date(depositNow - 2000).toISOString(),
       paidFrom: new Date(depositNow - 2000).toISOString(), expiresAt: new Date(depositNow + 120000).toISOString()
@@ -689,7 +702,7 @@ async function main() {
         alternateAdmissionModesFailClosed: true, ineligibleObservationPreserved: true,
         originalTerm: true, restartReplay: true, restoredStop: true },
       deposit: { originalTerm: true, deniedCases: depositCases.length, freshEvidence: true, noHistoricalGrant: true,
-        workerOnly: true, buyerAndResidentDayReadbackInStop: true, durableRefund: true },
+        workerOnly: true, scopedAutoactivationOnly: true, buyerAndResidentDayReadbackInStop: true, durableRefund: true },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));
   } finally {

@@ -113,7 +113,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
   async persist(
     snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
     deadline = Date.now() + 5000, paidOrder = false,
-    paymentAdmission: false | { confirmedFunding: boolean } | 'deposit-readback' = false
+    paymentAdmission: false | { funding: 'card' | 'deposit' | null } | 'deposit-readback' = false
   ): Promise<StoredResidencyObservation> {
     const publicPayment = paymentAdmission && paymentAdmission !== 'deposit-readback' ? paymentAdmission : false;
     const times = [observation.evidence.productObservedAt, observation.evidence.instanceObservedAt, observation.updatedAt].map(Date.parse);
@@ -224,11 +224,12 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           createdAt: existing?.createdAt ?? observation.createdAt };
         // Keep exact replays and existing denials/refunds usable. Check again on
         // each MongoDB transaction attempt, immediately before its first write.
-        if (observation.facts.eligible && (publicPayment && publicPayment.confirmedFunding !== true
+        if (observation.facts.eligible && (publicPayment && !publicPayment.funding
           || paymentAdmission === 'deposit-readback' && existing?.facts.eligible !== true)) {
           residencyFailure('ADMISSION_STOPPED');
         }
-        const newPublicPayment = !existing && publicPayment && paidOrder && observation.facts.eligible
+        const depositFunded = publicPayment && publicPayment.funding === 'deposit';
+        const newPublicPayment = (!existing || depositFunded) && publicPayment && paidOrder && observation.facts.eligible
           && observation.facts.paymentStatus === 'PAID'
           && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
         if ((!existing || observation.facts.eligible)
@@ -236,7 +237,8 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
             ? residencyPublicPaymentAdmitted({
               tenantId: observation.tenantId, providerClientId: observation.providerClientId,
               providerTransactionId: observation.facts.transactionId, clientSubscriptionId: observation.clientSubscriptionId
-            }, { phase: 'persist', activeFrom: observation.facts.activeFrom, policyDigest: observation.binding.policyDigest })
+            }, { phase: 'persist', activeFrom: observation.facts.activeFrom,
+              policyDigest: observation.binding.policyDigest, depositFunded })
             : residencyAdmissionOpen(), deadline)) {
           residencyFailure('ADMISSION_STOPPED');
         }

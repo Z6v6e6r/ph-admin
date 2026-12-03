@@ -22,7 +22,7 @@ Derive the canary fingerprint with `residencyAutoactivationOrderFingerprint` usi
 
 The public-payment worker requires a fresh Viva transaction for the exact 790 RUB Residency purchase. Card settlement requires a recognized sale channel (`SMS` or `WIDGET`), one full `CARD_ONLINE` leg, confirmed acquiring and zero or absent deposit. Deposit settlement requires `NO_PAYMENT`, zero remaining balance, zero discount and a single 79,000-kopeck `DEPOSIT` leg matching the transaction's deposit debit. Mixed funding, free promotions and contradictory evidence stay outside automatic issuance.
 
-The repository checks the worker's funding proof and admission before the first write in each transaction attempt. Ordinary refresh and legacy HTTP cannot create a new deposit right. Buyer and Resident Day readback use the existing observation after the worker issues it. The original Viva term and the paid-sale publication are authoritative. Majority readback must confirm one matching observation.
+The repository checks the worker's funding proof and admission before the first write in each transaction attempt. Deposit grants require a scoped `autoactivate-paid` manifest and an eligible purchase at or after its `paidFrom`. Ordinary refresh and legacy HTTP cannot create a new deposit right. Buyer and Resident Day readback use the existing observation after the worker issues it. The original Viva term and the paid-sale publication are authoritative. Majority readback must confirm one matching observation.
 
 ## A04 and A06
 

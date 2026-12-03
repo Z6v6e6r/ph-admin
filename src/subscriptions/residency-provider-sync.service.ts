@@ -80,7 +80,7 @@ export class ResidencyProviderSyncService {
     }
     if (facts.purchaseAmountMinor === 0) {
       await this.readLegacyZeroProof(actor, evidence, deadline);
-    } else if (evidence.depositFunded) {
+    } else if (hasResidencyDepositFunding(source.transaction)) {
       const projected = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, expected.clientSubscriptionId);
       if (!await this.readBoundObservation(actor, expected.clientSubscriptionId, projected,
         { providerTransactionId: facts.transactionId }, { evidence, deadline })) {
@@ -331,7 +331,7 @@ export class ResidencyProviderSyncService {
     const earliest = Math.min(...observationTimes);
     if (!Number.isFinite(earliest) || Math.max(...observationTimes) > now.getTime()
       || now.getTime() - earliest >= 30000) residencyFailure('OBSERVATION_EXPIRED');
-    return { source, facts, earliest, depositFunded: hasResidencyDepositFunding(source.transaction) };
+    return { source, facts, earliest };
   }
 
   private bindPurchase(snapshot: ResidencyBindingSnapshot, facts: ResidencyProviderFacts) {
@@ -403,7 +403,7 @@ export class ResidencyProviderSyncService {
       if (Date.now() >= deadline) residencyFailure('DEADLINE');
       const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
       const evidence = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline, publicPayment, exactPublicPayment);
-      const { source, facts, earliest, depositFunded } = evidence;
+      const { source, facts, earliest } = evidence;
       if (exactPublicPayment && facts.eligible && facts.purchaseAmountMinor === 0) {
         return this.readLegacyZeroRight(actor, evidence, ttl, deadline);
       }
@@ -429,8 +429,10 @@ export class ResidencyProviderSyncService {
           instanceObservedAt: source.instanceObservedAt, productObservedAt: source.productObservedAt,
           mappingRevision: snapshot.mapping.revision }) };
       let stored: StoredResidencyObservation;
-      const paymentAdmission = publicPayment ? { confirmedFunding: depositFunded || hasConfirmedResidencyCard(source.transaction) }
-        : depositFunded ? 'deposit-readback' : false;
+      const depositFunded = hasResidencyDepositFunding(source.transaction);
+      const paymentAdmission = publicPayment ? {
+        funding: depositFunded ? 'deposit' as const : hasConfirmedResidencyCard(source.transaction) ? 'card' as const : null
+      } : depositFunded ? 'deposit-readback' : false;
       try { stored = await this.repository.persist(snapshot, observation, deadline, paidOrder, paymentAdmission); }
       catch (error) {
         const code = error instanceof ServiceUnavailableException ? (error.getResponse() as { code?: string }).code : null;

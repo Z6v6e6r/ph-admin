@@ -18,7 +18,9 @@ type PublicPurchase = {
   clientSubscriptionId: string;
 };
 
-type PaidProof = { phase: 'preflight' } | { phase: 'persist'; activeFrom: string | null; policyDigest: string };
+type PaidProof = { phase: 'preflight' } | {
+  phase: 'persist'; activeFrom: string | null; policyDigest: string; depositFunded?: boolean;
+};
 
 export function residencyPaidRecoveryFingerprint(purchase: PublicPurchase): string {
   return residencyDigest([purchase.tenantId, RESIDENCY_PRODUCT_ID, purchase.providerClientId,
@@ -73,15 +75,16 @@ function isRecoveryAdmitted(control: { [key: string]: unknown }, fingerprint: st
 export async function residencyAdmissionOpen(
   recoveryFingerprint?: string, autoactivation?: { purchase: PublicPurchase; proof: PaidProof }
 ): Promise<boolean> {
+  const depositFunded = autoactivation?.proof.phase === 'persist' && autoactivation.proof.depositFunded === true;
   const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
-  if (filename === undefined) return true;
+  if (filename === undefined) return !depositFunded;
   const control = await readTrustedControl(filename);
   if (!control) return false;
-  if (control.contents === 'open' || control.contents === 'open\n') return true;
+  if (control.contents === 'open' || control.contents === 'open\n') return !depositFunded;
   if (!control.rootOnly) return false;
   try {
     const manifest = JSON.parse(control.contents);
-    if (manifest?.mode === 'reconcile-paid' && recoveryFingerprint !== undefined) {
+    if (manifest?.mode === 'reconcile-paid' && recoveryFingerprint !== undefined && !depositFunded) {
       return isRecoveryAdmitted(manifest, recoveryFingerprint);
     }
     return manifest?.mode === 'autoactivate-paid' && autoactivation !== undefined
