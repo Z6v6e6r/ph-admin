@@ -384,10 +384,11 @@ throws('F3 a return without a semantic operation id is refused',
     request: { ...request, operationId: '  ' }
   }));
 
-// ---------------------------------------------------------------- RB-05 closed
+// ------------------------------------------------------------------- RB-05 v1
 
-check('RB-05 remains unresolved and fail-closed', () => {
-  assert.equal(RB05_DECISION.state, 'UNRESOLVED');
+check('RB-05 v1 is approved and unapproved options stay closed', () => {
+  assert.equal(RB05_DECISION.state, 'APPROVED');
+  assert.equal(RB05_DECISION.ruleVersion, 'v1');
   assert.equal(evaluateRaBoostRepeatPurchase({ rights: [], option: 'R1_ALLOW_AFTER_EXHAUSTION' }).allowed, false);
   assert.equal(evaluateRaBoostRepeatPurchase({ rights: [], option: 'R1_ALLOW_AFTER_EXHAUSTION' }).code, 'RB05_DECISION_NOT_APPROVED');
   assert.equal(evaluateRaBoostRepeatPurchase({ rights: [], option: 'R2_ALLOW_STACKING' }).allowed, false);

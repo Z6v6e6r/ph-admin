@@ -102,12 +102,12 @@ export function residencyTransactionAliases(subscription: ProviderObject) {
   return [subscription.transactionId, subscription.transactionUuid, subscription.transaction?.id, subscription.transaction?.uuid];
 }
 
-function residencyCancelled(row: ProviderObject) {
+export function residencyCancelled(row: ProviderObject) {
   return Boolean(row.cancelledAt || row.canceledAt || row.cancellationDate || row.cancelled || row.canceled
     || [row.status, row.state, row.processingStatus].some(value => /CANCEL|VOID|REVOK/i.test(String(value ?? ''))));
 }
 
-function residencyRefunded(row: ProviderObject) {
+export function residencyRefunded(row: ProviderObject) {
   if ((row.transactionRefunds != null && !Array.isArray(row.transactionRefunds))
     || (row.refundSum != null && (!Number.isSafeInteger(row.refundSum) || row.refundSum < 0))
     || (row.refunded != null && typeof row.refunded !== 'boolean')) residencyFailure('REFUND_SHAPE');

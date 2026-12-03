@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { RA_BOOST_AMOUNT_MINOR, RA_BOOST_PRODUCT_ID } from '../src/subscriptions/ra-boost';
 import { RaBoostRuntimeService } from '../src/subscriptions/ra-boost-runtime.service';
-import { RaBoostWriterService, type RaBoostWriterBinding } from '../src/subscriptions/ra-boost-writer.service';
+import { RaBoostWriterService, type RaBoostWriterBinding, type RaBoostNativeUsageAckReader } from '../src/subscriptions/ra-boost-writer.service';
 import { SubscriptionCanonicalTargetResolverService } from '../src/subscriptions/subscription-canonical-target-resolver.service';
 import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
 import { SubscriptionsRepository } from '../src/subscriptions/subscriptions.repository';
@@ -20,6 +20,10 @@ const stationId = 'station-fixture';
 
 function fixture() {
   let db: RaBoostWriterBinding | null = null;
+  let ackReader: RaBoostNativeUsageAckReader['read'] = async () => null;
+  let priorDispatch = false;
+  const repeatTransactions = new Map<string, Record<string, unknown>>();
+  const repeatSubscriptions = new Map<string, Record<string, unknown>>();
   let at = '2026-12-02T09:00:00.000Z';
   const booking = { id: 'booking-fixture', status: 'CONFIRMED', clientId: actor.providerClientId,
     exerciseId, studioId: stationId, startsAt, exerciseDirection: { id: 7291 }, exerciseType: { id: 839 },
@@ -37,6 +41,9 @@ function fixture() {
     exerciseDirection: { id: 7291 }, exerciseType: { id: 839 } };
   const repo = {
     verifyRaBoostWriterIndexes: async () => {},
+    verifyRaBoostRepeatDispatchIndex: async () => {},
+    clearExpiredRaBoostRepeatCheck: async () => {},
+    readRaBoostDispatchHistory: async () => priorDispatch ? [{ writer: { sourceTransactionId: null } }] : [],
     readRaBoostRuntimeBinding: async (id: string, tenantId: string, clientRefHash: string) =>
       db?._id === id && db?.tenantId === tenantId && db?.clientRefHash === clientRefHash ? structuredClone(db) : null,
     insertRaBoostIntent: async (row: RaBoostWriterBinding) => {
@@ -65,18 +72,25 @@ function fixture() {
       assert.equal(buyer, actor.providerClientId); assert.equal(id, paymentId);
       return { transaction, subscription, observedAt: at };
     },
-    readRaBoostOwnedBookings: async () => bookings
+    readRaBoostOwnedBookings: async () => bookings,
+    readRaBoostRepeatView: async () => ({ transactions: repeatTransactions, subscriptions: repeatSubscriptions, observedAt: at })
   } as unknown as VivaAdminService;
   class Writer extends RaBoostWriterService { protected now() { return new Date(at); } }
   class Reader extends RaBoostRuntimeService { protected now() { return Date.parse(at); } }
-  const writer = () => new Writer(runtime, { resolveLatest: async () => target } as unknown as SubscriptionCanonicalTargetResolverService, repo, viva);
+  const writer = () => new Writer(runtime, { resolveLatest: async () => target } as unknown as SubscriptionCanonicalTargetResolverService, repo, viva, {
+    read: (scope, signal) => ackReader(scope, signal)
+  });
   return { writer, repo, transaction, subscription, providerExercise, target, bookings, booking,
+    repeatTransactions, repeatSubscriptions, priorDispatch: () => { priorDispatch = true; },
+    snapshot: () => structuredClone(db),
+    setAckReader: (read: typeof ackReader) => { ackReader = read; },
+    setExactAck: () => { ackReader = async scope => ({ ...scope, state: 'APPLIED', ackId: 'original-ack-fixture', bookingId: booking.id }); },
     at: (next: string) => { at = next; }, read: () => new Reader(runtime, repo).read(...credentials.slice(0, 2) as [string, string], purchaseKey) };
 }
 
 async function intentAndDispatch(f: ReturnType<typeof fixture>) {
   await f.writer().intent([...credentials], purchaseKey, exerciseId, 'BOOK_GROUP_TRAINING');
-  const begun = await f.writer().beginDispatch([...credentials], purchaseKey);
+  const begun = await rb05Enabled(() => f.writer().beginDispatch([...credentials], purchaseKey));
   assert.equal(begun.state, 'DISPATCH_SLOT_RECORDED');
   if (begun.state !== 'DISPATCH_SLOT_RECORDED') throw new Error('fixture dispatch slot missing');
   assert.equal((await f.writer().beginDispatch([...credentials], purchaseKey)).state, 'RECONCILE');
@@ -85,6 +99,62 @@ async function intentAndDispatch(f: ReturnType<typeof fixture>) {
   f.at('2026-12-02T09:02:05.000Z');
   return begun.intentId;
 }
+
+async function rb05Enabled<T>(run: () => Promise<T>) {
+  const previous = process.env.SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED;
+  process.env.SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED = 'true';
+  try { return await run(); }
+  finally {
+    if (previous === undefined) delete process.env.SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED;
+    else process.env.SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED = previous;
+  }
+}
+
+test('RB-05 dispatch defaults to STOP with no journal transition', async () => {
+  const f = fixture();
+  await f.writer().intent([...credentials], purchaseKey, exerciseId, 'BOOK_GROUP_TRAINING');
+  const held = f.snapshot();
+  const previous = process.env.SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED;
+  delete process.env.SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED;
+  try {
+    await assert.rejects(() => f.writer().beginDispatch([...credentials], purchaseKey));
+    assert.deepEqual(f.snapshot(), held);
+  } finally {
+    if (previous !== undefined) process.env.SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED = previous;
+  }
+});
+
+test('RB-05 decision is enforced by beginDispatch over full provider and local history', async () => {
+  const cases = [
+    { name: 'clean', expected: 'DISPATCH_SLOT_RECORDED' },
+    { name: 'pending', payment: 'PENDING', code: 'RB05_OPEN_OR_UNKNOWN_PAYMENT' },
+    { name: 'local UNKNOWN', local: true, code: 'RB05_OPEN_OR_UNKNOWN_PAYMENT' },
+    { name: 'active exhausted', status: 'NO_VISITS', visits: 0, code: 'RB05_BLOCKED_ACTIVE' },
+    { name: 'confirmed expiry with unused visits', status: 'EXPIRED', visits: 4, end: '2026-12-02T08:00:00Z', expected: 'DISPATCH_SLOT_RECORDED' },
+    { name: 'unconfirmed expiry', status: 'EXPIRED', visits: 4, code: 'RB05_BLOCKED_EXPIRY_UNCONFIRMED' },
+    { name: 'released', status: 'CANCELLED', visits: 0, isCancelled: true, code: 'RB05_BLOCKED_RELEASED_RIGHT' },
+    { name: 'unsupported terminal', status: 'RELEASED', visits: 0, code: 'RB05_BLOCKED_UNKNOWN_STATE' }
+  ];
+  for (const c of cases) {
+    const f = fixture();
+    await f.writer().intent([...credentials], purchaseKey, exerciseId, 'BOOK_GROUP_TRAINING');
+    if (c.local) f.priorDispatch();
+    if (c.status || c.payment) f.repeatTransactions.set(paymentId, { ...f.transaction, status: c.payment ?? 'PAID' });
+    if (c.status) f.repeatSubscriptions.set(instanceId, {
+      ...f.subscription, status: c.status, visitsLeft: c.visits, expirationDate: c.end, isCancelled: c.isCancelled
+    });
+    const output = await rb05Enabled(() => f.writer().beginDispatch([...credentials], purchaseKey));
+    assert.equal(output.state, c.expected ?? 'RB05_BLOCKED', c.name);
+    if (output.state === 'RB05_BLOCKED') {
+      assert.equal(output.eligibility.code, c.code, c.name);
+      assert.equal(f.snapshot()?.writer.paymentDispatchStartedAt, null, c.name);
+      assert.equal(f.snapshot()?.writer.repeatDispatchKey, null, c.name);
+    } else {
+      assert.notEqual(f.snapshot()?.writer.paymentDispatchStartedAt, null, c.name);
+    }
+    assert.equal('checkoutAdmission' in output && output.checkoutAdmission, 'STOP', c.name);
+  }
+});
 
 async function usageEnabled(run: () => Promise<void>) {
   const previous = process.env.SUBSCRIPTIONS_RA_BOOST_USAGE_ENABLED;
@@ -150,13 +220,54 @@ test('one majority-CAS winner, recovery reads one causal provider booking and re
   assert.equal((await claim()).state, 'RECONCILE');
   f.at('2026-12-02T09:03:05.000Z');
   f.bookings.set(f.booking.id, f.booking);
+  f.setExactAck();
   await assert.rejects(() => f.writer().settle([...credentials], purchaseKey));
   f.subscription.visitsLeft = 6;
   f.bookings.set('booking-duplicate', { ...f.booking, id: 'booking-duplicate' });
   await assert.rejects(() => f.writer().settle([...credentials], purchaseKey));
   f.bookings.delete('booking-duplicate');
-  assert.equal((await f.writer().settle([...credentials], purchaseKey)).state, 'OBSERVED_ONE_VISIT');
-  assert.equal((await f.writer().settle([...credentials], purchaseKey)).state, 'REPLAY_AVAILABLE');
+  const held = f.snapshot();
+  const settle = () => f.writer().settle([...credentials], purchaseKey);
+  const closed = { state: 'RECONCILE', reason: 'RA_BOOST_NATIVE_USAGE_ACK_REQUIRED' };
+  f.setAckReader(async () => null);
+  assert.deepEqual(await settle(), closed);
+  assert.deepEqual(f.snapshot(), held);
+  f.setAckReader(async () => { throw new Error('ETIMEDOUT'); });
+  assert.deepEqual(await settle(), closed);
+  assert.deepEqual(f.snapshot(), held);
+  let aborted = false;
+  f.setAckReader(async (_scope, signal) => new Promise(() => {
+    signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+  }));
+  assert.deepEqual(await settle(), closed);
+  assert.equal(aborted, true);
+  assert.deepEqual(f.snapshot(), held);
+  const mismatches = {
+    tenantId: 'foreign-tenant', providerClientId: 'foreign-buyer', purchaseKey: 'foreign-purchase',
+    operationId: 'foreign-claim', instanceId: 'foreign-instance'
+  };
+  for (const [field, value] of Object.entries(mismatches)) {
+    f.setAckReader(async scope => ({
+      ...scope, [field]: value, state: 'APPLIED', ackId: 'original-ack-fixture', bookingId: f.booking.id
+    }));
+    assert.deepEqual(await settle(), closed, field);
+    assert.deepEqual(f.snapshot(), held, field);
+  }
+  f.setAckReader(async scope => ({
+    ...scope, state: 'APPLIED', ackId: 'original-ack-fixture', bookingId: 'foreign-booking'
+  }));
+  await assert.rejects(settle);
+  assert.deepEqual(f.snapshot(), held);
+  f.setExactAck();
+  const settled = await Promise.allSettled([settle(), settle()]);
+  assert.equal(settled.filter(x => x.status === 'fulfilled' && x.value.state === 'OBSERVED_ONE_VISIT').length, 1);
+  const receipt = f.snapshot();
+  assert.equal(receipt?.writer.revision, held!.writer.revision + 1);
+  assert.match(receipt?.receipt?.nativeUsageAckDigest ?? '', /^[a-f0-9]{64}$/);
+  f.setAckReader(async () => { throw new Error('no second ACK lookup'); });
+  assert.equal((await settle()).state, 'REPLAY_AVAILABLE');
+  await assert.rejects(() => f.writer().settle([...credentials], purchaseKey, 'foreign-booking'));
+  assert.deepEqual(f.snapshot(), receipt);
   f.at('2026-12-10T09:00:00.000Z');
   const replay = await f.read();
   assert.equal(replay.state, 'REPLAYED');
@@ -187,6 +298,7 @@ test('pending, rescheduled, repriced, out-of-scope or pre-existing provider book
   await claim();
   f.at('2026-12-02T09:03:05.000Z');
   f.bookings.set(f.booking.id, f.booking);
+  f.setExactAck();
   f.booking.createdAt = '2026-12-02T09:02:00.000Z';
   f.subscription.visitsLeft = 6;
   await assert.rejects(() => f.writer().settle([...credentials], purchaseKey));
