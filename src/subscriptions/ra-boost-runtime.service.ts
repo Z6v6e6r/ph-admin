@@ -38,14 +38,20 @@ export interface RaBoostRuntimeBinding {
   writer?: { revision: number; createdAt: string; action: 'JOIN_GAME' | 'BOOK_GROUP_TRAINING' | 'BOOK_TOURNAMENT';
     stationId: string; directionId: number; typeId: number;
     sourceTransactionId: string | null; paymentDispatchStartedAt: string | null;
+    repeatDispatchKey?: string | null; repeatCheckExpiresAt?: string | null;
     claim: { operationId: string; targetKey: string; claimedAt: string; visitsConsumed: number;
       priorBookingIds: string[]; priceEvidenceRef: string } | null;
   };
   receipt: (RaBoostReturnRecord & {
     bookingId: string;
+    nativeUsageAckDigest?: string;
     paymentRef: string;
     transactionId: string | null;
   }) | null;
+}
+
+export function hasRaBoostNativeUsageAck(receipt: NonNullable<RaBoostRuntimeBinding['receipt']>): boolean {
+  return typeof receipt.nativeUsageAckDigest === 'string' && /^[a-f0-9]{64}$/.test(receipt.nativeUsageAckDigest);
 }
 
 function opaqueId(scope: string, parts: readonly string[]): string {
@@ -117,7 +123,8 @@ export class RaBoostRuntimeService {
     if (!validId(activity.exerciseId) || !Number.isFinite(raBoostInstant(activity.startsAt))
       || !['GAME', 'GROUP_TRAINING', 'TOURNAMENT'].includes(activity.bookingKind)) return pending;
     const operationId = raBoostOperationId(id, activity);
-    if (receipt && (receipt.operationId !== operationId || receipt.purchaseKey !== purchaseKey
+    if (receipt && ((row.writer && !hasRaBoostNativeUsageAck(receipt))
+      || receipt.operationId !== operationId || receipt.purchaseKey !== purchaseKey
       || receipt.tenantId !== actor.tenantId || receipt.providerClientId !== actor.providerClientId
       || receipt.exerciseId !== activity.exerciseId || receipt.bookingKind !== activity.bookingKind
       || receipt.startsAt !== activity.startsAt || !validId(receipt.returnKey)

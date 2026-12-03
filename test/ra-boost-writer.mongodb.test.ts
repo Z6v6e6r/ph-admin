@@ -5,7 +5,7 @@ import { MongoClient } from 'mongodb';
 import { RA_BOOST_AMOUNT_MINOR, RA_BOOST_PRODUCT_ID } from '../src/subscriptions/ra-boost';
 import { raBoostBindingKey } from '../src/subscriptions/ra-boost-runtime.service';
 import type { RaBoostWriterBinding } from '../src/subscriptions/ra-boost-writer.service';
-import { RA_BOOST_WRITER_INDEXES, SubscriptionsRepository } from '../src/subscriptions/subscriptions.repository';
+import { RA_BOOST_REPEAT_DISPATCH_INDEX, RA_BOOST_WRITER_INDEXES, SubscriptionsRepository } from '../src/subscriptions/subscriptions.repository';
 
 const uri = process.env.RA_BOOST_TEST_MONGO_URI;
 const now = '2026-12-02T09:00:00.000Z';
@@ -64,4 +64,46 @@ test('real Mongo exact indexes and majority CAS survive connection replacement',
       assert.equal(await first.advanceRaBoostIntent(duplicate, { 'writer.claim': claim }), false);
     } finally { await reopened.close(); }
   } finally { await site.dropDatabase(); await Promise.all(pool.map(client => client.close())); }
+});
+
+test('RB-05 accepts at most one buyer-wide unresolved dispatch from different intents', async () => {
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri));
+  const client = await MongoClient.connect(uri);
+  const db = client.db('ra_boost_rb05_fixture_' + randomUUID().replaceAll('-', ''));
+  try {
+    const rows = await db.createCollection<RaBoostWriterBinding>('subscription_ra_boost_intents');
+    const repo: SubscriptionsRepository = Object.assign(new SubscriptionsRepository(), { db });
+    await assert.rejects(repo.verifyRaBoostRepeatDispatchIndex());
+    await rows.createIndexes([RA_BOOST_REPEAT_DISPATCH_INDEX]);
+    await repo.verifyRaBoostRepeatDispatchIndex();
+    const first = intent('purchase-one'), second = intent('purchase-two');
+    first.writer.paymentDispatchStartedAt = null;
+    second.writer.paymentDispatchStartedAt = null;
+    await rows.insertMany([first, second]);
+    const claim = (row: RaBoostWriterBinding) => repo.advanceRaBoostIntent(row, {
+      'writer.repeatDispatchKey': clientRefHash, 'writer.repeatCheckExpiresAt': '2026-12-02T09:00:30.000Z'
+    });
+    assert.deepEqual((await Promise.all([claim(first), claim(second)])).sort(), [false, true]);
+    const received = await rows.findOne({ 'writer.repeatDispatchKey': clientRefHash });
+    assert.ok(received);
+    assert.equal(await repo.advanceRaBoostIntent(received, { 'writer.paymentDispatchStartedAt': now }), false);
+    assert.equal((await rows.findOne({ _id: received._id }))?.writer.paymentDispatchStartedAt, null);
+    await repo.clearExpiredRaBoostRepeatCheck(tenantId, clientRefHash, '2026-12-02T09:00:29.000Z');
+    assert.equal(await rows.countDocuments({ 'writer.repeatDispatchKey': clientRefHash }), 1);
+    await repo.clearExpiredRaBoostRepeatCheck(tenantId, clientRefHash, '2026-12-02T09:00:30.000Z');
+    assert.equal(await rows.countDocuments({ 'writer.repeatDispatchKey': clientRefHash }), 0);
+    assert.equal(await repo.advanceRaBoostIntent(received, { 'writer.paymentDispatchStartedAt': now }), false);
+    const reloaded = await rows.findOne({ _id: received._id });
+    assert.ok(reloaded);
+    assert.equal(await repo.advanceRaBoostIntent(reloaded, {
+      'writer.repeatDispatchKey': clientRefHash, 'writer.repeatCheckExpiresAt': new Date(Date.now() + 60_000).toISOString()
+    }), true);
+    const locked = await rows.findOne({ _id: received._id });
+    assert.ok(locked);
+    assert.equal(await repo.advanceRaBoostIntent(locked, { 'writer.paymentDispatchStartedAt': now }), true);
+    await repo.clearExpiredRaBoostRepeatCheck(tenantId, clientRefHash, '2026-12-02T09:01:00.000Z');
+    assert.equal(await rows.countDocuments({ 'writer.repeatDispatchKey': clientRefHash }), 1);
+    assert.equal((await repo.readRaBoostDispatchHistory(tenantId, clientRefHash)).length, 1);
+    assert.equal((await repo.readRaBoostDispatchHistory(tenantId, 'foreign-buyer')).length, 0);
+  } finally { await db.dropDatabase(); await client.close(); }
 });

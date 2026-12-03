@@ -697,6 +697,20 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return { transaction, subscription: matches[0][1], observedAt: new Date().toISOString() };
   }
 
+  async readRaBoostRepeatView(clientId: string, productId: string) {
+    exactProviderId([clientId]);
+    exactProviderId([productId]);
+    if (process.env.SUBSCRIPTIONS_RA_BOOST_RB05_ENABLED !== 'true') residencyFailure('RB05_DISABLED');
+    const read = await this.residencyAdminReader(Date.now() + 8000, 'ra-boost');
+    const [subscriptions, transactions] = await Promise.all([
+      this.residencyOwnedSubscriptions(read, clientId),
+      this.residencyPages(read, '/api/v1/transactions',
+        { clientIds: clientId, productIds: productId, sort: 'createDate,desc' },
+        100, 25, row => exactProviderId([row.id, row.uuid, row.transactionId]))
+    ]);
+    return { subscriptions, transactions, observedAt: new Date().toISOString() };
+  }
+
   async readRaBoostOwnedBookings(clientId: string) {
     exactProviderId([clientId]);
     const read = await this.residencyAdminReader(Date.now() + 8000, 'ra-boost');

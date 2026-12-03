@@ -90,6 +90,8 @@ export const RA_BOOST_WRITER_INDEXES = [
   raBoostUnique('ra_boost_receipt_booking', 'receipt.bookingId')
 ];
 
+export const RA_BOOST_REPEAT_DISPATCH_INDEX = raBoostUnique('ra_boost_repeat_dispatch', 'writer.repeatDispatchKey');
+
 const SUBSCRIPTION_FENCED_TRANSACTION_OPTIONS: TransactionOptions = {
   readConcern: { level: 'snapshot' },
   writeConcern: { w: 'majority', j: true },
@@ -2991,6 +2993,32 @@ export class SubscriptionsRepository {
     }
   }
 
+  async verifyRaBoostRepeatDispatchIndex() {
+    await this.connectReadOnly();
+    const expected = RA_BOOST_REPEAT_DISPATCH_INDEX;
+    const installed = await this.raBoostIntents().listIndexes().toArray();
+    if (!installed.some(index => index.name === expected.name && index.unique === true && !index.sparse && !index.collation
+      && isDeepStrictEqual(Object.entries(index.key), Object.entries(expected.key))
+      && isDeepStrictEqual(index.partialFilterExpression, expected.partialFilterExpression))) {
+      throw new SubscriptionRuntimeContractError('RB05_REPEAT_DISPATCH_INDEX_UNAVAILABLE');
+    }
+  }
+
+  async readRaBoostDispatchHistory(tenantId: string, clientRefHash: string) {
+    await this.connectReadOnly();
+    return this.raBoostIntents().find({ tenantId, clientRefHash, 'writer.paymentDispatchStartedAt': { $type: 'string' } },
+      { projection: { 'writer.sourceTransactionId': 1, 'instance.instanceId': 1, 'instance.transactionId': 1 },
+        readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: 2000 }).limit(101).toArray();
+  }
+
+  async clearExpiredRaBoostRepeatCheck(tenantId: string, clientRefHash: string, now: string) {
+    await this.connectReadOnly();
+    await this.raBoostIntents().updateOne({ tenantId, clientRefHash, 'writer.repeatDispatchKey': clientRefHash,
+      'writer.paymentDispatchStartedAt': null, 'writer.repeatCheckExpiresAt': { $type: 'string', $lte: now }
+    }, { $set: { 'writer.repeatDispatchKey': null, 'writer.repeatCheckExpiresAt': null }, $inc: { 'writer.revision': 1 } },
+    { writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
+  }
+
   async readRaBoostRuntimeBinding(_id: string, tenantId: string, clientRefHash: string) {
     await this.connectReadOnly();
     return this.raBoostIntents().findOne({ _id, tenantId, clientRefHash }, { readConcern: { level: 'majority' } });
@@ -3009,12 +3037,23 @@ export class SubscriptionsRepository {
   async advanceRaBoostIntent(row: RaBoostWriterBinding, fields: Partial<Pick<RaBoostRuntimeBinding, 'payment' | 'instance' | 'receipt'> & {
     'writer.sourceTransactionId': string;
     'writer.paymentDispatchStartedAt': string;
+    'writer.repeatDispatchKey': string | null;
+    'writer.repeatCheckExpiresAt': string | null;
     'writer.claim': NonNullable<RaBoostWriterBinding['writer']['claim']>;
     'intent.purchasedAt': string;
   }>) {
+    const recordingDispatch = fields['writer.paymentDispatchStartedAt'] !== undefined;
+    const checkExpiry = row.writer.repeatCheckExpiresAt;
+    if (recordingDispatch && (!checkExpiry || !Number.isFinite(Date.parse(checkExpiry))
+      || row.writer.repeatDispatchKey !== row.clientRefHash)) return false;
     try {
       const result = await this.raBoostIntents().updateOne({ _id: row._id, tenantId: row.tenantId,
-        clientRefHash: row.clientRefHash, 'writer.revision': row.writer.revision },
+        clientRefHash: row.clientRefHash, 'writer.revision': row.writer.revision,
+        ...(recordingDispatch ? {
+          'writer.repeatDispatchKey': row.clientRefHash,
+          'writer.repeatCheckExpiresAt': checkExpiry,
+          $expr: { $lt: ['$$NOW', new Date(checkExpiry!)] }
+        } : {}) },
       { $set: fields, $inc: { 'writer.revision': 1 } }, { writeConcern: { w: 'majority', j: true } });
       return result.acknowledged && result.modifiedCount === 1;
     } catch (error) {
