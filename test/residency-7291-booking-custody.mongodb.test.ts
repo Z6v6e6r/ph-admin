@@ -166,7 +166,7 @@ type QuotaWrite = Parameters<Quotas['updateOne']>;
 
 async function includedFixture(t: TestContext, ref: string, leadMs: number,
   beforeQuotaAck: (update: () => ReturnType<Quotas['updateOne']>, f: Awaited<ReturnType<typeof fixture>>, row: Residency7291Attempt)
-    => ReturnType<Quotas['updateOne']>) {
+    => ReturnType<Quotas['updateOne']>, payment?: Pick<Checkout['provider'], 'createBookingPaymentCheckout'>) {
   const f = await fixture(t);
   await f.installIndex();
   const entries = f.db.collection<ResidencyEntryDocument>('residency_included_entries');
@@ -188,7 +188,7 @@ async function includedFixture(t: TestContext, ref: string, leadMs: number,
     newDispatchEnabled: true, bookingDispatchReviewEnabled: true, phone: '', quota,
     formAdmission: async () => assert.fail('Unexpected admission'),
     claimAdmissionDispatch: async () => true,
-    canContinueDispatch: async () => assert.fail('Unexpected payment continuation'),
+    canContinueDispatch: async () => payment ? true : assert.fail('Unexpected payment continuation'),
     provider: {
       readResidency7291Studio: async () => ({ organizationId: row.organizationId, onlinePaymentEnabled: true }),
       readResidency7291BookingHistory: async () => new Map(),
@@ -196,8 +196,17 @@ async function includedFixture(t: TestContext, ref: string, leadMs: number,
         effects.bookings += 1;
         return { outcome: 'CREATED', bookingId: 'included-booking' };
       },
-      readResidency7291Booking: async () => { effects.bookingReads += 1; return undefined; },
-      createBookingPaymentCheckout: async () => assert.fail('Unexpected payment')
+      readResidency7291Booking: async () => {
+        effects.bookingReads += 1;
+        if (!payment) return undefined;
+        const { target, clientId } = row.command;
+        return { id: 'included-booking', exerciseId: target.exerciseId, studio: { id: target.studioId },
+          client: { id: clientId }, exerciseDirection: { id: 7291 }, exerciseType: { id: 839 },
+          isCancelled: false, settled: false, transactionId: null, clientSubscriptionId: null, freeVisitId: null };
+      },
+      createBookingPaymentCheckout: payment?.createBookingPaymentCheckout ?? (async () => assert.fail('Unexpected payment')),
+      findResidency7291Transaction: async () => undefined,
+      readTournamentCopayTransaction: async () => undefined
     } as unknown as Checkout['provider']
   });
   const readQuota = () => entries.findOne({ clientSubscriptionId: row.command.clientSubscriptionId });
@@ -260,4 +269,63 @@ test('an included booking ACK that loses the unique attempt binding never advanc
   assert.equal((await f.readQuota())?.entry?.phase, 'BOOKING_DISPATCHED');
   assert.equal((await f.readQuota())?.entry?.bookingId, undefined);
   assert.deepEqual(f.effects, { bookings: 1, bookingReads: 0 });
+});
+
+test('v2 custody can recover a lost quota ACK and reopen a proven no-send on the same booking exactly once', async (t) => {
+  let quotaWrites = 0;
+  let quotaAcks = 0;
+  let claims = 0;
+  let sent = 0;
+  const f = await includedFixture(t, 'included-no-send', 60_000, async update => {
+    quotaWrites += 1;
+    if (quotaWrites === 1) throw new Error('fixture stopped before the quota ACK');
+    const result = await update();
+    if (result.modifiedCount === 1) {
+      quotaAcks += 1;
+      throw new Error('fixture lost the quota ACK');
+    }
+    return result;
+  }, {
+    async createBookingPaymentCheckout(request) {
+      assert.deepEqual(request.bookingIds, ['included-booking']);
+      assert.equal(request.paymentMethod, 'NO_PAYMENT');
+      assert.equal((await f.readQuota())?.entry?.bookingId, 'included-booking');
+      const dispatch = request.residencyZeroDispatch;
+      assert.ok(dispatch && dispatch.attemptId === f.row._id);
+      const { bookingIds } = request;
+      const checkout = { clientId: request.clientId!, productId: request.productId!, bookingIds };
+      if (!await dispatch.claim()) return checkout;
+      claims += 1;
+      if (claims === 1) {
+        await dispatch.recordNotStarted();
+        throw new Error('fixture refused before sending');
+      }
+      sent += 1;
+      return { ...checkout, transactionId: 'original-transaction' };
+    }
+  });
+  await assert.rejects(f.run(), /fixture stopped before the quota ACK/);
+  const linked = await f.second.findOne({ _id: f.row._id });
+  assert.equal(linked?.bookingDispatch?.custodyVersion, 2);
+  assert.equal(linked?.bookingId, 'included-booking');
+  assert.equal((await f.readQuota())?.entry?.phase, 'BOOKING_DISPATCHED');
+  assert.equal(await f.quota.ensurePaymentDispatchClaim(f.row.command, 'included-booking'), false);
+
+  await f.run(f.second);
+  const held = await f.second.findOne({ _id: f.row._id });
+  assert.equal(held?.stage, 'PAYMENT_DISPATCHED');
+  assert.equal(held?.zeroClaim?.outcome, 'NOT_STARTED');
+  assert.equal(held?.bookingId, linked?.bookingId);
+  assert.equal(sent, 0);
+
+  await Promise.all([f.run(), f.run(f.second)]);
+  await f.run(f.second);
+  const paid = await f.second.findOne({ _id: f.row._id });
+  assert.equal(paid?.stage, 'PAYMENT_LINKED');
+  assert.equal(paid?.bookingId, linked?.bookingId);
+  assert.equal(paid?.transactionId, 'original-transaction');
+  assert.notEqual(paid?.zeroClaim?.id, held?.zeroClaim?.id);
+  assert.equal(f.effects.bookings, 1);
+  assert.equal(quotaAcks, 1);
+  assert.equal(sent, 1);
 });

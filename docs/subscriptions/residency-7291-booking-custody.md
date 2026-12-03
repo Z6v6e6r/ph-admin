@@ -8,7 +8,7 @@ For an included entry, the unique booking link is written before the quota ACK. 
 
 ## Index before application rollout
 
-Run the checks against the approved CUP database with the existing release procedure. Writes in the application require the exact ready index. The runtime checks the index and never creates it.
+Run the checks against the approved CUP database with the existing release procedure. Verify `listIndexes` through the working application principal. Use the separately approved operator principal for DDL. Writes in the application require the exact ready index. The runtime checks the index and never creates it. Confirm the effective `SUBSCRIPTIONS_RESIDENCY_7291_BOOKING_REVIEW_ENABLED` value before cutover. This flag controls the v2 booking corridor.
 
 Use the duplicate and shape read before scheduling the index build. Outputs are counts only.
 
@@ -30,7 +30,9 @@ attempts.aggregate([
 ]);
 ```
 
-Both aggregations must return no count. Abort on duplicates, incompatible rows or an existing index with a conflicting shape. Address those records under their separate reconciliation authority. Build the approved index while the existing release serves requests. Any duplicates introduced before commit cause the unique build to fail.
+Both aggregations must return no count. Inspect indexes by name and by key pattern. Abort on duplicates, incompatible rows or a conflicting index definition. Address those records under their separate reconciliation authority.
+
+Before issuing DDL, serialize the release and drain requests that may write Resident Day bookings, including older handlers whose clients disconnected. Keep the commercial autoactivation scanner active during DDL. CUP #216 can record the quota ACK before it links the checkout to the booking. Building the index concurrently with that old handler could leave a quota linked if the checkout then hits a duplicate key. Repeat the two aggregates under the drain and verify the original operation and quota stage counts. Preserve each inconclusive provider outcome by its original key.
 
 ```javascript
 attempts.createIndex(
@@ -41,6 +43,6 @@ attempts.createIndex(
 attempts.getIndexes().filter(index => index.name === "residency_7291_unique_booking");
 ```
 
-The same index command can be run again after an interrupted build once the duplicate and shape checks pass. Verify the exact named unique partial index before switching the application. Serialize the writer handover and confirm the departing process has drained its in-flight Resident Day requests. In particular, capture attempts whose quota is `BOOKING_LINKED` or `PAYMENT_DISPATCHED` without the corresponding checkout stage. Treat an unknown provider result as pending and preserve the original keys.
+If the index build response is lost, inspect the index definition and the actual build state first. Start another build only after ruling out a running build and rechecking the drain, duplicates, and shape. Verify the exact named unique partial index through the application principal before switching the application. Keep the Resident Day drain through the writer handover. Record attempts whose quota is `BOOKING_LINKED` or `PAYMENT_DISPATCHED` without the corresponding checkout stage.
 
 Check the existing admission settings, booking and transaction counts by original attempt, and endpoint health after switching. On application rollback, drain the newer writer before restarting the older one. Retain the index and all stored evidence. A partially linked original without its quota ACK cannot advance through the older payment path, and the older code leaves `BOOKING_EXPIRED_UNVERIFIED` pending. Reconcile these records and existing stuck payments using their original keys and provider evidence.
