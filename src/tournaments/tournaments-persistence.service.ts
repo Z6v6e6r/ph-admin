@@ -813,7 +813,9 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
   }
 
   /** Provider cancellation proof has already bound this exact booking to the original operation. */
-  async cancelTournamentCheckout(id: string, operation: Record<string, any>, bookingId: string): Promise<boolean> {
+  async cancelTournamentCheckout(
+    id: string, operation: Record<string, any>, bookingId: string, mappingChecks?: Document[]
+  ): Promise<boolean> {
     const collection = await this.collection(false);
     const original = {
       transactionId: operation.transactionId, phone: operation.phone, clientId: operation.clientId,
@@ -823,6 +825,8 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     };
     const result = await collection.updateOne({
       ...this.buildIdFilter(id),
+      ...(mappingChecks ? { archived: { $ne: true }, status: { $nin: ['CANCELED', 'CANCELLED'] },
+        $expr: { $and: mappingChecks } } : {}),
       'details.booking.pendingJoinPayments': { $elemMatch: { ...original,
         $or: [
           { state: 'OWNER_COMPLETED', providerBookingId: bookingId },
@@ -855,16 +859,44 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       && current.providerBookingId === bookingId;
   }
 
-  async completeTournamentCheckout(id: string, operation: Record<string, any>, bookingId: string, paid: boolean, display?: TournamentParticipant): Promise<boolean> {
+  async listPendingSubscriptionCopays(from: string, to: string, offset: number, limit: number) {
+    const pending = {
+      state: 'PROVIDER_CREATE_PENDING',
+      'ownerCommand.kind': 'SUBSCRIPTION',
+      'ownerReceipt.kind': 'COPAY',
+      'ownerReceipt.residency7291BaseMinor': { $exists: false }
+    };
+    const collection = await this.collection(false);
+    return collection.aggregate<{ tournamentId: string; operation: Record<string, any> }>([
+      { $match: { archived: { $ne: true }, status: { $nin: ['CANCELED', 'CANCELLED'] },
+        startsAt: { $gte: from, $lt: to }, 'details.booking.pendingJoinPayments': { $elemMatch: pending } } },
+      { $unwind: { path: '$details.booking.pendingJoinPayments', includeArrayIndex: 'operationIndex' } },
+      { $project: { tournamentId: { $ifNull: ['$id', { $toString: '$_id' }] },
+        operation: '$details.booking.pendingJoinPayments', operationIndex: 1 } },
+      { $match: Object.fromEntries(Object.entries(pending).map(([field, value]) => ['operation.' + field, value])) },
+      { $sort: { _id: 1, operationIndex: 1 } },
+      { $skip: offset },
+      { $limit: limit }
+    ], { readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 3500 }).toArray();
+  }
+
+  async completeTournamentCheckout(
+    id: string, operation: Record<string, any>, bookingId: string, paid: boolean,
+    display?: TournamentParticipant, mappingChecks?: Document[]
+  ): Promise<boolean> {
     const collection = await this.collection(false);
     const participant = { name: 'Player', ...display, id: `owner:${operation.transactionId}`, phone: operation.phone,
       status: 'REGISTERED', paymentStatus: paid ? 'PAID' : 'UNPAID', registeredAt: new Date().toISOString(),
       vivaBookingId: bookingId };
     const result = await collection.updateOne({ ...this.buildIdFilter(id),
+      ...(mappingChecks ? { archived: { $ne: true }, status: { $nin: ['CANCELED', 'CANCELLED'] },
+        $expr: { $and: mappingChecks } } : {}),
       $nor: [{ participants: { $elemMatch: { phone: operation.phone, vivaBookingId: { $ne: bookingId } } } }],
       'details.booking.pendingJoinPayments': { $elemMatch: {
       transactionId: operation.transactionId, phone: operation.phone, clientId: operation.clientId,
       ownerCommand: operation.ownerCommand,
+      ...(mappingChecks ? { exerciseId: operation.exerciseId, studioId: operation.studioId,
+        widgetId: operation.widgetId, providerTransactionId: operation.providerTransactionId } : {}),
       ...(operation.ownerCommand?.kind === 'SUBSCRIPTION' ? {
         ownerReceipt: paid && operation.ownerReceipt?.kind === 'COPAY' && operation.ownerReceipt.bookingId === bookingId
           ? operation.ownerReceipt : { $exists: false }

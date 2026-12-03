@@ -1,4 +1,5 @@
 import * as assert from 'node:assert/strict';
+import type { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { VivaTournamentsService } from '../src/integrations/viva/viva-tournaments.service';
 import { TournamentParticipant } from '../src/tournaments/tournaments.types';
 
@@ -23,10 +24,11 @@ interface VivaTournamentsServiceInternals {
     trainerAvatarUrl?: string | null;
     tournamentType?: string;
   } | null;
+  fetchAdminParticipantRecords(exercise: string): Promise<Record<string, unknown>[]>;
   unwrapRecords(payload: unknown): Record<string, unknown>[];
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const service = new VivaTournamentsService() as unknown as VivaTournamentsServiceInternals;
 
   const participants = service.resolveParticipants({
@@ -241,7 +243,35 @@ function main(): void {
     'unknown exerciseTypeId should still be accepted when exercise name clearly indicates a tournament'
   );
 
+  const client = { id: 'synthetic-client', firstName: 'Synthetic', phone: '+12025550180' };
+  const booking = { id: 'active-booking', exerciseId: 'target-exercise', client, isCancelled: false };
+  let roster: Array<Record<string, unknown>> = [booking];
+  const admin = {
+    readActiveExerciseBookings: async () => roster,
+    listExerciseBookings: async () => []
+  } as unknown as VivaAdminService;
+  const exact = new VivaTournamentsService(admin) as unknown as VivaTournamentsServiceInternals;
+  const legacy = { ...client, paymentStatus: 'PAID' };
+  const merge = async () => exact.resolveParticipants({
+    clients: [legacy, ...await exact.fetchAdminParticipantRecords('target-exercise')]
+  })[0];
+  const noPayment = await merge();
+  assert.equal(noPayment.vivaBookingId, booking.id);
+  assert.equal(noPayment.paymentStatus, undefined, 'legacy paid presentation is not exact booking proof');
+  roster = [{ ...booking, settled: true, bookingSettlement: { status: 'PAID', outstanding: 0 } }];
+  assert.equal((await merge()).paymentStatus, 'PAID');
+  roster = [{ ...booking, clientId: 'different-client' }];
+  assert.equal((await merge()).vivaBookingId, undefined);
+  roster = [{ ...booking, bookingId: 'different-booking' }];
+  assert.equal((await merge()).vivaBookingId, undefined);
+  roster = [{ ...booking, exercise: { id: 'different-exercise' } }];
+  assert.equal((await merge()).vivaBookingId, undefined);
+  roster = [{ ...booking, exerciseId: 'different-exercise' }];
+  assert.equal((await merge()).vivaBookingId, undefined);
+  roster = [{ ...booking, cancelled: true }];
+  assert.equal((await merge()).vivaBookingId, undefined);
+
   console.log('Viva tournament participants test passed');
 }
 
-main();
+main().catch(error => { console.error(error); process.exitCode = 1; });
