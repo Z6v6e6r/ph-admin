@@ -177,6 +177,23 @@ for (const asset of ['preflight.mjs', 'release-scope.json']) {
   cpSync(source, join(stageDir, asset));
 }
 execFileSync('chmod', ['755', join(stageDir, 'preflight.mjs')]);
+// Operator scripts that only need the packaged production dependencies: the accepted-catalog
+// importer and the restriction index planner. They are shipped so neither the catalog import
+// nor the index check needs a separate checkout on the target host.
+mkdirSync(join(stageDir, 'scripts'), { recursive: true });
+for (const script of [
+  'training-type-catalog-import.mjs',
+  'training-type-catalog-import-core.mjs',
+  'training-restrictions-indexes.mjs',
+  'game-restrictions-indexes.mjs'
+]) {
+  const source = join(rootDir, 'scripts', script);
+  if (!existsSync(source)) {
+    console.error(`missing operator script: scripts/${script}`);
+    process.exit(5);
+  }
+  cpSync(source, join(stageDir, 'scripts', script));
+}
 
 // --- Package symlinks ----------------------------------------------------------------
 // Every symlink inside the package must stay inside it. This is the artifact-level
