@@ -35,7 +35,8 @@ export async function createApplication(): Promise<INestApplication> {
       'x-user-title', 'x-user-role', 'x-user-roles', 'x-user-phone',
       'x-user-primary-phone', 'x-user-level', 'x-user-level-label', 'x-user-subscriptions',
       'x-user-max-public-url', 'x-padlhub-auth-source', 'x-padlhub-tenant-key',
-      'x-connector-route', 'x-connector-routes', 'x-station-id', 'x-station-ids'
+      'x-connector-route', 'x-connector-routes', 'x-station-id', 'x-station-ids',
+      'X-Cup-Training-Eligibility-Token'
     ],
     exposedHeaders: ['X-Correlation-Id', 'Idempotency-Replayed']
   });

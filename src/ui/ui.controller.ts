@@ -406,6 +406,14 @@ export class UiController {
         Number.isFinite(pollIntervalMs) && pollIntervalMs > 0 ? pollIntervalMs : 8000,
       playerRatingAdminEnabled:
         String(process.env.PLAYER_RATING_ADMIN_ENABLED ?? '').trim().toLowerCase() === 'true',
+      trainingRestrictionsAdminEnabled:
+        ['1', 'true', 'yes', 'on'].includes(
+          String(process.env.TRAINING_RESTRICTIONS_ADMIN_ENABLED ?? '').trim().toLowerCase()
+        ),
+      gameRestrictionsAdminEnabled:
+        ['1', 'true', 'yes', 'on'].includes(
+          String(process.env.GAME_RESTRICTIONS_ADMIN_ENABLED ?? '').trim().toLowerCase()
+        ),
       subscriptionAdminEnabled:
         ['1', 'true', 'yes'].includes(
           String(process.env.SUBSCRIPTIONS_ADMIN_ENABLED ?? '').trim().toLowerCase()
@@ -507,6 +515,7 @@ export class UiController {
     <script src="/api/client-script/gift-certificates-admin.js"></script>
     <script src="/api/client-script/referral-links-admin.js"></script>
     <script src="/api/client-script/qr-links-admin.js"></script>
+    <script src="/api/client-script/training-restrictions-admin.js"></script>
     <script>
       (function bootstrap() {
         function start() {

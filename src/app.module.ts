@@ -7,6 +7,7 @@ import { CommunitiesModule } from './communities/communities.module';
 import { RequestMetricsInterceptor } from './common/observability/request-metrics.interceptor';
 import { RequestMetricsService } from './common/observability/request-metrics.service';
 import { AdminAuditInterceptor } from './common/observability/admin-audit.interceptor';
+import { GameRestrictionsModule } from './game-restrictions/game-restrictions.module';
 import { GamesModule } from './games/games.module';
 import { LkIdentityModule } from './lk-identity/lk-identity.module';
 import { TelegramConnectorModule } from './integrations/telegram/telegram-connector.module';
@@ -22,6 +23,7 @@ import { RolesGuard } from './common/rbac/roles.guard';
 import { PadlhubAdminProxyModule } from './padlhub-admin-proxy/padlhub-admin-proxy.module';
 import { SystemController } from './system/system.controller';
 import { TournamentsModule } from './tournaments/tournaments.module';
+import { TrainingRestrictionsModule } from './training-restrictions/training-restrictions.module';
 import { UiController } from './ui/ui.controller';
 import { WebPushModule } from './web-push/web-push.module';
 import { TrafficModule } from './traffic/traffic.module';
@@ -33,8 +35,10 @@ import { TrafficModule } from './traffic/traffic.module';
     ClientScriptModule,
     CommunitiesModule,
     GamesModule,
+    GameRestrictionsModule,
     LkIdentityModule,
     TournamentsModule,
+    TrainingRestrictionsModule,
     MessengerModule,
     PlayerRatingsModule,
     PadlhubAdminProxyModule,
