@@ -10,6 +10,8 @@ import {
   GameEligibilityResult,
   GameRestrictionMode,
   LEVEL_GAME_POLICY_CONTRACT,
+  LEVEL_GAME_SAVED_RANGE_CONTRACT,
+  expandSavedGameRange,
   LEVEL_GAME_SCALE,
   gameCorridorRange,
   intersectCorridorWithRule
@@ -63,12 +65,12 @@ export class GameEligibilityController {
     ) {
       throw new BadRequestException({ code: 'LEVEL_RULE_INVALID' });
     }
-    const d04Context = input.policyContract === LEVEL_GAME_POLICY_CONTRACT
-      ? input.gameContext
-      : undefined;
-    if (input.policyContract === LEVEL_GAME_POLICY_CONTRACT) {
+    const savedRangePolicy = input.policyContract === LEVEL_GAME_SAVED_RANGE_CONTRACT;
+    const usesD04 = savedRangePolicy || input.policyContract === LEVEL_GAME_POLICY_CONTRACT;
+    const d04Context = usesD04 ? input.gameContext : undefined;
+    if (usesD04) {
       if (!d04Context) throw new BadRequestException({ code: 'GAME_CONTEXT_REQUIRED' });
-      this.assertD04Context(input, d04Context);
+      this.assertD04Context(input, d04Context, savedRangePolicy);
     } else if (input.gameContext !== undefined) {
       // A D04 context without the explicit contract marker must not be answered by the
       // legacy branch: that would silently ignore the anchor and the rule state.
@@ -111,6 +113,7 @@ export class GameEligibilityController {
     corridor: { lowerOffset: number; upperOffset: number } | null,
     policyRevision: number
   ): Promise<GameEligibilityResult> {
+    const savedRangePolicy = input.policyContract === LEVEL_GAME_SAVED_RANGE_CONTRACT;
     const organizerClientId = this.organizerOf(context);
     const individualRange: LevelRange | null =
       input.minLevel !== null && input.maxLevel !== null
@@ -151,7 +154,7 @@ export class GameEligibilityController {
           ? null
           : { level: params.level, grade: ratingNumericToGrade(params.level) as PlayerRatingGrade },
         evaluatedAt: new Date().toISOString(),
-        policyContract: LEVEL_GAME_POLICY_CONTRACT,
+        policyContract: input.policyContract,
         gameContextRevision: context.revision,
         mode,
         policySource: 'SETTINGS',
@@ -177,6 +180,23 @@ export class GameEligibilityController {
         anchor: savedAnchor,
         reason: 'GAME_CONTEXT_UNRESOLVED'
       });
+    }
+
+    if (savedRangePolicy) {
+      if (input.action === 'CREATE_GAME' || individualRange === null) return result('UNRESTRICTED');
+      const rule = corridor && expandSavedGameRange(individualRange, corridor);
+      if (rule === null) return result('SOURCE_UNAVAILABLE', { reason: 'GAME_CONTEXT_UNRESOLVED' });
+      const participant = await this.resolveParticipantLevel(input);
+      const range = { rule, corridorApplied: true };
+      switch (participant.state) {
+        case 'missing': return result('LEVEL_UNKNOWN', range);
+        case 'conflict': return result('LEVEL_IDENTITY_CONFLICT', range);
+        case 'unavailable': return result('SOURCE_UNAVAILABLE', range);
+        case 'ok': {
+          const eligible = participant.level >= rule.minLevel && participant.level <= rule.maxLevel;
+          return result(eligible ? 'ELIGIBLE' : 'OUT_OF_RANGE', { ...range, level: participant.level });
+        }
+      }
     }
 
     if (corridor === null) {
@@ -271,9 +291,13 @@ export class GameEligibilityController {
   }
 
   /** LEVEL-D04 wire validation that cannot be expressed by the flat DTO validators. */
-  private assertD04Context(input: EvaluateGameEligibilityDto, context: GameContextDto): void {
+  private assertD04Context(input: EvaluateGameEligibilityDto, context: GameContextDto, savedRangePolicy: boolean): void {
     const organizerClientId = this.organizerOf(context);
-    if (input.action === 'CREATE_GAME' && !organizerClientId) {
+    if (savedRangePolicy && (context.anchor != null || context.organizerClientId != null
+      || input.organizerClientId != null || input.organizerPhone != null)) {
+      throw new BadRequestException({ code: 'GAME_CONTEXT_INVALID' });
+    }
+    if (!savedRangePolicy && input.action === 'CREATE_GAME' && !organizerClientId) {
       throw new BadRequestException({ code: 'GAME_ORGANIZER_REQUIRED' });
     }
     if (context.anchor && !organizerClientId) {

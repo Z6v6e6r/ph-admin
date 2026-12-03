@@ -2,6 +2,8 @@ import { Type } from 'class-transformer';
 import { IsIn, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
 import {
   LEVEL_GAME_POLICY_CONTRACT,
+  LEVEL_GAME_SAVED_RANGE_CONTRACT,
+  LevelGamePolicyContract,
   LEVEL_GAME_SCALE,
   LevelGameIndividualRuleState
 } from '../../game-restrictions/game-restrictions.types';
@@ -94,8 +96,8 @@ export class EvaluateGameEligibilityDto {
    * answered by the legacy branch and is never treated as a D04 OFF or ALLOW.
    */
   @IsOptional()
-  @IsIn([LEVEL_GAME_POLICY_CONTRACT])
-  policyContract?: typeof LEVEL_GAME_POLICY_CONTRACT;
+  @IsIn([LEVEL_GAME_POLICY_CONTRACT, LEVEL_GAME_SAVED_RANGE_CONTRACT])
+  policyContract?: LevelGamePolicyContract;
 
   /** LEVEL-D04: required exactly when policyContract is present. */
   @IsOptional()

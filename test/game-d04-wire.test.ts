@@ -416,6 +416,68 @@ void test('legacy callers keep the old envelope and also fail closed on a settin
   assert.equal(outage.data.code, 'GAME_RESTRICTIONS_MODE_UNAVAILABLE');
 });
 
+function savedRange(extra: Record<string, unknown> = {}) {
+  return d04({
+    policyContract: 'level-game-corridor-v2',
+    minLevel: 1.5,
+    maxLevel: 2.5,
+    gameContext: { revision: '2', individualRuleState: 'RESOLVED' },
+    ...extra
+  });
+}
+
+void test('saved range D04 applies asymmetric offsets, clamps to the scale and includes both boundaries', async () => {
+  state.settings = storedSettings('ENFORCE', { lowerOffset: 0.6, upperOffset: 0.25 }, 8);
+  for (const [level, code] of [[1, 'ELIGIBLE'], [2, 'ELIGIBLE'], [2.75, 'ELIGIBLE'], [2.75001, 'OUT_OF_RANGE']] as const) {
+    state.participantLevel = level;
+    const { status, data } = await evaluate(savedRange());
+    assert.equal(status, 200);
+    assert.equal(data.code, code);
+    assert.equal(data.policyContract, 'level-game-corridor-v2');
+    assert.deepEqual(data.individualRange, { minLevel: 1.5, maxLevel: 2.5 });
+    assert.deepEqual(data.effectiveRange, { minLevel: 1, maxLevel: 2.75 });
+    assert.equal(data.policyRevision, 8);
+  }
+  assert.deepEqual(ratingCalls, [participant, participant, participant, participant]);
+});
+
+void test('saved range D04 reads the current joiner and ignores changes to the organizer', async () => {
+  state.participantLevel = 2.75;
+  assert.equal((await evaluate(savedRange())).data.code, 'ELIGIBLE');
+  state.organizerLevel = 'error';
+  assert.equal((await evaluate(savedRange())).data.code, 'ELIGIBLE');
+  state.participantLevel = 3.00001;
+  assert.equal((await evaluate(savedRange({ action: 'PROMOTE_GAME_WAITLIST' }))).data.code, 'OUT_OF_RANGE');
+  assert.deepEqual(ratingCalls, [participant, participant, participant]);
+});
+
+void test('saved range D04 CREATE, G02 and trusted OFF skip rating lookup', async () => {
+  state.participantLevel = 'error';
+  const create = await evaluate(savedRange({ action: 'CREATE_GAME' }));
+  assert.equal(create.data.code, 'UNRESTRICTED');
+  assert.deepEqual(create.data.individualRange, { minLevel: 1.5, maxLevel: 2.5 });
+  const unrestricted = await evaluate(savedRange({ minLevel: null, maxLevel: null }));
+  assert.equal(unrestricted.data.code, 'UNRESTRICTED');
+  assert.equal(unrestricted.data.effectiveRange, null);
+  const unreadable = { minLevel: null, maxLevel: null, gameContext: { revision: '2', individualRuleState: 'UNRESOLVED' } };
+  assert.equal((await evaluate(savedRange(unreadable))).data.code, 'SOURCE_UNAVAILABLE');
+  state.settings = storedSettings('OFF', corridor, 10);
+  const off = await evaluate(savedRange(unreadable));
+  assert.equal(off.data.code, 'GUARD_DISABLED');
+  assert.equal(off.data.policyRevision, 10);
+  assert.deepEqual(ratingCalls, []);
+});
+
+void test('saved range D04 rejects old-context fields and reports SHADOW with no enforcement', async () => {
+  assert.equal((await evaluate(savedRange({ gameContext: d04().gameContext }))).status, 400);
+  state.settings = storedSettings('SHADOW', corridor, 9);
+  state.participantLevel = 4;
+  const { data } = await evaluate(savedRange());
+  assert.equal(data.code, 'OUT_OF_RANGE');
+  assert.equal(data.enforced, false);
+  assert.equal(data.shadow, true);
+});
+
 void test('malformed D04 wire is rejected instead of downgraded to the legacy branch', async () => {
   const cases: Array<[string, unknown]> = [];
   cases.push(['unknown top-level property', { ...d04(), unexpected: true }]);

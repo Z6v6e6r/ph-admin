@@ -204,6 +204,8 @@ export type GameEligibilityAnchor = {
 };
 
 export const LEVEL_GAME_POLICY_CONTRACT = 'level-game-corridor-v1' as const;
+export const LEVEL_GAME_SAVED_RANGE_CONTRACT = 'level-game-corridor-v2' as const;
+export type LevelGamePolicyContract = typeof LEVEL_GAME_POLICY_CONTRACT | typeof LEVEL_GAME_SAVED_RANGE_CONTRACT;
 export const LEVEL_GAME_SCALE = 'padel-rating-grade-v1' as const;
 export type LevelGameIndividualRuleState = 'RESOLVED' | 'UNRESOLVED';
 
@@ -230,7 +232,7 @@ export type GameEligibilityResult = {
   player: { level: number; grade: PlayerRatingGrade } | null;
   evaluatedAt: string;
   /** D04 binding fields are present only when policyContract was requested. */
-  policyContract?: typeof LEVEL_GAME_POLICY_CONTRACT;
+  policyContract?: LevelGamePolicyContract;
   clientId?: string;
   gameContextRevision?: string;
   policyRevision?: number;
@@ -314,6 +316,19 @@ export function gameCorridorRange(
     maxGrade: ratingNumericToGrade(maxLevel) as PlayerRatingGrade,
     clampedLower: rawMin < GAME_LEVEL_MIN,
     clampedUpper: rawMax > GAME_LEVEL_MAX
+  };
+}
+
+export function expandSavedGameRange(
+  saved: { minLevel: number; maxLevel: number },
+  corridor: GameLevelCorridor
+): { minLevel: number; maxLevel: number } | null {
+  const lowerOffset = normalizeCorridorOffset(corridor.lowerOffset);
+  const upperOffset = normalizeCorridorOffset(corridor.upperOffset);
+  if (lowerOffset === null || upperOffset === null) return null;
+  return {
+    minLevel: Math.max(GAME_LEVEL_MIN, Number((saved.minLevel - lowerOffset).toFixed(GAME_LEVEL_PRECISION))),
+    maxLevel: Math.min(GAME_LEVEL_MAX, Number((saved.maxLevel + upperOffset).toFixed(GAME_LEVEL_PRECISION)))
   };
 }
 
