@@ -151,11 +151,11 @@ export async function settleResidency7291(input: {
     && (stage === 'PAYMENT_DISPATCHED' || (stage === 'ZERO_CONFIRM_DISPATCHED' && transactionId))
     && canDispatch && dispatchDeadlineOpen() && await input.canContinueDispatch()
     && (!input.beforeProviderDispatch || await input.beforeProviderDispatch().catch(() => false)) && dispatchDeadlineOpen()) {
-    // Keep the quota/booking binding. Only this checkout claim has evidence of no wire call.
+    // Consume this proof as the phase changes. An older runtime can claim the next send without a marker.
     const previous = stage === 'PAYMENT_DISPATCHED' ? 'BOOKING_LINKED' : 'PAYMENT_LINKED';
     const reopened = await attempts.updateOne({ _id, stage, bookingId, ...(transactionId ? { transactionId } : {}),
       'zeroClaim.id': noSend.id, 'zeroClaim.stage': stage, 'zeroClaim.outcome': 'NOT_STARTED' },
-    { $set: { stage: previous } }, { writeConcern });
+    { $set: { stage: previous }, $unset: { zeroClaim: '' } }, { writeConcern });
     if (reopened.modifiedCount !== 1) return pending;
     stage = previous;
   }

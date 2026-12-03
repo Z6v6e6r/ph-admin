@@ -205,7 +205,7 @@ test('zero dispatch can resume only a durable post-claim no-send for the same bo
   const connection = await MongoClient.connect(uri);
   t.after(() => connection.close());
   for (const phase of ['CREATE', 'CONFIRM'] as const) {
-    for (const refusal of ['CLOSED', 'DEADLINE'] as const) {
+    for (const refusal of ['CLOSED', 'DEADLINE', 'ROLLBACK'] as const) {
       await t.test(`${phase} records ${refusal} without repeating a provider effect`, async (branch) => {
         const db = connection.db('residency_7291_no_send_' + randomUUID().replaceAll('-', ''));
         const entries = db.collection<ResidencyEntryDocument>('entries');
@@ -276,7 +276,7 @@ test('zero dispatch can resume only a durable post-claim no-send for the same bo
         const pending = { state: 'PENDING_CONFIRMATION' };
         const withheld = await run(async () => {
           if ((await attempts.findOne({ _id }))?.stage !== upstreamStage) return true;
-          if (refusal === 'CLOSED') return false;
+          if (refusal !== 'DEADLINE') return false;
           currentTime = now + 1000;
           return true;
         });
@@ -286,11 +286,26 @@ test('zero dispatch can resume only a durable post-claim no-send for the same bo
         assert.equal(held?.bookingId, bookingId);
         assert.equal(held?.zeroClaim?.outcome, 'NOT_STARTED');
         assert.equal(posts, 0);
-        assert.deepEqual(await run(async () => refusal !== 'CLOSED'), pending);
+        assert.deepEqual(await run(async () => refusal === 'DEADLINE'), pending);
         currentTime = now;
         assert.deepEqual(await run(async () => true, false), pending);
         assert.equal(posts, 0);
         assert.equal((await quota.reserve(later(manual), now)).kind, 'ENTRY_PENDING');
+        if (refusal === 'ROLLBACK') {
+          // The first read allows reopening. Close the gate before the next provider claim.
+          const previous = phase === 'CREATE' ? 'BOOKING_LINKED' : 'PAYMENT_LINKED';
+          assert.deepEqual(await run(async () => (await attempts.findOne({ _id }))?.stage === upstreamStage), pending);
+          const reopened = await attempts.findOne({ _id });
+          assert.equal(reopened?.stage, previous);
+          assert.equal(reopened?.zeroClaim, undefined);
+          assert.equal(posts, 0);
+          // The legacy runtime can claim this stage without writing a generation or an ACK.
+          assert.equal((await attempts.updateOne({ _id, stage: previous }, { $set: { stage: upstreamStage } })).modifiedCount, 1);
+          assert.deepEqual(await run(async () => true), pending);
+          assert.equal((await attempts.findOne({ _id }))?.stage, upstreamStage);
+          assert.equal(posts, 0);
+          return;
+        }
         await Promise.all([run(async () => true), run(async () => true)]);
         assert.equal(posts, 1);
         assert.equal((await attempts.findOne({ _id }))?.bookingId, bookingId);
