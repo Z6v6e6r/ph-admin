@@ -34,9 +34,14 @@ function main(): void {
   for (const key of ADMIN_PERMISSION_KEYS) {
     assert.ok(unique.has(String(key)), 'admin panel role editor is missing ' + key);
   }
-  // The static list is deliberately a superset: a panel can be deployed with a
-  // slightly older server catalog. The editor renders only the live catalog
-  // keys, so forward-compatible entries never reach the API.
+  // The static list is the fallback rendered when /auth/permissions is
+  // unavailable. A key the server does not know would make a role save fail
+  // with 400, so the fallback must match the server catalog exactly.
+  assert.deepEqual(
+    [...unique].sort(),
+    [...ADMIN_PERMISSION_KEYS].sort(),
+    'admin panel role editor permission options must match the server catalog'
+  );
 
   for (const option of options) {
     assert.match(option.label, /[А-Яа-яЁё]/, 'permission label must be in Russian: ' + option.key);
@@ -96,14 +101,14 @@ function main(): void {
   assert.deepEqual(
     normalize([
       { key: 'training-restrictions:read', label: 'Серверная подпись' },
-      { key: 'tournaments:residency:link', label: 'Серверная подпись 2' },
+      { key: 'game-restrictions:read', label: 'Серверная подпись 2' },
       { key: 'training-restrictions:read', label: 'Дубль' },
       { key: '', label: 'Пусто' },
       { key: 'future:permission', label: 'Будущее право' }
     ]),
     [
       ['training-restrictions:read', 'Ограничения тренировок — просмотр'],
-      ['tournaments:residency:link', 'Турниры — сверка записи Дня резидента'],
+      ['game-restrictions:read', 'Ограничения игр — просмотр'],
       ['future:permission', 'Будущее право']
     ]
   );
@@ -124,14 +129,14 @@ function main(): void {
 
   assert.deepEqual(
     merge(
-      ['games:read', 'settings:read', 'tournaments:residency:link'],
+      ['games:read', 'settings:read', 'training-restrictions:write'],
       [
         ['games:read', 'Игры — чтение'],
         ['settings:read', 'Настройки — просмотр']
       ],
       ['settings:read', 'training-restrictions:read']
     ),
-    ['tournaments:residency:link', 'settings:read', 'training-restrictions:read']
+    ['training-restrictions:write', 'settings:read', 'training-restrictions:read']
   );
   assert.deepEqual(merge(['*'], [], []), ['*']);
 

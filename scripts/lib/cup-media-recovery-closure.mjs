@@ -40,7 +40,7 @@ const MEDIA_CUP_147_MECHANICS_ROSTER_SDK_SHA256 = '10ab675d206af455ec0e91bae1fe5
 const MEDIA_CUP_VIVA_RATING_CARD_SDK_SHA256 = '8608e0052bbadd80b40825b1a907e57525e1e78c7298906134a3f135eadedae3';
 const MEDIA_LOCATION_COURTS_147_SDK_SHA256 = 'a80b3f3af64e1cc211f0f774310575ab9be35a2acb5bcd5f691ce3fe8b492663';
 // The RBAC role editor renders the live permission catalog; the support recovery SDK stays historical.
-const MEDIA_CUP_RBAC_CATALOG_CANDIDATE_SDK_SHA256 = 'fbfd48f23584557b793bc9c2ca15e31f70ed295fda4a31389c731cb272c76ed6';
+const MEDIA_CUP_RBAC_CATALOG_CANDIDATE_SDK_SHA256 = 'f1e4b38095d38bee2caf4ad5f09609b8797e99f7d1aaf87d12d78b06c4de93e8';
 const digest = body => createHash('sha256').update(body).digest('hex');
 
 export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recoverySha256) {
