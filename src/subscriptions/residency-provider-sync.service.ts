@@ -5,13 +5,16 @@ import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { residencyPublicPaymentAdmitted } from './residency-admission-control';
-import { RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
+import { RESIDENCY_FPR_EVENT_TYPES, RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
 import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import { ResidencyBindingSnapshot, ResidencyObservationRepository } from './residency-observation.repository';
 import { hasResidencyDepositFunding, normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
   PAID_RESIDENCY_ORDER_AMOUNT_MINOR, ResidencyProviderFacts, StoredResidencyObservation, validateResidencyPublicPayment } from './residency-provider-observation';
 import { resolveSubscriptionSalePeriod } from './subscription-sale-period-resolver';
+import { subscriptionProjectionFenceBinding, subscriptionProjectionFenceBindingDigest,
+  subscriptionProjectionFenceId } from './subscription-projection-fence';
+import { StoredSubscriptionPolicyPublication } from './subscriptions.types';
 
 
 /**
@@ -49,6 +52,55 @@ function hasConfirmedResidencyCard(transaction: Record<string, unknown>): boolea
     && card.declineReason == null && card.declineOutcome == null && card.declineMessage == null;
 }
 
+
+/**
+ * Historical FPR benefit for a purchase made under v1/v2, when v3 is already PUBLISHED but its
+ * effectiveAt is still in the future. The right belongs to the earlier purchase and is bound to
+ * the current publication, fence, mapping and the exact approved selector set; it never re-opens
+ * a v3 purchase and never mixes Variant A and Variant B.
+ */
+export function existingFprBenefit(snapshot: ResidencyBindingSnapshot, source: StoredSubscriptionPolicyPublication,
+  observation: StoredResidencyObservation, now: number) {
+  if (process.env.SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED !== 'true'
+    || (source.policyVersion !== 1 && source.policyVersion !== 2)
+    || source.runtimeProjection.benefitRules.some(rule => rule.enabled && rule.category === 'TOURNAMENT')) return;
+
+  const { mapping, fence, publications } = snapshot;
+  const current = publications.find(publication => publication.publicationId === fence.binding.publicationId);
+  if (!current || current.state !== 'PUBLISHED' || current.policyVersion !== 3
+    || current.mappingId !== source.mappingId || current.mappingId !== mapping.mappingId
+    || current.subscriptionTypeId !== source.subscriptionTypeId || current.subscriptionTypeId !== mapping.subscriptionTypeId
+    || fence.subscriptionTypeId !== current.subscriptionTypeId
+    || fence.fenceId !== subscriptionProjectionFenceId(current.subscriptionTypeId)
+    || !residencyBookingCompatibilityMatches(current.runtimeProjection, current.runtimeCompatibility)
+    || !isDeepStrictEqual(fence.binding, subscriptionProjectionFenceBinding(mapping, current))
+    || fence.bindingDigest !== subscriptionProjectionFenceBindingDigest(fence.binding)) return;
+
+  const effectiveAt = Date.parse(current.effectiveAt);
+  const purchasedAt = Date.parse(observation.facts.purchasedAt);
+  if (!Number.isFinite(effectiveAt) || !Number.isFinite(purchasedAt)
+    || !(purchasedAt < effectiveAt && effectiveAt <= now && Date.parse(current.publishedAt) <= now)) return;
+  const rule = current.runtimeProjection.benefitRules.find(candidate => candidate.enabled && candidate.category === 'TOURNAMENT');
+  if (!rule || rule.externalEventTypeIds.length !== RESIDENCY_FPR_EVENT_TYPES.length
+    || !RESIDENCY_FPR_EVENT_TYPES.every(eventType => rule.externalEventTypeIds.includes(eventType))) return;
+
+  return {
+    schemaVersion: 1 as const,
+    subscriptionInstanceId: observation.subscriptionInstanceId,
+    sourcePublicationId: source.publicationId,
+    sourcePolicyDigest: source.policyDigest,
+    publicationId: current.publicationId,
+    policyVersion: 3 as const,
+    policyDigest: current.policyDigest,
+    mappingId: current.mappingId,
+    dictionaryRevision: current.dictionaryRevision,
+    effectiveAt: current.effectiveAt,
+    ruleId: rule.ruleId,
+    externalEventTypeIds: [...RESIDENCY_FPR_EVENT_TYPES],
+    durationMinutes: [60, 90, 120] as const,
+    percentage: 50 as const
+  };
+}
 
 @Injectable()
 export class ResidencyProviderSyncService {
@@ -395,7 +447,7 @@ export class ResidencyProviderSyncService {
     clientSubscriptionId: string,
     providerTransactionId?: string,
     publicPayment = false
-  ): Promise<ResidencyBookingContextResult> {
+  ): Promise<ResidencyBookingContextResult & { existingFprBenefit?: NonNullable<ReturnType<typeof existingFprBenefit>> }> {
     const exactPublicPayment = providerTransactionId === undefined && residencyPublicExactPaymentEnabled();
     const { studioId, ttl } = this.readConfig();
     const deadline = Date.now() + 8000;
@@ -447,10 +499,12 @@ export class ResidencyProviderSyncService {
         && isDeepStrictEqual(this.purchaseIdentity(stored.facts), this.purchaseIdentity(facts));
       if ((!sameRefresh && !paidOrderReplay) || !isDeepStrictEqual(stored.binding, binding)
         || stored.clientRefHash !== actor.clientRefHash) residencyFailure('STORED_OBSERVATION_MISMATCH');
-      return this.contextFor(facts, publication, usePaidPublicReplay && paidOrderReplay && !sameRefresh ? {
+      const context = this.contextFor(facts, publication, usePaidPublicReplay && paidOrderReplay && !sameRefresh ? {
         subscriptionInstanceId: stored.subscriptionInstanceId, revision: stored.revision,
         evidence: { ...observation.evidence, mappingRevision: snapshot.mapping.revision }
       } : stored, earliest, ttl);
+      const fprBenefit = existingFprBenefit(snapshot, publication, stored, this.now().getTime());
+      return fprBenefit ? { ...context, existingFprBenefit: fprBenefit } : context;
     }
     return residencyFailure('REFRESH_CONFLICT');
   }
