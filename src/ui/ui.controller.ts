@@ -507,6 +507,7 @@ export class UiController {
     <script src="/api/client-script/gift-certificates-admin.js"></script>
     <script src="/api/client-script/referral-links-admin.js"></script>
     <script src="/api/client-script/qr-links-admin.js"></script>
+    <script src="/api/client-script/piter-broadcast-admin.js"></script>
     <script>
       (function bootstrap() {
         function start() {
