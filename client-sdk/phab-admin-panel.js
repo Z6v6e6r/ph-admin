@@ -9377,6 +9377,13 @@
           payload
         );
       },
+      updateStationBroadcastTargets: function (stationId, targets) {
+        return request(
+          '/messenger/settings/stations/' + encodeURIComponent(stationId) + '/broadcast-targets',
+          'PATCH',
+          { tournamentBroadcastTargets: targets }
+        );
+      },
       createConnector: function (payload) {
         return request('/messenger/settings/connectors', 'POST', payload);
       },
@@ -35180,39 +35187,24 @@
         title.textContent = station.stationName + ' (' + station.stationId + ')';
         main.appendChild(title);
 
+        var canManageBroadcast = hasAnyRole(cfg, ['SUPER_ADMIN', 'MANAGER']);
+        var hasTwoScreens = station.stationId === 'Piter';
+        var broadcastSummary = hasTwoScreens
+          ? ' · приставки: ' + (station.tournamentBroadcastTargets ? '2 из 2 привязаны' : 'не привязаны')
+          : ' · приставка: ' + (station.tournamentBroadcastBoxId || 'не привязана');
+
         var meta = document.createElement('div');
         meta.className = 'phab-admin-settings-row-meta';
         meta.textContent =
           (station.isActive ? 'active' : 'inactive') +
-          ' · приставка: ' +
-          (station.tournamentBroadcastBoxId || 'не привязана') +
+          (canManageBroadcast ? broadcastSummary : '') +
           ' · обновлено ' +
           formatTime(station.updatedAt);
         main.appendChild(meta);
 
-        var broadcastEditor = document.createElement('div');
-        broadcastEditor.className = 'phab-admin-settings-form';
-        main.appendChild(broadcastEditor);
-
-        var broadcastInput = document.createElement('input');
-        broadcastInput.className = 'phab-admin-settings-input';
-        broadcastInput.value = String(station.tournamentBroadcastBoxId || '');
-        broadcastInput.placeholder = 'UUID приставки';
-        broadcastInput.autocomplete = 'off';
-        broadcastInput.setAttribute(
-          'aria-label',
-          'ID приставки трансляции для ' + station.stationName
-        );
-        broadcastEditor.appendChild(broadcastInput);
-
-        var saveBroadcastBtn = document.createElement('button');
-        saveBroadcastBtn.type = 'button';
-        saveBroadcastBtn.className = 'phab-admin-btn-secondary';
-        saveBroadcastBtn.textContent = 'Сохранить ID';
-        saveBroadcastBtn.addEventListener('click', function () {
-          saveStationBroadcastBoxId(station, broadcastInput, saveBroadcastBtn).catch(handleError);
-        });
-        broadcastEditor.appendChild(saveBroadcastBtn);
+        if (canManageBroadcast) {
+          renderStationBroadcastEditor(main, station, hasTwoScreens);
+        }
 
         var action = document.createElement('button');
         action.type = 'button';
@@ -35223,6 +35215,40 @@
         });
         row.appendChild(action);
       });
+    }
+
+    function renderStationBroadcastEditor(main, station, hasTwoScreens) {
+      var editor = document.createElement('div');
+      editor.className = 'phab-admin-settings-form';
+      main.appendChild(editor);
+
+      function addInput(label, value) {
+        var input = document.createElement('input');
+        input.className = 'phab-admin-settings-input';
+        input.value = String(value || '');
+        input.placeholder = label;
+        input.autocomplete = 'off';
+        input.setAttribute('aria-label', label + ' — ' + station.stationName);
+        editor.appendChild(input);
+        return input;
+      }
+
+      var targets = station.tournamentBroadcastTargets || {};
+      var first = hasTwoScreens
+        ? addInput('UUID приставки экрана 1', targets.right_arena)
+        : addInput('UUID приставки', station.tournamentBroadcastBoxId);
+      var second = hasTwoScreens ? addInput('UUID приставки экрана 2', targets.left_arena) : null;
+      var saveButton = document.createElement('button');
+      saveButton.type = 'button';
+      saveButton.className = 'phab-admin-btn-secondary';
+      saveButton.textContent = hasTwoScreens ? 'Сохранить привязки' : 'Сохранить ID';
+      saveButton.addEventListener('click', function () {
+        var save = second
+          ? saveStationBroadcastTargets(station, first, second, saveButton)
+          : saveStationBroadcastBoxId(station, first, saveButton);
+        save.catch(handleError);
+      });
+      editor.appendChild(saveButton);
     }
 
     function renderConnectorConfigGuide(route) {
@@ -38329,6 +38355,30 @@
         );
       } finally {
         button.disabled = false;
+      }
+    }
+
+    async function saveStationBroadcastTargets(station, first, second, button) {
+      var rightArena = first.value.trim();
+      var leftArena = second.value.trim();
+      if (Boolean(rightArena) !== Boolean(leftArena)) {
+        setStatus('Укажите оба UUID или очистите оба поля', true);
+        return;
+      }
+      button.disabled = true;
+      first.disabled = true;
+      second.disabled = true;
+      try {
+        await api.updateStationBroadcastTargets(
+          station.stationId,
+          rightArena ? { right_arena: rightArena, left_arena: leftArena } : null
+        );
+        await loadSettings();
+        setStatus(rightArena ? 'Привязки приставок сохранены' : 'Привязки приставок удалены', false);
+      } finally {
+        button.disabled = false;
+        first.disabled = false;
+        second.disabled = false;
       }
     }
 

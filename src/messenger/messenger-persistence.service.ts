@@ -1,5 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { Collection, Db, MongoClient } from 'mongodb';
+import { Collection, Db, MongoClient, MongoServerError } from 'mongodb';
 import { ensureMongoIndex, isMongoIndexReadinessError } from '../common/mongo-index.guard';
 import { DEFAULT_DIALOGS_MONGODB_DB } from '../common/constants/dialogs-mongo.constants';
 import {
@@ -11,7 +11,8 @@ import {
   MessengerConnectorConfig,
   MessengerStationConfig,
   StaffResponseMetric,
-  ThreadAiConfig
+  ThreadAiConfig,
+  TournamentBroadcastTargets
 } from './messenger.types';
 
 interface PersistedMetrics {
@@ -154,12 +155,13 @@ export class MessengerPersistenceService implements OnModuleInit, OnModuleDestro
   }
 
   persistStation(station: MessengerStationConfig): void {
+    const { tournamentBroadcastTargets: _targets, ...settings } = station;
     this.fireAndForget(
       async () => {
-        const update = station.tournamentBroadcastBoxId
-          ? { $set: station }
+        const update = settings.tournamentBroadcastBoxId
+          ? { $set: settings }
           : {
-              $set: station,
+              $set: settings,
               $unset: { tournamentBroadcastBoxId: '' as const }
             };
         await this.stations().updateOne(
@@ -169,6 +171,51 @@ export class MessengerPersistenceService implements OnModuleInit, OnModuleDestro
         );
       },
       'persistStation'
+    );
+  }
+
+  async persistStationBroadcastTargets(
+    station: MessengerStationConfig,
+    targets: TournamentBroadcastTargets | null,
+    updatedAt: string
+  ): Promise<boolean> {
+    const { stationId, stationName, isActive, createdAt, tournamentBroadcastBoxId } = station;
+    const previousTargets = station.tournamentBroadcastTargets;
+    try {
+      const result = await this.stations().updateOne(
+        { stationId, tournamentBroadcastTargets: previousTargets ?? { $exists: false } },
+        {
+          $setOnInsert: {
+            stationName,
+            isActive,
+            createdAt,
+            ...(tournamentBroadcastBoxId ? { tournamentBroadcastBoxId } : {})
+          },
+          $max: { updatedAt },
+          ...(targets
+            ? { $set: { tournamentBroadcastTargets: targets } }
+            : { $unset: { tournamentBroadcastTargets: '' as const } })
+        },
+        { upsert: !previousTargets, writeConcern: { w: 'majority' } }
+      );
+      if (!result.acknowledged) {
+        throw new Error('Station broadcast settings write was not acknowledged');
+      }
+      return result.matchedCount === 1 || result.upsertedCount === 1;
+    } catch (error) {
+      if (!previousTargets && error instanceof MongoServerError && error.code === 11000) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  loadStationBroadcastTargets(stationId: string): Promise<
+    Pick<MessengerStationConfig, 'tournamentBroadcastTargets' | 'updatedAt'> | null
+  > {
+    return this.stations().findOne<Pick<MessengerStationConfig, 'tournamentBroadcastTargets' | 'updatedAt'>>(
+      { stationId },
+      { projection: { _id: 0, tournamentBroadcastTargets: 1, updatedAt: 1 } }
     );
   }
 

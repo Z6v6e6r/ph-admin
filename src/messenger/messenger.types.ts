@@ -87,11 +87,17 @@ export interface ConnectorSummary {
   unreadMessagesCount: number;
 }
 
+export interface TournamentBroadcastTargets {
+  right_arena: string;
+  left_arena: string;
+}
+
 export interface MessengerStationConfig {
   stationId: string;
   stationName: string;
   isActive: boolean;
   tournamentBroadcastBoxId?: string;
+  tournamentBroadcastTargets?: TournamentBroadcastTargets;
   createdAt: string;
   updatedAt: string;
 }

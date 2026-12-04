@@ -50,6 +50,7 @@ import { ListThreadsDto } from './dto/list-threads.dto';
 import { SetAiModeDto } from './dto/set-ai-mode.dto';
 import { UpdateAccessRuleDto } from './dto/update-access-rule.dto';
 import { UpdateConnectorConfigDto } from './dto/update-connector-config.dto';
+import { UpdateStationBroadcastTargetsDto } from './dto/update-station-broadcast-targets.dto';
 import { UpdateStationDto } from './dto/update-station.dto';
 import { UpdateVivaSettingsDto } from './dto/update-viva-settings.dto';
 import {
@@ -352,6 +353,23 @@ export class MessengerController {
       throw new UnauthorizedException('User context is missing');
     }
     return this.messengerService.updateStationConfig(stationId, dto, user);
+  }
+
+  @Patch('settings/stations/:stationId/broadcast-targets')
+  @Roles(Role.SUPER_ADMIN, Role.MANAGER)
+  updateStationBroadcastTargets(
+    @Param('stationId') stationId: string,
+    @Body() dto: UpdateStationBroadcastTargetsDto,
+    @CurrentUser() user?: RequestUser
+  ): Promise<MessengerStationConfig> {
+    if (!user) {
+      throw new UnauthorizedException('User context is missing');
+    }
+    return this.messengerService.updateStationBroadcastTargets(
+      stationId,
+      dto.tournamentBroadcastTargets,
+      user
+    );
   }
 
   @Get('settings/connectors')
