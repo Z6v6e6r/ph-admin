@@ -75,8 +75,16 @@ const legacyA = compile(buildResidencyPolicyCandidate({
 assert.deepEqual(residencyBookingPolicyBlockers(legacyA), []);
 assert.deepEqual(tournament(legacyA).externalEventTypeIds, [...A_SELECTORS]);
 
-// v3 scope is exactly Variant B: A, mixed, foreign and 7291:2572 are unsupported.
+// Variant B cannot extend a historical or future policy version.
+for (const policyVersion of [1, 2, 4]) {
+  const wrongVersion = { ...v3, policyVersion };
+  assert.deepEqual(residencyBookingPolicyBlockers(wrongVersion), ['FPR_SCOPE_UNSUPPORTED']);
+}
+assert.deepEqual(residencyBookingPolicyBlockers({ ...legacyA, policyVersion: 1 }), []);
+
+// v3 scope is exactly Variant B: A, mixed, duplicate, foreign and 7291:2572 are unsupported.
 for (const selectors of [
+  [B_SELECTOR, B_SELECTOR],
   ['viva:direction:5278:type:839'],
   ['viva:direction:5280:type:1013'],
   [...A_SELECTORS],
