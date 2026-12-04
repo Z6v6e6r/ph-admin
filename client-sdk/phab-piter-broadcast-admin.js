@@ -9,20 +9,47 @@
     })) return;
 
     var url = String(config.apiBaseUrl).replace(/\/$/, '') + '/messenger/settings/stations/Piter/broadcast-targets';
-    async function request(method, body) {
-      var response = await fetch(url, {
-        method: method,
-        credentials: 'same-origin',
-        headers: body ? { 'Content-Type': 'application/json' } : undefined,
-        body: body && JSON.stringify(body)
-      });
-      var data = await response.json();
-      if (!response.ok) {
-        var error = new Error(typeof data.message === 'string' ? data.message : 'Проверьте UUID приставок');
-        error.status = response.status;
-        throw error;
+    function buildHeaders(hasBody) {
+      var headers = new Headers();
+      if (!config.cookieAuthOnly) {
+        headers.set('x-user-id', config.userId);
+        headers.set('x-user-roles', config.roles.join(','));
+        headers.set('x-station-ids', (config.stationIds || []).join(','));
+        headers.set('x-connector-routes', (config.connectorRoutes || []).join(','));
+        new Headers(config.authHeaders || {}).forEach(function (value, name) {
+          headers.set(name, value);
+        });
+        var token = config.authToken;
+        if (!token) {
+          try { token = window.localStorage.getItem('phab_admin_token'); } catch (_error) { token = ''; }
+        }
+        if (token && !headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + token);
       }
-      return data.tournamentBroadcastTargets;
+      if (hasBody) headers.set('Content-Type', 'application/json');
+      return headers;
+    }
+
+    async function request(method, body) {
+      var controller = new AbortController();
+      var timeout = window.setTimeout(function () { controller.abort(); }, 12000);
+      try {
+        var response = await fetch(url, {
+          method: method,
+          credentials: 'same-origin',
+          headers: buildHeaders(Boolean(body)),
+          body: body && JSON.stringify(body),
+          signal: controller.signal
+        });
+        var data = await response.json();
+        if (!response.ok) {
+          var error = new Error(typeof data.message === 'string' ? data.message : 'Проверьте UUID приставок');
+          error.status = response.status;
+          throw error;
+        }
+        return data.tournamentBroadcastTargets;
+      } finally {
+        window.clearTimeout(timeout);
+      }
     }
 
     function render() {
@@ -104,7 +131,7 @@
           showTargets(saved, saved ? '2 из 2 привязаны' : 'Привязки приставок удалены');
         } catch (error) {
           if (error.status === 409) loaded = false;
-          status.textContent = error.message || 'Не удалось сохранить привязки приставок';
+          status.textContent = error.status ? error.message : 'Не удалось сохранить привязки приставок';
         } finally {
           setBusy(false);
         }

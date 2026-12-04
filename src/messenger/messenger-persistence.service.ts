@@ -35,6 +35,8 @@ interface StationBroadcastSettings {
   tournamentBroadcastTargets?: TournamentBroadcastTargets;
 }
 
+const STATION_BROADCAST_TIMEOUT_MS = 4000;
+
 export interface MessengerPersistedState {
   threads: ChatThread[];
   messages: ChatMessage[];
@@ -190,7 +192,11 @@ export class MessengerPersistenceService implements OnModuleInit, OnModuleDestro
         targets
           ? { $set: { tournamentBroadcastTargets: targets } }
           : { $unset: { tournamentBroadcastTargets: '' } },
-        { upsert: expected === null && targets !== null, writeConcern: { w: 'majority' } }
+        {
+          upsert: expected === null && targets !== null,
+          writeConcern: { w: 'majority' },
+          timeoutMS: STATION_BROADCAST_TIMEOUT_MS
+        }
       );
       if (!result.acknowledged) {
         throw new Error('Station broadcast settings write was not acknowledged');
@@ -207,7 +213,10 @@ export class MessengerPersistenceService implements OnModuleInit, OnModuleDestro
   }
 
   async loadStationBroadcastTargets(stationId: string): Promise<TournamentBroadcastTargets | null> {
-    const settings = await this.stationBroadcastSettings().findOne({ _id: stationId });
+    const settings = await this.stationBroadcastSettings().findOne(
+      { _id: stationId },
+      { timeoutMS: STATION_BROADCAST_TIMEOUT_MS }
+    );
     return settings?.tournamentBroadcastTargets ?? null;
   }
 
