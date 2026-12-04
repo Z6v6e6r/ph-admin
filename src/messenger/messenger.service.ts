@@ -7,8 +7,7 @@ import {
   Logger,
   NotFoundException,
   OnModuleDestroy,
-  OnModuleInit,
-  ServiceUnavailableException
+  OnModuleInit
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import {
@@ -55,7 +54,6 @@ import {
   StationDialogSummary,
   StationSummary,
   ThreadAiConfig,
-  TournamentBroadcastTargets,
   ThreadStatus
 } from './messenger.types';
 
@@ -93,7 +91,6 @@ export class MessengerService implements OnModuleInit, OnApplicationBootstrap, O
   private readonly aiInsights = new Map<string, DialogAiInsight>();
   private readonly aiSuggestions = new Map<string, AiReplySuggestion[]>();
   private readonly stationConfigs = new Map<string, MessengerStationConfig>();
-  private stationBroadcastTargetsWrite: Promise<void> = Promise.resolve();
   private readonly connectorConfigs = new Map<string, MessengerConnectorConfig>();
   private readonly accessRules = new Map<string, MessengerAccessRule>();
   private readonly messageObservers: MessageObserver[] = [];
@@ -628,10 +625,7 @@ export class MessengerService implements OnModuleInit, OnApplicationBootstrap, O
     if (this.isSuperAdmin(user) || user.roles.includes(Role.MANAGER)) {
       return stations;
     }
-    return stations.map(
-      ({ tournamentBroadcastBoxId: _boxId, tournamentBroadcastTargets: _targets, ...station }) =>
-        station
-    );
+    return stations.map(({ tournamentBroadcastBoxId: _boxId, ...station }) => station);
   }
 
   createStationConfig(
@@ -692,63 +686,6 @@ export class MessengerService implements OnModuleInit, OnApplicationBootstrap, O
     this.stationConfigs.set(stationId, updated);
     this.persistence.persistStation(updated);
     return updated;
-  }
-
-  async updateStationBroadcastTargets(
-    stationId: string,
-    targets: TournamentBroadcastTargets | null,
-    user: RequestUser
-  ): Promise<MessengerStationConfig> {
-    this.ensureSettingsManageAccess(user);
-    const station = this.stationConfigs.get(stationId);
-    if (!station) {
-      throw new NotFoundException(`Station with id ${stationId} not found`);
-    }
-    if (stationId !== 'Piter') {
-      throw new BadRequestException('Two-screen broadcast settings are only available for Piter');
-    }
-    const normalized = targets && {
-      right_arena: targets.right_arena.toLowerCase(),
-      left_arena: targets.left_arena.toLowerCase()
-    };
-    if (normalized && normalized.right_arena === normalized.left_arena) {
-      throw new BadRequestException('Для двух экранов укажите разные UUID приставок');
-    }
-
-    const write = this.stationBroadcastTargetsWrite.then(async () => {
-      const current = this.stationConfigs.get(stationId)!;
-      let updatedAt = new Date().toISOString();
-      let persistedTargets = normalized;
-      let saved = true;
-      if (this.persistence.isEnabled()) {
-        saved = await this.persistence.persistStationBroadcastTargets(current, normalized, updatedAt);
-        if (!saved) {
-          const persisted = await this.persistence.loadStationBroadcastTargets(stationId);
-          persistedTargets = persisted?.tournamentBroadcastTargets ?? null;
-          updatedAt = persisted?.updatedAt ?? current.updatedAt;
-        }
-      } else if (this.productionRuntime) {
-        throw new ServiceUnavailableException('Хранилище привязок приставок недоступно');
-      }
-
-      const latest = this.stationConfigs.get(stationId)!;
-      const updated = {
-        ...latest,
-        updatedAt: latest.updatedAt > updatedAt ? latest.updatedAt : updatedAt
-      };
-      if (persistedTargets) {
-        updated.tournamentBroadcastTargets = persistedTargets;
-      } else {
-        delete updated.tournamentBroadcastTargets;
-      }
-      this.stationConfigs.set(stationId, updated);
-      if (!saved) {
-        throw new ConflictException('Привязки приставок изменились. Обновите карточку станции');
-      }
-      return updated;
-    });
-    this.stationBroadcastTargetsWrite = write.then(() => undefined, () => undefined);
-    return write;
   }
 
   listConnectorConfigs(user: RequestUser): MessengerConnectorConfig[] {

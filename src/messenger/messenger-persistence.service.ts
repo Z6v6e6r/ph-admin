@@ -30,6 +30,11 @@ interface PersistedAiInsight {
   insight: DialogAiInsight;
 }
 
+interface StationBroadcastSettings {
+  _id: string;
+  tournamentBroadcastTargets?: TournamentBroadcastTargets;
+}
+
 export interface MessengerPersistedState {
   threads: ChatThread[];
   messages: ChatMessage[];
@@ -155,13 +160,12 @@ export class MessengerPersistenceService implements OnModuleInit, OnModuleDestro
   }
 
   persistStation(station: MessengerStationConfig): void {
-    const { tournamentBroadcastTargets: _targets, ...settings } = station;
     this.fireAndForget(
       async () => {
-        const update = settings.tournamentBroadcastBoxId
-          ? { $set: settings }
+        const update = station.tournamentBroadcastBoxId
+          ? { $set: station }
           : {
-              $set: settings,
+              $set: station,
               $unset: { tournamentBroadcastBoxId: '' as const }
             };
         await this.stations().updateOne(
@@ -175,48 +179,36 @@ export class MessengerPersistenceService implements OnModuleInit, OnModuleDestro
   }
 
   async persistStationBroadcastTargets(
-    station: MessengerStationConfig,
+    stationId: string,
     targets: TournamentBroadcastTargets | null,
-    updatedAt: string
+    expected: TournamentBroadcastTargets | null
   ): Promise<boolean> {
-    const { stationId, stationName, isActive, createdAt, tournamentBroadcastBoxId } = station;
-    const previousTargets = station.tournamentBroadcastTargets;
+    const filter = { _id: stationId, tournamentBroadcastTargets: expected ?? { $exists: false } };
     try {
-      const result = await this.stations().updateOne(
-        { stationId, tournamentBroadcastTargets: previousTargets ?? { $exists: false } },
-        {
-          $setOnInsert: {
-            stationName,
-            isActive,
-            createdAt,
-            ...(tournamentBroadcastBoxId ? { tournamentBroadcastBoxId } : {})
-          },
-          $max: { updatedAt },
-          ...(targets
-            ? { $set: { tournamentBroadcastTargets: targets } }
-            : { $unset: { tournamentBroadcastTargets: '' as const } })
-        },
-        { upsert: !previousTargets, writeConcern: { w: 'majority' } }
+      const result = await this.stationBroadcastSettings().updateOne(
+        filter,
+        targets
+          ? { $set: { tournamentBroadcastTargets: targets } }
+          : { $unset: { tournamentBroadcastTargets: '' } },
+        { upsert: expected === null && targets !== null, writeConcern: { w: 'majority' } }
       );
       if (!result.acknowledged) {
         throw new Error('Station broadcast settings write was not acknowledged');
       }
-      return result.matchedCount === 1 || result.upsertedCount === 1;
+      if (result.matchedCount === 1 || result.upsertedCount === 1) return true;
+      if (expected !== null || targets !== null) return false;
+      return (await this.loadStationBroadcastTargets(stationId)) === null;
     } catch (error) {
-      if (!previousTargets && error instanceof MongoServerError && error.code === 11000) {
+      if (expected === null && error instanceof MongoServerError && error.code === 11000) {
         return false;
       }
       throw error;
     }
   }
 
-  loadStationBroadcastTargets(stationId: string): Promise<
-    Pick<MessengerStationConfig, 'tournamentBroadcastTargets' | 'updatedAt'> | null
-  > {
-    return this.stations().findOne<Pick<MessengerStationConfig, 'tournamentBroadcastTargets' | 'updatedAt'>>(
-      { stationId },
-      { projection: { _id: 0, tournamentBroadcastTargets: 1, updatedAt: 1 } }
-    );
+  async loadStationBroadcastTargets(stationId: string): Promise<TournamentBroadcastTargets | null> {
+    const settings = await this.stationBroadcastSettings().findOne({ _id: stationId });
+    return settings?.tournamentBroadcastTargets ?? null;
   }
 
   persistConnector(connector: MessengerConnectorConfig): void {
@@ -299,6 +291,10 @@ export class MessengerPersistenceService implements OnModuleInit, OnModuleDestro
 
   private stations(): Collection<MessengerStationConfig> {
     return this.requireDb().collection<MessengerStationConfig>('messenger_station_configs');
+  }
+
+  private stationBroadcastSettings(): Collection<StationBroadcastSettings> {
+    return this.requireDb().collection<StationBroadcastSettings>('messenger_station_broadcast_settings');
   }
 
   private connectors(): Collection<MessengerConnectorConfig> {

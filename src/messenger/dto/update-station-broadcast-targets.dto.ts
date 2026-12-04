@@ -17,4 +17,11 @@ export class UpdateStationBroadcastTargetsDto {
   @ValidateNested()
   @Type(() => StationBroadcastTargetsDto)
   tournamentBroadcastTargets!: StationBroadcastTargetsDto | null;
+
+  @ValidateIf((_dto, value) => value !== null)
+  @IsDefined()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => StationBroadcastTargetsDto)
+  expectedTargets!: StationBroadcastTargetsDto | null;
 }

@@ -97,7 +97,6 @@ export interface MessengerStationConfig {
   stationName: string;
   isActive: boolean;
   tournamentBroadcastBoxId?: string;
-  tournamentBroadcastTargets?: TournamentBroadcastTargets;
   createdAt: string;
   updatedAt: string;
 }
