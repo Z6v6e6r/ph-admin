@@ -1049,7 +1049,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     };
   }
 
-  async readFprException(event: FprEvent, mappingChecks: Document[]): Promise<FprException | null> {
+  async readFprException(event: FprEvent, mappingChecks: Document[], forAdmin = false): Promise<(FprException & { bindingChanged?: true }) | null> {
     const row = await (await this.collection(false)).findOne({
       ...this.buildIdFilter(event.tournamentId), archived: { $ne: true }, $expr: { $and: mappingChecks }
     }, { projection: { residencyFprV5Exception: 1 }, readConcern: { level: 'majority' },
@@ -1057,6 +1057,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     if (!row) throw new ConflictException({ code: 'FPR_TARGET_CHANGED' });
     const exception = row.residencyFprV5Exception as FprException | undefined;
     if (exception && exception.eventDigest !== fprEventDigest(event)) {
+      if (forAdmin) return { ...exception, bindingChanged: true };
       throw new ConflictException({ code: 'FPR_EXCEPTION_BINDING_CHANGED' });
     }
     return exception ?? null;

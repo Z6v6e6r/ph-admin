@@ -6345,13 +6345,14 @@ export class TournamentsService {
     return { items, next: page.next };
   }
 
-  async readFprException(exerciseId: string, user: RequestUser) {
-    const target = await this.readFprAdminTarget(exerciseId, user, 'tournaments:read');
+  async readFprException(exerciseId: string, user: RequestUser, tournamentId?: string) {
+    const target = await this.readFprAdminTarget(exerciseId, user, 'tournaments:read', tournamentId);
     return await this.tournamentsPersistence.readFprException({ ...target, tournamentId: target.tournament.id },
-      target.mappingChecks);
+      target.mappingChecks, true);
   }
 
-  async writeFprException(exerciseId: string, user: RequestUser, body: Record<string, unknown> | undefined) {
+  async writeFprException(exerciseId: string, user: RequestUser, body: Record<string, unknown> | undefined,
+    tournamentId?: string) {
     if (!body || typeof body.expectedRevision !== 'number' || !Number.isSafeInteger(body.expectedRevision)
       || body.expectedRevision < 0 || body.expectedRevision >= Number.MAX_SAFE_INTEGER
       || typeof body.excluded !== 'boolean' || typeof body.reason !== 'string'
@@ -6360,19 +6361,21 @@ export class TournamentsService {
         (typeof body.previousEventDigest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(body.previousEventDigest)))) {
       throw new BadRequestException({ code: 'FPR_EXCEPTION_INVALID' });
     }
-    const target = await this.readFprAdminTarget(exerciseId, user, 'tournaments:write');
+    const target = await this.readFprAdminTarget(exerciseId, user, 'tournaments:write', tournamentId);
     return this.tournamentsPersistence.writeFprException({ ...target, tournamentId: target.tournament.id },
       target.mappingChecks, body.expectedRevision, body.excluded, body.reason.trim(), user.id, body.previousEventDigest);
   }
 
-  private async readFprAdminTarget(exerciseId: string, user: RequestUser, permission: 'tournaments:read' | 'tournaments:write') {
+  private async readFprAdminTarget(exerciseId: string, user: RequestUser, permission: 'tournaments:read' | 'tournaments:write',
+    tournamentId?: string) {
     const target = await this.tournamentsPersistence.findCheckoutTournamentByExerciseId(exerciseId);
     if (!target) throw new NotFoundException({ code: 'TOURNAMENT_TARGET_UNMAPPED' });
     this.ensureTournamentVisibleForUser(target.tournament, user, permission);
     const booking = this.resolveBookingConfig(target.tournament, true);
     const tenantKey = this.pickString(booking.vivaWidgetId) ?? this.vivaEndUserWidgetId;
     const context = await this.readCheckoutTarget(exerciseId, tenantKey);
-    if (context.tournament.id !== target.tournament.id) {
+    if (context.tournament.id !== target.tournament.id
+      || (tournamentId !== undefined && context.tournament.id !== tournamentId)) {
       throw new ConflictException({ code: 'TOURNAMENT_TARGET_CHANGED' });
     }
     this.ensureTournamentVisibleForUser(context.tournament, user, permission);

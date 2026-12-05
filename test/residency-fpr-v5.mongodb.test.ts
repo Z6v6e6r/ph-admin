@@ -299,3 +299,20 @@ test('FPR applies from publication to an older active right without rewriting it
     assert.deepEqual(await call(service, operationId), saved);
   });
 });
+
+test('FPR exception editor receives remap metadata while admission fails closed', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ persistence, effective }) => {
+    const original = await persistence.writeFprException(event, [{ $eq: ['$exerciseId', event.exerciseId] }],
+      0, true, 'original exception', 'fixture-admin');
+    const changed = { ...event, exerciseId: 'remapped-exercise' };
+    const newMapping = [{ $eq: ['$exerciseId', changed.exerciseId] }];
+    await effective.updateOne({ id: event.tournamentId }, { $set: { exerciseId: changed.exerciseId } });
+    await assert.rejects(persistence.readFprException(changed, newMapping), (error: unknown) =>
+      (error as { response?: { code: string } }).response?.code === 'FPR_EXCEPTION_BINDING_CHANGED');
+    assert.deepEqual(await persistence.readFprException(changed, newMapping, true),
+      { ...original, bindingChanged: true });
+    const recorded = await persistence.writeFprException(changed, newMapping, original.revision,
+      true, 'confirm current event', 'fixture-admin', original.eventDigest);
+    assert.deepEqual(await persistence.readFprException(changed, newMapping, true), recorded);
+  });
+});

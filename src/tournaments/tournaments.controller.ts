@@ -443,17 +443,18 @@ export class TournamentsController {
 
   @Get(':exerciseId/residency-fpr-exception')
   @Permissions('tournaments:read')
-  getFprException(@Param('exerciseId') exerciseId: string, @CurrentUser() user?: RequestUser) {
+  getFprException(@Param('exerciseId') exerciseId: string, @Query('tournamentId') tournamentId: string | undefined,
+    @CurrentUser() user?: RequestUser) {
     if (user?.authSource !== 'token' || !user.id) throw new ForbiddenException();
-    return this.tournamentsService.readFprException(exerciseId, user);
+    return this.tournamentsService.readFprException(exerciseId, user, tournamentId);
   }
 
   @Patch(':exerciseId/residency-fpr-exception')
   @Permissions('tournaments:write')
   setFprException(@Param('exerciseId') exerciseId: string, @Body() body: Record<string, unknown>,
-    @CurrentUser() user?: RequestUser) {
+    @Query('tournamentId') tournamentId: string | undefined, @CurrentUser() user?: RequestUser) {
     if (user?.authSource !== 'token' || !user.id) throw new ForbiddenException();
-    return this.tournamentsService.writeFprException(exerciseId, user, body);
+    return this.tournamentsService.writeFprException(exerciseId, user, body, tournamentId);
   }
 
   @Post(':id/residency-fpr-v5/admit')
