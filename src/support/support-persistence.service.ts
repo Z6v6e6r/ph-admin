@@ -5,6 +5,7 @@ import { performance } from 'node:perf_hooks';
 import { maxOutboxMode } from '../common/release-capabilities';
 import { ConflictException } from '@nestjs/common';
 import { MAX_OUTBOX_TIMEOUT_MS, MaxOutboxStore, MaxReceipt, isMaxConnector, MAX_RECEIPT_PROTOCOL, maxOutboxEligible, missingMaxStore } from './max-outbox-store';
+import type { VivaCallbackBinding } from './support-viva-callback';
 import { supportDiagnostics } from './support-diagnostics';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { Collection, Db, Document, MongoClient, MongoOperationTimeoutError } from 'mongodb';
@@ -14,6 +15,8 @@ import {
   SupportClientProfile,
   SupportConnectorRoute,
   SupportDialog,
+  SupportDialogStatus,
+  SupportIngestEventResult,
   SupportMessage,
   SupportMessageDirection,
   SupportOutboxCommand,
@@ -1122,6 +1125,135 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy 
         )
       );
     }, 'deleteDialog');
+  }
+
+  storeVivaCallback(
+    binding: VivaCallbackBinding,
+    recipient: SupportClientLookupQuery,
+    prepare: (client: SupportClientProfile, existing: SupportDialog) => SupportIngestEventResult & {
+      message: SupportMessage; serviceMessage: boolean;
+    }
+  ): Promise<{ result: SupportIngestEventResult; replay: boolean }> {
+    return this.trackedLegacyMax(() => this.commitVivaCallback(binding, recipient, prepare));
+  }
+
+  private async commitVivaCallback(
+    binding: VivaCallbackBinding,
+    recipient: SupportClientLookupQuery,
+    prepare: (client: SupportClientProfile, existing: SupportDialog) => SupportIngestEventResult & {
+      message: SupportMessage; serviceMessage: boolean;
+    }
+  ): Promise<{ result: SupportIngestEventResult; replay: boolean }> {
+    const connector = SupportConnectorRoute.MAX_BOT;
+    const target = this.getBackendState(this.resolveBackendKeyForConnector(connector));
+    if (!target?.client || !target.db) {
+      throw new ServiceUnavailableException({ code: 'C06_PERSISTENCE_UNAVAILABLE' });
+    }
+    const receipts = target.db.collection<{
+      _id: string; wireSha256: string; eventSha256: string; clientId: string; dialogId: string;
+      messageId: string; serviceMessage: boolean; canReplyToClient: boolean; outboxId?: string;
+    }>('support_viva_callback_receipts_v1');
+    const clients = this.collection<SupportClientProfile>(target, 'clients');
+    const dialogs = this.collection<SupportDialog>(target, 'dialogs');
+    const messages = (service: boolean) => this.collection<SupportMessage>(target, service ? 'serviceMessages' : 'messages');
+    const outbox = this.collection<SupportOutboxCommand>(target, 'outbox');
+    const session = target.client.startSession();
+    const read = { session, projection: { _id: 0 } };
+    const unavailable = () => new ServiceUnavailableException({ code: 'C06_COMMIT_UNCONFIRMED' });
+    try {
+      return await session.withTransaction(async () => {
+        const prior = await receipts.findOne({ _id: binding.receiptId }, { session });
+        if (prior) {
+          if (prior.wireSha256 !== binding.wireSha256 || prior.eventSha256 !== binding.eventSha256) {
+            throw new ConflictException({ code: 'C06_ORIGINAL_BINDING_MISMATCH' });
+          }
+          const client = await clients.findOne({ id: prior.clientId }, read);
+          const dialog = await dialogs.findOne({ id: prior.dialogId, clientId: prior.clientId }, read);
+          const message = await messages(prior.serviceMessage).findOne({
+            id: prior.messageId, clientId: prior.clientId, dialogId: prior.dialogId, connector
+          }, read);
+          const command = prior.outboxId ? await outbox.findOne({
+            id: prior.outboxId, clientId: prior.clientId, dialogId: prior.dialogId, connector
+          }, read) : undefined;
+          if (!client || !dialog || !message || (prior.outboxId && !command)) throw unavailable();
+          return { replay: true, result: {
+            client, dialog, message, outbox: command ?? undefined, canReplyToClient: prior.canReplyToClient,
+            durableReceipt: { id: binding.receiptId, state: 'STORED', delivery: command ? 'QUEUED' : 'NOT_REQUESTED' }
+          } };
+        }
+        const recipientBinding = {
+          connector,
+          ...(recipient.externalUserId ? { externalUserId: recipient.externalUserId } : {}),
+          ...(recipient.externalChatId ? { externalChatId: recipient.externalChatId } : {})
+        };
+        const candidates = await clients.find({
+          identities: { $elemMatch: recipientBinding },
+          ...(recipient.phone ? { phones: recipient.phone } : {}),
+          ...(recipient.email ? { emails: recipient.email } : {})
+        }, { ...read, limit: 2 }).toArray();
+        if (candidates.length !== 1) throw new ConflictException({ code: 'C06_RECIPIENT_UNVERIFIED' });
+        const client = candidates[0];
+        const bindings: Document[] = [
+          ...(recipient.phone ? [{ phones: recipient.phone }] : []),
+          ...(recipient.email ? [{ emails: recipient.email }] : []),
+          ...(recipient.externalUserId ? [{ identities: { $elemMatch: { connector, externalUserId: recipient.externalUserId } } }] : []),
+          ...(recipient.externalChatId ? [{ identities: { $elemMatch: { connector, externalChatId: recipient.externalChatId } } }] : [])
+        ];
+        if (await clients.findOne({ id: { $ne: client.id }, $or: bindings }, read)) {
+          throw new ConflictException({ code: 'C06_RECIPIENT_UNVERIFIED' });
+        }
+        const open = await dialogs.find({
+          clientId: client.id, status: SupportDialogStatus.OPEN, connectors: connector
+        }, { ...read, limit: 2 }).toArray();
+        if (open.length !== 1 || this.extractDialogPrimaryConnector(open[0]) !== connector) {
+          throw new ConflictException({ code: 'C06_DIALOG_UNVERIFIED' });
+        }
+        const { serviceMessage, ...result } = prepare(client, open[0]);
+        const { dialog, message } = result;
+        // Match the existing MAX enqueue document exactly, including absent optionals.
+        const command: SupportOutboxCommand | undefined = result.outbox && JSON.parse(JSON.stringify({
+          ...result.outbox,
+          ...(maxOutboxMode() === 'receipt-v1' ? {
+            meta: { ...result.outbox.meta, maxOutboxProtocol: MAX_RECEIPT_PROTOCOL }
+          } : {})
+        }));
+        const deliveryBindings = [
+          ...(command?.targetExternalUserId ? [{ identities: {
+            $elemMatch: { connector, externalUserId: command.targetExternalUserId }
+          } }] : []),
+          ...(command?.targetExternalChatId ? [{ identities: {
+            $elemMatch: { connector, externalChatId: command.targetExternalChatId }
+          } }] : [])
+        ];
+        if (deliveryBindings.length && await clients.findOne({ id: { $ne: client.id }, $or: deliveryBindings }, read)) {
+          throw new ConflictException({ code: 'C06_DELIVERY_TARGET_UNVERIFIED' });
+        }
+        const claim = await receipts.insertOne({
+          _id: binding.receiptId, wireSha256: binding.wireSha256, eventSha256: binding.eventSha256,
+          clientId: client.id, dialogId: dialog.id, messageId: message.id, serviceMessage,
+          canReplyToClient: result.canReplyToClient, outboxId: command?.id
+        }, { session });
+        if (!claim.acknowledged) throw unavailable();
+        const dialogWrite = await dialogs.updateOne({ id: dialog.id }, { $set: dialog }, { session, upsert: true });
+        if (!dialogWrite.acknowledged || dialogWrite.matchedCount + dialogWrite.upsertedCount !== 1) throw unavailable();
+        if (!(await messages(serviceMessage).insertOne({ ...message }, { session, ignoreUndefined: true })).acknowledged) throw unavailable();
+        if (command && !(await outbox.insertOne({ ...command }, { session })).acknowledged) throw unavailable();
+        return { replay: false, result: {
+          ...result, outbox: command,
+          durableReceipt: { id: binding.receiptId, state: 'STORED', delivery: command ? 'QUEUED' : 'NOT_REQUESTED' }
+        } };
+      }, {
+        readPreference: 'primary', readConcern: { level: 'snapshot' },
+        writeConcern: { w: 'majority', j: true }, timeoutMS: 8000
+      });
+    } catch (error) {
+      if (error instanceof ConflictException) throw error;
+      // This includes duplicate-key contenders and an unknown commit outcome. The caller
+      // can retry the same binding and only a committed receipt can return success.
+      throw unavailable();
+    } finally {
+      await session.endSession();
+    }
   }
 
   persistMessage(message: SupportMessage): void {

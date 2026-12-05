@@ -1,0 +1,6 @@
+{
+  "schema": "PHAB_CUP_C06_MEDIA_RECOVERY_PROFILE_V1",
+  "baselineCommit": "bec3001c07f7fb450e7f0fb4c5ee0498ae85456c",
+  "runtimeCommit": "838221a6a973fcb0c8b34b7bd8399b8bb3e2a386",
+  "runtimeTree": "89875b97259852d61b5c98952b1a8c46d02b00a9"
+}

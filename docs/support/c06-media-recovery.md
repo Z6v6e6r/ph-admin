@@ -1,0 +1,9 @@
+# C06-compatible CUP media recovery
+
+The historical media patch is tied to server #83. Copying later B21 files into that patch fails to compile because the Viva tournament reader depends on later Viva and roster contracts. A historical CUP reader also cannot interpret the durable C06 ingress contract.
+
+The checked profile selects a complete, pinned runtime from the serving B21 lineage. It verifies the parent, Git tree, exact C06 source closure and absence of further runtime changes. The builder checks full compiled inventory parity against the candidate and exercises the media and Viva governor readers on the derived runtime. The C06 profile emits a separate archive and manifest, `c06-media-recovery-runtime.tgz` and `c06-media-recovery-manifest.json`. Legacy archive consumers must require the expected schema and artifact name. Sources without this profile continue to use their historical recovery builder and verifier.
+
+Retain the C06 Mongo receipt collection, the original key/wire binding, dialog/media configuration and MAX queue. Keep the receiver's strict flag and issuer/relay credentials paired with the sender. Restoring runtime code does not transfer a worker lease or confirm delivery. A safe handoff still requires primary Mongo readback, authentic ingress/relay/CUP receipts, exact T0/T1/T2 custody and approval for the target. An installation or live rollback is outside this source package.
+
+For an exact-head Linux rehearsal, the dedicated GitHub Actions job invokes `node scripts/prepare-cup-runtime-release.mjs <fresh-output> mongodb://127.0.0.1:27017 --c06-media-only` with an isolated Mongo fixture. It packages only the C06 recovery archive and exercises custody against that compiled runtime. The standard release build still prepares its own separate historical payment and MAX-custody artifacts.

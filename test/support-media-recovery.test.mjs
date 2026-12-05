@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 const root = process.env.SUPPORT_MEDIA_RECOVERY_ROOT;
@@ -32,7 +33,15 @@ await new SupportMediaService(options).prepare([{ ...input, id: 'repeat-after-re
 assert.equal(keys.size, 4, 'Each identical upload has its own current object, including after restart');
 await afterRestart.present(JSON.parse(record));
 assert.equal(objects, 4, 'Reading the original history after repeated uploads creates no new object');
-const { MEDIA_RECOVERY_SOURCES, verifyMediaRecoverySources } = await import('../scripts/lib/cup-media-recovery-closure.mjs');
+const { MEDIA_RECOVERY_SOURCES, resolveC06MediaRecovery, verifyMediaRecoverySources } = await import('../scripts/lib/cup-media-recovery-closure.mjs');
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-verifyMediaRecoverySources(source, root, MEDIA_RECOVERY_SOURCES);
+const c06 = resolveC06MediaRecovery(source);
+if (c06) {
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  assert.equal(git('rev-parse', 'HEAD'), c06.runtimeCommit, 'Unexpected C06 recovery source');
+  assert.equal(git('rev-parse', 'HEAD^{tree}'), c06.runtimeTree, 'Unexpected C06 recovery tree');
+  assert.equal(git('status', '--porcelain', '--untracked-files=no'), '', 'C06 recovery source is dirty');
+} else {
+  verifyMediaRecoverySources(source, root, MEDIA_RECOVERY_SOURCES);
+}
 console.log('compiled media-aware recovery: photo refs survive restart and renew for history/outbox, zero provider calls PASS');
