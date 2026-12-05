@@ -845,7 +845,21 @@ export class TournamentCheckoutService {
     if (prior?.originalEvent) {
       const original = prior.originalEvent;
       this.assertFprReplayBinding(ref, identity, clientSubscriptionId, original, prior);
-      if (preview) return { state: 'ALREADY_STARTED' };
+      if (preview) {
+        const seat = await this.loadFprDispatch(ref, auth, token, body);
+        const operation = seat?.operation;
+        const startsAt = operation?.ownerCommand.fprStartsAt;
+        const endsAt = operation?.ownerCommand.fprEndsAt;
+        const now = Date.now();
+        if (operation?.state !== 'PROVIDER_RESULT_UNKNOWN' || !id(operation.fprBookingId)
+          || operation.fprPaymentAttemptedAt || !Number.isSafeInteger(startsAt)
+          || !Number.isSafeInteger(endsAt) || endsAt <= startsAt || startsAt <= now) return { state: 'ALREADY_STARTED' };
+        const published = fprV5Publication(consumerDigest, original.tenantKey, now);
+        this.tournaments.assertTournamentOwnerNewOperationsOpen();
+        if (published.policyDigest !== prior.admission.policyDigest) return { state: 'ALREADY_STARTED' };
+        return this.fprQuoteView(prior.admission, original.exerciseId, actor.clientId, clientSubscriptionId,
+          startsAt, endsAt, now, Math.min(startsAt, now + 30_000));
+      }
       this.assertFprQuoteDigest(body.quoteDigest, prior.admission);
       return this.readFprAdmission(original, actor, prior, body.operationId, clientSubscriptionId, abort);
     }
@@ -906,18 +920,22 @@ export class TournamentCheckoutService {
     if (reserveAt >= dictionary.validUntil) throw new ServiceUnavailableException({ code: 'FPR_CATALOG_UNVERIFIED' });
     if (reserveAt >= classified.startsAt) throw new ConflictException({ code: 'FPR_TOURNAMENT_UNVERIFIED' });
     if (preview) {
-      return { state: 'QUOTED', quoteDigest: fprDigest(admission), actorClientId: actor.clientId,
-        exerciseId: event.exerciseId, subscriptionId: clientSubscriptionId, tariffId: admission.tariffId,
-        baseMinor: admission.baseMinor, priceMinor: admission.priceMinor, startsAt: new Date(classified.startsAt).toISOString(),
-        durationMinutes: (classified.endsAt - classified.startsAt) / 60_000, evaluatedAt: reserveAt,
-        expiresAt: Math.min(dictionary.validUntil, classified.startsAt) };
+      return this.fprQuoteView(admission, event.exerciseId, actor.clientId, clientSubscriptionId,
+        classified.startsAt, classified.endsAt, reserveAt, Math.min(dictionary.validUntil, classified.startsAt));
     }
     this.assertFprQuoteDigest(body.quoteDigest, admission);
     const pending = this.operation(context, request.operationId, { kind: 'FPR_V5',
       requestOperationId: request.operationId, clientSubscriptionId: request.clientSubscriptionId, fprV5: admission,
-      fprStartsAt: classified.startsAt });
+      fprStartsAt: classified.startsAt, fprEndsAt: classified.endsAt });
     const saved = await this.persistence.reserveFprOperation(request, pending, admission, rule, context.mappingChecks);
     return this.readFprAdmission(event, actor, saved, request.operationId, request.clientSubscriptionId, false);
+  }
+
+  private fprQuoteView(admission: FprAdmission, exerciseId: string, actorClientId: string, subscriptionId: string,
+    startsAt: number, endsAt: number, evaluatedAt: number, expiresAt: number) {
+    return { state: 'QUOTED', quoteDigest: fprDigest(admission), actorClientId, exerciseId, subscriptionId,
+      tariffId: admission.tariffId, baseMinor: admission.baseMinor, priceMinor: admission.priceMinor,
+      startsAt: new Date(startsAt).toISOString(), durationMinutes: (endsAt - startsAt) / 60_000, evaluatedAt, expiresAt };
   }
 
   private assertFprQuoteDigest(quoteDigest: unknown, admission: FprAdmission) {

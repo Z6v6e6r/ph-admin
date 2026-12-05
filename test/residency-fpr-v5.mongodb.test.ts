@@ -313,6 +313,11 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
       assert.equal((await call(main, original.operationId, { abort: true })).state, 'PENDING_CONFIRMATION');
       await assert.rejects(call(main, 'dispatch-different'), /Conflict/);
       assert.deepEqual(await readback(main), { state: 'BOOKING_ACKNOWLEDGED', bookingId });
+      const resumed = await main.residencyFprV5(exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, key, false, true);
+      assert.equal(resumed.state, 'QUOTED');
+      assert.ok('quoteDigest' in resumed);
+      assert.equal(resumed.quoteDigest, original.quoteDigest);
 
       await Promise.all(Array.from({ length: 5 }, () => dispatch(main, 'PAYMENT')));
       assert.equal(paymentPosts, 1);
@@ -386,6 +391,8 @@ test('FPR keeps an ambiguous booking on hold even if a booking with the same act
       assert.equal((await service.reconcileFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer', original)).state,
         'PENDING_CONFIRMATION');
       assert.equal((await dispatch('BOOKING')).state, 'PENDING_CONFIRMATION');
+      assert.equal((await service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, key, false, true)).state, 'ALREADY_STARTED');
       assert.equal((await dispatch('PAYMENT')).state, 'PENDING_CONFIRMATION');
       assert.equal((await call(service, original.operationId, { abort: true })).state, 'PENDING_CONFIRMATION');
       await assert.rejects(call(service, 'replacement-operation'), /Conflict/);
