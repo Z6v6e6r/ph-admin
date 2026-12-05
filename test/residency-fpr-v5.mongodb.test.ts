@@ -5,7 +5,7 @@ import { NotFoundException } from '@nestjs/common';
 import { MongoClient } from 'mongodb';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { TournamentsPersistenceService } from '../src/tournaments/tournaments-persistence.service';
-import { FPR_V5_COMPATIBILITY_DIGEST, FPR_V5_TOURNAMENT_CATEGORIES, classifyFprTournament, fprDigest, fprV5Dictionary, fprV5Price, fprV5Publication } from '../src/tournaments/residency-fpr-v5';
+import { FPR_V5_COMPATIBILITY_DIGEST, FPR_V5_TOURNAMENT_CATEGORIES, classifyFprTournament, fprDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from '../src/tournaments/residency-fpr-v5';
 import { VivaAdminService, type VivaExerciseTypeCatalog } from '../src/integrations/viva/viva-admin.service';
 
 const fixture = process.env.R3_ISOLATED_MONGO;
@@ -72,6 +72,114 @@ test('publication allows only the two confirmed Viva tournament categories', t =
   }
 });
 
+test('publication binds each exact widget/studio to its RUB organization and rejects ambiguous scope', t => {
+  const values = {
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED: 'true',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT: at(-1),
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS: '1013,839',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS: '',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: ''
+  };
+  const saved = new Map(Object.keys(values).map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const a = [event.tenantKey, event.studioId, organizationId];
+  const b = [event.tenantKey, 'studio-other', 'org-other'];
+  const secondWidget = ['widget-other', event.studioId, 'org-third'];
+  const digest = fprDigest([FPR_V5_COMPATIBILITY_DIGEST, at(-1), 'VIVA_STUDIO_ORGANIZATIONS_V1',
+    [a, b, secondWidget], categoryIds]);
+  Object.assign(process.env, { ...values,
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS: JSON.stringify([secondWidget, b, a]),
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: digest });
+  assert.equal(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now, event.studioId).organizationId, organizationId);
+  assert.equal(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now, 'studio-other').organizationId, 'org-other');
+  assert.equal(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, 'widget-other', now, event.studioId).organizationId, 'org-third');
+  assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, 'widget-other', now, 'studio-other'));
+  for (const scope of [[a, a], [a, [event.tenantKey, event.studioId, 'foreign-org']], [[event.tenantKey, '*', organizationId]]]) {
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS = JSON.stringify(scope);
+    assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now, event.studioId));
+  }
+  assert.notEqual(fprVivaEventKey(event), fprVivaEventKey({ ...event, studioId: 'other-studio' }));
+  assert.notEqual(fprVivaEventKey(event), fprVivaEventKey({ ...event, tenantKey: 'other-widget' }));
+});
+
+test('Viva-only identification uses a verified stable event key and preserves the admission barrier', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ db, effective, persistence, makeService, setPublication, retireMapping }) => {
+    const key = 'fixture-native-only';
+    retireMapping(event.exerciseId);
+    setPublication(true);
+    const scope = [[event.tenantKey, event.studioId, organizationId]];
+    const field = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS';
+    const old = process.env[field];
+    process.env[field] = JSON.stringify(scope);
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = fprDigest([
+      FPR_V5_COMPATIBILITY_DIGEST, process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT,
+      'VIVA_STUDIO_ORGANIZATIONS_V1', scope, categoryIds]);
+    try {
+      const service = makeService(persistence);
+      await assert.rejects(service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, { operationId: key, clientSubscriptionId: 'fixture-owned-right' }, false, true),
+      (error: any) => {
+        assert.deepEqual(error.getResponse(), { code: 'FPR_VIVA_ONLY_ADMISSION_REQUIRED', eventKey: fprVivaEventKey(event) });
+        return true;
+      });
+      assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments(), 0);
+      assert.equal((await effective.findOne({ id: event.tournamentId }))?.details.booking, undefined);
+    } finally {
+      if (old === undefined) delete process.env[field];
+      else process.env[field] = old;
+    }
+  });
+});
+
+test('FPR attributes a body-loss booking only to the 201 Location on the original verified response', async (t) => {
+  const viva = new VivaAdminService() as any;
+  viva.resolveAccessToken = async () => 'fixture-viva-credential';
+  viva.getResolvedSettings = async () => ({ config: { baseUrl: 'https://api.vivacrm.ru' } });
+  const oldFetch = global.fetch;
+  t.after(() => { global.fetch = oldFetch; });
+  const target = 'https://api.vivacrm.ru/api/v1/exercises/event-a/bookings';
+  const base = { exerciseId: 'event-a', clientId: 'client-a', phone: '79990000001', recoverCreatedLocation: true };
+  const cases = [
+    { status: 201, location: '/api/v1/exercises/event-a/bookings/booking-a', known: true },
+    { status: 201, location: '/api/v1/clients/client-a/bookings/booking-a', known: true },
+    { status: 201, location: '/api/v1/exercises/event-other/bookings/booking-a' },
+    { status: 201, location: 'https://other.invalid/api/v1/exercises/event-a/bookings/booking-a' },
+    { status: 201, location: '/api/v1/exercises/event-a/bookings/booking-a?redirect=1' },
+    { status: 201, location: '/api/v1/clients/client-other/bookings/booking-a' },
+    { status: 201, location: '/api/v1/clients/client-a/bookings/booking-a', url: target + '/other' },
+    { status: 201, location: '/api/v1/clients/client-a/bookings/booking-a', json: { id: 'foreign-booking' } },
+    { status: 201, location: '/api/v1/clients/client-a/bookings/booking-a', enabled: false },
+    { status: 201 },
+    { status: 200, location: '/api/v1/clients/client-a/bookings/booking-a' }
+  ] as const;
+  for (const scenario of cases) {
+    let calls = 0;
+    global.fetch = (async (request: string, init?: RequestInit) => {
+      assert.equal(request, target);
+      assert.equal(init?.method, 'POST');
+      calls++;
+      const response = new Response(null, { status: scenario.status,
+        headers: 'location' in scenario ? { Location: scenario.location } : {} });
+      Object.defineProperty(response, 'url', { value: 'url' in scenario ? scenario.url : target });
+      response.json = async () => {
+        if ('json' in scenario) return scenario.json;
+        throw new Error('truncated provider body');
+      };
+      return response;
+    }) as typeof fetch;
+    const result = await viva.createExerciseBooking({ ...base,
+      recoverCreatedLocation: !('enabled' in scenario), forbidRedirect: true });
+    assert.equal(result.outcome, 'known' in scenario ? 'CREATED' : 'UNKNOWN');
+    if ('known' in scenario) assert.equal(result.bookingId, 'booking-a');
+    assert.equal(calls, 1);
+  }
+});
+
 async function withFprFixture(run: (fixtureContext: {
   db: ReturnType<MongoClient['db']>;
   persistence: TournamentsPersistenceService;
@@ -121,7 +229,7 @@ async function withFprFixture(run: (fixtureContext: {
       return { ...actor };
     },
     refreshCheckoutIdentity: async (exerciseId: string, verified: typeof actor) => {
-      if (exerciseId === retiredExerciseId) throw new NotFoundException();
+      if (exerciseId === retiredExerciseId) throw new NotFoundException({ code: 'TOURNAMENT_TARGET_UNMAPPED' });
       const row = await effective.findOne({ exerciseId });
       if (!row) throw new NotFoundException();
       return { ...event, exerciseId, actor: verified, tournament: { id: row.id },
