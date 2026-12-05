@@ -76,7 +76,7 @@ async function withFprFixture(run: (fixtureContext: {
   db: ReturnType<MongoClient['db']>;
   persistence: TournamentsPersistenceService;
   effective: ReturnType<ReturnType<MongoClient['db']>['collection']>;
-  makeService: (storage: TournamentsPersistenceService) => TournamentCheckoutService;
+  makeService: (storage: TournamentsPersistenceService, provider?: Partial<VivaAdminService>) => TournamentCheckoutService;
   call: (service: TournamentCheckoutService, operationId: string,
     options?: { exerciseId?: string; right?: string; abort?: boolean }) => ReturnType<TournamentCheckoutService['residencyFprV5']>;
   setPromo: (value: typeof promoFixture) => void;
@@ -134,8 +134,9 @@ async function withFprFixture(run: (fixtureContext: {
       return { updatedAt: row!.updatedAt, gender: 'ANY', accessLevels: [] };
     }
   };
-  const makeService = (storage: TournamentsPersistenceService) => {
+  const makeService = (storage: TournamentsPersistenceService, provider?: Partial<VivaAdminService>) => {
     const service = new TournamentCheckoutService(authorities as never, storage, {
+      ...provider,
       listExerciseTypes: async (options: unknown) => {
         assert.deepEqual(options, { studioScope: { studioId: event.studioId, organizationId } });
         providerReads++;
@@ -148,7 +149,7 @@ async function withFprFixture(run: (fixtureContext: {
       }
     } as never);
     (service as any).http = async (path: string, _auth: string, body?: unknown) => {
-      assert.equal(body, undefined, 'provider writes are outside this candidate');
+      assert.equal(body, undefined, 'the end-user provider reader must only issue GET');
       providerReads++;
       const exerciseId = path.includes('exercise-next') ? 'exercise-next' : event.exerciseId;
       return path.includes('/products/')
@@ -255,6 +256,115 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
     } finally { await rebooted.onModuleDestroy(); }
   });
 });
+
+test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET on the original binding',
+  { skip: !fixture }, async () => {
+    await withFprFixture(async ({ persistence, effective, makeService, call, setPublication, retireMapping }) => {
+      const exerciseId = event.exerciseId, bookingId = 'booking-one', transactionId = 'transaction-one';
+      let bookingPosts = 0, paymentPosts = 0;
+      let booking: Record<string, unknown> | undefined;
+      let transaction: Record<string, any> | undefined;
+      const provider: Partial<VivaAdminService> = {
+        createExerciseBooking: async input => {
+          assert.equal(await input.beforeResidencyDispatch?.(), true);
+          bookingPosts++;
+          booking = { id: bookingId, exerciseId, clientId: 'client-a', studioId: event.studioId, isCancelled: false };
+          return { outcome: 'CREATED', bookingId };
+        },
+        createBookingPaymentCheckout: async input => {
+          assert.equal(await input.beforeResidencyDispatch?.(), true);
+          assert.equal(input.exactFprService, true);
+          assert.deepEqual(input.bookingIds, [bookingId]);
+          assert.equal(input.amountMinor, 5500);
+          assert.equal(input.discountAmountMinor, 5499);
+          paymentPosts++;
+          booking = { ...booking, transactionId };
+          transaction = { id: transactionId, clientId: 'client-a', studioId: event.studioId, currency: 'RUB',
+            discountReason: input.discountReason, sum: 10999, toPay: 5500, paymentMethod: 'SMS', status: 'UNPAID',
+            products: [{ id: input.productId, type: 'SERVICE', count: 1, discount: 5499, paymentBookingIds: [bookingId] }] };
+          throw new Error('provider committed but the HTTP response was lost');
+        },
+        readClientBookingHistory: async () => booking ? new Map([[bookingId, booking]]) : new Map(),
+        readTournamentCopayTransaction: async id => { assert.equal(id, transactionId); return transaction; }
+      };
+      const main = makeService(persistence, provider);
+      const original = { operationId: 'dispatch-original', clientSubscriptionId: 'fixture-owned-right' };
+      const dispatch = (service: TournamentCheckoutService, phase: string) => service.dispatchFprV5(exerciseId,
+        'fixture-bearer', 'fixture-writer', FPR_V5_COMPATIBILITY_DIGEST, { ...original, phase });
+      const readback = (service: TournamentCheckoutService) =>
+        service.reconcileFprV5(exerciseId, 'fixture-bearer', 'fixture-writer', original);
+      setPublication(true);
+      assert.equal((await call(main, original.operationId)).state, 'RESERVED');
+      await Promise.all(Array.from({ length: 5 }, () => dispatch(main, 'BOOKING')));
+      assert.equal(bookingPosts, 1);
+      assert.equal((await call(main, original.operationId, { abort: true })).state, 'PENDING_CONFIRMATION');
+      await assert.rejects(call(main, 'dispatch-different'), /Conflict/);
+      assert.deepEqual(await readback(main), { state: 'BOOKING_ACKNOWLEDGED', bookingId });
+
+      await Promise.all(Array.from({ length: 5 }, () => dispatch(main, 'PAYMENT')));
+      assert.equal(paymentPosts, 1);
+      assert.deepEqual(await readback(main), { state: 'PAYMENT_PENDING', bookingId, transactionId });
+
+      setPublication(false);
+      retireMapping(exerciseId);
+      const fresh = new TournamentsPersistenceService();
+      try {
+        const rebooted = makeService(fresh, provider);
+        transaction!.status = 'PAID';
+        transaction!.toPay = 5499;
+        assert.equal((await readback(rebooted)).state, 'PENDING_CONFIRMATION');
+        transaction!.toPay = 5500;
+        const correlation = transaction!.discountReason;
+        transaction!.discountReason = 'different-operation';
+        assert.equal((await readback(rebooted)).state, 'PENDING_CONFIRMATION');
+        transaction!.discountReason = correlation;
+        const terminal = { state: 'COMPLETED', bookingId, transactionId };
+        assert.deepEqual(await readback(rebooted), terminal);
+        assert.deepEqual(await readback(rebooted), terminal);
+        assert.deepEqual(await dispatch(rebooted, 'BOOKING'), terminal);
+        assert.deepEqual(await dispatch(rebooted, 'PAYMENT'), terminal);
+        const row = await effective.findOne({ id: event.tournamentId });
+        assert.equal(row?.participants.length, 1);
+        assert.equal(row?.participants[0].vivaBookingId, bookingId);
+        assert.equal(row?.participants[0].paymentStatus, 'PAID');
+        assert.equal(bookingPosts, 1);
+        assert.equal(paymentPosts, 1);
+      } finally { await fresh.onModuleDestroy(); }
+    });
+  });
+
+test('FPR keeps an ambiguous booking on hold even if a booking with the same actor and exercise appears',
+  { skip: !fixture }, async () => {
+    await withFprFixture(async ({ persistence, makeService, call, setPublication }) => {
+      let bookingPosts = 0, paymentPosts = 0;
+      const service = makeService(persistence, {
+        createExerciseBooking: async () => {
+          bookingPosts++;
+          throw new Error('booking POST acknowledgement lost');
+        },
+        createBookingPaymentCheckout: async () => {
+          paymentPosts++;
+          throw new Error('unexpected payment POST');
+        },
+        readClientBookingHistory: async () => new Map([['ambiguous-id', { id: 'ambiguous-id', clientId: 'client-a',
+          exerciseId: event.exerciseId, studioId: event.studioId, isCancelled: false }]])
+      });
+      setPublication(true);
+      const original = { operationId: 'lost-booking', clientSubscriptionId: 'fixture-owned-right' };
+      assert.equal((await call(service, original.operationId)).state, 'RESERVED');
+      const dispatch = (phase: string) => service.dispatchFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, { ...original, phase });
+      assert.equal((await dispatch('BOOKING')).state, 'PENDING_CONFIRMATION');
+      assert.equal((await service.reconcileFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer', original)).state,
+        'PENDING_CONFIRMATION');
+      assert.equal((await dispatch('BOOKING')).state, 'PENDING_CONFIRMATION');
+      assert.equal((await dispatch('PAYMENT')).state, 'PENDING_CONFIRMATION');
+      assert.equal((await call(service, original.operationId, { abort: true })).state, 'PENDING_CONFIRMATION');
+      await assert.rejects(call(service, 'replacement-operation'), /Conflict/);
+      assert.equal(bookingPosts, 1);
+      assert.equal(paymentPosts, 0);
+    });
+  });
 
 test('FPR delta rejects promoted tariffs and recovers original seat after remap', { skip: !fixture }, async () => {
   await withFprFixture(async ({ db, persistence, effective, makeService, call, setPromo, retireMapping,

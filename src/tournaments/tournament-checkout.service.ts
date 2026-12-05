@@ -901,9 +901,188 @@ export class TournamentCheckoutService {
     if (reserveAt >= dictionary.validUntil) throw new ServiceUnavailableException({ code: 'FPR_CATALOG_UNVERIFIED' });
     if (reserveAt >= classified.startsAt) throw new ConflictException({ code: 'FPR_TOURNAMENT_UNVERIFIED' });
     const pending = this.operation(context, request.operationId, { kind: 'FPR_V5',
-      requestOperationId: request.operationId, clientSubscriptionId: request.clientSubscriptionId, fprV5: admission });
+      requestOperationId: request.operationId, clientSubscriptionId: request.clientSubscriptionId, fprV5: admission,
+      fprStartsAt: classified.startsAt });
     const saved = await this.persistence.reserveFprOperation(request, pending, admission, rule, context.mappingChecks);
     return this.readFprAdmission(event, actor, saved, request.operationId, request.clientSubscriptionId, false);
+  }
+
+  async dispatchFprV5(ref: string, auth: string | undefined, token: string | undefined,
+    consumerDigest: string | undefined, body: unknown) {
+    if (!record(body) || !['BOOKING', 'PAYMENT'].includes(body.phase)) {
+      throw new BadRequestException({ code: 'FPR_DISPATCH_PHASE_INVALID' });
+    }
+    const original = await this.loadFprDispatch(ref, auth, token, body);
+    if (!original || !this.vivaAdmin) return fprUnverified;
+    const { event, actor, saved, operation } = original;
+    if (operation.state === 'OWNER_COMPLETED') return this.fprDispatchView(original);
+    const bookingPhase = body.phase === 'BOOKING';
+    if (bookingPhase && operation.state !== 'PROVIDER_CREATE_PENDING') return this.fprDispatchView(original);
+    if (!bookingPhase && (operation.state !== 'PROVIDER_RESULT_UNKNOWN'
+      || !id(operation.fprBookingId) || operation.fprPaymentAttemptedAt)) return this.fprDispatchView(original);
+
+    const publication = fprV5Publication(consumerDigest, event.tenantKey, Date.now());
+    if (publication.policyDigest !== saved.admission.policyDigest) return fprUnverified;
+    this.tournaments.assertTournamentOwnerNewOperationsOpen();
+    const startsAt = operation.ownerCommand.fprStartsAt;
+    if (!Number.isSafeInteger(startsAt) || Date.now() >= startsAt) return fprUnverified;
+    const ctx = await this.tournaments.refreshCheckoutIdentity(ref, actor);
+    if (ctx.tournament.id !== event.tournamentId || !this.boundToContext(operation, ctx)) return fprUnverified;
+    const rule = await this.tournaments.checkCheckoutAdmission(ctx, auth, 'LK1');
+    const guard = async () => {
+      this.tournaments.assertTournamentOwnerNewOperationsOpen();
+      return Date.now() < startsAt && fprV5Publication(consumerDigest, event.tenantKey, Date.now())
+        .policyDigest === saved.admission.policyDigest;
+    };
+
+    if (bookingPhase) {
+      const exercise = await this.http('https://api.vivacrm.ru/end-user/api/v1/'
+        + encodeURIComponent(event.tenantKey) + '/exercises/' + encodeURIComponent(event.exerciseId), auth);
+      if (!record(exercise) || exercise.id !== event.exerciseId || exercise.studio?.id !== event.studioId
+        || Date.parse(exercise.timeFrom) !== startsAt || exercise.inBooking !== false
+        || exercise.inWaitlist === true || exercise.inReserve === true || exercise.archived === true
+        || exercise.deleted === true || hasCancellationOrRefund(exercise)) return fprUnverified;
+      if (!await guard() || !await this.persistence.claimTournamentCheckout(event.tournamentId, operation, rule, ctx.mappingChecks)) {
+        return fprUnverified;
+      }
+      try {
+        const response = await this.vivaAdmin.createExerciseBooking({ exerciseId: event.exerciseId,
+          clientId: actor.clientId, phone: actor.phoneNorm, forbidRedirect: true, dispatchBeforeMs: startsAt,
+          beforeResidencyDispatch: guard });
+        if (response.outcome === 'CREATED' && id(response.bookingId)
+          && await this.persistence.updateFprDispatch(event.tournamentId, operation,
+            { phase: 'BOOKING_ACK', bookingId: response.bookingId })) {
+          return this.fprDispatchView({ ...original, operation: { ...operation, state: 'PROVIDER_RESULT_UNKNOWN',
+            fprBookingId: response.bookingId } });
+        }
+      } catch {
+        // A lost response or durable ACK cannot authorize another POST.
+      }
+      return fprUnverified;
+    }
+
+    const booking = await this.readFprBooking(event, actor.clientId, operation.fprBookingId);
+    if (!booking || this.fprBookingTransactionIds(booking).length) return fprUnverified;
+    if (!await guard() || !await this.persistence.updateFprDispatch(event.tournamentId, operation, {
+      phase: 'PAYMENT_CLAIM', bookingId: operation.fprBookingId, at: new Date().toISOString()
+    })) return fprUnverified;
+    try {
+      const response = await this.vivaAdmin.createBookingPaymentCheckout({
+        clientPhone: actor.phoneNorm, clientId: actor.clientId, studioId: event.studioId,
+        bookingIds: [operation.fprBookingId], paymentMethod: 'SMS', exactFprService: true,
+        dispatchBeforeMs: startsAt, beforeResidencyDispatch: guard,
+        productId: saved.admission.tariffId, baseAmountMinor: saved.admission.baseMinor,
+        amountMinor: saved.admission.priceMinor, discountAmountMinor: saved.admission.baseMinor - saved.admission.priceMinor,
+        discountReason: this.fprPaymentCorrelation(saved.ownerOperationId)
+      });
+      if (id(response.transactionId) && response.clientId === actor.clientId && response.productId === saved.admission.tariffId
+        && response.bookingIds.length === 1 && response.bookingIds[0] === operation.fprBookingId) {
+        await this.persistence.updateFprDispatch(event.tournamentId, operation, {
+          phase: 'PAYMENT_ACK', bookingId: operation.fprBookingId, transactionId: response.transactionId
+        });
+      }
+    } catch {
+      // Only a positively attributed GET may recover a lost payment response.
+    }
+    return this.reconcileFprV5(ref, auth, token, body).catch(() => fprUnverified);
+  }
+
+  async reconcileFprV5(ref: string, auth: string | undefined, token: string | undefined, body: unknown) {
+    const original = await this.loadFprDispatch(ref, auth, token, body);
+    if (!original) return fprUnverified;
+    const { event, actor, saved, operation } = original;
+    if (!this.vivaAdmin || operation.state !== 'PROVIDER_RESULT_UNKNOWN' ||
+      !id(operation.fprBookingId) || typeof operation.fprPaymentAttemptedAt !== 'string') {
+      return this.fprDispatchView(original);
+    }
+    const booking = await this.readFprBooking(event, actor.clientId, operation.fprBookingId);
+    if (!booking) return fprUnverified;
+    const aliases = this.fprBookingTransactionIds(booking);
+    const transactionId = operation.providerTransactionId ?? aliases[0];
+    if (!id(transactionId) || !agree(aliases, transactionId, true)) return fprUnverified;
+    const raw = await this.vivaAdmin.readTournamentCopayTransaction(transactionId).catch(() => undefined);
+    const transaction = record(raw) && record(raw.data) ? raw.data : raw;
+    if (!record(transaction) || (record(raw) && hasCancellationOrRefund(raw))
+      || !this.matchesFprTransaction(transaction, saved.admission, event, actor.clientId, operation.fprBookingId,
+        transactionId, this.fprPaymentCorrelation(saved.ownerOperationId))) return fprUnverified;
+    const state = transaction.transactionStatus?.transactionStatus ?? transaction.transactionStatus ?? transaction.status;
+    if (!operation.providerTransactionId && !await this.persistence.updateFprDispatch(event.tournamentId, operation, {
+      phase: 'PAYMENT_ACK', bookingId: operation.fprBookingId, transactionId
+    })) return fprUnverified;
+    if (state !== 'PAID') return { state: 'PAYMENT_PENDING', bookingId: operation.fprBookingId, transactionId };
+    const completed = await this.persistence.completeTournamentCheckout(event.tournamentId,
+      { ...operation, providerTransactionId: transactionId }, operation.fprBookingId, true);
+    return completed ? { state: 'COMPLETED', bookingId: operation.fprBookingId, transactionId } : fprUnverified;
+  }
+
+  private async loadFprDispatch(ref: string, auth: string | undefined, token: string | undefined, body: unknown) {
+    if (!id(ref) || !record(body) || !id(body.operationId) || !id(body.clientSubscriptionId)) {
+      throw new BadRequestException({ code: 'FPR_OPERATION_INVALID' });
+    }
+    const actor = await this.tournaments.verifyCheckoutOwner(auth, token);
+    const identity = { tenantKey: actor.tenantKey, clientId: actor.clientId, operationId: body.operationId };
+    const saved = await this.persistence.readFprOperation(identity);
+    const event = saved?.originalEvent;
+    if (!saved || !event) return;
+    this.assertFprReplayBinding(ref, identity, body.clientSubscriptionId, event, saved);
+    const operation = await this.persistence.readTournamentCheckoutOperation(event.tournamentId, actor.phoneNorm,
+      { transactionId: saved.ownerOperationId, requestKey: body.operationId });
+    if (!operation || !this.boundToContext(operation, { ...event, actor }) || operation.ownerCommand.kind !== 'FPR_V5'
+      || operation.ownerCommand.requestOperationId !== body.operationId
+      || operation.ownerCommand.clientSubscriptionId !== body.clientSubscriptionId
+      || !isDeepStrictEqual(operation.ownerCommand.fprV5, saved.admission)) return;
+    return { event, actor, saved, operation };
+  }
+
+  private fprDispatchView({ operation }: NonNullable<Awaited<ReturnType<TournamentCheckoutService['loadFprDispatch']>>>) {
+    if (operation.state === 'OWNER_COMPLETED' && id(operation.providerBookingId) && id(operation.providerTransactionId)) {
+      return { state: 'COMPLETED', bookingId: operation.providerBookingId, transactionId: operation.providerTransactionId };
+    }
+    if (operation.state === 'PROVIDER_RESULT_UNKNOWN' && id(operation.fprBookingId) && !operation.fprPaymentAttemptedAt) {
+      return { state: 'BOOKING_ACKNOWLEDGED', bookingId: operation.fprBookingId };
+    }
+    return fprUnverified;
+  }
+
+  private fprPaymentCorrelation(ownerOperationId: string) {
+    return 'PH-FPR:' + createHash('sha256').update(ownerOperationId).digest('hex');
+  }
+
+  private fprBookingTransactionIds(booking: Row) {
+    return [booking.transactionId, booking.transaction?.id, booking.transactionStatus?.transactionId]
+      .filter(value => value != null);
+  }
+
+  private async readFprBooking(event: FprEvent, clientId: string, bookingId: string) {
+    const booking = (await this.vivaAdmin?.readClientBookingHistory(clientId).catch(() => undefined))?.get(bookingId);
+    if (!booking || booking.isCancelled !== false
+      || !matchesCopayBooking(booking, { clientId, ...event, ownerReceipt: { bookingId } }, { client: true, exercise: true })
+      || !agree([booking.studioId, (booking.studio as Row | undefined)?.id,
+        (booking.exercise as Row | undefined)?.studio?.id], event.studioId, true)) return undefined;
+    return booking;
+  }
+
+  private matchesFprTransaction(transaction: Row, admission: FprAdmission, event: FprEvent, clientId: string,
+    bookingId: string, transactionId: string, correlation: string) {
+    const item = Array.isArray(transaction.products) && transaction.products.length === 1
+      && record(transaction.products[0]) ? transaction.products[0] : undefined;
+    const state = transaction.transactionStatus?.transactionStatus ?? transaction.transactionStatus ?? transaction.status;
+    return item && ['UNPAID', 'PENDING', 'PAID'].includes(state)
+      && !hasCancellationOrRefund(transaction) && !hasCancellationOrRefund(item)
+      && (transaction.refundSum == null || transaction.refundSum === 0)
+      && (transaction.transactionRefunds == null
+        || (Array.isArray(transaction.transactionRefunds) && transaction.transactionRefunds.length === 0))
+      && transaction.possibleDoublePayment !== true && transaction.discountReason === correlation
+      && transaction.paymentMethod === 'SMS' && transaction.currency === 'RUB'
+      && agree([transaction.id, transaction.transactionId], transactionId, true)
+      && agree([transaction.clientId, transaction.client?.id], clientId, true)
+      && agree([transaction.studioId, transaction.studio?.id, transaction.paymentStudio?.id], event.studioId, true)
+      && agree([transaction.exerciseId, transaction.exercise?.id], event.exerciseId)
+      && agree([transaction.toPay, transaction.toPayMinor], admission.priceMinor, true)
+      && agree([transaction.sum], admission.baseMinor, true)
+      && agree([item.id, item.productId], admission.tariffId, true) && item.type === 'SERVICE'
+      && item.count === 1 && item.discount === admission.baseMinor - admission.priceMinor
+      && agree([item.bookingId, item.clientBookingId, item.bookingIds, item.paymentBookingIds].flat(), bookingId, true);
   }
 
   private readOrdinaryFprTariff(payload: unknown, event: FprEvent) {

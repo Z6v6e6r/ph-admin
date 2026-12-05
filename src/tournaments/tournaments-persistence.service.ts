@@ -887,6 +887,8 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     id: string, operation: Record<string, any>, bookingId: string, paid: boolean,
     display?: TournamentParticipant, mappingChecks?: Document[]
   ): Promise<boolean> {
+    if (operation.ownerCommand?.kind === 'FPR_V5' && (!paid
+      || typeof operation.fprPaymentAttemptedAt !== 'string' || typeof operation.providerTransactionId !== 'string')) return false;
     const collection = await this.collection(false);
     const participant = { name: 'Player', ...display, id: `owner:${operation.transactionId}`, phone: operation.phone,
       status: 'REGISTERED', paymentStatus: paid ? 'PAID' : 'UNPAID', registeredAt: new Date().toISOString(),
@@ -904,6 +906,9 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
         ownerReceipt: paid && operation.ownerReceipt?.kind === 'COPAY' && operation.ownerReceipt.bookingId === bookingId
           ? operation.ownerReceipt : { $exists: false }
       } : {}),
+      ...(operation.ownerCommand?.kind === 'FPR_V5' ? { exerciseId: operation.exerciseId, studioId: operation.studioId,
+        widgetId: operation.widgetId, fprBookingId: bookingId, fprPaymentAttemptedAt: operation.fprPaymentAttemptedAt,
+        providerTransactionId: operation.providerTransactionId } : {}),
       state: { $in: ['PROVIDER_CREATE_PENDING', 'PROVIDER_RESULT_UNKNOWN'] },
       providerBookingId: { $exists: false }
     } } }, [{ $set: {
@@ -977,6 +982,43 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
         'details.booking.pendingJoinPayments.$.state': 'PROVIDER_RESULT_UNKNOWN',
         'details.booking.pendingJoinPayments.$.providerCreateAttemptedAt': new Date().toISOString() } },
       { writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
+    return result.acknowledged && result.modifiedCount === 1;
+  }
+
+  async updateFprDispatch(tournamentId: string, operation: Record<string, any>,
+    transition: { phase: 'BOOKING_ACK'; bookingId: string }
+      | { phase: 'PAYMENT_CLAIM'; bookingId: string; at: string }
+      | { phase: 'PAYMENT_ACK'; bookingId: string; transactionId: string }): Promise<boolean> {
+    if (operation.ownerCommand?.kind !== 'FPR_V5') return false;
+    const collection = await this.collection(false);
+    const path = 'details.booking.pendingJoinPayments';
+    const match: Document = { transactionId: operation.transactionId, clientId: operation.clientId,
+      phone: operation.phone, exerciseId: operation.exerciseId, studioId: operation.studioId,
+      widgetId: operation.widgetId, ownerCommand: operation.ownerCommand, state: 'PROVIDER_RESULT_UNKNOWN',
+      providerCreateAttemptedAt: { $type: 'string' }, providerBookingId: { $exists: false },
+      providerTransactionId: { $exists: false }, ownerReceipt: { $exists: false } };
+    const update: Document = {};
+    if (transition.phase === 'BOOKING_ACK') {
+      match.fprBookingId = { $exists: false };
+      update.fprBookingId = transition.bookingId;
+    } else {
+      match.fprBookingId = transition.bookingId;
+      if (transition.phase === 'PAYMENT_CLAIM') {
+        match.fprPaymentAttemptedAt = { $exists: false };
+        update.fprPaymentAttemptedAt = transition.at;
+      } else {
+        match.fprPaymentAttemptedAt = { $type: 'string' };
+        update.providerTransactionId = transition.transactionId;
+      }
+    }
+    const result = await collection.updateOne({
+      ...this.buildIdFilter(tournamentId),
+      ...(transition.phase === 'PAYMENT_ACK' ? { $nor: [{ [path]: { $elemMatch: {
+        transactionId: { $ne: operation.transactionId }, providerTransactionId: transition.transactionId
+      } } }] } : {}),
+      [path]: { $elemMatch: match }
+    }, { $set: Object.fromEntries(Object.entries(update).map(([field, value]) => [path + '.$.' + field, value])) },
+    { writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
     return result.acknowledged && result.modifiedCount === 1;
   }
 

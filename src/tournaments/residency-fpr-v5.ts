@@ -5,7 +5,7 @@ import type { VivaExerciseTypeCatalog } from '../integrations/viva/viva-admin.se
 export const FPR_V5_TOURNAMENT_CATEGORIES = Object.freeze([839, 1013] as const);
 
 export const FPR_V5_CONTRACT = Object.freeze({
-  policyVersion: 5, contractVersion: 2, category: 'TOURNAMENT', action: 'BOOK_TOURNAMENT',
+  policyVersion: 5, contractVersion: 3, category: 'TOURNAMENT', action: 'BOOK_TOURNAMENT',
   selector: 'VERIFIED_NETWORK_TOURNAMENT', percent: 50, currency: 'RUB',
   rounding: 'FLOOR_DISCOUNT_MINOR', residentDay: 'B21_ONLY',
   classificationAuthority: 'VIVA_ADMIN_TYPE_CATALOG',

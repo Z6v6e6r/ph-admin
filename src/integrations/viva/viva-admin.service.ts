@@ -141,6 +141,7 @@ export interface VivaAdminBookingPaymentCheckoutInput {
   bookingIds: string[];
   paymentMethod: 'SMS' | 'NO_PAYMENT';
   exactResidencyService?: boolean;
+  exactFprService?: boolean;
   dispatchBeforeMs?: number;
   beforeResidencyDispatch?: () => Promise<boolean>;
   residencyZeroDispatch?: VivaResidencyZeroDispatch;
@@ -1566,7 +1567,15 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     }
 
     const zeroResidencyCheckout = input.paymentMethod === 'NO_PAYMENT';
-    const exactResidencyCheckout = zeroResidencyCheckout || input.exactResidencyService === true;
+    const exactFprCheckout = input.exactFprService === true;
+    const exactResidencyCheckout = zeroResidencyCheckout || input.exactResidencyService === true || exactFprCheckout;
+    if (exactFprCheckout && (zeroResidencyCheckout || input.exactResidencyService || !input.clientId || !input.productId
+      || input.bookingIds.length !== 1 || !Number.isSafeInteger(input.amountMinor) || input.amountMinor <= 0
+      || !Number.isSafeInteger(input.baseAmountMinor) || !Number.isSafeInteger(input.discountAmountMinor)
+      || discountAmountMinor !== Math.floor(baseAmountMinor / 2)
+      || !/^PH-FPR:[a-f0-9]{64}$/.test(discountReason))) {
+      throw new BadRequestException('Invalid exact FPR checkout');
+    }
     if (input.exactResidencyService && (input.productId !== VIVA_RESIDENT_DAY_SERVICE || !input.clientId
       || input.bookingIds.length !== 1 || !Number.isSafeInteger(input.amountMinor)
       || !Number.isSafeInteger(input.baseAmountMinor) || !Number.isSafeInteger(input.discountAmountMinor)

@@ -466,6 +466,24 @@ export class TournamentsController {
       this.pickString(request.headers['x-fpr-compatibility-digest']), body);
   }
 
+  @Post(':id/residency-fpr-v5/dispatch')
+  @Roles()
+  dispatchFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.dispatchFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']),
+      this.pickString(request.headers['x-fpr-compatibility-digest']), body);
+  }
+
+  @Get(':id/residency-fpr-v5/status')
+  @Roles()
+  reconcileFprV5(@Param('id') id: string, @Req() request: Request,
+    @Query('operationId') operationId: unknown, @Query('clientSubscriptionId') clientSubscriptionId: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.reconcileFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']), { operationId, clientSubscriptionId });
+  }
+
   @Post(':id/residency-fpr-v5/withdraw')
   @Roles()
   withdrawFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
