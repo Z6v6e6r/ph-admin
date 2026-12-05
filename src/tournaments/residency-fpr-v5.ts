@@ -99,21 +99,50 @@ export function classifyFprTournament(
       direction, type, startsAt, endsAt]) };
 }
 
-export function fprV5Publication(consumerDigest: string | undefined, tenantKey: string, now: number) {
+const fprScopeId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[A-Za-z0-9._:-]{1,200}$/.test(value);
+
+function readFprStudioScope(raw: string): Array<[string, string, string]> {
+  let rows: unknown;
+  try { rows = JSON.parse(raw); } catch { rows = null; }
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > 512 || !rows.every(row =>
+    Array.isArray(row) && row.length === 3 && row.every(fprScopeId))) {
+    throw new ServiceUnavailableException({ code: 'FPR_STUDIO_SCOPE_INVALID' });
+  }
+  const scope = rows as Array<[string, string, string]>;
+  if (new Set(scope.map(([tenant, studio]) => JSON.stringify([tenant, studio]))).size !== scope.length) {
+    throw new ServiceUnavailableException({ code: 'FPR_STUDIO_SCOPE_INVALID' });
+  }
+  return scope.sort(([leftTenant, leftStudio], [rightTenant, rightStudio]) => {
+    const left = JSON.stringify([leftTenant, leftStudio]);
+    const right = JSON.stringify([rightTenant, rightStudio]);
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+}
+
+export const fprVivaEventKey = ({ tenantKey, exerciseId, studioId }: Omit<FprEvent, 'tournamentId'>) =>
+  fprDigest([tenantKey, exerciseId, studioId]);
+
+export function fprV5Publication(consumerDigest: string | undefined, tenantKey: string, now: number, studioId?: string) {
   const effectiveAt = process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT;
   const ts = Date.parse(effectiveAt ?? '');
-  const organizationId = process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_ORGANIZATION ?? '';
+  const rawScope = process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS;
+  const studioScope = rawScope === undefined ? undefined : readFprStudioScope(rawScope);
+  const organizationId = studioScope
+    ? studioScope.find(([widget, studio]) => widget === tenantKey && studio === studioId)?.[2] ?? ''
+    : process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_ORGANIZATION ?? '';
   const tenants = (process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_TENANTS ?? '')
     .split(',').map(value => value.trim()).sort();
   const rawIds = (process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS ?? '')
     .split(',').map(value => value.trim());
   const categoryIds = rawIds.map(Number).sort((left, right) => left - right);
-  const scopeValid = /^[A-Za-z0-9._:-]{1,200}$/.test(organizationId) && tenants.length <= 64
-    && new Set(tenants).size === tenants.length && tenants.every(tenant => /^[A-Za-z0-9._:-]{1,200}$/.test(tenant))
-    && tenants.includes(tenantKey)
-    && rawIds.length === FPR_V5_TOURNAMENT_CATEGORIES.length
+  const tenantAllowed = studioScope !== undefined || (tenants.length <= 64
+    && new Set(tenants).size === tenants.length && tenants.every(fprScopeId) && tenants.includes(tenantKey));
+  const scopeValid = fprScopeId(organizationId) && tenantAllowed && rawIds.length === FPR_V5_TOURNAMENT_CATEGORIES.length
     && FPR_V5_TOURNAMENT_CATEGORIES.every(category => rawIds.includes(String(category)));
-  const policyDigest = fprDigest([FPR_V5_COMPATIBILITY_DIGEST, effectiveAt, organizationId, tenants, categoryIds]);
+  const policyDigest = fprDigest(studioScope
+    ? [FPR_V5_COMPATIBILITY_DIGEST, effectiveAt, 'VIVA_STUDIO_ORGANIZATIONS_V1', studioScope, categoryIds]
+    : [FPR_V5_COMPATIBILITY_DIGEST, effectiveAt, organizationId, tenants, categoryIds]);
   if (process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED !== 'true'
     || !scopeValid || !effectiveAt || !Number.isFinite(ts) || new Date(ts).toISOString() !== effectiveAt || ts > now
     || process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST !== policyDigest

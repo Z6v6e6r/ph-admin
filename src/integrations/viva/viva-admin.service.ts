@@ -1471,6 +1471,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     clientId: string;
     phone: string;
     forbidRedirect?: boolean;
+    recoverCreatedLocation?: boolean;
     dispatchBeforeMs?: number;
     beforeResidencyDispatch?: () => Promise<boolean>;
   }): Promise<
@@ -1492,14 +1493,19 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       && (!Number.isSafeInteger(input.dispatchBeforeMs) || Date.now() >= input.dispatchBeforeMs)) {
       return { outcome: 'UNKNOWN', reasonCode: 'BOOKING_DISPATCH_WINDOW_CLOSED' };
     }
+    const bookingPath = `/api/v1/exercises/${encodeURIComponent(exerciseId)}/bookings`;
+    let createdLocationId: string | undefined;
     let payload: unknown;
     try {
       payload = await this.fetchAdminJsonWithBody(
-        `/api/v1/exercises/${encodeURIComponent(exerciseId)}/bookings`,
+        bookingPath,
         token,
         resolved.config.baseUrl,
         { phone: phone.replace(/\D/g, ''), clientId, paymentType: 'ON_PLACE' },
-        input.forbidRedirect ? 'error' : undefined
+        input.recoverCreatedLocation || input.forbidRedirect ? 'error' : undefined,
+        input.recoverCreatedLocation ? (status, response) => {
+          if (status === 201) createdLocationId = this.readFprBookingLocation(response, bookingPath, clientId);
+        } : undefined
       );
     } catch (error) {
       if (error instanceof VivaAdminRequestRejectedError) {
@@ -1511,10 +1517,32 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       }
       return { outcome: 'UNKNOWN', reasonCode: 'PROVIDER_TRANSPORT' };
     }
-    const bookingId = this.pickString(this.unwrapRecord(payload)?.id);
+    const booking = this.unwrapRecord(payload);
+    const bookingId = this.pickString(booking?.id);
+    if (input.recoverCreatedLocation) {
+      if ((createdLocationId && bookingId && bookingId !== createdLocationId)
+        || (booking?.bookingId != null && booking.bookingId !== bookingId)) {
+        return { outcome: 'UNKNOWN', reasonCode: 'PROVIDER_BOOKING_ACK_CONFLICT' };
+      }
+      if (payload == null && createdLocationId) return { outcome: 'CREATED', bookingId: createdLocationId };
+    }
     return bookingId
       ? { outcome: 'CREATED', bookingId }
       : { outcome: 'UNKNOWN', reasonCode: 'PROVIDER_RESPONSE_WITHOUT_ID' };
+  }
+
+  private readFprBookingLocation(response: Response, requestPath: string, clientId: string): string | undefined {
+    const origin = 'https://api.vivacrm.ru';
+    const location = response.headers.get('location');
+    if (!location || response.redirected || response.url !== origin + requestPath) return;
+    try {
+      const resource = new URL(location, origin);
+      if (resource.origin !== origin || resource.username || resource.password || resource.search || resource.hash) return;
+      const prefixes = [requestPath + '/', `/api/v1/clients/${encodeURIComponent(clientId)}/bookings/`];
+      const prefix = prefixes.find(value => resource.pathname.startsWith(value));
+      const bookingId = prefix && resource.pathname.slice(prefix.length);
+      return bookingId && /^[A-Za-z0-9._:-]{1,200}$/.test(bookingId) ? bookingId : undefined;
+    } catch { return; }
   }
 
   async createBookingPaymentCheckout(
@@ -2562,7 +2590,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     baseUrl: string,
     payload: unknown,
     redirect?: RequestRedirect,
-    onResponse?: (status: number) => void
+    onResponse?: (status: number, response: Response) => void
   ): Promise<unknown> {
     const cleanPath = String(path || '').replace(/^\/+/, '');
     const response = await fetch(new URL(`/${cleanPath}`, `${baseUrl}/`).toString(), {
@@ -2576,7 +2604,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       body: JSON.stringify(payload),
       signal: this.buildAbortSignal()
     });
-    onResponse?.(response.status);
+    onResponse?.(response.status, response);
     const responsePayload = await response.json().catch(() => null);
 
     if (!response.ok) {

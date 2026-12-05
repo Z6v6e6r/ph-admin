@@ -1,4 +1,4 @@
-import { classifyFprTournament, FprAdmission, FprEvent, FprSeatOperation, fprDigest, fprEventDigest, fprRequestDigest, fprV5Dictionary, fprV5Price, fprV5Publication } from './residency-fpr-v5';
+import { classifyFprTournament, FprAdmission, FprEvent, FprSeatOperation, fprDigest, fprEventDigest, fprRequestDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from './residency-fpr-v5';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -854,7 +854,7 @@ export class TournamentCheckoutService {
         if (operation?.state !== 'PROVIDER_RESULT_UNKNOWN' || !id(operation.fprBookingId)
           || operation.fprPaymentAttemptedAt || !Number.isSafeInteger(startsAt)
           || !Number.isSafeInteger(endsAt) || endsAt <= startsAt || startsAt <= now) return { state: 'ALREADY_STARTED' };
-        const published = fprV5Publication(consumerDigest, original.tenantKey, now);
+        const published = fprV5Publication(consumerDigest, original.tenantKey, now, original.studioId);
         this.tournaments.assertTournamentOwnerNewOperationsOpen();
         if (published.policyDigest !== prior.admission.policyDigest) return { state: 'ALREADY_STARTED' };
         return this.fprQuoteView(prior.admission, original.exerciseId, actor.clientId, clientSubscriptionId,
@@ -865,9 +865,12 @@ export class TournamentCheckoutService {
     }
     if (preview && prior) return { state: 'ALREADY_STARTED' };
     if (abort && !prior) return fprUnverified;
-    const context = await this.tournaments.refreshCheckoutIdentity(ref, actor).catch(error => {
+    const context = await this.tournaments.refreshCheckoutIdentity(ref, actor).catch(async error => {
       // Historical v5 journals have only a digest. A missing live map cannot recover their seat identity.
       if (prior && (error instanceof NotFoundException || error instanceof ConflictException || error instanceof ForbiddenException)) return null;
+      if (unmapped(error) && process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS !== undefined) {
+        await this.identifyVivaOnlyFprEvent(ref, actor.tenantKey, auth, consumerDigest);
+      }
       throw error;
     });
     if (!context) return fprUnverified;
@@ -880,7 +883,7 @@ export class TournamentCheckoutService {
       return this.readFprAdmission(event, actor, prior, request.operationId, clientSubscriptionId, abort);
     }
     const now = Date.now();
-    const { organizationId, categoryIds, ...policy } = fprV5Publication(consumerDigest, event.tenantKey, now);
+    const { organizationId, categoryIds, ...policy } = fprV5Publication(consumerDigest, event.tenantKey, now, event.studioId);
     this.tournaments.assertTournamentOwnerNewOperationsOpen();
     if (!this.residencySync || !this.vivaAdmin || !this.tournaments.isFprNetworkWidget(event.tenantKey) || await this.readVivaTennisAttempt(context)) {
       throw new ServiceUnavailableException({ code: 'FPR_AUTHORITY_UNAVAILABLE' });
@@ -931,6 +934,28 @@ export class TournamentCheckoutService {
     return this.readFprAdmission(event, actor, saved, request.operationId, request.clientSubscriptionId, false);
   }
 
+  private async identifyVivaOnlyFprEvent(exerciseId: string, tenantKey: string, auth: string | undefined,
+    consumerDigest: string | undefined) {
+    if (!this.vivaAdmin || process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED !== 'true'
+      || !this.tournaments.isFprNetworkWidget(tenantKey)) return;
+    this.tournaments.assertTournamentOwnerNewOperationsOpen();
+    const exercise = await this.http('https://api.vivacrm.ru/end-user/api/v1/'
+      + encodeURIComponent(tenantKey) + '/exercises/' + encodeURIComponent(exerciseId), auth);
+    const studioId = record(exercise) ? exercise.studio?.id : undefined;
+    if (!record(exercise) || exercise.id !== exerciseId || !id(studioId) || hasCancellationOrRefund(exercise)) return;
+    const { organizationId, categoryIds } = fprV5Publication(consumerDigest, tenantKey, Date.now(), studioId);
+    const catalog = await this.vivaAdmin.listExerciseTypes({ studioScope: { studioId, organizationId } });
+    const native = { tenantKey, exerciseId, studioId };
+    const eventKey = fprVivaEventKey(native);
+    const event = { ...native, tournamentId: eventKey };
+    const now = Date.now();
+    const dictionary = fprV5Dictionary(event, catalog, organizationId, categoryIds, now);
+    classifyFprTournament(event, exercise, dictionary.categories, now);
+    // Provider identity is enough to locate the event. Capacity and the operator's
+    // admission rules still belong to the canonical CUP tournament.
+    throw new ConflictException({ code: 'FPR_VIVA_ONLY_ADMISSION_REQUIRED', eventKey });
+  }
+
   private fprQuoteView(admission: FprAdmission, exerciseId: string, actorClientId: string, subscriptionId: string,
     startsAt: number, endsAt: number, evaluatedAt: number, expiresAt: number) {
     return { state: 'QUOTED', quoteDigest: fprDigest(admission), actorClientId, exerciseId, subscriptionId,
@@ -959,7 +984,7 @@ export class TournamentCheckoutService {
     if (!bookingPhase && (operation.state !== 'PROVIDER_RESULT_UNKNOWN'
       || !id(operation.fprBookingId) || operation.fprPaymentAttemptedAt)) return this.fprDispatchView(operation);
 
-    const publication = fprV5Publication(consumerDigest, event.tenantKey, Date.now());
+    const publication = fprV5Publication(consumerDigest, event.tenantKey, Date.now(), event.studioId);
     if (publication.policyDigest !== saved.admission.policyDigest) return fprUnverified;
     this.tournaments.assertTournamentOwnerNewOperationsOpen();
     const startsAt = operation.ownerCommand.fprStartsAt;
@@ -969,7 +994,7 @@ export class TournamentCheckoutService {
     const rule = await this.tournaments.checkCheckoutAdmission(ctx, auth, 'LK1');
     const guard = async () => {
       this.tournaments.assertTournamentOwnerNewOperationsOpen();
-      return Date.now() < startsAt && fprV5Publication(consumerDigest, event.tenantKey, Date.now())
+      return Date.now() < startsAt && fprV5Publication(consumerDigest, event.tenantKey, Date.now(), event.studioId)
         .policyDigest === saved.admission.policyDigest;
     };
 
@@ -985,8 +1010,8 @@ export class TournamentCheckoutService {
       }
       try {
         const response = await this.vivaAdmin.createExerciseBooking({ exerciseId: event.exerciseId,
-          clientId: actor.clientId, phone: actor.phoneNorm, forbidRedirect: true, dispatchBeforeMs: startsAt,
-          beforeResidencyDispatch: guard });
+          clientId: actor.clientId, phone: actor.phoneNorm, forbidRedirect: true, recoverCreatedLocation: true,
+          dispatchBeforeMs: startsAt, beforeResidencyDispatch: guard });
         if (response.outcome === 'CREATED' && id(response.bookingId)
           && await this.persistence.updateFprDispatch(event.tournamentId, operation,
             { phase: 'BOOKING_ACK', bookingId: response.bookingId })) {
