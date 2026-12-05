@@ -7,11 +7,12 @@ import { join } from 'node:path';
 import { compileFunction } from 'node:vm';
 import { Db, MongoClient, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
-import { residencyAdmissionOpen, residencyAutoactivationOrderFingerprint, residencyPaidRecoveryFingerprint,
+import { legacyZeroBindingDigest, residencyAdmissionOpen, residencyAutoactivationOrderFingerprint, residencyPaidRecoveryFingerprint,
   residencyPublicPaymentAdmitted, residentDayEventAdmissionOpen } from '../src/subscriptions/residency-admission-control';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { ResidencyObservationRepository } from '../src/subscriptions/residency-observation.repository';
-import { RESIDENCY_OBSERVATION_COLLECTION, RESIDENCY_OBSERVATION_INDEXES } from '../src/subscriptions/residency-provider-observation';
+import { normalizeResidencyProviderFacts, RESIDENCY_OBSERVATION_COLLECTION,
+  RESIDENCY_OBSERVATION_INDEXES } from '../src/subscriptions/residency-provider-observation';
 import { ResidencyProviderSyncService } from '../src/subscriptions/residency-provider-sync.service';
 import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-public-payment.worker';
 import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
@@ -103,7 +104,7 @@ async function loadLkPriceConsumer() {
   return {
     graphSha256, routerSha256: hash(Buffer.from(router.func)), finalSha256: hash(Buffer.from(final.func)),
     async quote(controller: SubscriptionTrustedShadowController, fixture: ReturnType<typeof fixturePayment>,
-      group: boolean, authorization = buyerBearer) {
+      group: boolean, authorization = buyerBearer, basePriceMinor = 123_457) {
       const { providerClientId, clientSubscriptionId } = fixture.ids;
       const startsAt = new Date(Date.now() + 60 * 60_000).toISOString();
       const roomId = 'room:synthetic';
@@ -114,7 +115,7 @@ async function loadLkPriceConsumer() {
         exercise: group ? { id: 'group:synthetic', studioId: fixtureStudio, roomId, timeFrom: startsAt,
           timeTo: new Date(Date.parse(startsAt) + 60 * 60_000).toISOString(), directionId: groupDirection, typeId: 605 } : null,
         requestedIds: [clientSubscriptionId], pending: [clientSubscriptionId], quotes: [],
-        basePriceMinor: 123_457, priceProductId: 'tariff:synthetic',
+        basePriceMinor, priceProductId: 'tariff:synthetic',
         subscriptions: { [clientSubscriptionId]: fixture.subscription },
         metadata: { [clientSubscriptionId]: { productId: RESIDENCY_PRODUCT_ID } },
         catalog: { [RESIDENCY_PRODUCT_ID]: 'Synthetic Residency' }
@@ -758,6 +759,98 @@ async function main() {
     assert.equal((await scan()).activated, 0, 'exact recovery replay is idempotent');
     assert.equal(await db.collection('subscription_instances').countDocuments(), 0);
 
+    const zero = fixturePayment(Date.now() - 15_000);
+    Object.assign(zero.transaction, { paymentMethod: 'NO_PAYMENT', toPay: 0, discount: 79000,
+      paymentLegs: [], cardPaymentInfo: null });
+    zero.transaction.products[0].discount = 79000;
+    fixtures.push(zero);
+    const zeroBearer = 'Bearer synthetic-replacement';
+    buyerByBearer.set(zeroBearer, zero.ids.providerClientId);
+    const zeroFacts = normalizeResidencyProviderFacts({ ...zero, ...zero.ids, observedAt: new Date().toISOString() });
+    const zeroDigest = legacyZeroBindingDigest({ ...zero.ids, tenantId: actor.tenantId }, zeroFacts, {
+      subscriptionTypeId: publication.subscriptionTypeId, policyDigest: publication.policyDigest,
+      policyVersion: publication.policyVersion, publicationId: publication.publicationId, mappingId: mapping.mappingId
+    });
+    const zeroGrant = { version: 1, mode: 'legacy-zero-replacement', tenantId: actor.tenantId,
+      policyDigest: publication.policyDigest, issuedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      purchases: [zeroDigest] };
+    const zeroFile = control + '.legacy-zero-replacement';
+    const writeZero = (overrides = {}) =>
+      writeFile(zeroFile, JSON.stringify({ ...zeroGrant, ...overrides }), { mode: 0o600 });
+    const zeroBefore = await revisions();
+    const refreshZero = () => buyerRefresh(zeroBearer, zero);
+    const exactAmountError = httpError('RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH');
+    await writeZero();
+    await assert.rejects(refreshZero(), exactAmountError, 'grant without booking allowlist is insufficient');
+    process.env.SUBSCRIPTIONS_RESIDENCY_LEGACY_ZERO_BINDINGS = zeroDigest;
+    await publishControl('stop\n');
+    await assert.rejects(refreshZero(), exactAmountError);
+    await setAuto(commercial);
+    for (const invalid of [{ purchases: [fingerprint(zero)] }, { expiresAt: zeroGrant.issuedAt },
+      { tenantId: randomUUID() }, { policyDigest: 'sha256:' + '0'.repeat(64) }, { purchases: [zeroDigest, zeroDigest] }]) {
+      await writeZero(invalid);
+      await assert.rejects(refreshZero(), exactAmountError);
+    }
+    await writeZero();
+    await chmod(zeroFile, 0o644);
+    await assert.rejects(refreshZero(), exactAmountError);
+    await chmod(zeroFile, 0o600);
+    await assert.rejects(buyerRefresh(buyerBearer, zero), httpError('RESIDENCY_SYNC_PROVIDER_UNAVAILABLE'));
+    transactionDetail = transaction => transaction === zero.transaction
+      ? { ...transaction, refundedAt: new Date().toISOString() } : transaction;
+    await assert.rejects(refreshZero(), stoppedError);
+    for (const contradiction of [{ paymentLegs: [{ source: 'UNKNOWN', amountKopecks: 1 }] },
+      { currency: 'USD' }, { organization: { currency: 'USD' } }, { acquiringRrnCode: 'test-rrn' },
+      { products: [{ ...zero.transaction.products[0], type: 'OTHER' }] },
+      { products: [{ ...zero.transaction.products[0], currency: 'USD' }] },
+      { sum: 0, discount: 0, products: [{ ...zero.transaction.products[0], cost: 0, discount: 0 }] }]) {
+      transactionDetail = transaction => transaction === zero.transaction ? { ...transaction, ...contradiction } : transaction;
+      await assert.rejects(refreshZero(), exactAmountError);
+    }
+    transactionDetail = undefined;
+    assert.deepEqual(await revisions(), zeroBefore);
+
+    await db.collection('subscription_instances').insertOne({
+      tenantId: actor.tenantId, clientSubscriptionId: zero.ids.clientSubscriptionId
+    });
+    await assert.rejects(refreshZero(), httpError('RESIDENCY_SYNC_OBSERVATION_CHANGED'));
+    await db.collection('subscription_instances').deleteOne({ clientSubscriptionId: zero.ids.clientSubscriptionId });
+    const conflictingId = randomUUID();
+    const observations = db.collection(RESIDENCY_OBSERVATION_COLLECTION);
+    await observations.insertOne({ tenantId: actor.tenantId, clientSubscriptionId: conflictingId,
+      subscriptionInstanceId: conflictingId, facts: { transactionId: zero.ids.providerTransactionId } });
+    await assert.rejects(refreshZero(), httpError('RESIDENCY_SYNC_ACTIVATION_TRANSACTION_ALREADY_BOUND'));
+    await observations.deleteOne({ clientSubscriptionId: conflictingId });
+    assert.deepEqual(await revisions(), zeroBefore);
+    await setAuto({ ...commercial, expiresAt: 'invalid' });
+    await assert.rejects(refreshZero(), exactAmountError, 'malformed primary control denies replacement');
+    await setAuto({ ...commercial, issuedAt: new Date(Date.now() + 30_000).toISOString() });
+    await assert.rejects(refreshZero(), exactAmountError, 'future primary control denies replacement');
+    await setAuto({ ...commercial, expiresAt: new Date(Date.now() - 1).toISOString() });
+    assert.equal(await residencyPublicPaymentAdmitted({ ...newCard.ids, tenantId: actor.tenantId },
+      { phase: 'preflight' }), false, 'the private replacement grant cannot renew tenant-wide activation');
+    const [first, retry] = await Promise.all([refreshZero(), refreshZero()]);
+    assert.equal(first.context.subscriptionInstanceId, retry.context.subscriptionInstanceId);
+    const zeroSaved = await read(zero);
+    assert.ok(zeroSaved);
+    assert.equal(zeroSaved.facts.activeFrom, zero.transaction.paymentDate);
+    assert.equal(zeroSaved.facts.activeTo, zero.subscription.expirationDate);
+    assert.equal(zeroSaved.revision, 1);
+    assert.equal(zeroSaved.facts.purchaseAmountMinor, 0);
+    const groupBenefit = first.context.policy.benefitRules.find(rule => rule.category === 'GROUP_TRAINING');
+    assert.equal(groupBenefit?.percentage, 50);
+    assert.ok(groupBenefit?.externalEventTypeIds.includes('viva:direction:3685:type:605'));
+    await rm(zeroFile);
+    assert.equal((await refreshZero()).context.subscriptionInstanceId, zeroSaved.subscriptionInstanceId);
+    const replacementQuote = consumer
+      ? (await consumer.quote(controller, zero, true, zeroBearer, 550_000)).amount : null;
+    if (consumer) assert.equal(replacementQuote, 275_000);
+    assert.deepEqual(await revisions(), { mapping: zeroBefore.mapping + 1, count: zeroBefore.count + 1 });
+    zero.transaction.refundedAt = new Date().toISOString();
+    await assert.rejects(refreshZero(), httpError('RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND'));
+    assert.equal((await read(zero))?.facts.eligible, false);
+
     console.log(JSON.stringify({ result: 'PASS', amountMinor: 79000, currency: 'RUB',
       source: 'synthetic Viva DTO via real VivaAdminService GET reader', buyerBeforeQuotes: 'worker observation',
       stop: { pendingPreserved: true, noNewAdmissionWrites: true, existingQuoteAndReadback: true, durableRefund: true,
@@ -772,6 +865,8 @@ async function main() {
         buyerReadbackWithLegacyFlag: true, durableRefund: true },
       historical: { exactCardAndDeposit: true, originalTerm: true, ordinaryAutoactivationPreserved: true,
         stopRevokes: true, refundExcluded: true, replayIdempotent: true },
+      zeroReplacement: { exactOwnerAndGrant: true, originalTerm: true, singleObservation: true,
+        refundExcluded: true, groupDiscountPercent: 50, groupQuoteMinor: replacementQuote },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));
   } finally {
