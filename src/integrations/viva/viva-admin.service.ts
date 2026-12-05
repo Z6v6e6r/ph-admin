@@ -222,6 +222,7 @@ export interface VivaExerciseTypeCatalog {
     pages?: number;
     pageSize?: number;
   };
+  studioScope?: { studioId: string; organizationId: string };
   types: Array<{
     typeId: number;
     name: string;
@@ -229,6 +230,7 @@ export interface VivaExerciseTypeCatalog {
     deleted: boolean;
     showToUser: boolean;
     directionCount: number;
+    directions?: Array<{ id: number; deleted: boolean }>;
   }>;
 }
 
@@ -754,7 +756,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
    * existing-authorization rule and never issues a credential.
    */
   async listExerciseTypes(
-    options: { allowCredentialIssue?: boolean } = {}
+    options: { allowCredentialIssue?: boolean; studioScope?: { studioId: string; organizationId: string } } = {}
   ): Promise<VivaExerciseTypeCatalog> {
     const token = options.allowCredentialIssue === true
       ? await this.resolveAccessToken()
@@ -767,6 +769,20 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     }
     const resolved = await this.getResolvedSettings();
     const path = VIVA_EXERCISE_TYPE_CATALOG_PATH;
+    const startedAt = new Date().toISOString();
+    if (options.studioScope) {
+      const { studioId, organizationId } = options.studioScope;
+      const studio = this.unwrapRecord(await this.fetchExerciseTypeCatalogPage(
+        `/api/v1/studios/${encodeURIComponent(studioId)}`, token, resolved.config.baseUrl
+      ));
+      if (!studio) throw new VivaExerciseTypeCatalogError('VIVA_CATALOG_INVALID', 'studio scope was not returned');
+      exactProviderId([studio.id], studioId);
+      const organization = providerObject(studio.organization);
+      exactProviderId([organization.id], organizationId);
+      if (organization.currency !== 'RUB') {
+        throw new VivaExerciseTypeCatalogError('VIVA_CATALOG_INVALID', 'studio currency is not RUB');
+      }
+    }
 
     const types: VivaExerciseTypeCatalog['types'] = [];
     let firstQuery = '';
@@ -785,7 +801,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         resolved.config.baseUrl
       );
       pages += 1;
-      const parsed = this.parseExerciseTypeCatalogPage(payload, path, page);
+      const parsed = this.parseExerciseTypeCatalogPage(payload, path, page, Boolean(options.studioScope));
       types.push(...parsed.types);
       expectedRecords = Math.max(expectedRecords, parsed.totalElements ?? 0);
       expectedPages = Math.max(expectedPages, parsed.totalPages ?? 0);
@@ -813,7 +829,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     }
 
     return {
-      observedAt: new Date().toISOString(),
+      observedAt: options.studioScope ? startedAt : new Date().toISOString(),
+      ...(options.studioScope ? { studioScope: { ...options.studioScope } } : {}),
       request: {
         method: 'GET',
         path,
@@ -828,7 +845,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   private parseExerciseTypeCatalogPage(
     payload: unknown,
     path: string,
-    pageIndex: number
+    pageIndex: number,
+    includeDirections: boolean
   ): {
     types: VivaExerciseTypeCatalog['types'];
     last: boolean;
@@ -843,7 +861,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       );
     }
     const { records, meta } = located;
-    const types = records.map((record) => this.toExerciseTypeEntry(record, path, pageIndex));
+    const types = records.map((record) => this.toExerciseTypeEntry(record, path, pageIndex, includeDirections));
 
     // LEVEL-02 RC-NESTED-PAGING: the page metadata lives next to the records. Reading
     // only the top level loses last/totalPages/totalElements of a wrapped payload such
@@ -944,7 +962,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   private toExerciseTypeEntry(
     record: unknown,
     path: string,
-    pageIndex: number
+    pageIndex: number,
+    includeDirections: boolean
   ): VivaExerciseTypeCatalog['types'][number] {
     if (!this.isRecord(record)) {
       throw new VivaExerciseTypeCatalogError(
@@ -973,7 +992,11 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       format: (this.pickString(record.format) ?? 'UNKNOWN').toUpperCase(),
       deleted: record.deleted === true,
       showToUser: record.showToUser !== false,
-      directionCount
+      directionCount,
+      ...(includeDirections && record.deleted === false && Array.isArray(record.directions)
+        && directions.every(value => this.isRecord(value) && Number.isSafeInteger(value.id)
+          && (value.id as number) > 0 && typeof value.deleted === 'boolean')
+        ? { directions: directions.map(value => ({ id: value.id as number, deleted: value.deleted as boolean })) } : {})
     };
   }
 

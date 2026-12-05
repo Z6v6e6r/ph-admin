@@ -1,4 +1,4 @@
-import { classifyFprTournament, FprAdmission, FprEvent, fprEventDigest, fprRequestDigest, fprV5Price, fprV5Publication } from './residency-fpr-v5';
+import { classifyFprTournament, FprAdmission, FprEvent, fprEventDigest, fprRequestDigest, fprV5Dictionary, fprV5Price, fprV5Publication } from './residency-fpr-v5';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -861,9 +861,9 @@ export class TournamentCheckoutService {
       return this.readFprAdmission(event, actor, prior, request.operationId, clientSubscriptionId, abort);
     }
     const now = Date.now();
-    const { confirmedSelectors, ...policy } = fprV5Publication(consumerDigest, now);
+    const { organizationId, categoryIds, ...policy } = fprV5Publication(consumerDigest, event.tenantKey, now);
     this.tournaments.assertTournamentOwnerNewOperationsOpen();
-    if (!this.residencySync || !this.tournaments.isFprNetworkWidget(event.tenantKey) || await this.readVivaTennisAttempt(context)) {
+    if (!this.residencySync || !this.vivaAdmin || !this.tournaments.isFprNetworkWidget(event.tenantKey) || await this.readVivaTennisAttempt(context)) {
       throw new ServiceUnavailableException({ code: 'FPR_AUTHORITY_UNAVAILABLE' });
     }
     const path = 'https://api.vivacrm.ru/end-user/api';
@@ -872,7 +872,11 @@ export class TournamentCheckoutService {
     if (!record(exercise) || hasCancellationOrRefund(exercise)) {
       throw new ConflictException({ code: 'FPR_TOURNAMENT_UNVERIFIED' });
     }
-    const classified = classifyFprTournament(event, exercise, confirmedSelectors, now);
+    const typeCatalog = await this.vivaAdmin.listExerciseTypes({ studioScope: { studioId: event.studioId, organizationId } })
+      .catch(() => { throw new ServiceUnavailableException({ code: 'FPR_CATALOG_UNVERIFIED' }); });
+    const classifiedAt = Date.now();
+    const dictionary = fprV5Dictionary(event, typeCatalog, organizationId, categoryIds, classifiedAt);
+    const classified = classifyFprTournament(event, exercise, dictionary.categories, classifiedAt);
     const exception = await this.persistence.readFprException(event, context.mappingChecks);
     if (exception?.excluded) throw new ConflictException({ code: 'FPR_EVENT_EXCLUDED' });
     const [right, catalog] = await Promise.all([
@@ -887,25 +891,41 @@ export class TournamentCheckoutService {
       || classified.startsAt <= admissionTime) {
       throw new ConflictException({ code: 'FPR_RIGHT_WINDOW_MISMATCH' });
     }
-    const rows = this.rows(catalog);
+    const tariff = this.readOrdinaryFprTariff(catalog, event);
+    const admission: FprAdmission = { policyVersion: 5, ...policy, eventDigest: fprEventDigest(event),
+      mappingDigest: classified.mappingDigest, dictionaryRevision: dictionary.dictionaryRevision,
+      exceptionRevision: exception?.revision ?? 0,
+      tariffId: tariff.id, baseMinor: tariff.cost, priceMinor: fprV5Price(tariff.cost) };
+    const rule = await this.tournaments.checkCheckoutAdmission(context, auth, 'LK1');
+    const reserveAt = Date.now();
+    if (reserveAt >= dictionary.validUntil) throw new ServiceUnavailableException({ code: 'FPR_CATALOG_UNVERIFIED' });
+    if (reserveAt >= classified.startsAt) throw new ConflictException({ code: 'FPR_TOURNAMENT_UNVERIFIED' });
+    const pending = this.operation(context, request.operationId, { kind: 'FPR_V5',
+      requestOperationId: request.operationId, clientSubscriptionId: request.clientSubscriptionId, fprV5: admission });
+    const saved = await this.persistence.reserveFprOperation(request, pending, admission, rule, context.mappingChecks);
+    return this.readFprAdmission(event, actor, saved, request.operationId, request.clientSubscriptionId, false);
+  }
+
+  private readOrdinaryFprTariff(payload: unknown, event: FprEvent) {
+    const envelopes = record(payload)
+      ? ['items', 'content', 'products', 'result', 'data', 'results'].map(key => payload[key]).filter(Array.isArray) : [];
+    const rows = Array.isArray(payload) ? payload : envelopes.length === 1 ? envelopes[0] : undefined;
+    if (!rows || !rows.every(record) || (record(payload)
+      && ((payload.last !== undefined && payload.last !== true)
+        || (payload.totalElements !== undefined && payload.totalElements !== rows.length)))) {
+      throw new ServiceUnavailableException({ code: 'TOURNAMENT_CATALOG_INCOMPLETE' });
+    }
     const tariffs = rows.filter(row => row.productType === 'SERVICE');
     const tariff = tariffs.length === 1 ? tariffs[0] : undefined;
-    if (!tariff || !id(tariff.id) || !agree([tariff.exerciseId, tariff.exercise?.id], event.exerciseId, true)
-      || !agree([tariff.studioId, tariff.studio?.id], event.studioId, true)
-      || !agree([tariff.currency], 'RUB', true)
+    // The provider scopes the offer by widget and exercise. The admin catalogue verifies the studio's RUB organization.
+    if (!tariff || !id(tariff.id) || !agree([tariff.exerciseId, tariff.exercise?.id], event.exerciseId)
+      || !agree([tariff.studioId, tariff.studio?.id], event.studioId) || !agree([tariff.currency], 'RUB')
       || tariff.discountPrice != null || (tariff.discountPercent != null && tariff.discountPercent !== 0)
       || (tariff.discount != null && tariff.discount !== 0)
       || (tariff.discountParts != null && (!Array.isArray(tariff.discountParts) || tariff.discountParts.length !== 0))) {
       throw new ConflictException({ code: 'FPR_PRICE_UNVERIFIED' });
     }
-    const admission: FprAdmission = { policyVersion: 5, ...policy, eventDigest: fprEventDigest(event),
-      mappingDigest: classified.mappingDigest, exceptionRevision: exception?.revision ?? 0,
-      tariffId: tariff.id, baseMinor: tariff.cost, priceMinor: fprV5Price(tariff.cost) };
-    const rule = await this.tournaments.checkCheckoutAdmission(context, auth, 'LK1');
-    const pending = this.operation(context, request.operationId, { kind: 'FPR_V5',
-      requestOperationId: request.operationId, clientSubscriptionId: request.clientSubscriptionId, fprV5: admission });
-    const saved = await this.persistence.reserveFprOperation(request, pending, admission, rule, context.mappingChecks);
-    return this.readFprAdmission(event, actor, saved, request.operationId, request.clientSubscriptionId, false);
+    return tariff;
   }
 
   private assertFprReplayBinding(ref: string, identity: { tenantKey: string; clientId: string; operationId: string },
