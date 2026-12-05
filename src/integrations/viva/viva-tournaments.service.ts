@@ -110,10 +110,6 @@ export class VivaTournamentsService {
     };
   }
 
-  isFprNetworkWidget(widgetId: string): boolean {
-    return this.widgetIds.includes(widgetId);
-  }
-
   async listTournaments(options?: {
     date?: string;
     from?: string;

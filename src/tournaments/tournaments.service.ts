@@ -6323,7 +6323,9 @@ export class TournamentsService {
   }
 
   isFprNetworkWidget(tenantKey: string): boolean {
-    return this.vivaTournamentsService.isFprNetworkWidget(tenantKey);
+    const widgets = [process.env.VIVA_END_USER_WIDGET_ID, ...(process.env.VIVA_END_USER_WIDGET_IDS ?? '').split(',')]
+      .map(value => value?.trim()).filter(Boolean);
+    return widgets.length ? widgets.includes(tenantKey) : tenantKey === this.vivaEndUserWidgetId;
   }
 
   async listFprExceptions(user: RequestUser, after: string) {

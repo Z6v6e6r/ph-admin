@@ -2,11 +2,14 @@ import { createHash } from 'node:crypto';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { VivaExerciseTypeCatalog } from '../integrations/viva/viva-admin.service';
 
+export const FPR_V5_TOURNAMENT_CATEGORIES = Object.freeze([839, 1013] as const);
+
 export const FPR_V5_CONTRACT = Object.freeze({
   policyVersion: 5, contractVersion: 2, category: 'TOURNAMENT', action: 'BOOK_TOURNAMENT',
   selector: 'VERIFIED_NETWORK_TOURNAMENT', percent: 50, currency: 'RUB',
   rounding: 'FLOOR_DISCOUNT_MINOR', residentDay: 'B21_ONLY',
-  classificationAuthority: 'VIVA_ADMIN_TYPE_CATALOG'
+  classificationAuthority: 'VIVA_ADMIN_TYPE_CATALOG',
+  tournamentCategoryIds: FPR_V5_TOURNAMENT_CATEGORIES
 } as const);
 
 export const fprDigest = (value: unknown) =>
@@ -79,7 +82,8 @@ export function classifyFprTournament(
     || !/^[1-9][0-9]{0,9}$/.test(direction) || !/^[1-9][0-9]{0,9}$/.test(type) || exercise.type?.format !== 'GROUP'
     || type === '2572' || !categories.get(Number(type))?.includes(Number(direction))
     || exercise.inBooking !== false || exercise.inWaitlist === true || exercise.inReserve === true
-    || exercise.archived === true || exercise.deleted === true || exercise.isCancelled !== false
+    || [exercise.cancelled, exercise.canceled, exercise.isCancelled, exercise.archived, exercise.deleted]
+      .some(flag => flag !== undefined && flag !== false)
     || !Number.isFinite(startsAt) || !Number.isFinite(endsAt) || startsAt <= now || endsAt <= startsAt) {
     throw new ConflictException({ code: 'FPR_TOURNAMENT_UNVERIFIED' });
   }
@@ -99,9 +103,9 @@ export function fprV5Publication(consumerDigest: string | undefined, tenantKey: 
   const categoryIds = rawIds.map(Number).sort((left, right) => left - right);
   const scopeValid = /^[A-Za-z0-9._:-]{1,200}$/.test(organizationId) && tenants.length <= 64
     && new Set(tenants).size === tenants.length && tenants.every(tenant => /^[A-Za-z0-9._:-]{1,200}$/.test(tenant))
-    && tenants.includes(tenantKey) && categoryIds.length <= 64
-    && new Set(categoryIds).size === categoryIds.length
-    && rawIds.every(category => /^[1-9][0-9]{0,9}$/.test(category) && category !== '2572');
+    && tenants.includes(tenantKey)
+    && rawIds.length === FPR_V5_TOURNAMENT_CATEGORIES.length
+    && FPR_V5_TOURNAMENT_CATEGORIES.every(category => rawIds.includes(String(category)));
   const policyDigest = fprDigest([FPR_V5_COMPATIBILITY_DIGEST, effectiveAt, organizationId, tenants, categoryIds]);
   if (process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED !== 'true'
     || !scopeValid || !effectiveAt || !Number.isFinite(ts) || new Date(ts).toISOString() !== effectiveAt || ts > now

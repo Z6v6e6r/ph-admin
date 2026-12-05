@@ -5,7 +5,7 @@ import { NotFoundException } from '@nestjs/common';
 import { MongoClient } from 'mongodb';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { TournamentsPersistenceService } from '../src/tournaments/tournaments-persistence.service';
-import { FPR_V5_COMPATIBILITY_DIGEST, classifyFprTournament, fprDigest, fprV5Dictionary, fprV5Price } from '../src/tournaments/residency-fpr-v5';
+import { FPR_V5_COMPATIBILITY_DIGEST, FPR_V5_TOURNAMENT_CATEGORIES, classifyFprTournament, fprDigest, fprV5Dictionary, fprV5Price, fprV5Publication } from '../src/tournaments/residency-fpr-v5';
 import { VivaAdminService, type VivaExerciseTypeCatalog } from '../src/integrations/viva/viva-admin.service';
 
 const fixture = process.env.R3_ISOLATED_MONGO;
@@ -18,7 +18,7 @@ const exercise = { id: event.exerciseId, studio: { id: event.studioId },
   type: { id: 1013, format: 'GROUP' }, direction: { id: 5280 }, timeFrom: at(1), timeTo: at(5),
   inBooking: false, isCancelled: false };
 const organizationId = 'fixture-organization';
-const categoryIds = [1013, 2349];
+const categoryIds = FPR_V5_TOURNAMENT_CATEGORIES;
 const catalog = (when: number): VivaExerciseTypeCatalog => ({
   observedAt: new Date(when).toISOString(),
   studioScope: { studioId: event.studioId, organizationId },
@@ -30,7 +30,12 @@ const catalog = (when: number): VivaExerciseTypeCatalog => ({
 test('verified classification and existing B21 rounding', () => {
   const types = fprV5Dictionary(event, catalog(now), organizationId, categoryIds, now).categories;
   assert.equal(classifyFprTournament(event, exercise, types, now).exerciseTypeId, '1013');
-  assert.equal(classifyFprTournament(event, { ...exercise, type: { id: 2349, format: 'GROUP' } }, types, now).exerciseTypeId, '2349');
+  const { isCancelled: _absentInVivaDto, ...publicExercise } = exercise;
+  assert.equal(classifyFprTournament(event, publicExercise, types, now).exerciseTypeId, '1013');
+  for (const flag of ['cancelled', 'canceled', 'isCancelled', 'archived', 'deleted']) {
+    assert.throws(() => classifyFprTournament(event, { ...publicExercise, [flag]: true }, types, now));
+  }
+  assert.throws(() => classifyFprTournament(event, { ...publicExercise, type: { id: 2349, format: 'GROUP' } }, types, now));
   assert.equal(fprV5Price(10999), 5500);
   assert.throws(() => classifyFprTournament(event, { ...exercise, direction: { id: 7291 }, type: { id: 839 } }, types, now), /Conflict/);
   assert.throws(() => classifyFprTournament(event, { ...exercise, type: { id: 2572, format: 'GROUP' } }, new Map([...types, [2572, [5280]]]), now));
@@ -38,6 +43,33 @@ test('verified classification and existing B21 rounding', () => {
   assert.throws(() => classifyFprTournament(event, { ...exercise, exerciseTypeId: 2572 }, types, now));
   assert.throws(() => classifyFprTournament(event, { ...exercise, studioId: 'studio-b' }, types, now));
   assert.throws(() => fprV5Price(0));
+});
+
+test('publication allows only the two confirmed Viva tournament categories', t => {
+  const values = {
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED: 'true',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT: at(-1),
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_TENANTS: event.tenantKey,
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_ORGANIZATION: organizationId,
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS: '1013,839',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: ''
+  };
+  const saved = new Map(Object.keys(values).map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const expected = fprDigest([FPR_V5_COMPATIBILITY_DIGEST, at(-1), organizationId, [event.tenantKey], categoryIds]);
+  Object.assign(process.env, { ...values, SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: expected });
+  assert.deepEqual(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now).categoryIds, categoryIds);
+  for (const unverified of [[839], [839, 839], [839, 2349], [839, 1013, 2572]]) {
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS = unverified.join(',');
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = fprDigest(
+      [FPR_V5_COMPATIBILITY_DIGEST, at(-1), organizationId, [event.tenantKey], unverified]);
+    assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now));
+  }
 });
 
 async function withFprFixture(run: (fixtureContext: {
@@ -389,6 +421,7 @@ test('ordinary Viva tariff rejects contradictory or ambiguous offers', () => {
   const read = (payload: unknown) => checkout.readOrdinaryFprTariff(payload, event);
   const offer = { id: 'ordinary-service', productType: 'SERVICE', cost: 10999 };
   assert.deepEqual(read({ products: [offer], last: true, totalElements: 1 }), offer);
+  assert.equal(fprV5Price(read([{ ...offer, cost: 550000, trialCost: 550000 }]).cost), 275000);
   const liveShapeOffer = { ...offer, trialCost: 10999, discountPrice: null, discountPercent: null };
   assert.deepEqual(read({ products: [liveShapeOffer], last: true, first: true, hasNext: false,
     totalPages: 1, number: 0, numberOfElements: 1, totalElements: 1 }), liveShapeOffer);
