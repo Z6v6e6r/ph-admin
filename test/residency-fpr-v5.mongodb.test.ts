@@ -134,7 +134,7 @@ async function withFprFixture(run: (fixtureContext: {
 
 test('verified FPR admission uses seat ledger and survives restart and inverse', { skip: !fixture }, async () => {
   await withFprFixture(async ({ db, persistence, effective, makeService, call, setPublication, changeRightOwner,
-    changeRightEnd, changePurchase, changeCurrency, changeAmount, getProviderReads }) => {
+    changeRightEnd, changeCurrency, changeAmount, getProviderReads }) => {
     const main = makeService(persistence);
     await assert.rejects(call(main, 'original-key'), /Service Unavailable/);
     assert.equal(getProviderReads(), 0);
@@ -147,9 +147,6 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
     changeRightEnd(now - 1);
     await assert.rejects(call(main, 'original-key'), /Conflict/);
     changeRightEnd(Date.parse(at(8)));
-    changePurchase(Date.parse(at(-2)));
-    await assert.rejects(call(main, 'original-key'), /Conflict/);
-    changePurchase(Date.parse(at(-0.5)));
     changeCurrency(undefined);
     await assert.rejects(call(main, 'original-key'), /Conflict/);
     changeCurrency('RUB');
@@ -269,5 +266,36 @@ test('FPR delta rejects promoted tariffs and recovers original seat after remap'
     await journal.updateOne({ 'originalEvent.exerciseId': event.exerciseId }, { $unset: { originalEvent: '' } });
     assert.equal((await call(service, 'original-key', { abort: true })).state, 'PENDING_CONFIRMATION');
     assert.equal(await journal.countDocuments(), 2);
+  });
+});
+
+test('FPR applies from publication to an older active right without rewriting it', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ db, makeService, persistence, call, setPublication, changePurchase, changeRightEnd }) => {
+    const service = makeService(persistence);
+    const operationId = 'older-right';
+    const olderPurchase = Date.parse(at(-3));
+    changePurchase(olderPurchase);
+    await assert.rejects(call(service, operationId), /Service Unavailable/);
+    setPublication(true);
+    for (const purchase of [NaN, -Infinity, Date.parse(at(1))]) {
+      changePurchase(purchase);
+      await assert.rejects(call(service, operationId), (error: unknown) =>
+        (error as { response?: { code: string } }).response?.code === 'FPR_RIGHT_WINDOW_MISMATCH');
+    }
+    changePurchase(olderPurchase);
+    for (const end of [NaN, Infinity, Date.parse(at(3))]) {
+      changeRightEnd(end);
+      await assert.rejects(call(service, operationId), (error: unknown) =>
+        (error as { response?: { code: string } }).response?.code === 'FPR_RIGHT_WINDOW_MISMATCH');
+    }
+    changeRightEnd(Date.parse(at(8)));
+    const journal = db.collection('tournament_fpr_v5_operations');
+    assert.equal(await journal.countDocuments(), 0);
+    const saved = await call(service, operationId);
+    assert.equal(saved.state, 'RESERVED');
+    assert.equal(await journal.countDocuments(), 1);
+    setPublication(false);
+    changeRightEnd(now - 1);
+    assert.deepEqual(await call(service, operationId), saved);
   });
 });

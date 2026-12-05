@@ -880,9 +880,11 @@ export class TournamentCheckoutService {
         clientSubscriptionId: request.clientSubscriptionId }),
       this.http(`${path}/v2/${tenant}/products/one-times?exerciseId=${exerciseId}`, auth)
     ]);
-    if (!(right.purchasedAt >= Date.parse(policy.effectiveAt) && right.purchasedAt <= now
-      && right.activeFrom <= Date.now() && right.activeFrom <= classified.startsAt && classified.endsAt <= right.activeTo
-      && classified.startsAt > Date.now())) {
+    const admissionTime = Date.now();
+    if (![right.purchasedAt, right.activeFrom, right.activeTo].every(Number.isFinite)
+      || right.purchasedAt > now || right.activeFrom > admissionTime
+      || right.activeFrom > classified.startsAt || classified.endsAt > right.activeTo
+      || classified.startsAt <= admissionTime) {
       throw new ConflictException({ code: 'FPR_RIGHT_WINDOW_MISMATCH' });
     }
     const rows = this.rows(catalog);
