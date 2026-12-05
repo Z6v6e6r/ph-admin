@@ -4,6 +4,7 @@ import path from 'node:path';
 import { CUSTODY_FILES } from './cup-max-recovery-closure.mjs';
 import ts from 'typescript';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 
 export const MEDIA_RECOVERY_TS = Object.freeze([
   ...CUSTODY_FILES.map(n => `src/support/${n}.ts`),
@@ -105,4 +106,47 @@ export function verifyMediaRecoveryCompilation(beforeRows, after) {
   const required = [...modules.filter(m => m !== 'common/messages/message-attachment.types').map(m => m + '.js'), ...sdk].sort();
   assert.deepEqual(executable.map(r => r.path).sort(), required, 'Media recovery reader/custody closure incomplete');
   return executable;
+}
+
+const C06_RECOVERY_PROFILE = 'deploy/recovery/c06-media-recovery.json';
+const C06_RECOVERY_SOURCE_DELTA = Object.freeze([
+  'docs/support/c06-viva-durable-ack.md', 'src/support/support-persistence.service.ts',
+  'src/support/support-viva-callback.ts', 'src/support/support.controller.ts',
+  'src/support/support.service.ts', 'src/support/support.types.ts', 'test/support-viva-durable-ack.mongodb.test.ts'
+].sort());
+const C06_RECOVERY_TOOL_DELTA = new Set([
+  C06_RECOVERY_PROFILE, 'docs/support/c06-media-recovery.md', 'scripts/lib/cup-media-recovery-closure.mjs',
+  'scripts/prepare-cup-runtime-release.mjs', 'test/support-media-recovery-closure.test.mjs',
+  'test/support-media-recovery.test.mjs', '.github/workflows/cup-c06-media-recovery.yml'
+]);
+
+/** Use a complete C06-capable runtime from its serving B21 base. The older overlay
+ * has no C06 reader, and replacing only its files cannot preserve later Viva contracts. */
+export function resolveC06MediaRecovery(source) {
+  const profilePath = path.join(source, C06_RECOVERY_PROFILE);
+  if (!fs.existsSync(profilePath)) return null;
+  const profile = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+  const { schema, baselineCommit, runtimeCommit, runtimeTree } = profile;
+  assert.deepEqual(Object.keys(profile).sort(), ['baselineCommit', 'runtimeCommit', 'runtimeTree', 'schema']);
+  assert.equal(schema, 'PHAB_CUP_C06_MEDIA_RECOVERY_PROFILE_V1');
+  for (const hash of [baselineCommit, runtimeCommit, runtimeTree]) {
+    assert.match(hash, /^[a-f0-9]{40}$/);
+  }
+
+  const git = (...args) => execFileSync('git', args, { cwd: source, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  assert.equal(git('rev-parse', runtimeCommit + '^{tree}'), runtimeTree, 'C06 recovery tree drift');
+  assert.equal(git('merge-base', 'HEAD', runtimeCommit), runtimeCommit, 'C06 recovery must belong to candidate ancestry');
+  assert.equal(git('show', '-s', '--format=%P', runtimeCommit), baselineCommit, 'C06 recovery parent drift');
+  const files = text => text ? text.split('\n').sort() : [];
+  assert.deepEqual(files(git('diff', '--name-only', baselineCommit, runtimeCommit)), C06_RECOVERY_SOURCE_DELTA,
+    'C06 recovery runtime source closure drift');
+  const changed = files(git('diff', '--name-only', runtimeCommit, '--'));
+  assert.ok(changed.every(name => C06_RECOVERY_TOOL_DELTA.has(name)), 'C06 recovery candidate runtime drift');
+  return profile;
+}
+
+export function verifyC06MediaRecoveryCompilation(candidate, recovery) {
+  assert.deepEqual(candidate, recovery, 'C06 recovery compiled runtime differs from candidate');
+  assert.ok(recovery.some(({ path }) => path === 'support/support-viva-callback.js'),
+    'C06 recovery callback reader missing');
 }

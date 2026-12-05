@@ -1,0 +1,46 @@
+name: CUP C06 media recovery
+on:
+  pull_request:
+    paths:
+      - deploy/recovery/c06-media-recovery.json
+      - .github/workflows/cup-c06-media-recovery.yml
+      - scripts/prepare-cup-runtime-release.mjs
+      - scripts/lib/cup-media-recovery-closure.mjs
+permissions:
+  contents: read
+jobs:
+  c06-media-recovery:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    services:
+      mongo:
+        image: mongo:7.0
+        ports:
+          - '127.0.0.1:27017:27017'
+        options: --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok'" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.1
+          cache: npm
+      - name: Build and verify the exact C06 recovery archive
+        if: hashFiles('deploy/recovery/c06-media-recovery.json') != ''
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain)"
+          npm ci --ignore-scripts --no-audit --no-fund
+          node scripts/prepare-cup-runtime-release.mjs "$RUNNER_TEMP/c06-media-recovery" mongodb://127.0.0.1:27017 --c06-media-only
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('deploy/recovery/c06-media-recovery.json') != ''
+        with:
+          name: c06-media-recovery
+          path: ${{ runner.temp }}/c06-media-recovery
+          if-no-files-found: error
+          retention-days: 7

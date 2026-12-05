@@ -4,8 +4,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { MEDIA_RECOVERY_SOURCES, verifyMediaRecoverySources, verifyMediaRecoveryCompilation, restoreEquivalentRecoveryDeclarations, verifyMediaRecoveryCandidateHash, MEDIA_RECOVERY_SDK_SHA256, MEDIA_FPR_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_STATION_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
-test('actual recovery patch derives exactly21 reviewed sources with the pinned historical photo SDK', t => {
+import { resolveC06MediaRecovery, verifyC06MediaRecoveryCompilation, MEDIA_RECOVERY_SOURCES, verifyMediaRecoverySources, verifyMediaRecoveryCompilation, restoreEquivalentRecoveryDeclarations, verifyMediaRecoveryCandidateHash, MEDIA_RECOVERY_SDK_SHA256, MEDIA_FPR_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_STATION_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
+const root = path.resolve(import.meta.dirname, '..');
+const c06Recovery = resolveC06MediaRecovery(root);
+
+test('C06 recovery pins its complete serving runtime and rejects compiled drift', { skip: !c06Recovery }, () => {
+  const rows = [{ path: 'support/support-viva-callback.js', bytes: 42, sha256: 'fixture' }];
+  verifyC06MediaRecoveryCompilation(rows, [...rows]);
+  assert.throws(() => verifyC06MediaRecoveryCompilation(rows, []), /differs/);
+  assert.throws(() => verifyC06MediaRecoveryCompilation([], []), /reader missing/);
+  assert.throws(() => verifyC06MediaRecoveryCompilation(rows, [{ ...rows[0], sha256: 'drift' }]), /differs/);
+});
+
+test('actual recovery patch derives exactly21 reviewed sources with the pinned historical photo SDK', { skip: !!c06Recovery }, t => {
   assert.equal(MEDIA_RECOVERY_SOURCES.length, 21);
   const root = path.resolve(import.meta.dirname, '..'), derived = fs.mkdtempSync(path.join(os.tmpdir(), 'media-recovery-source-'));
   t.after(() => fs.rmSync(derived, { recursive: true, force: true }));
