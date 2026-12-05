@@ -1,0 +1,911 @@
+--- a/nodes/lk_subscription_booking_router_20260804.js
++++ b/nodes/lk_subscription_booking_router_20260804.js
+@@ -2979,10 +2979,9 @@
+   const paused = tournamentAdmissionPause(ctx); if (paused) return paused;
+   if (ctx.lk1?.decision?.subscriptionVisitCount === 1 && ctx.lk1FreeGateCleared !== true
+     && typeof lk1FreePrewriteGate === "function") return lk1FreePrewriteGate(ctx, "booking");
+-  if (residencyFprScope(ctx.lk1) && !residencyFprAdmissionMatches(ctx)) return residencyFprRequote(ctx);
+-  if (ctx.lk1?.rule?.productId===RESIDENCY_PRODUCT_ID && !residencyFprAdmissionMatches(ctx)) {
++  if (ctx.lk1?.rule?.productId===RESIDENCY_PRODUCT_ID) {
+     try {
+-      const proof=validateResidencyQuoteContext(ctx.residencyContext,ctx.clientSubscriptionId,Date.now(),ctx.lk1.target,ctx.managedAction);
++      const proof=validateResidencyBookingContext(ctx.residencyContext,ctx.clientSubscriptionId,Date.now(),ctx.lk1.target,ctx.managedAction);
+       if (ctx.lk1.decision?.subscriptionVisitCount!==0 || !residencyConfig(ctx)) throw Error();
+       const current=JSON.parse(lk1Fingerprint(ctx,ctx.lk1));
+       if (JSON.stringify(current.residencyBinding)!==JSON.stringify(proof.binding) || lk1Fingerprint(ctx,ctx.lk1)!==ctx.lk1.fingerprint) throw Error();
+@@ -3599,10 +3598,9 @@
+   } catch { return LK1_STATION_EXCLUSIONS_INVALID; }
+ }
+ 
+-const lk1Config = (owned, stationId, residencyPaymentTarget = null) => {
++const lk1Config = (owned, stationId) => {
+   if (lk1ResolveProductIdentity(null,owned).productId===RESIDENCY_PRODUCT_ID) {
+-    try {return {matched:true,rule:validateResidencyQuoteContext(ctx.residencyContext,ctx.clientSubscriptionId,Date.now(),
+-      residencyPaymentTarget,residencyPaymentTarget ? ctx.managedAction : null).rule};}
++    try {return {matched:true,rule:validateResidencyBookingContext(ctx.residencyContext,ctx.clientSubscriptionId,Date.now()).rule};}
+     catch {return {matched:true,code:'RESIDENCY_BOOKING_CONTEXT_REQUIRED'};}
+   }
+   // The resolver (scripts/lib/lk1PlanRules.mjs) is embedded into this function
+@@ -3713,9 +3711,8 @@
+   return null;
+ };
+ const lk1Quote = (ctx, exercise, owned) => {
+-  let residencyProof;
+   if (residencyIdentity(ctx)) {
+-    try {residencyProof=validateResidencyQuoteContext(ctx.residencyContext,ctx.clientSubscriptionId,Date.now(),residencyTarget(ctx,exercise),managedActionForTarget({...ctx,category:resolveCategory(exercise)}));}
++    try {validateResidencyBookingContext(ctx.residencyContext,ctx.clientSubscriptionId,Date.now(),residencyTarget(ctx,exercise),managedActionForTarget({...ctx,category:resolveCategory(exercise)}));}
+     catch {return {code:'RESIDENCY_BOOKING_CONTEXT_REQUIRED'};}
+   }
+   if (isSpanishTrainingExercise(exercise)) return { code: "SPANISH_TRAINING_SUBSCRIPTION_UNAVAILABLE" };
+@@ -3726,8 +3723,6 @@
+   const configured = lk1Config(owned, exercise?.studio?.id || exercise?.studioId || null);
+   if (!configured.matched || configured.code) return { code: configured.code || "LK1_PRODUCT_RULE_CHANGED" };
+   if (configured.legacy) return { legacy: true };
+-  if (configured.rule?.productId===RESIDENCY_PRODUCT_ID && !residencyProof)
+-    return {code:'RESIDENCY_BOOKING_CONTEXT_REQUIRED'};
+   if (resolveCategory(exercise) === "group_training" && isProTrainingExercise(exercise)
+     && configured.rule.productId!==RESIDENCY_PRODUCT_ID && !isProTrainingDiscountRule(configured.rule)) return { code: "PRO_TRAINING_SUBSCRIPTION_UNAVAILABLE" };
+   // The sale-date cohort is decided by the rule: the selected instance for a plan
+@@ -3773,9 +3768,8 @@
+     };
+   }
+   const quote = {
+-    rule: residencyProof?.rule ?? configured.rule,
+-    purchaseDate: dates.dates[0], target,
+-    ...(residencyProof ? {residencyBinding:residencyProof.binding} : {}),
++    rule: configured.rule, purchaseDate: dates.dates[0], target,
++    ...(configured.rule.productId===RESIDENCY_PRODUCT_ID ? {residencyBinding:validateResidencyBookingContext(ctx.residencyContext,ctx.clientSubscriptionId,Date.now()).binding} : {}),
+     createPayload: ctx.managedAction === "CREATE_GAME" ? ctx.lk1CreatePayload : undefined
+   };
+   return { ...quote, fingerprint: lk1Fingerprint(ctx, quote) };
+@@ -4269,71 +4263,23 @@
+     ? {url:'https://padlhub.su/api/internal/subscriptions/residency-booking-refresh',token} : null;
+ }
+ 
+-const RESIDENCY_TOURNAMENT_COMPATIBILITY = Object.freeze({adapterId:'LK1_RESIDENCY_BOOKING',contractVersion:2,
+-  capabilityDigest:'sha256:63be8d476b73583c8b80f55cf7016abe571a2b8159dbb7e8db2f07010f614104'});
+-
+-const residencyFprEventTypes = ['viva:direction:7291:type:839'];
+-const residencyFprDurations = [60, 90, 120];
+-const residencyProofId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(value);
+-const residencyDigest = value => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value);
+-const residencyInstant = value => {
+-  const time = typeof value === 'string' ? Date.parse(value) : NaN;
+-  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+-};
+-const exactResidencyFields = (object, keys) => object && typeof object === 'object' && !Array.isArray(object)
+-  && Object.keys(object).sort().join() === [...keys].sort().join();
+-const exactResidencyList = (actual, expected) => Array.isArray(actual) && actual.length === expected.length
+-  && expected.every((value, index) => actual[index] === value);
+-const fprBindingFields = ['publicationId','policyVersion','policyDigest','dictionaryRevision','effectiveAt','ruleId','externalEventTypeId'];
+-
+-function residencyFprBindingValid(value, target, purchaseVersion) {
+-  return exactResidencyFields(value, fprBindingFields) && [1,2].includes(purchaseVersion)
+-    && value.policyVersion === 3 && residencyProofId(value.publicationId) && residencyDigest(value.policyDigest)
+-    && residencyProofId(value.dictionaryRevision) && residencyProofId(value.ruleId)
+-    && target?.category === 'TOURNAMENT' && value.externalEventTypeId === target.externalEventTypeId
+-    && residencyFprEventTypes.includes(value.externalEventTypeId) && residencyFprDurations.includes(target.durationMinutes)
+-    && Number.isFinite(residencyInstant(value.effectiveAt))
+-    && residencyInstant(target.startsAt) >= residencyInstant(value.effectiveAt);
+-}
+-
+-function residencyExistingFprBinding(value, context, purchasedAt, now, target) {
+-  const fields = ['schemaVersion','subscriptionInstanceId','sourcePublicationId','sourcePolicyDigest','publicationId',
+-    'policyVersion','policyDigest','mappingId','dictionaryRevision','effectiveAt','ruleId','externalEventTypeIds',
+-    'durationMinutes','percentage'];
+-  if (!exactResidencyFields(value, fields) || value.schemaVersion !== 1
+-    || value.subscriptionInstanceId !== context.subscriptionInstanceId
+-    || value.sourcePublicationId !== context.evidence.publicationId || value.sourcePolicyDigest !== context.policyDigest
+-    || value.publicationId === value.sourcePublicationId || value.mappingId !== context.evidence.mappingId
+-    || !exactResidencyList(value.externalEventTypeIds, residencyFprEventTypes)
+-    || !exactResidencyList(value.durationMinutes, residencyFprDurations) || value.percentage !== 50) return null;
+-  const effectiveAt = residencyInstant(value.effectiveAt);
+-  if (!Number.isFinite(effectiveAt) || effectiveAt > now || purchasedAt >= effectiveAt) return null;
+-  const binding = Object.fromEntries(fprBindingFields.map(key => [key,
+-    key === 'externalEventTypeId' ? target.externalEventTypeId : value[key]]));
+-  return residencyFprBindingValid(binding, target, context.policy.policyVersion) ? binding : null;
+-}
+-
+ // Durable operation identity survives a lost response, entitlement expiry and flag-off.
+ // This is not an admission check; new provider writes still require the fresh context.
+ function residencyStoredBinding(quote, clientSubscriptionId) {
+   const keys=['providerProductId','subscriptionInstanceId','clientSubscriptionId','policyVersion','policyDigest','mappingId','publicationId','activeFrom','activeTo'];
+   const b=quote?.residencyBinding;
+-  if (b && Object.prototype.hasOwnProperty.call(b,'existingFpr')) keys.push('existingFpr');
+   if (!b || typeof b!=='object' || Array.isArray(b) || Object.keys(b).sort().join()!==[...keys].sort().join()
+     || b.providerProductId!==RESIDENCY_PRODUCT_ID || b.clientSubscriptionId!==clientSubscriptionId
+     || !Number.isSafeInteger(b.policyVersion) || b.policyVersion<1
+     || !/^sha256:[a-f0-9]{64}$/.test(b.policyDigest)
+-    || ['subscriptionInstanceId','clientSubscriptionId','mappingId','publicationId'].some(k=>!residencyProofId(b[k]))) return null;
++    || ['subscriptionInstanceId','clientSubscriptionId','mappingId','publicationId'].some(k=>typeof b[k]!=='string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(b[k]))) return null;
+   const from=Date.parse(b.activeFrom),to=Date.parse(b.activeTo);
+   if (!Number.isFinite(from) || !Number.isFinite(to) || new Date(from).toISOString()!==b.activeFrom
+     || new Date(to).toISOString()!==b.activeTo || ![30*86400000,30*86400000-1].includes(to-from)) return null;
+-  if (keys.includes('existingFpr') && (!residencyFprBindingValid(b.existingFpr,quote.target,b.policyVersion)
+-    || quote.rule?.tournamentDiscountPercent!==50 || b.existingFpr.publicationId===b.publicationId
+-    || from>=residencyInstant(b.existingFpr.effectiveAt) || residencyInstant(quote.target.startsAt)+quote.target.durationMinutes*60000>to)) return null;
+-  return Object.fromEntries(keys.map(k=>[k,k==='existingFpr'
+-    ? Object.fromEntries(fprBindingFields.map(field=>[field,b[k][field]])) : b[k]]));
+-}
+-
++  return Object.fromEntries(keys.map(k=>[k,b[k]]));
++}
++
++const RESIDENCY_TOURNAMENT_COMPATIBILITY = Object.freeze({"adapterId":"LK1_RESIDENCY_BOOKING","contractVersion":2,"capabilityDigest":"sha256:63be8d476b73583c8b80f55cf7016abe571a2b8159dbb7e8db2f07010f614104"});
+ function validateResidencyBookingContext(value, clientSubscriptionId, now, target = null, action = null) {
+   const fail = () => { throw new Error('RESIDENCY_BOOKING_CONTEXT_INVALID'); };
+   const obj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+@@ -4344,7 +4290,6 @@
+     const c=value.context, p=c.policy, i=c.instance, e=c.evidence, compatibility=value.runtimeCompatibility;
+     const rules=p.benefitRules.filter(r=>r.enabled);
+     const tournament=rules.find(r=>r.category==='TOURNAMENT');
+-    if (p.policyVersion===3 && (!tournament || !same(tournament.externalEventTypeIds,residencyFprEventTypes))) fail();
+     const expectedCompatibility=tournament ? RESIDENCY_TOURNAMENT_COMPATIBILITY : RESIDENCY_BOOKING_COMPATIBILITY;
+     const observed=instant(value.observedAt), until=instant(value.validUntil), purchase=instant(value.purchasedAt);
+     const expiry=purchase+30*86400000;
+@@ -4403,65 +4348,19 @@
+   } catch { fail(); }
+ }
+ 
+-function validateResidencyQuoteContext(value, clientSubscriptionId, now, target = null, action = null) {
+-  if (action !== 'BOOK_TOURNAMENT' || !target || !value?.existingFprBenefit) {
+-    return validateResidencyBookingContext(value,clientSubscriptionId,now,target,action);
+-  }
+-  const proof=validateResidencyBookingContext(value,clientSubscriptionId,now);
+-  if (proof.rule.tournamentDiscountPercent) {
+-    return validateResidencyBookingContext(value,clientSubscriptionId,now,target,action);
+-  }
+-  const existingFpr=residencyExistingFprBinding(value.existingFprBenefit,value.context,
+-    residencyInstant(value.purchasedAt),now,target);
+-  const startsAt=residencyInstant(target.startsAt);
+-  if (!existingFpr || target.resolutionSource!=='SERVER' || !residencyProofId(target.stationId)
+-    || startsAt<=now || startsAt<residencyInstant(proof.binding.activeFrom)
+-    || startsAt+target.durationMinutes*60000>residencyInstant(proof.binding.activeTo)) {
+-    throw new Error('RESIDENCY_BOOKING_CONTEXT_INVALID');
+-  }
+-  return {...proof,rule:{...proof.rule,tournamentDiscountPercent:50},
+-    binding:{...proof.binding,existingFpr}};
+-}
+-
+-
+ const residencyIdentity = ctx => String(ctx.lk1ProductIdentity?.productId || '').toLowerCase() === RESIDENCY_PRODUCT_ID
+   && identityBound(ctx);
+ const residencyTarget = (ctx,exercise) => ({resolutionSource:'SERVER',category:managedTargetCategory(resolveCategory(exercise)),
+   stationId:toStr(exercise.studio?.id || exercise.studioId),externalEventTypeId:managedExternalEventTypeId(exercise),
+   startsAt:finiteDate(eventStartsAt(exercise))?.toISOString(),durationMinutes:eventDurationMinutes(exercise)});
+-const residencyFprScope = quote => quote?.rule?.productId === RESIDENCY_PRODUCT_ID
+-  && quote.target?.category === 'TOURNAMENT' && residencyFprEventTypes.includes(quote.target.externalEventTypeId);
+-const residencyFprAdmissionMatches = (ctx, grant = ctx.tournamentAdmission) => {
+-  const quote = ctx.lk1, stored = quote?.fprAdmission, proof = grant?.fpr;
+-  return residencyFprScope(quote) && quote.decision?.subscriptionVisitCount === 0
+-    && quote.rule.tournamentDiscountPercent === 50 && stored && proof
+-    && grant.schemaVersion === 1 && grant.state === 'ADMITTED'
+-    && grant.actorClientId === ctx.actorClientId && grant.exerciseId === ctx.exerciseId
+-    && grant.requestOperationId === ctx.operationId && grant.clientSubscriptionId === ctx.clientSubscriptionId
+-    && typeof grant.operationId === 'string' && grant.operationId.startsWith('tournament-owner:')
+-    && Number.isSafeInteger(stored.revision) && stored.revision > 0
+-    && stored.selector === quote.target.externalEventTypeId && stored.baseMinor === quote.target.basePriceMinor
+-    && stored.priceMinor === quote.decision?.benefit?.finalPriceMinor
+-    && ['revision','selector','baseMinor','priceMinor'].every(key => stored[key] === proof[key]);
+-};
+-const residencyFprRequote = ctx => finishError(ctx,409,'Льгота ФПР недоступна. Обновите котировку.',{code:'FPR_REQUOTE_REQUIRED'});
+-const residencyFprTargetMatches = (ctx, exercise) => {
+-  const target = ctx.lk1.target;
+-  return isObj(exercise) && toStr(exercise.id || exercise.exerciseId) === ctx.exerciseId && target.eventId === ctx.exerciseId
+-    && resolveCategory(exercise) === 'tournament' && managedExternalEventTypeId(exercise) === target.externalEventTypeId
+-    && toStr(exercise.studio?.id || exercise.studioId) === target.stationId
+-    && exerciseRoomId(exercise) === target.roomId && Date.parse(eventStartsAt(exercise)) === Date.parse(target.startsAt)
+-    && eventDurationMinutes(exercise) === target.durationMinutes;
+-};
+ const residencyConfig = (ctx) => {try {return residencyTransportConfig(key=>residencySetting(key,k=>global.get(k),k=>typeof env!=='undefined'?env.get(k):undefined));} catch {return null;}};
+ const residencyEnsure = (ctx,exercise,phase) => {
+   if (!residencyIdentity(ctx)) return null;
+-  if (phase==='exercise_recheck' && residencyFprAdmissionMatches(ctx)) return null;
+   const config=residencyConfig(ctx);
+   if (!config || !isObj(exercise)) return lk1Stop(ctx,'RESIDENCY_BOOKING_NOT_CONFIGURED');
+   if (ctx.residencyContinuePhase===phase) {
+     delete ctx.residencyContinuePhase;
+-    try {validateResidencyQuoteContext(ctx.residencyContext,ctx.clientSubscriptionId,Date.now(),residencyTarget(ctx,exercise),managedActionForTarget({...ctx,category:resolveCategory(exercise)}));}
++    try {validateResidencyBookingContext(ctx.residencyContext,ctx.clientSubscriptionId,Date.now(),residencyTarget(ctx,exercise),managedActionForTarget({...ctx,category:resolveCategory(exercise)}));}
+     catch {return lk1Stop(ctx,'RESIDENCY_BOOKING_CONTEXT_INVALID');}
+     return null;
+   }
+@@ -5113,8 +5012,7 @@
+   && ctx.tournamentAdmission.actorClientId === ctx.actorClientId
+   && ctx.tournamentAdmission.exerciseId === ctx.exerciseId
+   && ctx.tournamentAdmission.requestOperationId === ctx.operationId
+-  && ctx.tournamentAdmission.clientSubscriptionId === ctx.clientSubscriptionId
+-  && (!ctx.lk1?.fprAdmission || residencyFprAdmissionMatches(ctx));
++  && ctx.tournamentAdmission.clientSubscriptionId === ctx.clientSubscriptionId;
+ const tournamentAdmissionPause = ctx => ctx.category === "tournament" && ctx.action !== "release"
+   && env.get("TOURNAMENT_OWNER_RECOVERY_ONLY") === "true" && !tournamentAdmissionHasGrant(ctx)
+   ? finishError(ctx, 503, "Новые записи на турнир временно приостановлены.", { code: "TOURNAMENT_NEW_OPERATIONS_PAUSED" }) : null;
+@@ -5127,13 +5025,9 @@
+   if (!url || !ctx.actorClientId || !ctx.operationId || !ctx.operationKey || !ctx.clientSubscriptionId) return tournamentAdmissionPending(ctx);
+   ctx.tournamentAdmissionContinuation = continuation;
+   ctx.tournamentAdmissionRequestedUrl = url;
+-  const fpr = residencyFprScope(ctx.lk1) ? ctx.lk1.fprAdmission : null;
+-  const ownerToken = fpr ? env.get("TOURNAMENT_OWNER_INTEGRATION_TOKEN") : null;
+-  if (residencyFprScope(ctx.lk1) && (!fpr || !ownerToken)) return residencyFprRequote(ctx);
+   return prepareManagedHttp(ctx, "tournament_admission", "POST", url,
+-    { operationId: ctx.operationId, clientSubscriptionId: ctx.clientSubscriptionId, ...(fpr ? { fpr } : {}) },
+-    { Authorization: ctx.authHeader, "Content-Type": "application/json", Accept: "application/json",
+-      ...(fpr ? { "X-Cup-Integration-Token": ownerToken } : {}) });
++    { operationId: ctx.operationId, clientSubscriptionId: ctx.clientSubscriptionId },
++    { Authorization: ctx.authHeader, "Content-Type": "application/json", Accept: "application/json" });
+ };
+ const tournamentAdmissionFind = (ctx, step, key) => {
+   ctx.step = step; msg._subscriptionBooking = ctx; msg.payload = { _id: key };
+@@ -5448,10 +5342,6 @@
+     ctx.tournamentAdmissionRefusalCode = msg.payload[0].failure.admissionCode;
+     return tournamentAdmissionFind(ctx, "tournament_admission_guard_read", tournamentAdmissionGuardKey(ctx));
+   }
+-  if (ctx.step === 'residency_fpr_admission_refused') {
+-    if (msg.error || mongoMatched(msg.payload) !== 1) return tournamentAdmissionPending(ctx);
+-    return residencyFprRequote(ctx);
+-  }
+   if (ctx.step === "tournament_admission") {
+     const body = msg.payload;
+     if (msg.error || msg.url !== ctx.tournamentAdmissionRequestedUrl || msg.method !== "POST"
+@@ -5462,18 +5352,11 @@
+       && body.actorClientId === ctx.actorClientId && body.exerciseId === ctx.exerciseId
+       && body.requestOperationId === ctx.operationId && body.clientSubscriptionId === ctx.clientSubscriptionId
+       && typeof body.operationId === "string") {
+-      if (residencyFprScope(ctx.lk1) && !residencyFprAdmissionMatches(ctx,body)) return residencyFprRequote(ctx);
+       ctx.tournamentAdmission = body;
+       const continuation = ctx.tournamentAdmissionContinuation;
+       delete ctx.tournamentAdmissionContinuation;
+       return continuation === "booking" ? prepareBookingCreate(ctx)
+         : continuation === "reserve" ? prepareManagedEntitlementReserve(ctx) : preparePreaccept(ctx);
+-    }
+-    if (msg.statusCode===409 && body?.code==='FPR_REQUOTE_REQUIRED' && ctx.lk1?.fprAdmission) {
+-      return prepareMongoUpdate(ctx,'residency_fpr_admission_refused',{
+-        _id:ctx.operationKey,operationId:ctx.operationId,state:'PREPARED',
+-        'lk1.fprAdmission':ctx.lk1.fprAdmission,upstreamAttemptedAt:{$exists:false},...tournamentAdmissionUnused,
+-      },{$set:{state:'FAILED',failedAt:new Date().toISOString(),failure:{statusCode:409,rawCode:'FPR_REQUOTE_REQUIRED'}}});
+     }
+     // Only an authoritative deterministic refusal is eligible for exact predispatch cleanup.
+     if (![403, 409].includes(msg.statusCode) || !["LEVEL_NOT_ALLOWED", "PLAYER_LEVEL_REQUIRED", "PLAYER_LEVEL_UNKNOWN",
+@@ -5583,8 +5466,6 @@
+   if (operation.state === "FAILED") {
+     const failure = operation.failure;
+     if (!lk1ReclaimIsRecord(failure)) return false;
+-    if (failure.rawCode==='FPR_REQUOTE_REQUIRED' && operation.lk1?.fprAdmission
+-      && !operation.tournamentAdmission && !operation.upstreamAttemptedAt && operation.failedAt) return true;
+     const status = Number(failure.statusCode);
+     // Only an explicit provider refusal (4xx) is a clean verdict. A 5xx or a transport failure
+     // leaves the outcome unknown and keeps the existing reconciliation path.
+@@ -5941,17 +5822,6 @@
+   }
+ }
+ 
+-if (ctx.step==='lk1_ingress_operation_find' && !msg.error && Array.isArray(msg.payload) && msg.payload.length===1) {
+-  const denied=msg.payload[0];
+-  if (denied?.state==='FAILED' && denied.failure?.rawCode==='FPR_REQUOTE_REQUIRED'
+-    && residencyFprScope(denied.lk1) && denied.lk1.fprAdmission && denied.failedAt
+-    && !denied.tournamentAdmission && !denied.upstreamAttemptedAt && tournamentAdmissionHasNoEffect(denied)) {
+-    if (!lk1ReplayIdentityMatches(ctx,denied)) return lk1Stop(ctx,'LK1_REQUEST_IDENTITY_CHANGED');
+-    ctx.residencyFprRetry={revision:denied.lk1.fprAdmission.revision,failedAt:denied.failedAt};
+-    msg.payload=[];
+-  }
+-}
+-
+ if (["lk1_ingress_operation_find", "lk1_operation_find"].includes(ctx.step)
+   && !msg.error && Array.isArray(msg.payload) && msg.payload.length === 1
+   && lk1DailyVisitConflict(msg.payload[0])) {
+@@ -6080,12 +5950,6 @@
+     code: "LK1_DAILY_VISIT_CHANGED",
+   });
+ }
+-if (ctx.step==='residency_fpr_requote_retry_saved') {
+-  if (msg.error || lk1MongoMatched(msg.payload)!==1 || msg.payload.modifiedCount!==1) return tournamentAdmissionPending(ctx);
+-  delete ctx.residencyFprRetry;
+-  return preparePreaccept(ctx);
+-}
+-
+ if (ctx.step === "lk1_daily_visit_retry_saved") {
+   if (msg.error || lk1MongoMatched(msg.payload) !== 1 || msg.payload.modifiedCount !== 1) {
+     return lk1Stop(ctx, "LK1_DAILY_VISIT_RETRY_UNRESOLVED");
+@@ -6218,33 +6082,6 @@
+       || !Number.isSafeInteger(quote.decision?.benefit?.finalPriceMinor)
+       || quote.decision.benefit.finalPriceMinor < 0 || quote.decision.benefit.finalPriceMinor > 1_000_000) {
+       return lk1Stop(ctx, "LK1_REQUEST_IDENTITY_CHANGED");
+-    }
+-    if (ctx.caller==='http' && ctx.action==='book' && residencyFprScope(quote) && quote.fprAdmission) {
+-      ctx.category=operation.category;
+-      ctx.serviceDate=operation.serviceDate;
+-      ctx.managedAction=action;
+-      ctx.operationKey=operation._id;
+-      ctx.lk1=JSON.parse(JSON.stringify(quote));
+-      ctx.studioId=quote.target.stationId;
+-      ctx.subscriptionVisitCount=0;
+-      if (operation.state==='PREPARED' && !operation.upstreamAttemptedAt && tournamentAdmissionHasNoEffect(operation)) {
+-        // Retry the original, price-bearing owner admission. If its commit was
+-        // lost, the owner returns exactly that grant even when the gate is now OFF.
+-        return preparePreaccept(ctx);
+-      }
+-      const grant=operation.tournamentAdmission;
+-      if (residencyFprAdmissionMatches(ctx,grant)) {
+-        ctx.tournamentAdmission=grant;
+-        if (operation.state==='PENDING_CONFIRMATION' && operation.tournamentProviderPhase==='PRE_DISPATCH'
+-          && tournamentAdmissionHasNoEffect(operation)) {
+-          return prepareUserGet(ctx,'exercise_recheck',`/end-user/api/v1/${ctx.tenantKey}/exercises/${encodeURIComponent(ctx.exerciseId)}`);
+-        }
+-        if (operation.state==='CONFIRMED' && !quote.checkout && typeof operation.bookingId==='string' && operation.bookingId) {
+-          ctx.confirmedBookingId=operation.bookingId;
+-          return prepareAdminGet(ctx,'residency_fpr_payment_booking_readback',
+-            `/api/v1/clients/${encodeURIComponent(ctx.actorClientId)}/bookings/${encodeURIComponent(operation.bookingId)}`);
+-        }
+-      }
+     }
+     if (operation.state === "RELEASED" && lk1HttpRejoinRequest(ctx)) {
+       if (!lk1HttpReleaseAllowsRejoin(operation)) return lk1Stop(ctx, "LK1_RELEASE_RECONCILIATION_REQUIRED");
+@@ -6744,10 +6581,7 @@
+ if (ctx.step === "lk1_operation_find") {
+   if (msg.error || !Array.isArray(msg.payload) || msg.payload.length > 1) return lk1Stop(ctx, "LK1_OPERATION_READ_FAILED");
+   const operation = msg.payload[0];
+-  const previousFprRefusal = ctx.residencyFprRetry && operation?.state==='FAILED'
+-    && operation.failure?.rawCode==='FPR_REQUOTE_REQUIRED' && operation.failedAt===ctx.residencyFprRetry.failedAt
+-    && operation.lk1?.fprAdmission?.revision===ctx.residencyFprRetry.revision && lk1ReplayIdentityMatches(ctx,operation);
+-  if (operation && !previousFprRefusal) {
++  if (operation) {
+     if (operation.operationId !== ctx.operationId || operation.actorClientId !== ctx.actorClientId
+       || operation.tenantKey !== ctx.tenantKey || operation._id !== ctx.operationKey
+       || operation.clientSubscriptionId !== ctx.clientSubscriptionId
+@@ -7094,12 +6928,6 @@
+   }
+   ctx.lk1.dailyVisitPolicyVersion = 1;
+   ctx.lk1.decision = JSON.parse(JSON.stringify(decision));
+-  if (residencyFprScope(ctx.lk1)) {
+-    const gate=ctx.residencyContext?.fprBookingGate;
+-    if (gate?.enabled!==true || !Number.isSafeInteger(gate.revision) || gate.revision<1) return residencyFprRequote(ctx);
+-    ctx.lk1.fprAdmission={revision:gate.revision,selector:ctx.lk1.target.externalEventTypeId,
+-      baseMinor:ctx.lk1.target.basePriceMinor,priceMinor:decision.benefit.finalPriceMinor};
+-  }
+   ctx.subscriptionVisitCount = decision.subscriptionVisitCount;
+   ctx.step = "operation_insert";
+   msg._subscriptionBooking = ctx;
+@@ -7118,19 +6946,6 @@
+     ...(ctx.lk1Rejoin ? { rejoinPredecessor: ctx.lk1Rejoin } : {}),
+     createdAt: now, updatedAt: now, leaseUntil: new Date(Date.now() + PREPARED_LEASE_MS).toISOString()
+   };
+-  if (ctx.residencyFprRetry) {
+-    const prior=ctx.residencyFprRetry;
+-    if (!ctx.lk1.fprAdmission || ctx.lk1.fprAdmission.revision<=prior.revision) return residencyFprRequote(ctx);
+-    const replacement={...record};
+-    delete replacement._id;
+-    delete replacement.createdAt;
+-    delete replacement.attempts;
+-    return prepareMongoUpdate(ctx,'residency_fpr_requote_retry_saved',{
+-      _id:ctx.operationKey,operationId:ctx.operationId,state:'FAILED',failedAt:prior.failedAt,
+-      'failure.rawCode':'FPR_REQUOTE_REQUIRED','lk1.fprAdmission.revision':prior.revision,
+-      upstreamAttemptedAt:{$exists:false},...tournamentAdmissionUnused,
+-    },{$set:replacement,$unset:{failure:'',failedAt:''}});
+-  }
+   if (ctx.lk1DailyVisitRetry) {
+     const replacement = { ...record };
+     delete replacement._id;
+@@ -7187,26 +7002,13 @@
+   // resolver answers with a code instead of the rule and every plan-product checkout is
+   // refused after the booking was already written.
+   const configured = lk1Config([{ productId: ctx.lk1.rule.productId, purchaseDate: ctx.lk1.purchaseDate }],
+-    ctx.lk1.target?.stationId || ctx.studioId || null,
+-    ctx.lk1.residencyBinding?.existingFpr ? ctx.lk1.target : null);
+-  const admittedFpr = residencyFprAdmissionMatches(ctx);
+-  if (ctx.lk1.residencyBinding?.existingFpr && !admittedFpr) {
+-    try {
+-      const proof=validateResidencyQuoteContext(ctx.residencyContext,ctx.clientSubscriptionId,Date.now(),ctx.lk1.target,ctx.managedAction);
+-      if (JSON.stringify(proof.binding)!==JSON.stringify(residencyStoredBinding(ctx.lk1,ctx.clientSubscriptionId))
+-        || lk1Fingerprint(ctx,ctx.lk1)!==ctx.lk1.fingerprint) throw Error();
+-    } catch {return lk1Stop(ctx,'RESIDENCY_CHANGED_BEFORE_WRITE');}
+-  }
+-  if (!admittedFpr && (!isObj(configured.rule) || JSON.stringify(configured.rule) !== JSON.stringify(ctx.lk1.rule))) {
++    ctx.lk1.target?.stationId || ctx.studioId || null);
++  if (!isObj(configured.rule) || JSON.stringify(configured.rule) !== JSON.stringify(ctx.lk1.rule)) {
+     return lk1Stop(ctx, "LK1_PRODUCT_RULE_CHANGED");
+   }
+   const attemptedAt = new Date().toISOString();
+   ctx.lk1.transactionAttemptedAt = attemptedAt;
+-  const correlation = admittedFpr && typeof splitCreateTimingCrypto !== 'undefined' && typeof splitCreateTimingCrypto.createHash === 'function'
+-    ? 'PH-FPR:' + splitCreateTimingCrypto.createHash('sha256').update(ctx.operationKey).digest('hex') : null;
+-  if (admittedFpr && !correlation) return lk1Stop(ctx,'RESIDENCY_FPR_PAYMENT_CORRELATION_UNAVAILABLE');
+   ctx.lk1.transactionIntent = {
+-    ...(correlation ? { correlation } : {}),
+     productId: product.id, bookingId: ctx.confirmedBookingId,
+     actorClientId: ctx.actorClientId, studioId: ctx.studioId,
+     chargeMinor: ctx.lk1.decision.benefit.finalPriceMinor, discountMinor: product.discount,
+@@ -7215,7 +7017,7 @@
+   // No credentials, phone or caller redirects in the durable price/minute record.
+   ctx.lk1TransactionPayload = {
+     clientPhone: payload.clientPhone, paymentMethod: "SMS",
+-    products: [product], studioId: ctx.studioId, discountReason: correlation || payload.discountReason,
++    products: [product], studioId: ctx.studioId, discountReason: payload.discountReason,
+     offlineTillId: null, deposit: 0
+   };
+   return prepareMongoUpdate(ctx, "lk1_payment_attempt_saved", {
+@@ -7254,68 +7056,6 @@
+     "lk1.transactionAttemptedAt": ctx.lk1.transactionAttemptedAt,
+     "lk1.transactionId": { $exists: false },
+   }, { $set: { "lk1.transactionId": ids[0] } });
+-}
+-
+-const residencyFprExactAliases = (values, expected) => {
+-  const observed=values.filter(value=>value!==undefined && value!==null);
+-  return observed.length>0 && observed.every(value=>value===expected);
+-};
+-if (ctx.step==='residency_fpr_payment_booking_readback') {
+-  const booking=unwrapRecord(msg.payload), intent=ctx.lk1.transactionIntent;
+-  const expected=VIVA_API_BASE + `/api/v1/clients/${encodeURIComponent(ctx.actorClientId)}/bookings/${encodeURIComponent(ctx.confirmedBookingId)}`;
+-  const txIds=[booking?.transactionId,booking?.transactionStatus?.transactionId,booking?.transaction?.id].filter(value=>value!==undefined&&value!==null);
+-  if (!residencyFprAdmissionMatches(ctx) || !isHttpOk(msg.statusCode) || msg.error
+-    || msg.method!=='GET' || msg.url!==expected || msg.responseUrl!==expected || !isObj(booking)
+-    || !residencyFprExactAliases([booking.id,booking.bookingId],ctx.confirmedBookingId)
+-    || !residencyFprExactAliases([booking.clientId,booking.client?.id],ctx.actorClientId)
+-    || !residencyFprExactAliases([booking.exerciseId,booking.exercise?.id],ctx.exerciseId)
+-    || !residencyFprExactAliases([booking.studioId,booking.studio?.id,booking.exercise?.studio?.id],ctx.studioId)
+-    || booking.isCancelled!==false || booking.cancelled===true || booking.canceled===true
+-    || booking.isRefunded===true || (booking.refundSum??0)!==0
+-    || /CANCEL|REFUND|EXPIRE|DELETE/i.test(String(booking.status??''))) return lk1Stop(ctx,'RESIDENCY_FPR_BOOKING_RECONCILIATION_REQUIRED');
+-  if (!ctx.lk1.transactionAttemptedAt) {
+-    if (txIds.length || intent || ctx.lk1.transactionId) return lk1Stop(ctx,'LK1_TRANSACTION_OUTCOME_UNKNOWN');
+-    return lk1Checkout(ctx);
+-  }
+-  const id=ctx.lk1.transactionId??txIds[0];
+-  if (!/^PH-FPR:[0-9a-f]{64}$/.test(intent?.correlation??'') || intent.bookingId!==ctx.confirmedBookingId
+-    || intent.actorClientId!==ctx.actorClientId || intent.studioId!==ctx.studioId
+-    || typeof id!=='string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(id) || txIds.some(alias=>alias!==id)) {
+-    return lk1Stop(ctx,'LK1_TRANSACTION_OUTCOME_UNKNOWN');
+-  }
+-  ctx.residencyFprRecoverId=id;
+-  return prepareAdminGet(ctx,'residency_fpr_payment_transaction_readback',`/api/v1/transactions/${encodeURIComponent(id)}`);
+-}
+-
+-if (ctx.step==='residency_fpr_payment_transaction_readback') {
+-  const id=ctx.residencyFprRecoverId, transaction=unwrapRecord(msg.payload), intent=ctx.lk1.transactionIntent;
+-  const expected=VIVA_API_BASE + `/api/v1/transactions/${encodeURIComponent(id)}`;
+-  const items=transaction?.products;
+-  const item=Array.isArray(items)&&items.length===1?items[0]:null;
+-  const bookingEvidence=[item?.bookingId,item?.clientBookingId,...[item?.bookingIds,item?.paymentBookingIds].flatMap(value=>Array.isArray(value)?value:value===undefined?[]:[value])];
+-  const state=String(transaction?.transactionStatus?.transactionStatus??transaction?.transactionStatus??transaction?.status).toUpperCase();
+-  if (msg.error || !isHttpOk(msg.statusCode) || msg.method!=='GET' || msg.url!==expected || msg.responseUrl!==expected
+-    || !residencyFprAdmissionMatches(ctx) || !isObj(transaction) || !residencyFprExactAliases([transaction.id,transaction.transactionId],id)
+-    || transaction.discountReason!==intent.correlation || !residencyFprExactAliases([transaction.clientId,transaction.client?.id],ctx.actorClientId)
+-    || !residencyFprExactAliases([transaction.studioId,transaction.studio?.id,transaction.paymentStudio?.id],ctx.studioId)
+-    || transaction.toPay!==intent.chargeMinor || transaction.sum!==intent.baseMinor || transaction.currency!=='RUB'
+-    || item?.id!==intent.productId || item.type!==intent.productType || item.count!==1 || item.discount!==intent.discountMinor
+-    || !residencyFprExactAliases(bookingEvidence,ctx.confirmedBookingId) || (transaction.refundSum??0)!==0
+-    || transaction.isRefunded===true || transaction.isCancelled===true || transaction.transactionRefunds?.length
+-    || transaction.possibleDoublePayment===true || !['UNPAID','PENDING','PAID'].includes(state)) {
+-    return lk1Stop(ctx,'LK1_TRANSACTION_OUTCOME_UNKNOWN');
+-  }
+-  if (ctx.lk1.transactionId===id) {
+-    // Apply the canonical existing checkout persistence with the verified exact GET.
+-    ctx.step='lk1_transaction_readback';
+-  } else {
+-    ctx.lk1.transactionId=id;
+-    return prepareMongoUpdate(ctx,'lk1_transaction_id_saved',{
+-      _id:ctx.operationKey,operationId:ctx.operationId,state:'CONFIRMED',bookingId:ctx.confirmedBookingId,
+-      'lk1.fingerprint':ctx.lk1.fingerprint,'lk1.transactionAttemptedAt':ctx.lk1.transactionAttemptedAt,
+-      'lk1.transactionIntent.correlation':intent.correlation,'lk1.transactionId':{$exists:false},
+-    },{$set:{'lk1.transactionId':id}});
+-  }
+ }
+ 
+ if (ctx.step === "lk1_transaction_id_saved") {
+@@ -7404,9 +7144,6 @@
+   return prepareMongoUpdate(ctx, "lk1_checkout_saved", {
+     _id: ctx.operationKey, operationId: ctx.operationId, bookingId: ctx.confirmedBookingId,
+     "lk1.transactionId": id, "lk1.transactionAttemptedAt": ctx.lk1.transactionAttemptedAt,
+-    ...(residencyFprAdmissionMatches(ctx) ? { state:'CONFIRMED',
+-      'lk1.fingerprint':ctx.lk1.fingerprint,'lk1.transactionIntent.correlation':intent.correlation,
+-      'lk1.unpaidCancellation':{$exists:false},'lk1.checkout':{$exists:false} } : {}),
+   }, { $set: { "lk1.checkout": ctx.lk1.checkout } });
+ }
+ 
+@@ -7694,11 +7431,7 @@
+   if (!residencyIdentity(ctx) || !['exercise','exercise_recheck'].includes(phase)
+     || msg.error || msg.statusCode!==200 || msg.responseUrl!==ctx.residencyRequestUrl
+     || msg.url!==ctx.residencyRequestUrl || msg.method!=='POST') return lk1Stop(ctx,'RESIDENCY_BOOKING_CONTEXT_UNAVAILABLE');
+-  const target=residencyTarget(ctx,exercise);
+-  if (phase==='exercise' && target.category==='TOURNAMENT' && residencyFprEventTypes.includes(target.externalEventTypeId)
+-    && (msg.payload?.fprBookingGate?.enabled!==true || !Number.isSafeInteger(msg.payload.fprBookingGate.revision)
+-      || msg.payload.fprBookingGate.revision<1)) return residencyFprRequote(ctx);
+-  try {validateResidencyQuoteContext(msg.payload,ctx.clientSubscriptionId,Date.now(),target,managedActionForTarget({...ctx,category:resolveCategory(exercise)}));}
++  try {validateResidencyBookingContext(msg.payload,ctx.clientSubscriptionId,Date.now(),residencyTarget(ctx,exercise),managedActionForTarget({...ctx,category:resolveCategory(exercise)}));}
+   catch {return lk1Stop(ctx,'RESIDENCY_BOOKING_CONTEXT_INVALID');}
+   ctx.residencyContext=msg.payload;
+   ctx.residencyContinuePhase=phase;
+@@ -8654,13 +8387,6 @@
+   ctx.productRecheckReady = true;
+   ctx.step = 'exercise_recheck';
+ }
+-if (ctx.step==='exercise_recheck' && residencyFprAdmissionMatches(ctx)) {
+-  if (msg.error || !isHttpOk(msg.statusCode) || !residencyFprTargetMatches(ctx,unwrapRecord(msg.payload))) {
+-    return lk1Stop(ctx,'RESIDENCY_FPR_ADMITTED_TARGET_CHANGED');
+-  }
+-  return prepareBookingCreate(ctx);
+-}
+-
+ if (ctx.step === 'exercise_recheck' && ctx.lk1 && !ctx.productRecheckReady) {
+   if (!isHttpOk(msg.statusCode)) return lk1Stop(ctx, 'LK1_PREWRITE_READ_UNAVAILABLE');
+   ctx.productRecheckExercise = msg.payload;
+--- a/nodes/lk_subscription_managed_policy_20260820.js
++++ b/nodes/lk_subscription_managed_policy_20260820.js
+@@ -25,71 +25,23 @@
+     ? {url:'https://padlhub.su/api/internal/subscriptions/residency-booking-refresh',token} : null;
+ }
+ 
+-const RESIDENCY_TOURNAMENT_COMPATIBILITY = Object.freeze({adapterId:'LK1_RESIDENCY_BOOKING',contractVersion:2,
+-  capabilityDigest:'sha256:63be8d476b73583c8b80f55cf7016abe571a2b8159dbb7e8db2f07010f614104'});
+-
+-const residencyFprEventTypes = ['viva:direction:7291:type:839'];
+-const residencyFprDurations = [60, 90, 120];
+-const residencyProofId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(value);
+-const residencyDigest = value => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value);
+-const residencyInstant = value => {
+-  const time = typeof value === 'string' ? Date.parse(value) : NaN;
+-  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+-};
+-const exactResidencyFields = (object, keys) => object && typeof object === 'object' && !Array.isArray(object)
+-  && Object.keys(object).sort().join() === [...keys].sort().join();
+-const exactResidencyList = (actual, expected) => Array.isArray(actual) && actual.length === expected.length
+-  && expected.every((value, index) => actual[index] === value);
+-const fprBindingFields = ['publicationId','policyVersion','policyDigest','dictionaryRevision','effectiveAt','ruleId','externalEventTypeId'];
+-
+-function residencyFprBindingValid(value, target, purchaseVersion) {
+-  return exactResidencyFields(value, fprBindingFields) && [1,2].includes(purchaseVersion)
+-    && value.policyVersion === 3 && residencyProofId(value.publicationId) && residencyDigest(value.policyDigest)
+-    && residencyProofId(value.dictionaryRevision) && residencyProofId(value.ruleId)
+-    && target?.category === 'TOURNAMENT' && value.externalEventTypeId === target.externalEventTypeId
+-    && residencyFprEventTypes.includes(value.externalEventTypeId) && residencyFprDurations.includes(target.durationMinutes)
+-    && Number.isFinite(residencyInstant(value.effectiveAt))
+-    && residencyInstant(target.startsAt) >= residencyInstant(value.effectiveAt);
+-}
+-
+-function residencyExistingFprBinding(value, context, purchasedAt, now, target) {
+-  const fields = ['schemaVersion','subscriptionInstanceId','sourcePublicationId','sourcePolicyDigest','publicationId',
+-    'policyVersion','policyDigest','mappingId','dictionaryRevision','effectiveAt','ruleId','externalEventTypeIds',
+-    'durationMinutes','percentage'];
+-  if (!exactResidencyFields(value, fields) || value.schemaVersion !== 1
+-    || value.subscriptionInstanceId !== context.subscriptionInstanceId
+-    || value.sourcePublicationId !== context.evidence.publicationId || value.sourcePolicyDigest !== context.policyDigest
+-    || value.publicationId === value.sourcePublicationId || value.mappingId !== context.evidence.mappingId
+-    || !exactResidencyList(value.externalEventTypeIds, residencyFprEventTypes)
+-    || !exactResidencyList(value.durationMinutes, residencyFprDurations) || value.percentage !== 50) return null;
+-  const effectiveAt = residencyInstant(value.effectiveAt);
+-  if (!Number.isFinite(effectiveAt) || effectiveAt > now || purchasedAt >= effectiveAt) return null;
+-  const binding = Object.fromEntries(fprBindingFields.map(key => [key,
+-    key === 'externalEventTypeId' ? target.externalEventTypeId : value[key]]));
+-  return residencyFprBindingValid(binding, target, context.policy.policyVersion) ? binding : null;
+-}
+-
+ // Durable operation identity survives a lost response, entitlement expiry and flag-off.
+ // This is not an admission check; new provider writes still require the fresh context.
+ function residencyStoredBinding(quote, clientSubscriptionId) {
+   const keys=['providerProductId','subscriptionInstanceId','clientSubscriptionId','policyVersion','policyDigest','mappingId','publicationId','activeFrom','activeTo'];
+   const b=quote?.residencyBinding;
+-  if (b && Object.prototype.hasOwnProperty.call(b,'existingFpr')) keys.push('existingFpr');
+   if (!b || typeof b!=='object' || Array.isArray(b) || Object.keys(b).sort().join()!==[...keys].sort().join()
+     || b.providerProductId!==RESIDENCY_PRODUCT_ID || b.clientSubscriptionId!==clientSubscriptionId
+     || !Number.isSafeInteger(b.policyVersion) || b.policyVersion<1
+     || !/^sha256:[a-f0-9]{64}$/.test(b.policyDigest)
+-    || ['subscriptionInstanceId','clientSubscriptionId','mappingId','publicationId'].some(k=>!residencyProofId(b[k]))) return null;
++    || ['subscriptionInstanceId','clientSubscriptionId','mappingId','publicationId'].some(k=>typeof b[k]!=='string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(b[k]))) return null;
+   const from=Date.parse(b.activeFrom),to=Date.parse(b.activeTo);
+   if (!Number.isFinite(from) || !Number.isFinite(to) || new Date(from).toISOString()!==b.activeFrom
+     || new Date(to).toISOString()!==b.activeTo || ![30*86400000,30*86400000-1].includes(to-from)) return null;
+-  if (keys.includes('existingFpr') && (!residencyFprBindingValid(b.existingFpr,quote.target,b.policyVersion)
+-    || quote.rule?.tournamentDiscountPercent!==50 || b.existingFpr.publicationId===b.publicationId
+-    || from>=residencyInstant(b.existingFpr.effectiveAt) || residencyInstant(quote.target.startsAt)+quote.target.durationMinutes*60000>to)) return null;
+-  return Object.fromEntries(keys.map(k=>[k,k==='existingFpr'
+-    ? Object.fromEntries(fprBindingFields.map(field=>[field,b[k][field]])) : b[k]]));
+-}
+-
++  return Object.fromEntries(keys.map(k=>[k,b[k]]));
++}
++
++const RESIDENCY_TOURNAMENT_COMPATIBILITY = Object.freeze({"adapterId":"LK1_RESIDENCY_BOOKING","contractVersion":2,"capabilityDigest":"sha256:63be8d476b73583c8b80f55cf7016abe571a2b8159dbb7e8db2f07010f614104"});
+ function validateResidencyBookingContext(value, clientSubscriptionId, now, target = null, action = null) {
+   const fail = () => { throw new Error('RESIDENCY_BOOKING_CONTEXT_INVALID'); };
+   const obj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+@@ -100,7 +52,6 @@
+     const c=value.context, p=c.policy, i=c.instance, e=c.evidence, compatibility=value.runtimeCompatibility;
+     const rules=p.benefitRules.filter(r=>r.enabled);
+     const tournament=rules.find(r=>r.category==='TOURNAMENT');
+-    if (p.policyVersion===3 && (!tournament || !same(tournament.externalEventTypeIds,residencyFprEventTypes))) fail();
+     const expectedCompatibility=tournament ? RESIDENCY_TOURNAMENT_COMPATIBILITY : RESIDENCY_BOOKING_COMPATIBILITY;
+     const observed=instant(value.observedAt), until=instant(value.validUntil), purchase=instant(value.purchasedAt);
+     const expiry=purchase+30*86400000;
+@@ -159,32 +110,11 @@
+   } catch { fail(); }
+ }
+ 
+-function validateResidencyQuoteContext(value, clientSubscriptionId, now, target = null, action = null) {
+-  if (action !== 'BOOK_TOURNAMENT' || !target || !value?.existingFprBenefit) {
+-    return validateResidencyBookingContext(value,clientSubscriptionId,now,target,action);
+-  }
+-  const proof=validateResidencyBookingContext(value,clientSubscriptionId,now);
+-  if (proof.rule.tournamentDiscountPercent) {
+-    return validateResidencyBookingContext(value,clientSubscriptionId,now,target,action);
+-  }
+-  const existingFpr=residencyExistingFprBinding(value.existingFprBenefit,value.context,
+-    residencyInstant(value.purchasedAt),now,target);
+-  const startsAt=residencyInstant(target.startsAt);
+-  if (!existingFpr || target.resolutionSource!=='SERVER' || !residencyProofId(target.stationId)
+-    || startsAt<=now || startsAt<residencyInstant(proof.binding.activeFrom)
+-    || startsAt+target.durationMinutes*60000>residencyInstant(proof.binding.activeTo)) {
+-    throw new Error('RESIDENCY_BOOKING_CONTEXT_INVALID');
+-  }
+-  return {...proof,rule:{...proof.rule,tournamentDiscountPercent:50},
+-    binding:{...proof.binding,existingFpr}};
+-}
+-
+-
+ 
+ const residencyInput=msg._managedSubscriptionPolicyInput;
+ if (residencyInput?.lk1ProductBinding?.policyProductId===RESIDENCY_PRODUCT_ID) {
+   try {
+-    const proof=validateResidencyQuoteContext(residencyInput.residencyContext,residencyInput.lk1ProductBinding.clientSubscriptionId,Date.now(),residencyInput.target,residencyInput.action);
++    const proof=validateResidencyBookingContext(residencyInput.residencyContext,residencyInput.lk1ProductBinding.clientSubscriptionId,Date.now(),residencyInput.target,residencyInput.action);
+     if (Object.keys(residencyInput.lk1Policy).some(k=>residencyInput.lk1Policy[k]!==proof.rule[k])
+       || residencyInput.usage?.freeFirstEvent?.covered===true) throw Error();
+   } catch {
+--- a/nodes/lk_subscription_price_preview_20260908_evaluate.js
++++ b/nodes/lk_subscription_price_preview_20260908_evaluate.js
+@@ -25,71 +25,23 @@
+     ? {url:'https://padlhub.su/api/internal/subscriptions/residency-booking-refresh',token} : null;
+ }
+ 
+-const RESIDENCY_TOURNAMENT_COMPATIBILITY = Object.freeze({adapterId:'LK1_RESIDENCY_BOOKING',contractVersion:2,
+-  capabilityDigest:'sha256:63be8d476b73583c8b80f55cf7016abe571a2b8159dbb7e8db2f07010f614104'});
+-
+-const residencyFprEventTypes = ['viva:direction:7291:type:839'];
+-const residencyFprDurations = [60, 90, 120];
+-const residencyProofId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(value);
+-const residencyDigest = value => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value);
+-const residencyInstant = value => {
+-  const time = typeof value === 'string' ? Date.parse(value) : NaN;
+-  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+-};
+-const exactResidencyFields = (object, keys) => object && typeof object === 'object' && !Array.isArray(object)
+-  && Object.keys(object).sort().join() === [...keys].sort().join();
+-const exactResidencyList = (actual, expected) => Array.isArray(actual) && actual.length === expected.length
+-  && expected.every((value, index) => actual[index] === value);
+-const fprBindingFields = ['publicationId','policyVersion','policyDigest','dictionaryRevision','effectiveAt','ruleId','externalEventTypeId'];
+-
+-function residencyFprBindingValid(value, target, purchaseVersion) {
+-  return exactResidencyFields(value, fprBindingFields) && [1,2].includes(purchaseVersion)
+-    && value.policyVersion === 3 && residencyProofId(value.publicationId) && residencyDigest(value.policyDigest)
+-    && residencyProofId(value.dictionaryRevision) && residencyProofId(value.ruleId)
+-    && target?.category === 'TOURNAMENT' && value.externalEventTypeId === target.externalEventTypeId
+-    && residencyFprEventTypes.includes(value.externalEventTypeId) && residencyFprDurations.includes(target.durationMinutes)
+-    && Number.isFinite(residencyInstant(value.effectiveAt))
+-    && residencyInstant(target.startsAt) >= residencyInstant(value.effectiveAt);
+-}
+-
+-function residencyExistingFprBinding(value, context, purchasedAt, now, target) {
+-  const fields = ['schemaVersion','subscriptionInstanceId','sourcePublicationId','sourcePolicyDigest','publicationId',
+-    'policyVersion','policyDigest','mappingId','dictionaryRevision','effectiveAt','ruleId','externalEventTypeIds',
+-    'durationMinutes','percentage'];
+-  if (!exactResidencyFields(value, fields) || value.schemaVersion !== 1
+-    || value.subscriptionInstanceId !== context.subscriptionInstanceId
+-    || value.sourcePublicationId !== context.evidence.publicationId || value.sourcePolicyDigest !== context.policyDigest
+-    || value.publicationId === value.sourcePublicationId || value.mappingId !== context.evidence.mappingId
+-    || !exactResidencyList(value.externalEventTypeIds, residencyFprEventTypes)
+-    || !exactResidencyList(value.durationMinutes, residencyFprDurations) || value.percentage !== 50) return null;
+-  const effectiveAt = residencyInstant(value.effectiveAt);
+-  if (!Number.isFinite(effectiveAt) || effectiveAt > now || purchasedAt >= effectiveAt) return null;
+-  const binding = Object.fromEntries(fprBindingFields.map(key => [key,
+-    key === 'externalEventTypeId' ? target.externalEventTypeId : value[key]]));
+-  return residencyFprBindingValid(binding, target, context.policy.policyVersion) ? binding : null;
+-}
+-
+ // Durable operation identity survives a lost response, entitlement expiry and flag-off.
+ // This is not an admission check; new provider writes still require the fresh context.
+ function residencyStoredBinding(quote, clientSubscriptionId) {
+   const keys=['providerProductId','subscriptionInstanceId','clientSubscriptionId','policyVersion','policyDigest','mappingId','publicationId','activeFrom','activeTo'];
+   const b=quote?.residencyBinding;
+-  if (b && Object.prototype.hasOwnProperty.call(b,'existingFpr')) keys.push('existingFpr');
+   if (!b || typeof b!=='object' || Array.isArray(b) || Object.keys(b).sort().join()!==[...keys].sort().join()
+     || b.providerProductId!==RESIDENCY_PRODUCT_ID || b.clientSubscriptionId!==clientSubscriptionId
+     || !Number.isSafeInteger(b.policyVersion) || b.policyVersion<1
+     || !/^sha256:[a-f0-9]{64}$/.test(b.policyDigest)
+-    || ['subscriptionInstanceId','clientSubscriptionId','mappingId','publicationId'].some(k=>!residencyProofId(b[k]))) return null;
++    || ['subscriptionInstanceId','clientSubscriptionId','mappingId','publicationId'].some(k=>typeof b[k]!=='string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(b[k]))) return null;
+   const from=Date.parse(b.activeFrom),to=Date.parse(b.activeTo);
+   if (!Number.isFinite(from) || !Number.isFinite(to) || new Date(from).toISOString()!==b.activeFrom
+     || new Date(to).toISOString()!==b.activeTo || ![30*86400000,30*86400000-1].includes(to-from)) return null;
+-  if (keys.includes('existingFpr') && (!residencyFprBindingValid(b.existingFpr,quote.target,b.policyVersion)
+-    || quote.rule?.tournamentDiscountPercent!==50 || b.existingFpr.publicationId===b.publicationId
+-    || from>=residencyInstant(b.existingFpr.effectiveAt) || residencyInstant(quote.target.startsAt)+quote.target.durationMinutes*60000>to)) return null;
+-  return Object.fromEntries(keys.map(k=>[k,k==='existingFpr'
+-    ? Object.fromEntries(fprBindingFields.map(field=>[field,b[k][field]])) : b[k]]));
+-}
+-
++  return Object.fromEntries(keys.map(k=>[k,b[k]]));
++}
++
++const RESIDENCY_TOURNAMENT_COMPATIBILITY = Object.freeze({"adapterId":"LK1_RESIDENCY_BOOKING","contractVersion":2,"capabilityDigest":"sha256:63be8d476b73583c8b80f55cf7016abe571a2b8159dbb7e8db2f07010f614104"});
+ function validateResidencyBookingContext(value, clientSubscriptionId, now, target = null, action = null) {
+   const fail = () => { throw new Error('RESIDENCY_BOOKING_CONTEXT_INVALID'); };
+   const obj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+@@ -100,7 +52,6 @@
+     const c=value.context, p=c.policy, i=c.instance, e=c.evidence, compatibility=value.runtimeCompatibility;
+     const rules=p.benefitRules.filter(r=>r.enabled);
+     const tournament=rules.find(r=>r.category==='TOURNAMENT');
+-    if (p.policyVersion===3 && (!tournament || !same(tournament.externalEventTypeIds,residencyFprEventTypes))) fail();
+     const expectedCompatibility=tournament ? RESIDENCY_TOURNAMENT_COMPATIBILITY : RESIDENCY_BOOKING_COMPATIBILITY;
+     const observed=instant(value.observedAt), until=instant(value.validUntil), purchase=instant(value.purchasedAt);
+     const expiry=purchase+30*86400000;
+@@ -159,32 +110,11 @@
+   } catch { fail(); }
+ }
+ 
+-function validateResidencyQuoteContext(value, clientSubscriptionId, now, target = null, action = null) {
+-  if (action !== 'BOOK_TOURNAMENT' || !target || !value?.existingFprBenefit) {
+-    return validateResidencyBookingContext(value,clientSubscriptionId,now,target,action);
+-  }
+-  const proof=validateResidencyBookingContext(value,clientSubscriptionId,now);
+-  if (proof.rule.tournamentDiscountPercent) {
+-    return validateResidencyBookingContext(value,clientSubscriptionId,now,target,action);
+-  }
+-  const existingFpr=residencyExistingFprBinding(value.existingFprBenefit,value.context,
+-    residencyInstant(value.purchasedAt),now,target);
+-  const startsAt=residencyInstant(target.startsAt);
+-  if (!existingFpr || target.resolutionSource!=='SERVER' || !residencyProofId(target.stationId)
+-    || startsAt<=now || startsAt<residencyInstant(proof.binding.activeFrom)
+-    || startsAt+target.durationMinutes*60000>residencyInstant(proof.binding.activeTo)) {
+-    throw new Error('RESIDENCY_BOOKING_CONTEXT_INVALID');
+-  }
+-  return {...proof,rule:{...proof.rule,tournamentDiscountPercent:50},
+-    binding:{...proof.binding,existingFpr}};
+-}
+-
+-
+ 
+ const residencyInput=msg._managedSubscriptionPolicyInput;
+ if (residencyInput?.lk1ProductBinding?.policyProductId===RESIDENCY_PRODUCT_ID) {
+   try {
+-    const proof=validateResidencyQuoteContext(residencyInput.residencyContext,residencyInput.lk1ProductBinding.clientSubscriptionId,Date.now(),residencyInput.target,residencyInput.action);
++    const proof=validateResidencyBookingContext(residencyInput.residencyContext,residencyInput.lk1ProductBinding.clientSubscriptionId,Date.now(),residencyInput.target,residencyInput.action);
+     if (Object.keys(residencyInput.lk1Policy).some(k=>residencyInput.lk1Policy[k]!==proof.rule[k])
+       || residencyInput.usage?.freeFirstEvent?.covered===true) throw Error();
+   } catch {
+--- a/nodes/lk_subscription_price_preview_20260908_router.js
++++ b/nodes/lk_subscription_price_preview_20260908_router.js
+@@ -456,71 +456,23 @@
+     ? {url:'https://padlhub.su/api/internal/subscriptions/residency-booking-refresh',token} : null;
+ }
+ 
+-const RESIDENCY_TOURNAMENT_COMPATIBILITY = Object.freeze({adapterId:'LK1_RESIDENCY_BOOKING',contractVersion:2,
+-  capabilityDigest:'sha256:63be8d476b73583c8b80f55cf7016abe571a2b8159dbb7e8db2f07010f614104'});
+-
+-const residencyFprEventTypes = ['viva:direction:7291:type:839'];
+-const residencyFprDurations = [60, 90, 120];
+-const residencyProofId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(value);
+-const residencyDigest = value => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value);
+-const residencyInstant = value => {
+-  const time = typeof value === 'string' ? Date.parse(value) : NaN;
+-  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+-};
+-const exactResidencyFields = (object, keys) => object && typeof object === 'object' && !Array.isArray(object)
+-  && Object.keys(object).sort().join() === [...keys].sort().join();
+-const exactResidencyList = (actual, expected) => Array.isArray(actual) && actual.length === expected.length
+-  && expected.every((value, index) => actual[index] === value);
+-const fprBindingFields = ['publicationId','policyVersion','policyDigest','dictionaryRevision','effectiveAt','ruleId','externalEventTypeId'];
+-
+-function residencyFprBindingValid(value, target, purchaseVersion) {
+-  return exactResidencyFields(value, fprBindingFields) && [1,2].includes(purchaseVersion)
+-    && value.policyVersion === 3 && residencyProofId(value.publicationId) && residencyDigest(value.policyDigest)
+-    && residencyProofId(value.dictionaryRevision) && residencyProofId(value.ruleId)
+-    && target?.category === 'TOURNAMENT' && value.externalEventTypeId === target.externalEventTypeId
+-    && residencyFprEventTypes.includes(value.externalEventTypeId) && residencyFprDurations.includes(target.durationMinutes)
+-    && Number.isFinite(residencyInstant(value.effectiveAt))
+-    && residencyInstant(target.startsAt) >= residencyInstant(value.effectiveAt);
+-}
+-
+-function residencyExistingFprBinding(value, context, purchasedAt, now, target) {
+-  const fields = ['schemaVersion','subscriptionInstanceId','sourcePublicationId','sourcePolicyDigest','publicationId',
+-    'policyVersion','policyDigest','mappingId','dictionaryRevision','effectiveAt','ruleId','externalEventTypeIds',
+-    'durationMinutes','percentage'];
+-  if (!exactResidencyFields(value, fields) || value.schemaVersion !== 1
+-    || value.subscriptionInstanceId !== context.subscriptionInstanceId
+-    || value.sourcePublicationId !== context.evidence.publicationId || value.sourcePolicyDigest !== context.policyDigest
+-    || value.publicationId === value.sourcePublicationId || value.mappingId !== context.evidence.mappingId
+-    || !exactResidencyList(value.externalEventTypeIds, residencyFprEventTypes)
+-    || !exactResidencyList(value.durationMinutes, residencyFprDurations) || value.percentage !== 50) return null;
+-  const effectiveAt = residencyInstant(value.effectiveAt);
+-  if (!Number.isFinite(effectiveAt) || effectiveAt > now || purchasedAt >= effectiveAt) return null;
+-  const binding = Object.fromEntries(fprBindingFields.map(key => [key,
+-    key === 'externalEventTypeId' ? target.externalEventTypeId : value[key]]));
+-  return residencyFprBindingValid(binding, target, context.policy.policyVersion) ? binding : null;
+-}
+-
+ // Durable operation identity survives a lost response, entitlement expiry and flag-off.
+ // This is not an admission check; new provider writes still require the fresh context.
+ function residencyStoredBinding(quote, clientSubscriptionId) {
+   const keys=['providerProductId','subscriptionInstanceId','clientSubscriptionId','policyVersion','policyDigest','mappingId','publicationId','activeFrom','activeTo'];
+   const b=quote?.residencyBinding;
+-  if (b && Object.prototype.hasOwnProperty.call(b,'existingFpr')) keys.push('existingFpr');
+   if (!b || typeof b!=='object' || Array.isArray(b) || Object.keys(b).sort().join()!==[...keys].sort().join()
+     || b.providerProductId!==RESIDENCY_PRODUCT_ID || b.clientSubscriptionId!==clientSubscriptionId
+     || !Number.isSafeInteger(b.policyVersion) || b.policyVersion<1
+     || !/^sha256:[a-f0-9]{64}$/.test(b.policyDigest)
+-    || ['subscriptionInstanceId','clientSubscriptionId','mappingId','publicationId'].some(k=>!residencyProofId(b[k]))) return null;
++    || ['subscriptionInstanceId','clientSubscriptionId','mappingId','publicationId'].some(k=>typeof b[k]!=='string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(b[k]))) return null;
+   const from=Date.parse(b.activeFrom),to=Date.parse(b.activeTo);
+   if (!Number.isFinite(from) || !Number.isFinite(to) || new Date(from).toISOString()!==b.activeFrom
+     || new Date(to).toISOString()!==b.activeTo || ![30*86400000,30*86400000-1].includes(to-from)) return null;
+-  if (keys.includes('existingFpr') && (!residencyFprBindingValid(b.existingFpr,quote.target,b.policyVersion)
+-    || quote.rule?.tournamentDiscountPercent!==50 || b.existingFpr.publicationId===b.publicationId
+-    || from>=residencyInstant(b.existingFpr.effectiveAt) || residencyInstant(quote.target.startsAt)+quote.target.durationMinutes*60000>to)) return null;
+-  return Object.fromEntries(keys.map(k=>[k,k==='existingFpr'
+-    ? Object.fromEntries(fprBindingFields.map(field=>[field,b[k][field]])) : b[k]]));
+-}
+-
++  return Object.fromEntries(keys.map(k=>[k,b[k]]));
++}
++
++const RESIDENCY_TOURNAMENT_COMPATIBILITY = Object.freeze({"adapterId":"LK1_RESIDENCY_BOOKING","contractVersion":2,"capabilityDigest":"sha256:63be8d476b73583c8b80f55cf7016abe571a2b8159dbb7e8db2f07010f614104"});
+ function validateResidencyBookingContext(value, clientSubscriptionId, now, target = null, action = null) {
+   const fail = () => { throw new Error('RESIDENCY_BOOKING_CONTEXT_INVALID'); };
+   const obj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+@@ -531,7 +483,6 @@
+     const c=value.context, p=c.policy, i=c.instance, e=c.evidence, compatibility=value.runtimeCompatibility;
+     const rules=p.benefitRules.filter(r=>r.enabled);
+     const tournament=rules.find(r=>r.category==='TOURNAMENT');
+-    if (p.policyVersion===3 && (!tournament || !same(tournament.externalEventTypeIds,residencyFprEventTypes))) fail();
+     const expectedCompatibility=tournament ? RESIDENCY_TOURNAMENT_COMPATIBILITY : RESIDENCY_BOOKING_COMPATIBILITY;
+     const observed=instant(value.observedAt), until=instant(value.validUntil), purchase=instant(value.purchasedAt);
+     const expiry=purchase+30*86400000;
+@@ -589,27 +540,6 @@
+         publicationId:e.publicationId,activeFrom:i.activeFrom,activeTo:i.activeTo},validUntil:until};
+   } catch { fail(); }
+ }
+-
+-function validateResidencyQuoteContext(value, clientSubscriptionId, now, target = null, action = null) {
+-  if (action !== 'BOOK_TOURNAMENT' || !target || !value?.existingFprBenefit) {
+-    return validateResidencyBookingContext(value,clientSubscriptionId,now,target,action);
+-  }
+-  const proof=validateResidencyBookingContext(value,clientSubscriptionId,now);
+-  if (proof.rule.tournamentDiscountPercent) {
+-    return validateResidencyBookingContext(value,clientSubscriptionId,now,target,action);
+-  }
+-  const existingFpr=residencyExistingFprBinding(value.existingFprBenefit,value.context,
+-    residencyInstant(value.purchasedAt),now,target);
+-  const startsAt=residencyInstant(target.startsAt);
+-  if (!existingFpr || target.resolutionSource!=='SERVER' || !residencyProofId(target.stationId)
+-    || startsAt<=now || startsAt<residencyInstant(proof.binding.activeFrom)
+-    || startsAt+target.durationMinutes*60000>residencyInstant(proof.binding.activeTo)) {
+-    throw new Error('RESIDENCY_BOOKING_CONTEXT_INVALID');
+-  }
+-  return {...proof,rule:{...proof.rule,tournamentDiscountPercent:50},
+-    binding:{...proof.binding,existingFpr}};
+-}
+-
+ 
+ const canonical = (() => {
+ // Category requested by the owner: individual/split with a Spanish trainer only.
+@@ -2521,12 +2451,7 @@
+     if (!config || msg.error || msg.statusCode!==200 || msg.method!=='POST'
+       || msg.url!==config.url || msg.responseUrl!==config.url) failure='RESIDENCY_BOOKING_CONTEXT_UNAVAILABLE';
+     else {
+-      try {
+-        if (pending.action==='BOOK_TOURNAMENT' && residencyFprEventTypes.includes(pending.target.externalEventTypeId)
+-          && (msg.payload?.fprBookingGate?.enabled!==true || !Number.isSafeInteger(msg.payload.fprBookingGate.revision)
+-            || msg.payload.fprBookingGate.revision<1)) failure='FPR_REQUOTE_REQUIRED';
+-        else validateResidencyQuoteContext(msg.payload,pending.id,Date.now(),pending.target,pending.action);
+-      }
++      try {validateResidencyBookingContext(msg.payload,pending.id,Date.now(),pending.target,pending.action);}
+       catch {failure='RESIDENCY_BOOKING_CONTEXT_INVALID';}
+     }
+   } catch {failure='RESIDENCY_BOOKING_CONTEXT_UNAVAILABLE';}
+@@ -3289,7 +3214,7 @@
+     return out(0);
+   }
+   let proof;
+-  try {proof=validateResidencyQuoteContext(evidence,id,Date.now(),target,action);}
++  try {proof=validateResidencyBookingContext(evidence,id,Date.now(),target,action);}
+   catch {quote(id,'UNAVAILABLE',null,0,0,'RESIDENCY_BOOKING_CONTEXT_INVALID');continue;}
+   if (!Number.isSafeInteger(ctx.basePriceMinor) || ctx.basePriceMinor<=0) return stop('BASE_PRICE_UNRESOLVED');
+   const percent=target.category==='GAME'?proof.rule.gameOverageDiscountPercent

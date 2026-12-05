@@ -17,6 +17,10 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node --test test/subscriptions-benefit-editor.test.mjs
       - run: npx ts-node test/residency-booking-policy.test.ts
+      - name: Validate the Variant B FPR publication and historical boundary
+        run: npx ts-node test/residency-fpr-d1.test.ts
+      - name: Validate the Variant B FPR admission scope
+        run: npx ts-node test/residency-fpr-booking-gate.test.ts
       - run: npx ts-node test/residency-provider-sync.test.ts
       - run: npx ts-node test/residency-financial-window.test.ts
       - run: npx ts-node test/residency-viva-reader.test.ts
@@ -37,6 +41,10 @@ jobs:
             sleep 1
           done
           exit 1
+      - name: Validate FPR v5 admission and recovery on isolated MongoDB
+        run: node -r ts-node/register --test test/residency-fpr-v5.mongodb.test.ts
+        env:
+          R3_ISOLATED_MONGO: mongodb://127.0.0.1:27017/?replicaSet=residency_test
       - run: npx ts-node test/residency-provider-sync.mongodb.test.ts
         env:
           RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
