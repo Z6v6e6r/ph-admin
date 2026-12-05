@@ -5,6 +5,7 @@ import { NotFoundException } from '@nestjs/common';
 import { MongoClient } from 'mongodb';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { TournamentsPersistenceService } from '../src/tournaments/tournaments-persistence.service';
+import { TournamentsService } from '../src/tournaments/tournaments.service';
 import { FPR_V5_COMPATIBILITY_DIGEST, FPR_V5_TOURNAMENT_CATEGORIES, classifyFprTournament, fprDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from '../src/tournaments/residency-fpr-v5';
 import { VivaAdminService, type VivaExerciseTypeCatalog } from '../src/integrations/viva/viva-admin.service';
 
@@ -136,6 +137,67 @@ test('Viva-only identification uses a verified stable event key and preserves th
   });
 });
 
+test('a Viva-only event uses the exact canonical CUP mapping and its current admission rules', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ db, effective, persistence, makeService, setPublication, call }) => {
+    const identity = { clientId: 'client-a', tenantKey: event.tenantKey, phoneNorm: '79990000001' };
+    const key = { operationId: 'native-bound-event', clientSubscriptionId: 'fixture-owned-right' };
+    const canonical = new TournamentsService(null as never, null as never, null as never, persistence,
+      null as never, null as never);
+    canonical.verifyCheckoutOwner = async () => identity as Awaited<ReturnType<TournamentsService['verifyCheckoutOwner']>>;
+    canonical.isFprNetworkWidget = tenant => tenant === event.tenantKey;
+    let rating = 1;
+    canonical.resolveTournamentAdmissionLevel = async () => ({ status: 'OK', ratingNumeric: rating });
+    const service = makeService(persistence, undefined, canonical);
+    const quote = () => service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+      FPR_V5_COMPATIBILITY_DIGEST, key, false, true);
+    const rejectsCode = (work: Promise<unknown>, code: string) => assert.rejects(work,
+      (error: { response?: { code?: string } }) => error.response?.code === code);
+    await effective.deleteOne({ id: event.tournamentId });
+    const scope = [[event.tenantKey, event.studioId, organizationId]];
+    const field = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS';
+    const previousScope = process.env[field];
+    process.env[field] = JSON.stringify(scope);
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = fprDigest([
+      FPR_V5_COMPATIBILITY_DIGEST, process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT,
+      'VIVA_STUDIO_ORGANIZATIONS_V1', scope, categoryIds]);
+    setPublication(true);
+    try {
+      await rejectsCode(quote(), 'FPR_VIVA_ONLY_ADMISSION_REQUIRED');
+      assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments(), 0);
+
+      // This row represents an authorized CUP organizer's explicit mapping and rules.
+      // The public checkout must not create it or infer those rules from Viva.
+      const ownerRow = { id: event.tournamentId, exerciseId: event.exerciseId, studioId: event.studioId,
+        name: 'Canonical tournament', slug: 'canonical-tournament', status: 'REGISTRATION',
+        gender: 'MIXED', accessLevels: ['3'], levelTolerance: 0, maxPlayers: 2, updatedAt: at(-3),
+        startsAt: exercise.timeFrom, endsAt: exercise.timeTo, participants: [], waitlist: [],
+        details: { booking: { vivaExerciseId: event.exerciseId, vivaStudioId: event.studioId,
+          vivaWidgetId: event.tenantKey } } };
+      await effective.insertOne({ ...ownerRow });
+      await rejectsCode(quote(), 'LEVEL_NOT_ALLOWED');
+
+      rating = 3;
+      assert.equal((await quote()).state, 'QUOTED');
+      await effective.insertOne({ ...ownerRow, id: 'conflicting-canonical-owner' });
+      await rejectsCode(quote(), 'TOURNAMENT_TARGET_AMBIGUOUS');
+      await effective.deleteOne({ id: 'conflicting-canonical-owner' });
+      await effective.updateOne({ id: event.tournamentId }, { $set: { 'details.booking.vivaWidgetId': 'other-widget' } });
+      await rejectsCode(quote(), 'TOURNAMENT_IDENTITY_MISMATCH');
+      await effective.updateOne({ id: event.tournamentId }, { $set: { 'details.booking.vivaWidgetId': event.tenantKey,
+        participants: [{ phone: '79990000002' }, { phone: '79990000003' }] } });
+      await rejectsCode(call(service, key.operationId), 'FPR_RULE_OR_CAPACITY_CHANGED');
+      assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments(), 0);
+      await effective.updateOne({ id: event.tournamentId }, { $set: { participants: [{ phone: '79990000002' }] } });
+      assert.equal((await call(service, key.operationId)).state, 'RESERVED');
+      const journal = await db.collection('tournament_fpr_v5_operations').findOne({});
+      assert.deepEqual(journal?.originalEvent, event);
+    } finally {
+      if (previousScope === undefined) delete process.env[field];
+      else process.env[field] = previousScope;
+    }
+  });
+});
+
 test('FPR attributes a body-loss booking only to the 201 Location on the original verified response', async (t) => {
   const viva = new VivaAdminService() as any;
   viva.resolveAccessToken = async () => 'fixture-viva-credential';
@@ -184,7 +246,8 @@ async function withFprFixture(run: (fixtureContext: {
   db: ReturnType<MongoClient['db']>;
   persistence: TournamentsPersistenceService;
   effective: ReturnType<ReturnType<MongoClient['db']>['collection']>;
-  makeService: (storage: TournamentsPersistenceService, provider?: Partial<VivaAdminService>) => TournamentCheckoutService;
+  makeService: (storage: TournamentsPersistenceService, provider?: Partial<VivaAdminService>,
+    canonical?: TournamentsService) => TournamentCheckoutService;
   call: (service: TournamentCheckoutService, operationId: string,
     options?: { exerciseId?: string; right?: string; abort?: boolean }) => ReturnType<TournamentCheckoutService['residencyFprV5']>;
   setPromo: (value: typeof promoFixture) => void;
@@ -242,8 +305,9 @@ async function withFprFixture(run: (fixtureContext: {
       return { updatedAt: row!.updatedAt, gender: 'ANY', accessLevels: [] };
     }
   };
-  const makeService = (storage: TournamentsPersistenceService, provider?: Partial<VivaAdminService>) => {
-    const service = new TournamentCheckoutService(authorities as never, storage, {
+  const makeService = (storage: TournamentsPersistenceService, provider?: Partial<VivaAdminService>,
+    canonical?: TournamentsService) => {
+    const service = new TournamentCheckoutService(canonical ?? authorities as never, storage, {
       ...provider,
       listExerciseTypes: async (options: unknown) => {
         assert.deepEqual(options, { studioScope: { studioId: event.studioId, organizationId } });
@@ -471,11 +535,11 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
     });
   });
 
-test('FPR keeps an ambiguous booking on hold even if a booking with the same actor and exercise appears',
+test('FPR reads the original key after full booking ACK loss without retrying or adopting an ambiguous booking',
   { skip: !fixture }, async () => {
-    await withFprFixture(async ({ persistence, makeService, call, setPublication }) => {
-      let bookingPosts = 0, paymentPosts = 0;
-      const service = makeService(persistence, {
+    await withFprFixture(async ({ db, effective, persistence, makeService, call, setPublication, retireMapping }) => {
+      let bookingPosts = 0, paymentPosts = 0, providerReads = 0;
+      const provider: Partial<VivaAdminService> = {
         createExerciseBooking: async () => {
           bookingPosts++;
           throw new Error('booking POST acknowledgement lost');
@@ -484,9 +548,13 @@ test('FPR keeps an ambiguous booking on hold even if a booking with the same act
           paymentPosts++;
           throw new Error('unexpected payment POST');
         },
-        readClientBookingHistory: async () => new Map([['ambiguous-id', { id: 'ambiguous-id', clientId: 'client-a',
-          exerciseId: event.exerciseId, studioId: event.studioId, isCancelled: false }]])
-      });
+        readClientBookingHistory: async () => {
+          providerReads++;
+          return new Map([['ambiguous-id', { id: 'ambiguous-id', clientId: 'client-a',
+            exerciseId: event.exerciseId, studioId: event.studioId, isCancelled: false }]]);
+        }
+      };
+      const service = makeService(persistence, provider);
       setPublication(true);
       const key = { operationId: 'lost-booking', clientSubscriptionId: 'fixture-owned-right' };
       const admitted = await call(service, key.operationId);
@@ -504,8 +572,35 @@ test('FPR keeps an ambiguous booking on hold even if a booking with the same act
       assert.equal((await dispatch('PAYMENT')).state, 'PENDING_CONFIRMATION');
       assert.equal((await call(service, original.operationId, { abort: true })).state, 'PENDING_CONFIRMATION');
       await assert.rejects(call(service, 'replacement-operation'), /Conflict/);
+      setPublication(false);
+      retireMapping(event.exerciseId);
+      const reopened = new TournamentsPersistenceService();
+      try {
+        const reader = makeService(reopened, provider);
+        const status = (request: unknown) => reader.reconcileFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+          request);
+        const expected = { state: 'PENDING_CONFIRMATION', code: 'FPR_ORIGINAL_STATE_UNVERIFIED' };
+        assert.deepEqual(await Promise.all([status(original), status(original), status(original)]),
+          [expected, expected, expected]);
+        await assert.rejects(status({ ...original, clientSubscriptionId: 'different-owned-right' }), /Conflict/);
+        for (const phase of ['BOOKING', 'PAYMENT']) {
+          assert.deepEqual(await reader.dispatchFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+            FPR_V5_COMPATIBILITY_DIGEST, { ...original, phase }), expected);
+        }
+        assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments(), 1);
+        const row = await effective.findOne({ id: event.tournamentId });
+        const pending = row?.details.booking.pendingJoinPayments;
+        assert.equal(pending.length, 1);
+        assert.equal(pending[0].ownerCommand.requestOperationId, original.operationId);
+        assert.equal(pending[0].state, 'PROVIDER_RESULT_UNKNOWN');
+        assert.ok(pending[0].providerCreateAttemptedAt);
+        assert.equal(pending[0].fprBookingId, undefined);
+        assert.equal(pending[0].fprPaymentAttemptedAt, undefined);
+        assert.deepEqual(row?.participants ?? [], []);
+      } finally { await reopened.onModuleDestroy(); }
       assert.equal(bookingPosts, 1);
       assert.equal(paymentPosts, 0);
+      assert.equal(providerReads, 0);
     });
   });
 
