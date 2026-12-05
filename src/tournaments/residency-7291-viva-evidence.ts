@@ -1,4 +1,4 @@
-import { type ResidencyEntryCommand, type ResidencyHistoricalZeroEvidence } from './residency-included-entry';
+import { type ResidencyEntryCancellation, type ResidencyEntryCommand, type ResidencyHistoricalZeroEvidence } from './residency-included-entry';
 import { providerPaymentInstant } from '../subscriptions/residency-provider-observation';
 
 export const VIVA_RESIDENT_DAY_SERVICE = 'a6aa8f5c-04da-41ef-b150-a32259fcb2e1';
@@ -18,6 +18,48 @@ function zonedInstant(value: unknown): ReturnType<typeof providerPaymentInstant>
   } catch {
     return undefined;
   }
+}
+
+/** A refunded zero transaction and the original cancelled booking are independent receipts. */
+export function readResidency7291Cancellation(command: ResidencyEntryCommand, bookingId: string,
+  transactionId: string, rawBooking: unknown, rawTransaction: unknown): ResidencyEntryCancellation | undefined {
+  const { clientId, activeFrom, target: { exerciseId, studioId, startsAt, basePriceMinor } } = command;
+  const booking = record(rawBooking);
+  const transaction = record(rawTransaction);
+  const settlement = record(booking?.bookingSettlement);
+  const line = single(transaction?.products);
+  const service = single(transaction?.purchasedServices);
+  const paidAt = zonedInstant(transaction?.paymentDate);
+  const cancelledAt = zonedInstant(booking?.cancelledAt);
+  const refundedAt = zonedInstant(transaction?.refundedAt);
+  if (!booking || !transaction || !paidAt || !cancelledAt || !refundedAt
+    || paidAt.floorMs < activeFrom || paidAt.floorMs >= startsAt
+    || BigInt(paidAt.exactNs) > BigInt(cancelledAt.exactNs) || BigInt(refundedAt.exactNs) < BigInt(cancelledAt.exactNs)
+    || booking.id !== bookingId || booking.transactionId !== transactionId || booking.exerciseId !== exerciseId
+    || record(booking.client)?.id !== clientId || record(booking.studio)?.id !== studioId
+    || record(booking.exerciseDirection)?.id !== 7291 || record(booking.exerciseType)?.id !== 839
+    || booking.isCancelled !== true || booking.cancelled === false || booking.visitConfirmed !== false
+    || booking.paymentType !== 'ONE_TIME' || booking.cost !== 0 || booking.clientSubscriptionId != null
+    || booking.freeVisitId != null || settlement?.status !== 'REFUNDED' || settlement.outstanding !== 0
+    || transaction.id !== transactionId || transaction.status !== 'REFUND'
+    || record(transaction.client)?.id !== clientId || record(transaction.paymentStudio)?.id !== studioId
+    || (transaction.currency !== undefined && transaction.currency !== 'RUB')
+    || transaction.paymentMethod !== 'NO_PAYMENT' || transaction.sum !== basePriceMinor
+    || transaction.discount !== basePriceMinor || transaction.toPay !== 0 || transaction.deposit !== 0
+    || transaction.refundSum !== 0 || !Array.isArray(transaction.transactionRefunds) || !transaction.transactionRefunds.length
+    || !Array.isArray(transaction.paymentLegs) || transaction.paymentLegs.length !== 0
+    || transaction.acquiringRrnCode != null || transaction.acquiringAuthCode != null
+    || (transaction.products !== undefined && (!line || line.id !== VIVA_RESIDENT_DAY_SERVICE || line.type !== 'SERVICE'
+      || !Array.isArray(line.paymentBookingIds) || line.paymentBookingIds.length !== 1 || line.paymentBookingIds[0] !== bookingId
+      || (line.clientBookingId != null && line.clientBookingId !== bookingId)
+      || (line.linkedExerciseId != null && line.linkedExerciseId !== exerciseId)))
+    || (transaction.appliedSubscriptionIds != null && (!Array.isArray(transaction.appliedSubscriptionIds)
+      || transaction.appliedSubscriptionIds.length !== 0))
+    || (service && (record(service.product)?.id !== VIVA_RESIDENT_DAY_SERVICE || service.bookingId !== bookingId
+      || service.cost !== 0 || (booking.clientOneTimeId != null && booking.clientOneTimeId !== service.oneTimeId)))
+    || (transaction.purchasedServices != null && (!Array.isArray(transaction.purchasedServices)
+      || (transaction.purchasedServices.length > 0 && !service)))) return;
+  return { bookingId, transactionId, cancelledAt: cancelledAt.floorMs, refundedAt: refundedAt.floorMs };
 }
 
 /** Builds evidence from independent, tenant-scoped Viva GETs and the same purchased instance. */

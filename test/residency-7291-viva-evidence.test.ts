@@ -2,7 +2,7 @@ import * as assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { Logger } from '@nestjs/common';
 import { MongoClient } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
@@ -10,7 +10,7 @@ import {
   RESIDENCY_ENTRY_INDEXES, ResidencyIncludedEntry,
   type ResidencyEntryCommand, type ResidencyEntryDocument
 } from '../src/tournaments/residency-included-entry';
-import { readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from '../src/tournaments/residency-7291-viva-evidence';
+import { readResidency7291Cancellation, readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from '../src/tournaments/residency-7291-viva-evidence';
 import { settleResidency7291, type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { TournamentsController } from '../src/tournaments/tournaments.controller';
@@ -82,6 +82,152 @@ test('reject incomplete, mismatched or nonzero Viva evidence before consuming 72
     { visitsAfter: { ...input.visitsAfter, visitsLeft: 29 } },
     { visitsAfter: { ...input.visitsAfter, subscriptionId: 'different-instance' } }
   ]) assert.equal(readResidency7291ZeroEvidence({ ...input, ...changed }), undefined);
+});
+
+function cancelledReadback() {
+  const paid = providerReadback(manual);
+  const cancelledAt = now + 60_000;
+  const refundedAt = cancelledAt + 500;
+  return {
+    cancelledAt, refundedAt,
+    booking: { ...paid.booking, isCancelled: true, cancelled: true, visitConfirmed: false,
+      cancelledAt: new Date(cancelledAt).toISOString(), bookingSettlement: { status: 'REFUNDED', outstanding: 0 } },
+    transaction: { ...paid.transaction, status: 'REFUND', refundSum: 0,
+      refundedAt: new Date(refundedAt).toISOString(), transactionRefunds: [{}], purchasedServices: [] }
+  };
+}
+
+function enableResidencyFixtureReads(t: TestContext) {
+  const previous = process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED;
+  process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'true';
+  t.after(() => {
+    if (previous === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = previous;
+  });
+}
+
+function activeRosterResponse(url: URL, init: RequestInit, rows: Array<Record<string, unknown>>) {
+  assert.equal(init.redirect, 'error');
+  assert.equal(url.searchParams.get('showCancelled'), 'false');
+  const response = Response.json({ content: rows, number: 0, totalPages: 1, totalElements: rows.length });
+  Object.defineProperty(response, 'url', { value: url.toString() });
+  return response;
+}
+
+test('only the exact cancelled zero booking and refunded transaction restore an included visit', () => {
+  const { booking, transaction, cancelledAt, refundedAt } = cancelledReadback();
+  const reconcile = (b: unknown, p: unknown) => readResidency7291Cancellation(manual, bookingId, transactionId, b, p);
+  assert.deepEqual(reconcile(booking, transaction), { bookingId, transactionId, cancelledAt, refundedAt });
+  for (const invalid of [
+    { isCancelled: false }, { cancelled: false }, { visitConfirmed: true },
+    { bookingSettlement: { status: 'PAID', outstanding: 0 } }, { exerciseId: 'other' },
+    { client: { id: 'foreign' } }, { transactionId: 'other' }, { clientSubscriptionId: manual.clientSubscriptionId }
+  ]) assert.equal(reconcile({ ...booking, ...invalid }, transaction), undefined);
+  for (const invalid of [
+    { id: 'other' }, { status: 'PAID' }, { refundSum: 1 }, { toPay: 1 }, { transactionRefunds: [] },
+    { refundedAt: new Date(cancelledAt - 1).toISOString() }, { paymentStudio: { id: 'foreign' } },
+    { products: [{ ...transaction.products[0], paymentBookingIds: ['other'] }] }
+  ]) assert.equal(reconcile(booking, { ...transaction, ...invalid }), undefined);
+});
+
+test('zero checkout uses the verified booking and phone from the active Viva roster', async (t) => {
+  enableResidencyFixtureReads(t);
+  const { booking } = providerReadback(manual);
+  const { studioId, basePriceMinor, exerciseId } = manual.target;
+  const viva = new VivaAdminService();
+  Object.assign(viva, {
+    resolveAccessToken: async () => 'synthetic-only-token',
+    getResolvedSettings: async () => ({ config: { baseUrl: 'https://api.vivacrm.ru' } })
+  });
+  let members: Array<Record<string, unknown>> = [];
+  let claims = 0;
+  let creates = 0;
+  t.mock.method(globalThis, 'fetch', async (address: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = new URL(String(address));
+    if (url.pathname === `/api/v1/exercises/${exerciseId}/bookings`) {
+      return activeRosterResponse(url, init, members);
+    }
+    if (url.pathname === '/api/v1/products/available/by-booking') {
+      return Response.json([{ id: VIVA_RESIDENT_DAY_SERVICE, productType: 'SERVICE', cost: basePriceMinor,
+        pricingDetails: [{ clientBookingId: bookingId }] }]);
+    }
+    if (url.pathname === `/api/v1/contracts/clients/${manual.clientId}`) return Response.json([]);
+    if (url.pathname === '/api/v1/transactions') {
+      assert.equal(init.method, 'POST');
+      assert.equal(init.redirect, 'error');
+      const body = JSON.parse(String(init.body));
+      assert.equal(body.clientId, manual.clientId);
+      assert.equal(body.paymentMethod, 'NO_PAYMENT');
+      assert.deepEqual(body.products[0].bookingIds, [bookingId]);
+      creates++;
+      return Response.json({ id: transactionId, status: 'WAITING' }, { status: 201 });
+    }
+    assert.fail('Checkout must not use the incomplete phone search');
+  });
+  const checkout = {
+    clientPhone: phone, clientId: manual.clientId, studioId, bookingIds: [bookingId],
+    exactResidencyService: true, paymentMethod: 'NO_PAYMENT' as const, amountMinor: 0, baseAmountMinor: basePriceMinor,
+    discountAmountMinor: basePriceMinor, discountReason: 'Fixture only', productId: VIVA_RESIDENT_DAY_SERVICE,
+    verifiedResidencyBooking: { ...booking, paymentType: 'ON_PLACE', settled: false, transactionId: null },
+    residencyZeroDispatch: { attemptId: 'f'.repeat(64), claim: async () => ++claims === 1,
+      recordNotStarted: async () => assert.fail('The write must either dispatch or fail before claim') }
+  };
+  const member = { id: bookingId, isCancelled: false, client: { id: manual.clientId, phone } };
+  for (const invalid of [[], [member, member], [{ ...member, isCancelled: true }],
+    [{ ...member, transactionId: 'another' }], [{ ...member, client: { id: 'foreign', phone } }],
+    [{ ...member, client: { id: manual.clientId, phone: '79999999999' } }]]) {
+    members = invalid;
+    await assert.rejects(() => viva.createBookingPaymentCheckout(checkout));
+  }
+  assert.equal(claims, 0);
+  assert.equal(creates, 0);
+  members = [member];
+  assert.equal((await viva.createBookingPaymentCheckout(checkout)).transactionId, transactionId);
+  await assert.rejects(() => viva.createBookingPaymentCheckout(checkout));
+  assert.equal(claims, 2);
+  assert.equal(creates, 1);
+});
+
+test('read-only cancellation quote and concurrent Mongo restoration preserve the original operation', async () => {
+  assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri), 'requires disposable loopback Mongo');
+  const mongo = await MongoClient.connect(uri);
+  const db = mongo.db('residency_7291_restore_test_' + randomUUID().replaceAll('-', ''));
+  const entries = db.collection<ResidencyEntryDocument>('residency_included_entries');
+  try {
+    await entries.createIndexes(RESIDENCY_ENTRY_INDEXES);
+    const store = await ResidencyIncludedEntry.connect(entries);
+    const peer = await ResidencyIncludedEntry.connect(entries);
+    const paid = readResidency7291ZeroEvidence(providerReadback(manual));
+    assert.ok(paid);
+    assert.equal(await store.recordHistoricalSettlement(manual, paid), true);
+    const next = later(manual);
+    const { booking, transaction, refundedAt } = cancelledReadback();
+    const at = refundedAt + 1;
+    const readCancellation = async (original: ResidencyEntryCommand, b: string, t: string) =>
+      readResidency7291Cancellation(original, b, t, booking, transaction);
+    assert.equal(await store.quote(next, now, at), 79000);
+    assert.equal(await store.quote(next, now, at, async () => 'UNVERIFIED'), null);
+    assert.equal(await store.restoreCancelledEntry(next, async () => 'UNVERIFIED', at), false);
+    assert.equal(await store.quote(next, now, at, readCancellation), 0);
+    assert.equal((await entries.findOne({}))?.entry?.phase, 'CONSUMED', 'quote must stay read-only');
+
+    await Promise.all([store.restoreCancelledEntry(next, readCancellation, at),
+      peer.restoreCancelledEntry(next, readCancellation, at)]);
+    const restored = await entries.findOne({});
+    assert.equal(restored?.entry, undefined);
+    assert.equal(restored?.history.status, 'UNUSED');
+    assert.equal(restored?.refusals.length, 1);
+    assert.equal(restored?.refusals[0].cancellation?.transactionId, transactionId);
+    assert.equal(restored?.operationKeys.length, 2);
+    assert.equal((await store.reserve(manual, at)).kind, 'REFUSED');
+    assert.equal(await store.recordHistoricalSettlement(manual, paid), false);
+    const rival = { ...next, requestOperationId: 'rival-request', ownerOperationId: 'rival-owner' };
+    const race = await Promise.all([store.reserve(next, at, 0), peer.reserve(rival, at, 0)]);
+    assert.deepEqual(race.map(r => r.kind).sort(), ['ENTRY_PENDING', 'INCLUDED']);
+  } finally {
+    await db.dropDatabase();
+    await mongo.close();
+  }
 });
 
 test('7291 validates the linked receipt before confirm or accepting a cash settlement', async (t) => {
@@ -317,6 +463,7 @@ test('zero dispatch can resume only a durable post-claim no-send for the same bo
 });
 
 test('zero preflight can resume the same booking, but a claimed create or confirm is never resent', { timeout: 15_000 }, async (t) => {
+  enableResidencyFixtureReads(t);
   assert.ok(uri && /^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri), 'requires disposable loopback Mongo');
   const [first, second] = await Promise.all([MongoClient.connect(uri), MongoClient.connect(uri)]);
   const db = first.db('residency_7291_payment_fence_' + randomUUID().replaceAll('-', ''));
@@ -371,7 +518,8 @@ test('zero preflight can resume the same booking, but a claimed create or confir
   t.mock.method(globalThis, 'fetch', async (address: RequestInfo | URL, init: RequestInit = {}) => {
     const url = new URL(String(address));
     switch (`${init.method ?? 'GET'} ${url.pathname}`) {
-      case 'GET /api/v2/search/clients': return Response.json({ content: [{ id: manual.clientId, phone }] });
+      case `GET /api/v1/exercises/${manual.target.exerciseId}/bookings`:
+        return activeRosterResponse(url, init, [{ id: bookingId, isCancelled: false, client: { id: manual.clientId, phone } }]);
       case 'POST /api/v1/products/available/by-booking':
         return Response.json([{ id: VIVA_RESIDENT_DAY_SERVICE, productType: 'SERVICE', cost: manual.target.basePriceMinor,
           pricingDetails: [{ clientBookingId: bookingId }] }]);

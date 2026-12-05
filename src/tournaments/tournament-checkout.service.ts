@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
-import { ResidencyIncludedEntry, type ResidencyEntryCommand } from './residency-included-entry';
-import { VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
+import { ResidencyIncludedEntry, type ReadResidencyEntryCancellation, type ResidencyEntryCommand } from './residency-included-entry';
+import { readResidency7291Cancellation, VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
 import { readResidency7291Attempt, settleResidency7291 } from './residency-7291-checkout';
 import { ResidencyProviderSyncService } from '../subscriptions/residency-provider-sync.service';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
@@ -650,7 +650,7 @@ export class TournamentCheckoutService {
       activeFrom: right.activeFrom, activeTo: right.activeTo, requestOperationId: operationId, ownerOperationId: operationId, target };
     const { quota } = await this.persistence.residency7291Collections();
     const ledger = await ResidencyIncludedEntry.connect(quota);
-    const amountMinor = await ledger.quote(command, effectiveAt);
+    const amountMinor = await ledger.quote(command, effectiveAt, Date.now(), this.readCancelledResidencyEntry);
     const studio = amountMinor === null ? undefined
       : await this.vivaAdmin?.readResidency7291Studio(target.studioId).catch(() => undefined);
     return await residency7291AdmissionDeadline(context, clientSubscriptionId, target.basePriceMinor) !== admissionDeadlineMs
@@ -658,6 +658,18 @@ export class TournamentCheckoutService {
       || amountMinor === null || !studio || (amountMinor > 0 && !studio.onlinePaymentEnabled)
       ? { state: 'PENDING_CONFIRMATION' } : { state: 'READY', amountMinor, included: amountMinor === 0 };
   }
+
+  private readonly readCancelledResidencyEntry: ReadResidencyEntryCancellation = async (original, bookingId, transactionId) => {
+    const provider = this.vivaAdmin;
+    if (!provider) return 'UNVERIFIED';
+    const transaction = await provider.readTournamentCopayTransaction(transactionId).catch(() => undefined);
+    if (!record(transaction) || transaction.id !== transactionId) return 'UNVERIFIED';
+    if (transaction.status === 'PAID') return;
+    if (transaction.status !== 'REFUND') return 'UNVERIFIED';
+    const booking = await provider.readResidency7291Booking({ clientId: original.clientId,
+      exerciseId: original.target.exerciseId, bookingId }).catch(() => undefined);
+    return readResidency7291Cancellation(original, bookingId, transactionId, booking, transaction) ?? 'UNVERIFIED';
+  };
 
   async residency7291(ref: string, auth: string | undefined, token: string | undefined, body: unknown): Promise<Row> {
     const effectiveAt = this.residency7291EffectiveAt();
@@ -746,6 +758,10 @@ export class TournamentCheckoutService {
     };
     const readAdmission = async () => !!await readActiveAdmission();
     const ledger = await ResidencyIncludedEntry.connect(quota);
+    if (newDispatchEnabled && (!prior || prior.stage === 'UNPRICED')
+      && !await ledger.restoreCancelledEntry(command, this.readCancelledResidencyEntry)) {
+      return { state: 'PENDING_CONFIRMATION', ...request };
+    }
     if (newDispatchEnabled && !prior) {
       const currentPrice = await ledger.quote(command, effectiveAt);
       if (currentPrice === null) return { state: 'PENDING_CONFIRMATION', ...request };
