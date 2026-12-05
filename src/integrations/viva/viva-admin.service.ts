@@ -144,6 +144,7 @@ export interface VivaAdminBookingPaymentCheckoutInput {
   dispatchBeforeMs?: number;
   beforeResidencyDispatch?: () => Promise<boolean>;
   residencyZeroDispatch?: VivaResidencyZeroDispatch;
+  verifiedResidencyBooking?: Record<string, unknown>;
   amountMinor: number;
   baseAmountMinor: number;
   discountAmountMinor: number;
@@ -606,22 +607,26 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  async readActiveExerciseBookings(exerciseId: string): Promise<Record<string, unknown>[]> {
+  async readActiveExerciseBookings(exerciseId: string, residencyReadDeadline?: number): Promise<Record<string, unknown>[]> {
     const unavailable = () => new ServiceUnavailableException({ code: 'VIVA_ROSTER_UNAVAILABLE' });
     const size = 100;
     const records: Record<string, unknown>[] = [];
     try {
-      const token = await this.resolveAccessToken();
-      if (!token) throw unavailable();
-      const { config } = await this.getResolvedSettings();
+      let read: (path: string) => Promise<unknown>;
+      if (residencyReadDeadline !== undefined) {
+        read = await this.residencyAdminReader(residencyReadDeadline);
+      } else {
+        const token = await this.resolveAccessToken();
+        if (!token) throw unavailable();
+        const { config } = await this.getResolvedSettings();
+        read = path => this.fetchAdminJson(path, token, config.baseUrl);
+      }
       const path = `/api/v1/exercises/${encodeURIComponent(exerciseId)}/bookings`;
       let expectedTotal: number | undefined;
       let expectedPages: number | undefined;
       // Bound the provider work and refuse partial snapshots.
       for (let page = 0; page < 5; page += 1) {
-        const payload = await this.fetchAdminJson(
-          `${path}?showCancelled=false&page=${page}&size=${size}`, token, config.baseUrl
-        );
+        const payload = await read(`${path}?showCancelled=false&page=${page}&size=${size}`);
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw unavailable();
         const { content, number, totalElements, totalPages } = payload as {
           content?: unknown; number?: unknown; totalElements?: unknown; totalPages?: unknown;
@@ -1564,12 +1569,11 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
     const resolved = await this.getResolvedSettings();
     trace?.enter('CLIENT');
-    const client = await this.resolveAdminClient({
-      token,
-      baseUrl: resolved.config.baseUrl,
-      phone: clientPhone,
-      clientId: this.normalizeOptional(input.clientId),
-      requireExactOwner: exactResidencyCheckout
+    const bookedClient = input.verifiedResidencyBooking === undefined ? undefined
+      : await this.resolveResidencyZeroBookingClient(input, bookingIds[0], studioId, clientPhone);
+    const client = bookedClient ?? await this.resolveAdminClient({
+      token, baseUrl: resolved.config.baseUrl, phone: clientPhone,
+      clientId: this.normalizeOptional(input.clientId), requireExactOwner: exactResidencyCheckout
     });
     if (!client || (exactResidencyCheckout && client.id !== input.clientId)) {
       throw new BadRequestException('Viva client was not found by checkout phone');
@@ -1837,6 +1841,48 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       );
       return undefined;
     }
+  }
+
+  private async resolveResidencyZeroBookingClient(input: VivaAdminBookingPaymentCheckoutInput,
+    bookingId: string, studioId: string, phone: string): Promise<VivaAdminClientResolution | undefined> {
+    // The owner checkout already re-read this exact unpaid booking from Viva.
+    // Search result rows can omit the phone even when the booking carries it.
+    const booking = input.verifiedResidencyBooking!;
+    const client = this.isRecord(booking.client) ? booking.client : undefined;
+    if (input.paymentMethod !== 'NO_PAYMENT' || input.exactResidencyService !== true || !input.residencyZeroDispatch
+      || !input.clientId || !client || client.id !== input.clientId || booking.id !== bookingId
+      || typeof booking.exerciseId !== 'string' || !booking.exerciseId
+      || providerObject(booking.studio)?.id !== studioId
+      || providerObject(booking.exerciseDirection)?.id !== 7291 || providerObject(booking.exerciseType)?.id !== 839
+      || booking.isCancelled !== false || booking.cancelled === true || booking.canceled === true
+      || booking.settled !== false || booking.transactionId != null
+      || booking.clientSubscriptionId !== null || booking.freeVisitId !== null) {
+      throw new BadRequestException('Viva Residency booking owner could not be verified');
+    }
+    let bookedPhone = this.extractClientPhone(client);
+    if (!bookedPhone) {
+      const readDeadline = Math.min(input.dispatchBeforeMs ?? Infinity, Date.now() + 8000);
+      const roster = await this.readActiveExerciseBookings(booking.exerciseId, readDeadline).catch(() => undefined);
+      const matches = roster?.filter(member => member.id === bookingId);
+      if (matches?.length === 1) {
+        const member = matches[0];
+        const rosterClient = this.isRecord(member.client) ? member.client : undefined;
+        if (rosterClient?.id !== input.clientId || member.isCancelled !== false
+          || member.cancelled === true || member.canceled === true
+          || ['CANCELLED', 'CANCELED'].includes(String(member.status ?? '').toUpperCase())
+          || member.transactionId != null || member.clientSubscriptionId != null || member.freeVisitId != null
+          || (member.exerciseId != null && member.exerciseId !== booking.exerciseId)
+          || (member.studio != null && (!this.isRecord(member.studio) || member.studio.id !== studioId))) {
+          throw new BadRequestException('Viva Residency roster booking did not match checkout');
+        }
+        bookedPhone = this.extractClientPhone(rosterClient);
+      } else if (roster) {
+        throw new BadRequestException('Viva Residency booking was not found uniquely in the active roster');
+      }
+    }
+    if (bookedPhone === undefined) return undefined;
+    if (bookedPhone !== phone) throw new BadRequestException('Viva Residency booking phone did not match checkout');
+    return { id: input.clientId, phone: bookedPhone };
   }
 
   private async resolveAdminClient(input: {

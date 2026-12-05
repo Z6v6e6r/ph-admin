@@ -270,6 +270,7 @@ export async function settleResidency7291(input: {
       studioId: command.target.studioId, bookingIds: [originalBookingId], paymentMethod: included ? 'NO_PAYMENT' : 'SMS',
       amountMinor, baseAmountMinor: command.target.basePriceMinor, discountAmountMinor: command.target.basePriceMinor - amountMinor,
       discountReason, productId: VIVA_RESIDENT_DAY_SERVICE, exactResidencyService: true,
+      ...(included && { verifiedResidencyBooking: booking }),
       residencyZeroDispatch, dispatchBeforeMs: input.dispatchDeadlineMs,
       beforeResidencyDispatch: input.beforeProviderDispatch }).catch(() => undefined);
     if (!checkout?.transactionId) return pending;

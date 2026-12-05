@@ -64,7 +64,8 @@ export interface ResidencyEntryDocument extends ResidencyEntryInstance {
   _id: string;
   history: { status: 'UNUSED' | 'USED'; evidenceRef: string };
   entry?: EntryAttempt;
-  refusals: Array<{ requestOperationId: string; ownerOperationId: string; evidenceRef: string }>;
+  refusals: Array<{ requestOperationId: string; ownerOperationId: string; evidenceRef: string;
+    cancellation?: ResidencyEntryCancellation & { settlementEvidenceRef: string } }>;
   operationKeys: string[];
 }
 
@@ -101,6 +102,17 @@ export interface ResidencyBookingRefusal {
   transactionsCreated: 0;
   subscriptionVisitCount: 0;
 }
+
+export interface ResidencyEntryCancellation {
+  bookingId: string;
+  transactionId: string;
+  cancelledAt: number;
+  refundedAt: number;
+}
+
+export type ReadResidencyEntryCancellation = (
+  original: ResidencyEntryCommand, bookingId: string, transactionId: string
+) => Promise<ResidencyEntryCancellation | 'UNVERIFIED' | undefined>;
 
 function instanceKey(instance: ResidencyEntryInstance): string {
   return createHash('sha256').update(JSON.stringify([
@@ -229,13 +241,58 @@ export class ResidencyIncludedEntry {
     }
   }
 
-  async quote(command: ResidencyEntryCommand, effectiveAt: number, now = Date.now()): Promise<number | null> {
+  async quote(command: ResidencyEntryCommand, effectiveAt: number, now = Date.now(),
+    readCancellation?: ReadResidencyEntryCancellation): Promise<number | null> {
     if (!validCommand(command) || !withinWindow(command, now) || !Number.isSafeInteger(effectiveAt) || now < effectiveAt) return null;
     const row = await this.entries.findOne({ _id: instanceKey(command) }, readOptions);
     if (!row) return command.activeFrom >= effectiveAt ? 0 : null;
     const decision = classify(row, command);
     if (!decision) return 0;
+    if (decision.kind === 'HALF_PRICE' && readCancellation) {
+      const cancellation = await this.readCancelledEntry(row, command, readCancellation, now);
+      if (cancellation === 'UNVERIFIED') return null;
+      if (cancellation) return 0;
+    }
     return decision.kind === 'INCLUDED' || decision.kind === 'HALF_PRICE' ? decision.amountMinor : null;
+  }
+
+  async restoreCancelledEntry(command: ResidencyEntryCommand,
+    readCancellation: ReadResidencyEntryCancellation, now = Date.now()): Promise<boolean> {
+    if (!validCommand(command) || !withinWindow(command, now)) return false;
+    const row = await this.entries.findOne({ _id: instanceKey(command) }, readOptions);
+    if (classify(row, command)?.kind !== 'HALF_PRICE') return true;
+    const candidate = await this.readCancelledEntry(row, command, readCancellation, now);
+    if (candidate === 'UNVERIFIED') return false;
+    if (!candidate) return true;
+    const { original, cancellation, settlementEvidenceRef } = candidate;
+    await this.entries.updateOne({
+      ...this.where(original, 'CONSUMED'), 'history.status': 'USED',
+      'entry.bookingId': cancellation.bookingId, 'entry.transactionId': cancellation.transactionId,
+      'entry.zeroEvidenceRef': settlementEvidenceRef
+    }, {
+      $set: { 'history.status': 'UNUSED' },
+      $unset: { entry: '' },
+      $push: { refusals: { requestOperationId: original.requestOperationId, ownerOperationId: original.ownerOperationId,
+        evidenceRef: '7291-viva-cancelled-and-refunded', cancellation: { ...cancellation, settlementEvidenceRef } } }
+    }, { writeConcern });
+    return true;
+  }
+
+  private async readCancelledEntry(row: ResidencyEntryDocument | null, command: ResidencyEntryCommand,
+    readCancellation: ReadResidencyEntryCancellation, now: number) {
+    const entry = row?.entry;
+    if (!row || !bindsInstance(row, command) || row.history.status !== 'USED'
+      || entry?.phase !== 'CONSUMED' || !entry.bookingId || !entry.transactionId || !entry.zeroEvidenceRef) return;
+    const original = { ...command, target: entry.target,
+      requestOperationId: entry.requestOperationId, ownerOperationId: entry.ownerOperationId };
+    if (!validCommand(original)) return;
+    const cancellation = await readCancellation(original, entry.bookingId, entry.transactionId);
+    if (cancellation === 'UNVERIFIED') return cancellation;
+    if (!cancellation || cancellation.bookingId !== entry.bookingId || cancellation.transactionId !== entry.transactionId
+      || !Number.isSafeInteger(cancellation.cancelledAt) || !Number.isSafeInteger(cancellation.refundedAt)
+      || cancellation.cancelledAt < original.activeFrom
+      || cancellation.refundedAt < cancellation.cancelledAt || cancellation.refundedAt > now) return;
+    return { original, cancellation, settlementEvidenceRef: entry.zeroEvidenceRef };
   }
 
   /** Automatic initialization is limited to verified new terms on or after the launch boundary. */
