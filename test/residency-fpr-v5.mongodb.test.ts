@@ -285,7 +285,10 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
           throw new Error('provider committed but the HTTP response was lost');
         },
         readClientBookingHistory: async () => booking ? new Map([[bookingId, booking]]) : new Map(),
-        readTournamentCopayTransaction: async id => { assert.equal(id, transactionId); return transaction; }
+        readTournamentCopayTransaction: async id => {
+          assert.equal(id, transactionId);
+          return transaction ? { status: 200, data: transaction } : undefined;
+        }
       };
       const main = makeService(persistence, provider);
       const key = { operationId: 'dispatch-original', clientSubscriptionId: 'fixture-owned-right' };
@@ -314,6 +317,12 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
       await Promise.all(Array.from({ length: 5 }, () => dispatch(main, 'PAYMENT')));
       assert.equal(paymentPosts, 1);
       assert.deepEqual(await readback(main), { state: 'PAYMENT_PENDING', bookingId, transactionId });
+      transaction!.cardPaymentInfo = { status: 'PENDING', paymentUrl: 'https://pay.vivacrm.ru/fixture' };
+      transaction!.paymentDueDate = at(0.5);
+      assert.deepEqual(await readback(main), { state: 'PAYMENT_PENDING', bookingId, transactionId, toPayMinor: 5500,
+        paymentUrl: 'https://pay.vivacrm.ru/fixture', paymentExpiresAt: at(0.5) });
+      transaction!.cardPaymentInfo.paymentUrl = 'https://example.test/fixture';
+      assert.deepEqual(await readback(main), { state: 'PAYMENT_PENDING', bookingId, transactionId });
 
       setPublication(false);
       retireMapping(exerciseId);
@@ -328,6 +337,9 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
         transaction!.discountReason = 'different-operation';
         assert.equal((await readback(rebooted)).state, 'PENDING_CONFIRMATION');
         transaction!.discountReason = correlation;
+        transaction!.transactionStatus = { transactionStatus: 'UNPAID' };
+        assert.equal((await readback(rebooted)).state, 'PENDING_CONFIRMATION');
+        delete transaction!.transactionStatus;
         const terminal = { state: 'COMPLETED', bookingId, transactionId };
         process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_RECOVERY_ENABLED = 'true';
         try { assert.deepEqual(await rebooted.reconcilePendingFprPayments(), { checked: 1, completed: 1 }); }

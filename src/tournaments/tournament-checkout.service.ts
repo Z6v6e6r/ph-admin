@@ -1020,14 +1020,40 @@ export class TournamentCheckoutService {
     if (!id(transactionId) || !agree(aliases, transactionId, true)) return fprUnverified;
     const raw = await this.vivaAdmin.readTournamentCopayTransaction(transactionId).catch(() => undefined);
     const transaction = record(raw) && record(raw.data) ? raw.data : raw;
-    if (!record(transaction) || (record(raw) && hasCancellationOrRefund(raw))
+    if (!record(raw) || !record(transaction) || hasCancellationOrRefund(raw)) return fprUnverified;
+    const rows = raw === transaction ? [transaction] : [raw, transaction];
+    const states = rows.flatMap(row => {
+      const nested = row.transactionStatus;
+      const status = row === raw && raw !== transaction && Number.isInteger(row.status) ? undefined : row.status;
+      return [status, row.state, row.paymentStatus,
+        ...(record(nested) ? [nested.transactionStatus, nested.status] : [nested])];
+    }).filter(state => state != null);
+    const state = states[0];
+    if (!['WAITING', 'UNPAID', 'PENDING', 'PAID'].includes(state) || !agree(states, state, true)
+      || !agree(rows.flatMap(row => [row.id, row.transactionId]), transactionId, true)
       || !this.matchesFprTransaction(transaction, saved.admission, event, clientId, operation.fprBookingId,
         transactionId, this.fprPaymentCorrelation(saved.ownerOperationId))) return fprUnverified;
-    const state = transaction.transactionStatus?.transactionStatus ?? transaction.transactionStatus ?? transaction.status;
     if (!operation.providerTransactionId && !await this.persistence.updateFprDispatch(event.tournamentId, operation, {
       phase: 'PAYMENT_ACK', bookingId: operation.fprBookingId, transactionId
     })) return fprUnverified;
-    if (state !== 'PAID') return { state: 'PAYMENT_PENDING', bookingId: operation.fprBookingId, transactionId };
+    if (state !== 'PAID') {
+      const view = { state: 'PAYMENT_PENDING', bookingId: operation.fprBookingId, transactionId };
+      const card = transaction.cardPaymentInfo;
+      const due = Date.parse(transaction.paymentDueDate);
+      if (booking.settled === true || (booking.bookingSettlement as Row | undefined)?.status === 'PAID'
+        || !record(card) || !(card.status === 'PENDING' || (state === 'WAITING' && card.status === 'NEW'))
+        || typeof card.paymentUrl !== 'string' || !Number.isFinite(due) || due <= Date.now()) return view;
+      try {
+        const url = new URL(card.paymentUrl);
+        if (url.origin === 'https://pay.vivacrm.ru' && !url.username && !url.password) {
+          return { ...view, paymentUrl: url.toString(), paymentExpiresAt: new Date(due).toISOString(),
+            toPayMinor: saved.admission.priceMinor };
+        }
+      } catch {
+        // An unsettled payment does not need a navigation URL to remain recoverable.
+      }
+      return view;
+    }
     const completed = await this.persistence.completeTournamentCheckout(event.tournamentId,
       { ...operation, providerTransactionId: transactionId }, operation.fprBookingId, true);
     return completed ? { state: 'COMPLETED', bookingId: operation.fprBookingId, transactionId } : fprUnverified;
@@ -1111,9 +1137,7 @@ export class TournamentCheckoutService {
     bookingId: string, transactionId: string, correlation: string) {
     const item = Array.isArray(transaction.products) && transaction.products.length === 1
       && record(transaction.products[0]) ? transaction.products[0] : undefined;
-    const state = transaction.transactionStatus?.transactionStatus ?? transaction.transactionStatus ?? transaction.status;
-    return item && ['UNPAID', 'PENDING', 'PAID'].includes(state)
-      && !hasCancellationOrRefund(transaction) && !hasCancellationOrRefund(item)
+    return item && !hasCancellationOrRefund(transaction) && !hasCancellationOrRefund(item)
       && (transaction.refundSum == null || transaction.refundSum === 0)
       && (transaction.transactionRefunds == null
         || (Array.isArray(transaction.transactionRefunds) && transaction.transactionRefunds.length === 0))
