@@ -28679,7 +28679,7 @@
 
     function createFprExceptionEditor(api, exerciseId, tournamentId, canWrite, isCurrent) {
       var root = document.createElement('section');
-      root.className = 'phab-admin-community-field phab-admin-community-field--wide';
+      root.className = 'phab-admin-community-form-field phab-admin-community-form-field-wide';
       var title = document.createElement('h3');
       title.textContent = 'Исключение ФПР';
       root.appendChild(title);
