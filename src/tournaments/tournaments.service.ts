@@ -6355,12 +6355,14 @@ export class TournamentsService {
     if (!body || typeof body.expectedRevision !== 'number' || !Number.isSafeInteger(body.expectedRevision)
       || body.expectedRevision < 0 || body.expectedRevision >= Number.MAX_SAFE_INTEGER
       || typeof body.excluded !== 'boolean' || typeof body.reason !== 'string'
-      || body.reason.trim().length === 0 || body.reason.trim().length > 500) {
+      || body.reason.trim().length === 0 || body.reason.trim().length > 500
+      || (body.previousEventDigest !== undefined &&
+        (typeof body.previousEventDigest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(body.previousEventDigest)))) {
       throw new BadRequestException({ code: 'FPR_EXCEPTION_INVALID' });
     }
     const target = await this.readFprAdminTarget(exerciseId, user, 'tournaments:write');
     return this.tournamentsPersistence.writeFprException({ ...target, tournamentId: target.tournament.id },
-      target.mappingChecks, body.expectedRevision, body.excluded, body.reason.trim(), user.id);
+      target.mappingChecks, body.expectedRevision, body.excluded, body.reason.trim(), user.id, body.previousEventDigest);
   }
 
   private async readFprAdminTarget(exerciseId: string, user: RequestUser, permission: 'tournaments:read' | 'tournaments:write') {

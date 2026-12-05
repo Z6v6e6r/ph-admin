@@ -1,4 +1,4 @@
-import { FprAdmission, FprEvent, FprException, FprRequest, fprEventDigest, fprOperationKey, fprRequestDigest } from './residency-fpr-v5';
+import { FprAdmission, FprEvent, FprException, FprOperationIdentity, FprRequest, fprEventDigest, fprOperationKey, fprRequestDigest } from './residency-fpr-v5';
 import type { ResidencyEntryDocument } from './residency-included-entry';
 import type { Residency7291Attempt } from './residency-7291-checkout';
 import { readJoinTransition, readOrganizerTransition } from './tournament-chat-read.contract';
@@ -761,6 +761,8 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     const collection = await this.collection(false);
     await collection.updateOne({ ...this.buildIdFilter(id), 'details.booking.pendingJoinPayments': { $elemMatch: {
       transactionId: operation.transactionId, phone: operation.phone, clientId: operation.clientId,
+      ...(operation.ownerCommand?.kind === 'FPR_V5' ? { widgetId: operation.widgetId,
+        exerciseId: operation.exerciseId, studioId: operation.studioId } : {}),
       ownerCommand: operation.ownerCommand, state: 'PROVIDER_CREATE_PENDING',
       providerCreateAttemptedAt: { $exists: false }, providerTransactionId: { $exists: false },
       providerBookingId: { $exists: false }, ownerReceipt: { $exists: false }
@@ -1061,15 +1063,21 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
   }
 
   async writeFprException(event: FprEvent, mappingChecks: Document[], expectedRevision: number,
-    excluded: boolean, reason: string, actorId: string): Promise<FprException> {
+    excluded: boolean, reason: string, actorId: string, previousEventDigest?: string): Promise<FprException> {
     const tournaments = await this.collection(false);
     const audit = this.requireDb().collection<FprException & { _id: string }>('tournament_fpr_v5_exception_audit');
     const eventDigest = fprEventDigest(event);
-    const value = { eventDigest, excluded, reason, actorId, revision: expectedRevision + 1, updatedAt: new Date().toISOString() };
+    if (previousEventDigest !== undefined && (!expectedRevision || previousEventDigest === eventDigest)) {
+      throw new ConflictException({ code: 'FPR_EXCEPTION_BINDING_CHANGED' });
+    }
+    const value: FprException = {
+      eventDigest, ...(previousEventDigest ? { previousEventDigest } : {}),
+      excluded, reason, actorId, revision: expectedRevision + 1, updatedAt: new Date().toISOString()
+    };
     return this.withFprTransaction(async session => {
       const updated = await tournaments.updateOne({
         ...this.buildIdFilter(event.tournamentId), archived: { $ne: true }, $expr: { $and: mappingChecks },
-        ...(expectedRevision ? { 'residencyFprV5Exception.eventDigest': eventDigest,
+        ...(expectedRevision ? { 'residencyFprV5Exception.eventDigest': previousEventDigest ?? eventDigest,
           'residencyFprV5Exception.revision': expectedRevision } : { residencyFprV5Exception: { $exists: false } })
       }, { $set: { residencyFprV5Exception: value } }, { session });
       if (!updated.acknowledged || updated.matchedCount !== 1) {
@@ -1085,18 +1093,13 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
   private async fprOperations() {
     await this.collection(false);
     return this.requireDb().collection<{
-      _id: string; requestDigest: string; ownerOperationId: string; admission: FprAdmission;
+      _id: string; requestDigest: string; ownerOperationId: string; admission: FprAdmission; originalEvent?: FprEvent;
     }>('tournament_fpr_v5_operations');
   }
 
-  async readFprOperation(request: FprRequest) {
-    const operations = await this.fprOperations();
-    const row = await operations.findOne({ _id: fprOperationKey(request) },
+  async readFprOperation(identity: FprOperationIdentity) {
+    return (await this.fprOperations()).findOne({ _id: fprOperationKey(identity) },
       { readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: 5000 });
-    if (row && row.requestDigest !== fprRequestDigest(request)) {
-      throw new ConflictException({ code: 'FPR_OPERATION_BINDING_MISMATCH' });
-    }
-    return row;
   }
 
   async reserveFprOperation(request: FprRequest, pending: Record<string, any>, admission: FprAdmission,
@@ -1113,7 +1116,9 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       if (!await this.reservePublicJoinPayment(request.tournamentId, pending, rule, { session, mappingChecks, admission })) {
         throw new ConflictException({ code: 'FPR_RULE_OR_CAPACITY_CHANGED' });
       }
-      const result = { _id, requestDigest, ownerOperationId: pending.transactionId as string, admission };
+      const originalEvent: FprEvent = { tenantKey: request.tenantKey, tournamentId: request.tournamentId,
+        exerciseId: request.exerciseId, studioId: request.studioId };
+      const result = { _id, requestDigest, ownerOperationId: pending.transactionId as string, admission, originalEvent };
       if (!(await operations.insertOne(result, { session })).acknowledged) {
         throw new ServiceUnavailableException({ code: 'FPR_ADMISSION_UNCONFIRMED' });
       }

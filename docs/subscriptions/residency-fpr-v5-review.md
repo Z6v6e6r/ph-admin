@@ -15,3 +15,13 @@
 В изолированной MongoDB выполните `node --require ts-node/register --test test/residency-fpr-v5.mongodb.test.ts`. При переданном `R3_ISOLATED_MONGO` тест проверяет реальный Mongo CAS, атомарность резерва и journal, управление exception и race, retry/restart, rollback, выключенный режим. Exercise/price и LK owner в этом тесте предоставлены fixture. Проверьте source composability со штатным B21 и существующим читателем. D1/D2 повторно не запускаются.
 
 До отдельного допуска оставить `SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED` выключенным. Для forward нужны exact CUP/reader/worker/launcher, одобренные `EFFECTIVE_AT` и `CONFIRMED_SELECTORS`, согласованный `PUBLICATION_DIGEST`, подтверждённые native offer shape и one-shot dispatch/terminal contract. Для inverse отключить новые admission, сохранить journal и recovery reader, освободить только гарантированно не отправленные операции. Незавершённые после начала dispatch ведёт совместимый worker с исходным ключом. Удалять записи или откатываться на reader, отвергающий старый existingFpr или новый незавершённый binding, небезопасно.
+
+## Дельта восстановления
+
+Новые записи журнала сохраняют исходные tenant, tournament, exercise и studio. Повтор и отзыв опираются на эту привязку и исходный ключ авторизованного владельца. Текущий mapping больше не нужен для восстановления новой записи. Отзыв по-прежнему требует атомарного подтверждения, что отправка не начиналась. Старый журнал без явной привязки при потере mapping остаётся в `PENDING_CONFIRMATION`.
+
+Если оператор подтвердил исключение для перепривязанного мероприятия, он передаёт в обычный административный PATCH старые `expectedRevision` и `previousEventDigest`. ЦУП сверяет их одновременно с актуальной привязкой и добавляет запись аудита для новой ревизии. Пока привязка исключения расходится с текущей, admission возвращает конфликт.
+
+Тариф с `discountPrice` или ненулевым `discountPercent` отклоняется до резерва. Архив Viva подтверждает пример `5550:1013`, но не закрывает authority конкретного турнира. Продолжают требоваться подтверждение организатора, дедлайн регистрации и опубликованная классификация. Тариф B21 нельзя использовать как образец допуска обычного ФПР.
+
+Адресный тест этой дельты запускается командой `node --require ts-node/register --test --test-name-pattern 'FPR delta' test/residency-fpr-v5.mongodb.test.ts` с адресом отдельной локальной MongoDB в `R3_ISOLATED_MONGO`.

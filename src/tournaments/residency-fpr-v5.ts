@@ -89,13 +89,15 @@ export function fprV5Price(baseMinor: number) {
 
 export const fprEventDigest = (event: FprEvent) =>
   fprDigest([event.tenantKey, event.tournamentId, event.exerciseId, event.studioId]);
-export const fprOperationKey = (request: FprRequest) =>
+export type FprOperationIdentity = Pick<FprRequest, 'tenantKey' | 'clientId' | 'operationId'>;
+export const fprOperationKey = (request: FprOperationIdentity) =>
   fprDigest([request.tenantKey, request.clientId, request.operationId]);
 export const fprRequestDigest = (request: FprRequest) =>
   fprDigest([fprEventDigest(request), request.clientId, request.clientSubscriptionId, request.operationId]);
 
 export interface FprException {
   eventDigest: string;
+  previousEventDigest?: string;
   revision: number;
   excluded: boolean;
   reason: string;

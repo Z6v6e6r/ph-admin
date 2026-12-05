@@ -1,4 +1,4 @@
-import { classifyFprTournament, FprAdmission, FprEvent, fprEventDigest, fprV5Price, fprV5Publication } from './residency-fpr-v5';
+import { classifyFprTournament, FprAdmission, FprEvent, fprEventDigest, fprRequestDigest, fprV5Price, fprV5Publication } from './residency-fpr-v5';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -14,6 +14,7 @@ import { TournamentsPersistenceService, type VivaTennisCheckoutAttempt } from '.
 
 type Row = Record<string, any>;
 type CheckoutContext = Awaited<ReturnType<TournamentsService['resolveCheckoutIdentity']>>;
+const fprUnverified = { state: 'PENDING_CONFIRMATION', code: 'FPR_ORIGINAL_STATE_UNVERIFIED' } as const;
 const record = (x: unknown): x is Row => !!x && typeof x === 'object' && !Array.isArray(x);
 const str = (x: Row, keys: string[]) => keys.map(k => x?.[k]).find(v => typeof v === 'string' && v.trim())?.trim();
 const id = (x: unknown): x is string => typeof x === 'string' && /^[A-Za-z0-9._:-]{1,200}$/.test(x);
@@ -837,13 +838,28 @@ export class TournamentCheckoutService {
       throw new BadRequestException({ code: 'FPR_OPERATION_INVALID' });
     }
     const actor = await this.tournaments.verifyCheckoutOwner(auth, token);
-    const context = await this.tournaments.refreshCheckoutIdentity(ref, actor);
+    const identity = { tenantKey: actor.tenantKey, clientId: actor.clientId, operationId: body.operationId };
+    const prior = await this.persistence.readFprOperation(identity);
+    const clientSubscriptionId = body.clientSubscriptionId;
+    if (prior?.originalEvent) {
+      const original = prior.originalEvent;
+      this.assertFprReplayBinding(ref, identity, clientSubscriptionId, original, prior);
+      return this.readFprAdmission(original, actor, prior, body.operationId, clientSubscriptionId, abort);
+    }
+    if (abort && !prior) return fprUnverified;
+    const context = await this.tournaments.refreshCheckoutIdentity(ref, actor).catch(error => {
+      // Historical v5 journals have only a digest. A missing live map cannot recover their seat identity.
+      if (prior && (error instanceof NotFoundException || error instanceof ConflictException || error instanceof ForbiddenException)) return null;
+      throw error;
+    });
+    if (!context) return fprUnverified;
     const event: FprEvent = { tenantKey: context.tenantKey, exerciseId: context.exerciseId, studioId: context.studioId,
       tournamentId: context.tournament.id };
-    const request = { ...event, clientId: actor.clientId, operationId: body.operationId, clientSubscriptionId: body.clientSubscriptionId };
-    const prior = await this.persistence.readFprOperation(request);
-    if (prior) return this.readFprAdmission(context, prior, request.operationId, request.clientSubscriptionId, abort);
-    if (abort) return { state: 'PENDING_CONFIRMATION', code: 'FPR_ORIGINAL_STATE_UNVERIFIED' };
+    const request = { ...event, ...identity, clientSubscriptionId };
+    if (prior) {
+      this.assertFprReplayBinding(ref, identity, clientSubscriptionId, event, prior);
+      return this.readFprAdmission(event, actor, prior, request.operationId, clientSubscriptionId, abort);
+    }
     const now = Date.now();
     const { confirmedSelectors, ...policy } = fprV5Publication(consumerDigest, now);
     this.tournaments.assertTournamentOwnerNewOperationsOpen();
@@ -875,8 +891,9 @@ export class TournamentCheckoutService {
     if (!tariff || !id(tariff.id) || !agree([tariff.exerciseId, tariff.exercise?.id], event.exerciseId, true)
       || !agree([tariff.studioId, tariff.studio?.id], event.studioId, true)
       || !agree([tariff.currency], 'RUB', true)
-      || tariff.discount != null && tariff.discount !== 0
-      || tariff.discountParts != null && (!Array.isArray(tariff.discountParts) || tariff.discountParts.length !== 0)) {
+      || tariff.discountPrice != null || (tariff.discountPercent != null && tariff.discountPercent !== 0)
+      || (tariff.discount != null && tariff.discount !== 0)
+      || (tariff.discountParts != null && (!Array.isArray(tariff.discountParts) || tariff.discountParts.length !== 0))) {
       throw new ConflictException({ code: 'FPR_PRICE_UNVERIFIED' });
     }
     const admission: FprAdmission = { policyVersion: 5, ...policy, eventDigest: fprEventDigest(event),
@@ -886,28 +903,37 @@ export class TournamentCheckoutService {
     const pending = this.operation(context, request.operationId, { kind: 'FPR_V5',
       requestOperationId: request.operationId, clientSubscriptionId: request.clientSubscriptionId, fprV5: admission });
     const saved = await this.persistence.reserveFprOperation(request, pending, admission, rule, context.mappingChecks);
-    return this.readFprAdmission(context, saved, request.operationId, request.clientSubscriptionId, false);
+    return this.readFprAdmission(event, actor, saved, request.operationId, request.clientSubscriptionId, false);
   }
 
-  private async readFprAdmission(context: CheckoutContext, prior: { ownerOperationId: string; admission: FprAdmission },
+  private assertFprReplayBinding(ref: string, identity: { tenantKey: string; clientId: string; operationId: string },
+    clientSubscriptionId: string, event: FprEvent, prior: { requestDigest: string; admission: FprAdmission }) {
+    if (event.exerciseId !== ref || event.tenantKey !== identity.tenantKey || fprEventDigest(event) !== prior.admission.eventDigest
+      || fprRequestDigest({ ...event, ...identity, clientSubscriptionId }) !== prior.requestDigest) {
+      throw new ConflictException({ code: 'FPR_OPERATION_BINDING_MISMATCH' });
+    }
+  }
+
+  private async readFprAdmission(event: FprEvent, actor: CheckoutContext['actor'], prior: { ownerOperationId: string; admission: FprAdmission },
     operationId: string, clientSubscriptionId: string, abort: boolean) {
-    const current = await this.persistence.readTournamentCheckoutOperation(context.tournament.id, context.actor.phoneNorm,
+    const current = await this.persistence.readTournamentCheckoutOperation(event.tournamentId, actor.phoneNorm,
       { transactionId: prior.ownerOperationId, requestKey: operationId });
-    if (!current || !this.boundToContext(current, context) || current.ownerCommand?.kind !== 'FPR_V5'
+    if (!current || !this.boundToContext(current, { ...event, actor }) || current.ownerCommand?.kind !== 'FPR_V5'
       || !isDeepStrictEqual(current.ownerCommand?.fprV5, prior.admission)
       || current.ownerCommand?.requestOperationId !== operationId
       || current.ownerCommand?.clientSubscriptionId !== clientSubscriptionId) {
-      return { state: 'PENDING_CONFIRMATION', code: 'FPR_ORIGINAL_STATE_UNVERIFIED' };
+      return fprUnverified;
     }
     const code = 'FPR_V5_WITHDRAWN_BEFORE_DISPATCH';
     if (abort && current.state === 'PROVIDER_CREATE_PENDING' && !current.providerCreateAttemptedAt) {
-      await this.persistence.abortTournamentSubscription(context.tournament.id, current, code);
-      const stored = await this.persistence.readTournamentCheckoutOperation(context.tournament.id, context.actor.phoneNorm,
+      await this.persistence.abortTournamentSubscription(event.tournamentId, current, code);
+      const stored = await this.persistence.readTournamentCheckoutOperation(event.tournamentId, actor.phoneNorm,
         { transactionId: prior.ownerOperationId, requestKey: operationId });
-      if (stored && safelyRefused(stored) && stored.ownerRefusal === code) {
+      if (stored && this.boundToContext(stored, { ...event, actor }) && isDeepStrictEqual(stored.ownerCommand, current.ownerCommand)
+        && safelyRefused(stored) && stored.ownerRefusal === code) {
         return this.fprAdmissionView(prior, 'REFUSED');
       }
-      return { state: 'PENDING_CONFIRMATION', code: 'FPR_ORIGINAL_STATE_UNVERIFIED' };
+      return fprUnverified;
     }
     if (safelyRefused(current) && current.ownerRefusal === code) return this.fprAdmissionView(prior, 'REFUSED');
     return this.fprAdmissionView(prior,
@@ -965,7 +991,7 @@ export class TournamentCheckoutService {
     return this.view(operation);
   }
 
-  private boundToContext(operation: Row, context: CheckoutContext): boolean {
+  private boundToContext(operation: Row, context: Pick<CheckoutContext, 'actor' | 'exerciseId' | 'studioId' | 'tenantKey'>): boolean {
     return operation.clientId === context.actor.clientId && operation.phone === context.actor.phoneNorm
       && operation.exerciseId === context.exerciseId && operation.studioId === context.studioId
       && operation.widgetId === context.tenantKey && operation.ownerCommand?.version === 1;

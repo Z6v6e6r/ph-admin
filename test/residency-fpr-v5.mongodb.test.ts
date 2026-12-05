@@ -1,12 +1,14 @@
 import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { NotFoundException } from '@nestjs/common';
 import { MongoClient } from 'mongodb';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { TournamentsPersistenceService } from '../src/tournaments/tournaments-persistence.service';
 import { FPR_V5_COMPATIBILITY_DIGEST, classifyFprTournament, fprDigest, fprV5Price } from '../src/tournaments/residency-fpr-v5';
 
 const fixture = process.env.R3_ISOLATED_MONGO;
+const promoFixture: { discountPrice?: unknown; discountPercent?: unknown } = {};
 if (fixture) assert.match(new URL(fixture).href, /^mongodb:\/\/127\.0\.0\.1:\d+\/\?replicaSet=r3isolated$/);
 const event = { tenantKey: 'fixture-tenant', tournamentId: 'fixture-tournament', exerciseId: 'exercise-new', studioId: 'studio-a' };
 const now = Date.now();
@@ -29,7 +31,23 @@ test('verified classification and existing B21 rounding', () => {
   assert.throws(() => fprV5Price(0));
 });
 
-test('verified FPR admission uses seat ledger and survives restart and inverse', { skip: !fixture }, async () => {
+async function withFprFixture(run: (fixtureContext: {
+  db: ReturnType<MongoClient['db']>;
+  persistence: TournamentsPersistenceService;
+  effective: ReturnType<ReturnType<MongoClient['db']>['collection']>;
+  makeService: (storage: TournamentsPersistenceService) => TournamentCheckoutService;
+  call: (service: TournamentCheckoutService, operationId: string,
+    options?: { exerciseId?: string; right?: string; abort?: boolean }) => ReturnType<TournamentCheckoutService['residencyFprV5']>;
+  setPromo: (value: typeof promoFixture) => void;
+  retireMapping: (id: string) => void;
+  setPublication: (enabled: boolean) => void;
+  changeRightOwner: (value: string) => void;
+  changeRightEnd: (value: number) => void;
+  changePurchase: (value: number) => void;
+  changeCurrency: (value: string | undefined) => void;
+  changeAmount: (value: number) => void;
+  getProviderReads: () => number;
+}) => Promise<void>) {
   const dbName = 'r3_fpr_' + process.pid;
   const effectiveAt = at(-1);
   process.env.TOURNAMENTS_MONGODB_URI = fixture!;
@@ -48,8 +66,10 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
   let amount = 10999;
   let purchasedAt = Date.parse(at(-0.5));
   let tariffCurrency: string | undefined = 'RUB';
+  let promo = promoFixture;
+  let retiredExerciseId: string | undefined;
   let providerReads = 0;
-  let actor = { clientId: 'client-a', phoneNorm: '79990000001' };
+  let actor = { tenantKey: event.tenantKey, clientId: 'client-a', phoneNorm: '79990000001' };
   const authorities = {
     verifyCheckoutOwner: async (auth: string, token: string) => {
       assert.equal(auth, 'fixture-bearer');
@@ -57,8 +77,9 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
       return { ...actor };
     },
     refreshCheckoutIdentity: async (exerciseId: string, verified: typeof actor) => {
+      if (exerciseId === retiredExerciseId) throw new NotFoundException();
       const row = await effective.findOne({ exerciseId });
-      assert.ok(row);
+      if (!row) throw new NotFoundException();
       return { ...event, exerciseId, actor: verified, tournament: { id: row.id },
         mappingChecks: [{ $eq: ['$exerciseId', exerciseId] }] };
     },
@@ -81,7 +102,7 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
       providerReads++;
       const exerciseId = path.includes('exercise-next') ? 'exercise-next' : event.exerciseId;
       return path.includes('/products/')
-        ? [{ id: 'authoritative-tariff', productType: 'SERVICE', cost: amount, exerciseId, studioId: event.studioId, currency: tariffCurrency }]
+        ? [{ id: 'authoritative-tariff', productType: 'SERVICE', cost: amount, exerciseId, studioId: event.studioId, currency: tariffCurrency, ...promo }]
         : { ...exercise, id: exerciseId };
     };
     return service;
@@ -98,24 +119,40 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
       id: item.tournamentId, exerciseId: item.exerciseId, studioId: item.studioId, status: 'OPEN',
       name: item.exerciseId, slug: item.exerciseId, gender: 'ANY', updatedAt: at(-3), accessLevels: [], maxPlayers: 8, details: {}
     })));
+    await run({ db, persistence, effective, makeService, call, setPromo: value => { promo = value; },
+      retireMapping: id => { retiredExerciseId = id; },
+      setPublication: value => { process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED = String(value); },
+      changeRightOwner: value => { rightOwner = value; }, changeRightEnd: value => { rightEnd = value; },
+      changePurchase: value => { purchasedAt = value; }, changeCurrency: value => { tariffCurrency = value; },
+      changeAmount: value => { amount = value; }, getProviderReads: () => providerReads });
+  } finally {
+    await persistence.onModuleDestroy();
+    await db.dropDatabase();
+    await driver.close();
+  }
+}
+
+test('verified FPR admission uses seat ledger and survives restart and inverse', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ db, persistence, effective, makeService, call, setPublication, changeRightOwner,
+    changeRightEnd, changePurchase, changeCurrency, changeAmount, getProviderReads }) => {
     const main = makeService(persistence);
     await assert.rejects(call(main, 'original-key'), /Service Unavailable/);
-    assert.equal(providerReads, 0);
-    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED = 'true';
+    assert.equal(getProviderReads(), 0);
+    setPublication(true);
     await assert.rejects(main.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer', 'invalid',
       { operationId: 'original-key', clientSubscriptionId: 'fixture-owned-right' }), /Service Unavailable/);
-    rightOwner = 'another-holder';
+    changeRightOwner('another-holder');
     await assert.rejects(call(main, 'original-key'), /different holder/);
-    rightOwner = actor.clientId;
-    rightEnd = now - 1;
+    changeRightOwner('client-a');
+    changeRightEnd(now - 1);
     await assert.rejects(call(main, 'original-key'), /Conflict/);
-    rightEnd = Date.parse(at(8));
-    purchasedAt = Date.parse(at(-2));
+    changeRightEnd(Date.parse(at(8)));
+    changePurchase(Date.parse(at(-2)));
     await assert.rejects(call(main, 'original-key'), /Conflict/);
-    purchasedAt = Date.parse(at(-0.5));
-    tariffCurrency = undefined;
+    changePurchase(Date.parse(at(-0.5)));
+    changeCurrency(undefined);
     await assert.rejects(call(main, 'original-key'), /Conflict/);
-    tariffCurrency = 'RUB';
+    changeCurrency('RUB');
     await db.command({ collMod: 'tournament_fpr_v5_operations', validator: { ownerOperationId: { $exists: false } } });
     await assert.rejects(call(main, 'original-key'), /Service Unavailable/);
     const rolledBack = await effective.findOne({ id: event.tournamentId });
@@ -142,20 +179,20 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
     assert.deepEqual((await persistence.listFprExceptions('')).items.map(item => item.tournament.id), [event.tournamentId]);
     assert.equal(await db.collection('tournament_fpr_v5_exception_audit').countDocuments(), 1);
     await assert.rejects(persistence.writeFprException(event, mapping, 0, false, 'stale', 'fixture-admin'), /Conflict/);
-    amount = 5000;
+    changeAmount(5000);
     await assert.rejects(call(main, 'different-key'), /Conflict/);
 
     const rebooted = new TournamentsPersistenceService();
     try {
-      process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED = 'false';
+      setPublication(false);
       const successor = makeService(rebooted);
-      const beforeReplay = providerReads;
+      const beforeReplay = getProviderReads();
       assert.deepEqual(await call(successor, 'original-key'), original);
-      assert.equal(providerReads, beforeReplay);
+      assert.equal(getProviderReads(), beforeReplay);
       const withdrawn = await call(successor, 'original-key', { abort: true });
       assert.equal(withdrawn.state, 'REFUSED');
       assert.deepEqual(await call(successor, 'original-key'), withdrawn);
-      process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED = 'true';
+      setPublication(true);
       // Another verified event is automatically in scope, with its own operation.
       const next = await call(successor, 'next-original', { exerciseId: 'exercise-next' });
       assert.equal(next.state, 'RESERVED');
@@ -167,9 +204,70 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
       assert.equal((await call(successor, 'next-original', { exerciseId: 'exercise-next', abort: true })).state, 'PENDING_CONFIRMATION');
       assert.equal((await call(successor, 'next-original', { exerciseId: 'exercise-next' })).state, 'PENDING_CONFIRMATION');
     } finally { await rebooted.onModuleDestroy(); }
-  } finally {
-    await persistence.onModuleDestroy();
-    await db.dropDatabase();
-    await driver.close();
-  }
+  });
+});
+
+test('FPR delta rejects promoted tariffs and recovers original seat after remap', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ db, persistence, effective, makeService, call, setPromo, retireMapping,
+    setPublication, getProviderReads }) => {
+    const service = makeService(persistence);
+    setPublication(true);
+    const journal = db.collection('tournament_fpr_v5_operations');
+    for (const promo of [{ discountPrice: 3_000 }, { discountPercent: 15 }]) {
+      setPromo(promo);
+      await assert.rejects(call(service, 'promo-original'), (error: unknown) =>
+        (error as { response?: { code: string } }).response?.code === 'FPR_PRICE_UNVERIFIED');
+    }
+    assert.equal(await journal.countDocuments(), 0);
+    assert.equal((await effective.findOne({ id: event.tournamentId }))?.details.booking, undefined);
+    setPromo({ discountPrice: null, discountPercent: 0 });
+    const admission = await call(service, 'original-key');
+    assert.equal(admission.state, 'RESERVED');
+    const old = await persistence.writeFprException(event, [{ $eq: ['$exerciseId', event.exerciseId] }],
+      0, true, 'original exception', 'fixture-admin');
+
+    retireMapping(event.exerciseId);
+    const remapped = { ...event, exerciseId: 'remapped-exercise' };
+    const exactNewMap = [{ $eq: ['$exerciseId', remapped.exerciseId] }];
+    await effective.updateOne({ id: event.tournamentId }, { $set: { exerciseId: remapped.exerciseId } });
+    await assert.rejects(persistence.readFprException(remapped, exactNewMap), /Conflict/);
+    await assert.rejects(persistence.writeFprException(remapped, exactNewMap, old.revision, true,
+      'no explicit binding', 'fixture-admin'), /Conflict/);
+    await assert.rejects(persistence.writeFprException(remapped, exactNewMap, old.revision, true,
+      'stale old binding', 'fixture-admin', 'sha256:' + '0'.repeat(64)), /Conflict/);
+    const rebound = await persistence.writeFprException(remapped, exactNewMap, old.revision, true,
+      'confirm old exclusion for the new event', 'fixture-admin', old.eventDigest);
+    assert.equal(rebound.previousEventDigest, old.eventDigest);
+    assert.equal(rebound.revision, old.revision + 1);
+    assert.equal(await db.collection('tournament_fpr_v5_exception_audit').countDocuments(), 2);
+
+    setPublication(false);
+    const readsBefore = getProviderReads();
+    assert.deepEqual(await call(service, 'original-key'), admission);
+    await assert.rejects(call(service, 'original-key', { exerciseId: remapped.exerciseId }), /Conflict/);
+    const withdrawn = await call(service, 'original-key', { abort: true });
+    assert.equal(withdrawn.state, 'REFUSED');
+    assert.deepEqual(await call(service, 'original-key'), withdrawn);
+    assert.equal(readsBefore, getProviderReads());
+
+    setPublication(true);
+    const started = await call(service, 'attempted-key', { exerciseId: 'exercise-next' });
+    assert.equal(started.state, 'RESERVED');
+    const beforeWrongSeat = await effective.findOne({ id: 'fixture-next' });
+    const attemptedSeat = beforeWrongSeat!.details.booking.pendingJoinPayments[0];
+    await persistence.abortTournamentSubscription('fixture-next',
+      { ...attemptedSeat, exerciseId: 'unrelated-exercise' }, 'FPR_V5_WITHDRAWN_BEFORE_DISPATCH');
+    assert.deepEqual(await effective.findOne({ id: 'fixture-next' }), beforeWrongSeat);
+    await effective.updateOne({ id: 'fixture-next' }, {
+      $set: { exerciseId: 'another-exercise', 'details.booking.pendingJoinPayments.0.providerCreateAttemptedAt': at(0) }
+    });
+    retireMapping('exercise-next');
+    assert.equal((await call(service, 'attempted-key', { exerciseId: 'exercise-next', abort: true })).state,
+      'PENDING_CONFIRMATION');
+
+    // A legacy v5 row has no recoverable identity once its live mapping disappears.
+    await journal.updateOne({ 'originalEvent.exerciseId': event.exerciseId }, { $unset: { originalEvent: '' } });
+    assert.equal((await call(service, 'original-key', { abort: true })).state, 'PENDING_CONFIRMATION');
+    assert.equal(await journal.countDocuments(), 2);
+  });
 });
