@@ -1,3 +1,4 @@
+import { fprEventDigest } from './residency-fpr-v5';
 import { LocalOperation, commandInput, commandIdentity, digest, object, uuid, assertLocalOnly, operations, operationView, LOCAL_OPERATION_LIMIT } from './tournament-local-operation.contract';
 import {
   TRUSTED_TOURNAMENT_CLIENT, TournamentGenderDecision, TournamentAdmissionRule,
@@ -6319,6 +6320,61 @@ export class TournamentsService {
   private bindCheckoutActor(target: Awaited<ReturnType<TournamentsService['readCheckoutTarget']>>, actor: ConfirmedTournamentActor) {
     this.assertTournamentActorBinding(target.tournament, { clientId: actor.clientId, phone: actor.phoneNorm });
     return { ...target, actor };
+  }
+
+  isFprNetworkWidget(tenantKey: string): boolean {
+    return this.vivaTournamentsService.isFprNetworkWidget(tenantKey);
+  }
+
+  async listFprExceptions(user: RequestUser, after: string) {
+    if (typeof after !== 'string' || (after && !/^[A-Za-z0-9._:-]{1,200}$/.test(after))) {
+      throw new BadRequestException({ code: 'FPR_EXCEPTION_CURSOR_INVALID' });
+    }
+    const scope = getStationScopeForPermission(user, 'tournaments:read');
+    const page = await this.tournamentsPersistence.listFprExceptions(after, scope && this.normalizeFilterValues(scope));
+    const items = page.items.flatMap(({ tournament, exception }) => {
+      if (!this.isTournamentVisibleForUser(tournament, user, 'tournaments:read')) return [];
+      const booking = this.resolveBookingConfig(tournament, true);
+      const exerciseId = this.pickString(booking.vivaExerciseId);
+      const studioId = this.pickString(booking.vivaStudioId);
+      const tenantKey = this.pickString(booking.vivaWidgetId) ?? this.vivaEndUserWidgetId;
+      if (!exerciseId || !studioId || !tenantKey) return [];
+      const bindingChanged = exception.eventDigest !== fprEventDigest({ tournamentId: tournament.id, tenantKey, exerciseId, studioId });
+      return [{ tournamentId: tournament.id, exerciseId, studioId, bindingChanged, ...exception }];
+    });
+    return { items, next: page.next };
+  }
+
+  async readFprException(exerciseId: string, user: RequestUser) {
+    const target = await this.readFprAdminTarget(exerciseId, user, 'tournaments:read');
+    return await this.tournamentsPersistence.readFprException({ ...target, tournamentId: target.tournament.id },
+      target.mappingChecks);
+  }
+
+  async writeFprException(exerciseId: string, user: RequestUser, body: Record<string, unknown> | undefined) {
+    if (!body || typeof body.expectedRevision !== 'number' || !Number.isSafeInteger(body.expectedRevision)
+      || body.expectedRevision < 0 || body.expectedRevision >= Number.MAX_SAFE_INTEGER
+      || typeof body.excluded !== 'boolean' || typeof body.reason !== 'string'
+      || body.reason.trim().length === 0 || body.reason.trim().length > 500) {
+      throw new BadRequestException({ code: 'FPR_EXCEPTION_INVALID' });
+    }
+    const target = await this.readFprAdminTarget(exerciseId, user, 'tournaments:write');
+    return this.tournamentsPersistence.writeFprException({ ...target, tournamentId: target.tournament.id },
+      target.mappingChecks, body.expectedRevision, body.excluded, body.reason.trim(), user.id);
+  }
+
+  private async readFprAdminTarget(exerciseId: string, user: RequestUser, permission: 'tournaments:read' | 'tournaments:write') {
+    const target = await this.tournamentsPersistence.findCheckoutTournamentByExerciseId(exerciseId);
+    if (!target) throw new NotFoundException({ code: 'TOURNAMENT_TARGET_UNMAPPED' });
+    this.ensureTournamentVisibleForUser(target.tournament, user, permission);
+    const booking = this.resolveBookingConfig(target.tournament, true);
+    const tenantKey = this.pickString(booking.vivaWidgetId) ?? this.vivaEndUserWidgetId;
+    const context = await this.readCheckoutTarget(exerciseId, tenantKey);
+    if (context.tournament.id !== target.tournament.id) {
+      throw new ConflictException({ code: 'TOURNAMENT_TARGET_CHANGED' });
+    }
+    this.ensureTournamentVisibleForUser(context.tournament, user, permission);
+    return context;
   }
 
   async readCheckoutTarget(exerciseRef: string, actorTenantKey: string) {

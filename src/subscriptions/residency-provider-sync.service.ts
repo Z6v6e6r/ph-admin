@@ -117,6 +117,19 @@ export class ResidencyProviderSyncService {
   async readTournamentRight(authorization: string | undefined, expected: {
     tenantId: string; clientId: string; clientSubscriptionId: string;
   }) {
+    const { purchasedAt, ...right } = await this.readOwnedTournamentTerm(authorization, expected);
+    return right;
+  }
+
+  async readFprV5TournamentRight(authorization: string | undefined, expected: {
+    tenantId: string; clientId: string; clientSubscriptionId: string;
+  }) {
+    return this.readOwnedTournamentTerm(authorization, expected);
+  }
+
+  private async readOwnedTournamentTerm(authorization: string | undefined, expected: {
+    tenantId: string; clientId: string; clientSubscriptionId: string;
+  }) {
     const actor = await this.identity.authorizeResidencyTournamentRead(authorization);
     if (actor.tenantId !== expected.tenantId || actor.providerClientId !== expected.clientId) {
       throw new ForbiddenException({ code: 'RESIDENCY_7291_IDENTITY_MISMATCH' });
@@ -147,7 +160,7 @@ export class ResidencyProviderSyncService {
       this.bindPurchase(snapshot, facts);
     }
     if (Date.now() >= deadline) residencyFailure('DEADLINE');
-    return { activeFrom: Date.parse(facts.activeFrom), activeTo: Date.parse(facts.activeTo), visits };
+    return { activeFrom: Date.parse(facts.activeFrom), activeTo: Date.parse(facts.activeTo), visits, purchasedAt: Date.parse(facts.purchasedAt) };
   }
 
   async activatePaidOrder(

@@ -1,3 +1,4 @@
+import { FprAdmission, FprEvent, FprException, FprRequest, fprEventDigest, fprOperationKey, fprRequestDigest } from './residency-fpr-v5';
 import type { ResidencyEntryDocument } from './residency-included-entry';
 import type { Residency7291Attempt } from './residency-7291-checkout';
 import { readJoinTransition, readOrganizerTransition } from './tournament-chat-read.contract';
@@ -20,7 +21,7 @@ import {
   Logger,
   OnModuleDestroy
 } from '@nestjs/common';
-import { Collection, Db, Document, Filter, MongoClient, ObjectId, OptionalId } from 'mongodb';
+import { ClientSession, Collection, Db, Document, Filter, MongoClient, ObjectId, OptionalId } from 'mongodb';
 import {
   ensureMongoIndex,
   isMongoIndexReadinessError
@@ -1026,12 +1027,123 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     return row ? this.toCustomTournament(row) : null;
   }
 
+  async listFprExceptions(after: string, scope: string[] | null = null) {
+    if (scope?.length === 0) return { items: [], next: null };
+    const station = scope?.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const matchesStation = station ? new RegExp('^\\s*(?:' + station.join('|') + ')\\s*$', 'i') : undefined;
+    const rows = await (await this.collection(false)).find({
+      id: { $gt: after }, archived: { $ne: true }, 'residencyFprV5Exception.excluded': true,
+      ...(matchesStation ? { $or: ['studioId', 'studioName', 'locationName', 'courtName']
+        .map(field => ({ [field]: matchesStation })) } : {})
+    }, { readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: 5000 })
+      .sort({ id: 1 }).limit(101).toArray();
+    const page = rows.slice(0, 100);
+    return {
+      items: page.flatMap(row => {
+        const tournament = this.toCustomTournament(row);
+        return tournament ? [{ tournament, exception: row.residencyFprV5Exception as FprException }] : [];
+      }),
+      next: rows.length > page.length ? String(page.at(-1)?.id) : null
+    };
+  }
+
+  async readFprException(event: FprEvent, mappingChecks: Document[]): Promise<FprException | null> {
+    const row = await (await this.collection(false)).findOne({
+      ...this.buildIdFilter(event.tournamentId), archived: { $ne: true }, $expr: { $and: mappingChecks }
+    }, { projection: { residencyFprV5Exception: 1 }, readConcern: { level: 'majority' },
+      readPreference: 'primary', maxTimeMS: 5000 });
+    if (!row) throw new ConflictException({ code: 'FPR_TARGET_CHANGED' });
+    const exception = row.residencyFprV5Exception as FprException | undefined;
+    if (exception && exception.eventDigest !== fprEventDigest(event)) {
+      throw new ConflictException({ code: 'FPR_EXCEPTION_BINDING_CHANGED' });
+    }
+    return exception ?? null;
+  }
+
+  async writeFprException(event: FprEvent, mappingChecks: Document[], expectedRevision: number,
+    excluded: boolean, reason: string, actorId: string): Promise<FprException> {
+    const tournaments = await this.collection(false);
+    const audit = this.requireDb().collection<FprException & { _id: string }>('tournament_fpr_v5_exception_audit');
+    const eventDigest = fprEventDigest(event);
+    const value = { eventDigest, excluded, reason, actorId, revision: expectedRevision + 1, updatedAt: new Date().toISOString() };
+    return this.withFprTransaction(async session => {
+      const updated = await tournaments.updateOne({
+        ...this.buildIdFilter(event.tournamentId), archived: { $ne: true }, $expr: { $and: mappingChecks },
+        ...(expectedRevision ? { 'residencyFprV5Exception.eventDigest': eventDigest,
+          'residencyFprV5Exception.revision': expectedRevision } : { residencyFprV5Exception: { $exists: false } })
+      }, { $set: { residencyFprV5Exception: value } }, { session });
+      if (!updated.acknowledged || updated.matchedCount !== 1) {
+        throw new ConflictException({ code: 'FPR_EXCEPTION_REVISION_CHANGED' });
+      }
+      if (!(await audit.insertOne({ ...value, _id: eventDigest + ':' + value.revision }, { session })).acknowledged) {
+        throw new ServiceUnavailableException({ code: 'FPR_EXCEPTION_UNCONFIRMED' });
+      }
+      return value;
+    });
+  }
+
+  private async fprOperations() {
+    await this.collection(false);
+    return this.requireDb().collection<{
+      _id: string; requestDigest: string; ownerOperationId: string; admission: FprAdmission;
+    }>('tournament_fpr_v5_operations');
+  }
+
+  async readFprOperation(request: FprRequest) {
+    const operations = await this.fprOperations();
+    const row = await operations.findOne({ _id: fprOperationKey(request) },
+      { readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: 5000 });
+    if (row && row.requestDigest !== fprRequestDigest(request)) {
+      throw new ConflictException({ code: 'FPR_OPERATION_BINDING_MISMATCH' });
+    }
+    return row;
+  }
+
+  async reserveFprOperation(request: FprRequest, pending: Record<string, any>, admission: FprAdmission,
+    rule: TournamentAdmissionRule, mappingChecks: Document[]) {
+    const operations = await this.fprOperations();
+    const _id = fprOperationKey(request);
+    const requestDigest = fprRequestDigest(request);
+    return this.withFprTransaction(async session => {
+      const prior = await operations.findOne({ _id }, { session });
+      if (prior) {
+        if (prior.requestDigest !== requestDigest) throw new ConflictException({ code: 'FPR_OPERATION_BINDING_MISMATCH' });
+        return prior;
+      }
+      if (!await this.reservePublicJoinPayment(request.tournamentId, pending, rule, { session, mappingChecks, admission })) {
+        throw new ConflictException({ code: 'FPR_RULE_OR_CAPACITY_CHANGED' });
+      }
+      const result = { _id, requestDigest, ownerOperationId: pending.transactionId as string, admission };
+      if (!(await operations.insertOne(result, { session })).acknowledged) {
+        throw new ServiceUnavailableException({ code: 'FPR_ADMISSION_UNCONFIRMED' });
+      }
+      return result;
+    });
+  }
+
+  private async withFprTransaction<T>(work: (session: ClientSession) => Promise<T>): Promise<T> {
+    const session = this.client?.startSession();
+    if (!session) throw new ServiceUnavailableException({ code: 'FPR_PERSISTENCE_UNAVAILABLE' });
+    try {
+      return await session.withTransaction(() => work(session), {
+        readPreference: 'primary', readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority', j: true },
+        timeoutMS: 8000
+      });
+    } catch (error) {
+      if (error instanceof ConflictException) throw error;
+      throw new ServiceUnavailableException({ code: 'FPR_ADMISSION_UNCONFIRMED' });
+    } finally {
+      await session.endSession();
+    }
+  }
+
   async reservePublicJoinPayment(
     id: string,
     pending: Record<string, unknown>,
-    admissionRule?: TournamentAdmissionRule
+    admissionRule?: TournamentAdmissionRule,
+    fpr?: { session: ClientSession; mappingChecks: Document[]; admission: FprAdmission }
   ): Promise<CustomTournament | null> {
-    const collection = await this.collection();
+    const collection = await this.collection(!fpr);
     const phone = this.pickString(pending.phone);
     const transactionId = this.pickString(pending.transactionId);
     if (!phone || !transactionId) {
@@ -1042,6 +1154,11 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       {
         ...this.buildIdFilter(id), localParticipationOperations: { $exists: false }, tournamentOrganizerV1: { $exists: false }, tournamentChatV1: { $exists: false }, tournamentChatReadV1: { $exists: false },
         ...(admissionRule ? { gender: admissionRule.gender, updatedAt: admissionRule.updatedAt, ...(admissionRule.accessLevels ? { accessLevels: admissionRule.accessLevels, levelTolerance: admissionRule.levelTolerance ?? { $in: [null, 0] } } : {}) } : {}),
+        ...(fpr ? { archived: { $ne: true }, ...(fpr.admission.exceptionRevision ? {
+          'residencyFprV5Exception.eventDigest': fpr.admission.eventDigest,
+          'residencyFprV5Exception.revision': fpr.admission.exceptionRevision,
+          'residencyFprV5Exception.excluded': false
+        } : { residencyFprV5Exception: { $exists: false } }) } : {}),
         status: { $nin: [TournamentStatus.FINISHED, TournamentStatus.CANCELED, 'CANCELLED'] },
         participants: { $not: { $elemMatch: { phone } } },
         waitlist: { $not: { $elemMatch: { phone } } },
@@ -1074,7 +1191,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
             }
           }
         },
-        $expr: {
+        $expr: { $and: [...(fpr?.mappingChecks ?? []), {
           $lt: [
             {
               $add: [
@@ -1108,7 +1225,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
             },
             { $max: [2, { $ifNull: ['$maxPlayers', 8] }] }
           ]
-        }
+        }] }
       } as Filter<MongoCustomTournamentDocument>,
       [{
         $set: {
@@ -1130,7 +1247,9 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
           updatedAt
         }
       }],
-      { returnDocument: 'after', writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } }
+      { returnDocument: 'after', ...(fpr ? { session: fpr.session } : {
+        writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 }
+      }) }
     );
     return document ? this.toCustomTournament(document) : null;
   }
