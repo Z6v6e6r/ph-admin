@@ -466,6 +466,16 @@ export class TournamentsController {
       this.pickString(request.headers['x-fpr-compatibility-digest']), body);
   }
 
+  @Post(':id/residency-fpr-v5/quote')
+  @Header('Cache-Control', 'no-store')
+  @Roles()
+  quoteFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.residencyFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']),
+      this.pickString(request.headers['x-fpr-compatibility-digest']), body, false, true);
+  }
+
   @Post(':id/residency-fpr-v5/dispatch')
   @Roles()
   dispatchFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
@@ -476,6 +486,7 @@ export class TournamentsController {
   }
 
   @Get(':id/residency-fpr-v5/status')
+  @Header('Cache-Control', 'no-store')
   @Roles()
   reconcileFprV5(@Param('id') id: string, @Req() request: Request,
     @Query('operationId') operationId: unknown, @Query('clientSubscriptionId') clientSubscriptionId: unknown) {

@@ -883,6 +883,23 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     ], { readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 3500 }).toArray();
   }
 
+  async listPendingFprPayments(offset: number, limit: number) {
+    const operationPath = '$details.booking.pendingJoinPayments';
+    const pending = { state: 'PROVIDER_RESULT_UNKNOWN', 'ownerCommand.kind': 'FPR_V5',
+      fprBookingId: { $type: 'string' }, fprPaymentAttemptedAt: { $type: 'string' } };
+    const tournaments = await this.collection(false);
+    return tournaments.aggregate<{ tournamentId: string; operation: Record<string, any> }>([
+      { $match: { 'details.booking.pendingJoinPayments': { $elemMatch: pending } } },
+      { $unwind: { path: operationPath, includeArrayIndex: 'operationIndex' } },
+      { $project: { tournamentId: { $ifNull: ['$id', { $toString: '$_id' }] },
+        operation: operationPath, operationIndex: 1 } },
+      { $match: Object.fromEntries(Object.entries(pending).map(([field, value]) => ['operation.' + field, value])) },
+      { $sort: { _id: 1, operationIndex: 1 } },
+      { $skip: offset },
+      { $limit: limit }
+    ], { readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 3500 }).toArray();
+  }
+
   async completeTournamentCheckout(
     id: string, operation: Record<string, any>, bookingId: string, paid: boolean,
     display?: TournamentParticipant, mappingChecks?: Document[]

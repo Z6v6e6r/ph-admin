@@ -1690,6 +1690,19 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       return { clientId: client.id, productId: product.id, bookingIds, transactionId, raw: responsePayload };
     }
 
+    if (exactFprCheckout) {
+      // The write response is only a hint. In particular a product may have
+      // its own id before the transaction id in the native response.
+      const root = this.isRecord(responsePayload) ? responsePayload : undefined;
+      const data = this.isRecord(root?.data) ? root.data : undefined;
+      const containers = [root, data, root?.transaction, data?.transaction].filter(this.isRecord);
+      const ids = containers.flatMap(row => [row.id, row.transactionId, row.transaction_id]).filter(value => value != null);
+      const id = ids[0];
+      const transactionId = typeof id === 'string' && /^[A-Za-z0-9._:-]{1,200}$/.test(id)
+        && ids.every(value => value === id) ? id : undefined;
+      return { clientId: client.id, productId: product.id, bookingIds, transactionId };
+    }
+
     const parsed = this.parseAdminTransactionResponse(responsePayload);
     const toPayMinor = parsed.paid === true ? 0 : parsed.toPayMinor ?? amountMinor;
     if (toPayMinor > 0 && !parsed.paymentUrl && parsed.paid !== true) {

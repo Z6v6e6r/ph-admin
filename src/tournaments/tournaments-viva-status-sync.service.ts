@@ -247,6 +247,12 @@ export class TournamentsVivaStatusSyncService implements OnModuleInit, OnModuleD
         if (copays?.checked) this.logger.log(`Tournament copays: checked=${copays.checked}, completed=${copays.completed}, cancelled=${copays.cancelled}`);
       } catch {
         this.logger.warn('Tournament copay reconciliation batch failed');
+      }
+      try {
+        const fpr = trigger === 'interval' ? await this.tournamentCheckout?.reconcilePendingFprPayments() : undefined;
+        if (fpr?.checked) this.logger.log(`FPR reconciliation: checked=${fpr.checked}, completed=${fpr.completed}`);
+      } catch {
+        this.logger.warn('FPR reconciliation batch failed');
       } finally {
         this.inFlight = false;
       }

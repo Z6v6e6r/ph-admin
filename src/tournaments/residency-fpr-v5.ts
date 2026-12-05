@@ -29,6 +29,13 @@ export interface FprRequest extends FprEvent {
   operationId: string;
 }
 
+export interface FprSeatOperation {
+  ownerOperationId: string;
+  requestDigest: string;
+  admission: FprAdmission;
+  originalEvent?: FprEvent;
+}
+
 export interface FprClassification {
   directionId: string;
   exerciseTypeId: string;

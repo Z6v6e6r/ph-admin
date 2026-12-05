@@ -288,13 +288,23 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
         readTournamentCopayTransaction: async id => { assert.equal(id, transactionId); return transaction; }
       };
       const main = makeService(persistence, provider);
-      const original = { operationId: 'dispatch-original', clientSubscriptionId: 'fixture-owned-right' };
+      const key = { operationId: 'dispatch-original', clientSubscriptionId: 'fixture-owned-right' };
+      setPublication(true);
+      const quote = await main.residencyFprV5(exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, key, false, true);
+      assert.equal(quote.state, 'QUOTED');
+      assert.ok('quoteDigest' in quote && typeof quote.quoteDigest === 'string');
+      assert.equal((await effective.findOne({ id: event.tournamentId }))?.details.booking, undefined);
+      const original = { ...key, quoteDigest: quote.quoteDigest };
       const dispatch = (service: TournamentCheckoutService, phase: string) => service.dispatchFprV5(exerciseId,
         'fixture-bearer', 'fixture-writer', FPR_V5_COMPATIBILITY_DIGEST, { ...original, phase });
       const readback = (service: TournamentCheckoutService) =>
         service.reconcileFprV5(exerciseId, 'fixture-bearer', 'fixture-writer', original);
       setPublication(true);
       assert.equal((await call(main, original.operationId)).state, 'RESERVED');
+      await assert.rejects(main.dispatchFprV5(exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, { ...original, phase: 'BOOKING', quoteDigest: 'altered' }), /Conflict/);
+      assert.equal(bookingPosts, 0);
       await Promise.all(Array.from({ length: 5 }, () => dispatch(main, 'BOOKING')));
       assert.equal(bookingPosts, 1);
       assert.equal((await call(main, original.operationId, { abort: true })).state, 'PENDING_CONFIRMATION');
@@ -319,6 +329,9 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
         assert.equal((await readback(rebooted)).state, 'PENDING_CONFIRMATION');
         transaction!.discountReason = correlation;
         const terminal = { state: 'COMPLETED', bookingId, transactionId };
+        process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_RECOVERY_ENABLED = 'true';
+        try { assert.deepEqual(await rebooted.reconcilePendingFprPayments(), { checked: 1, completed: 1 }); }
+        finally { delete process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_RECOVERY_ENABLED; }
         assert.deepEqual(await readback(rebooted), terminal);
         assert.deepEqual(await readback(rebooted), terminal);
         assert.deepEqual(await dispatch(rebooted, 'BOOKING'), terminal);
@@ -350,8 +363,11 @@ test('FPR keeps an ambiguous booking on hold even if a booking with the same act
           exerciseId: event.exerciseId, studioId: event.studioId, isCancelled: false }]])
       });
       setPublication(true);
-      const original = { operationId: 'lost-booking', clientSubscriptionId: 'fixture-owned-right' };
-      assert.equal((await call(service, original.operationId)).state, 'RESERVED');
+      const key = { operationId: 'lost-booking', clientSubscriptionId: 'fixture-owned-right' };
+      const admitted = await call(service, key.operationId);
+      assert.equal(admitted.state, 'RESERVED');
+      assert.ok('admission' in admitted);
+      const original = { ...key, quoteDigest: fprDigest(admitted.admission) };
       const dispatch = (phase: string) => service.dispatchFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
         FPR_V5_COMPATIBILITY_DIGEST, { ...original, phase });
       assert.equal((await dispatch('BOOKING')).state, 'PENDING_CONFIRMATION');
