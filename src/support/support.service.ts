@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { maxOutboxMode, containsMaxReceiptFields } from '../common/release-capabilities';
 import { MaxReceipt, isMaxConnector } from './max-outbox-store';
 import { legacyMaxHeld } from './legacy-max-custody';
+import type { VivaCallbackBinding } from './support-viva-callback';
 import { supportDiagnostics } from './support-diagnostics';
 import { SupportMediaService } from './support-media.service';
 import { authorizeSupportMedia } from './support-media-auth';
@@ -548,6 +549,72 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     if (!this.media.managedIngestEnabled) return;
     const connector = this.resolveIncomingConnector(dto);
     if (this.isMaxConnector(connector) || this.isLkConnector(connector)) authorizeSupportMedia(token);
+  }
+
+  async ingestVivaCallback(dto: IngestSupportEventDto, binding: VivaCallbackBinding): Promise<SupportIngestEventResult> {
+    const event = this.normalizeIncomingEvent(dto);
+    const phone = this.normalizePhone(event.phone);
+    const email = this.normalizeEmail(event.email);
+    const kind = this.resolveMessageKind(event, phone, email);
+    const direction = this.resolveIncomingDirection(event, kind);
+    if (event.connector !== SupportConnectorRoute.MAX_BOT || dto.attachments?.length
+      || (direction !== SupportMessageDirection.SYSTEM && event.deliverToClient)
+      || !(phone || email || event.externalUserId || event.externalChatId)
+      || !this.shouldCreateMessage(event, kind, phone, email)) {
+      throw new BadRequestException({ code: 'C06_EVENT_UNSUPPORTED' });
+    }
+
+    const { result, replay } = await this.persistence.storeVivaCallback(binding,
+      { phone, email, externalUserId: event.externalUserId, externalChatId: event.externalChatId },
+      (client, existing) => {
+        const createdAt = this.resolveEventTimestamp(event.timestamp);
+        const dialog = { ...existing, authStatus: client.authStatus, currentPhone: client.primaryPhone,
+          phones: [...client.phones], emails: [...client.emails] };
+        const message = this.buildMessage(event, {
+          client, dialog, createdAt, kind, direction, senderRole: this.resolveIncomingSenderRole(direction, kind),
+          normalizedPhone: phone, normalizedEmail: email
+        });
+        this.updateMessagePreview(dialog, message, []);
+        if (direction === SupportMessageDirection.OUTBOUND) dialog.lastStaffMessageAt = createdAt;
+        if (direction === SupportMessageDirection.INBOUND && !this.isSystemDialogMessage(message)) {
+          dialog.unreadCount += 1;
+          dialog.lastClientMessageAt = createdAt;
+          dialog.isResolved = false;
+          dialog.resolvedAt = undefined;
+          dialog.resolvedByUserId = undefined;
+          if (this.isActionableClientMessage(message)) {
+            dialog.waitingForStaffSince ??= createdAt;
+            dialog.pendingClientMessageIds = this.mergeIds(dialog.pendingClientMessageIds, [message.id]);
+          }
+        }
+        const canReplyToClient = this.canReplyToDialog(dialog);
+        let outbox: SupportOutboxCommand | undefined;
+        if (this.shouldDeliverIncomingEventToClient(event, direction)) {
+          outbox = canReplyToClient ? this.createOutboxCommand(dialog, message, event.connector, client) : undefined;
+          if (!outbox || !(outbox.targetExternalChatId || outbox.targetExternalUserId)
+            || (event.externalChatId && event.externalChatId !== outbox.targetExternalChatId)
+            || (event.externalUserId && event.externalUserId !== outbox.targetExternalUserId)) {
+            throw new ConflictException({ code: 'C06_DELIVERY_TARGET_UNVERIFIED' });
+          }
+          dialog.lastReplyConnector = event.connector;
+        }
+        this.syncDialogMarkers(dialog);
+        return { client, dialog, message, outbox, canReplyToClient, serviceMessage: this.isSystemDialogMessage(message) };
+      });
+
+    // Cache and observers are projections of a committed write and cannot acknowledge a retry.
+    if (result.outbox?.status === SupportOutboxStatus.PENDING && maxOutboxMode() === 'legacy'
+      && !this.outbox.has(result.outbox.id)) this.outbox.set(result.outbox.id, result.outbox);
+    if (!replay && result.message) {
+      this.clients.set(result.client.id, result.client);
+      this.dialogs.set(result.dialog.id, result.dialog);
+      const messages = this.messages.get(result.dialog.id) ?? [];
+      if (!messages.some(message => message.id === result.message!.id)) {
+        this.cacheMessage(result.dialog, result.message);
+        this.notifyMessageObservers(result.dialog, result.message);
+      }
+    }
+    return result;
   }
 
   async ingestEvent(dto: IngestSupportEventDto): Promise<SupportIngestEventResult> {
@@ -3021,11 +3088,15 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
   }
 
   private appendMessage(dialog: SupportDialog, message: SupportMessage): void {
+    this.cacheMessage(dialog, message);
+    if (this.isSystemDialogMessage(message)) this.persistence.persistServiceMessage(message);
+    else this.persistence.persistMessage(message);
+    this.notifyMessageObservers(dialog, message);
+  }
+
+  private cacheMessage(dialog: SupportDialog, message: SupportMessage): void {
     const existing = this.messages.get(dialog.id) ?? [];
     const messageTs = this.toTimestamp(message.createdAt);
-    const currentLastMessageTs = this.toTimestamp(dialog.lastMessageAt);
-    const currentLastRankingTs = this.toTimestamp(dialog.lastRankingMessageAt);
-    const isSystemMessage = this.isSystemDialogMessage(message);
 
     if (existing.length === 0) {
       existing.push(message);
@@ -3041,7 +3112,14 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       }
     }
     this.messages.set(dialog.id, existing);
+    this.updateMessagePreview(dialog, message, existing);
+  }
 
+  private updateMessagePreview(dialog: SupportDialog, message: SupportMessage, existing: SupportMessage[]): void {
+    const messageTs = this.toTimestamp(message.createdAt);
+    const currentLastMessageTs = this.toTimestamp(dialog.lastMessageAt);
+    const currentLastRankingTs = this.toTimestamp(dialog.lastRankingMessageAt);
+    const isSystemMessage = this.isSystemDialogMessage(message);
     if (messageTs >= currentLastMessageTs) {
       dialog.lastMessageAt = message.createdAt;
       dialog.updatedAt = message.createdAt;
@@ -3063,13 +3141,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       this.refreshDialogPreviewFromMessages(dialog, existing);
     }
 
-    if (isSystemMessage) {
-      this.persistence.persistServiceMessage(message);
-      this.notifyMessageObservers(dialog, message);
-      return;
-    }
-    this.persistence.persistMessage(message);
-    this.notifyMessageObservers(dialog, message);
   }
 
   private notifyMessageObservers(dialog: SupportDialog, message: SupportMessage): void {
@@ -3214,9 +3285,9 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
   private createOutboxCommand(
     dialog: SupportDialog,
     message: SupportMessage,
-    connector: SupportConnectorRoute
+    connector: SupportConnectorRoute,
+    client = this.clients.get(dialog.clientId)
   ): SupportOutboxCommand | undefined {
-    const client = this.clients.get(dialog.clientId);
     if (!client) {
       return undefined;
     }

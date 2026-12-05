@@ -26,6 +26,7 @@ import { Roles } from '../common/rbac/roles.decorator';
 import { Permissions } from '../common/rbac/permissions.decorator';
 import { IngestSupportEventDto } from './dto/ingest-support-event.dto';
 import { ReplySupportDialogDto } from './dto/reply-support-dialog.dto';
+import { vivaCallbackBinding } from './support-viva-callback';
 import { SupportService } from './support.service';
 import {
   SupportConnectorRoute,
@@ -69,10 +70,23 @@ export class SupportController {
   async ingestEvent(
     @Headers('x-integration-token') token: string | undefined,
     @Body() dto: IngestSupportEventDto,
-    @Headers('x-support-media-token') mediaToken?: string
+    @Headers('x-support-media-token') mediaToken?: string,
+    @Headers('x-viva-original-issuer') issuer?: string,
+    @Headers('idempotency-key') originalKey?: string,
+    @Headers('x-viva-original-wire-sha256') wireSha256?: string,
+    @Headers('x-viva-relay-token') relayToken?: string
   ): Promise<SupportIngestEventResult> {
     this.assertIntegrationToken(token);
     if (dto.attachments?.length) this.supportService.authorizeMediaIngest(dto, mediaToken ?? token);
+    const source = (dto.meta ?? dto.metadata)?.source;
+    const durableEnabled = process.env.SUPPORT_C06_VIVA_DURABLE_ACK === 'true';
+    const durableRequested = issuer !== undefined || wireSha256 !== undefined || relayToken !== undefined;
+    if (durableRequested && !durableEnabled) {
+      throw new ServiceUnavailableException({ code: 'C06_DURABLE_INGRESS_DISABLED' });
+    }
+    if (durableRequested || (durableEnabled && typeof source === 'string' && source.trim().toLowerCase() === 'viva_crm')) {
+      return this.supportService.ingestVivaCallback(dto, vivaCallbackBinding(dto, issuer, originalKey, wireSha256, relayToken));
+    }
     return this.supportService.ingestEvent(dto);
   }
 

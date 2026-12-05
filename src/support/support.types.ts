@@ -442,6 +442,7 @@ export interface SupportOutboxCommand {
 }
 
 export interface SupportIngestEventResult {
+  durableReceipt?: { id: string; state: 'STORED'; delivery: 'QUEUED' | 'NOT_REQUESTED' };
   client: SupportClientProfile;
   dialog: SupportDialog;
   message?: SupportMessage;
