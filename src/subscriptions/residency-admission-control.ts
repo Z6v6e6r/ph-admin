@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { RESIDENCY_PRODUCT_ID } from './residency-booking-policy';
-import { residencyDigest } from './residency-provider-observation';
+import { residencyDigest, StoredResidencyObservation } from './residency-provider-observation';
 
 const maxControlBytes = 1024;
 const maxRecoveryDurationMs = 15 * 60_000;
@@ -39,7 +39,7 @@ function utcTimestamp(value: unknown): number {
 }
 
 function isAutoactivationAdmitted(
-  control: { [key: string]: unknown }, purchase: PublicPurchase, proof: PaidProof
+  control: { [key: string]: unknown }, purchase: PublicPurchase, proof: PaidProof, allowExpiredWindow = false
 ): boolean {
   if (Object.keys(control).length !== 8 || control.version !== 1 || control.tenantId !== purchase.tenantId
     || typeof control.policyDigest !== 'string' || !fingerprintPattern.test(control.policyDigest)) return false;
@@ -48,7 +48,7 @@ function isAutoactivationAdmitted(
   const now = Date.now();
   const start = utcTimestamp(control.issuedAt), end = utcTimestamp(control.expiresAt);
   const paidFrom = utcTimestamp(control.paidFrom);
-  if (!(start <= now && now < end && paidFrom <= start
+  if (!(start <= now && start < end && (allowExpiredWindow || now < end) && paidFrom <= start
     && end - start <= (tenantScope ? maxAutoactivationDurationMs : maxRecoveryDurationMs))
     || (!tenantScope && paidFrom !== start)) return false;
   if (proof.phase === 'preflight') return true;
@@ -124,6 +124,56 @@ export async function residencyAdmissionOpen(
 export async function residencyPublicPaymentAdmitted(purchase: PublicPurchase, proof: PaidProof): Promise<boolean> {
   if (process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate') return false;
   return residencyAdmissionOpen(residencyPaidRecoveryFingerprint(purchase), { purchase, proof });
+}
+
+export function approvedLegacyZeroBindings(): string[] {
+  const allowed = (process.env.SUBSCRIPTIONS_RESIDENCY_LEGACY_ZERO_BINDINGS ?? '').split(',');
+  return allowed.length <= 2 && new Set(allowed).size === allowed.length
+    && allowed.every(value => fingerprintPattern.test(value)) ? allowed : [];
+}
+
+export function legacyZeroBindingDigest(
+  actor: Pick<StoredResidencyObservation, 'tenantId' | 'providerClientId'>,
+  facts: StoredResidencyObservation['facts'], binding: StoredResidencyObservation['binding']
+): string {
+  const { tenantId, providerClientId } = actor;
+  const { clientSubscriptionId, transactionId, acquisitionInstantNs, activeTo } = facts;
+  return residencyDigest({ tenantId, providerClientId, clientSubscriptionId, transactionId,
+    acquisitionInstantNs, activeTo, binding });
+}
+
+/** Adopt a single confirmed replacement without opening commercial admission. */
+export async function residencyLegacyZeroReplacementAdmitted(
+  observation: Pick<StoredResidencyObservation, 'tenantId' | 'providerClientId' | 'facts' | 'binding'>
+): Promise<boolean> {
+  const { facts, binding } = observation;
+  if (process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT !== 'true'
+    || !facts.eligible || facts.denialReason !== null || facts.paymentStatus !== 'PAID'
+    || facts.providerStatus !== 'ACTIVE' || facts.purchaseAmountMinor !== 0
+    || !(Date.now() < utcTimestamp(facts.activeTo))) return false;
+  const fingerprint = legacyZeroBindingDigest(observation, facts, binding);
+  const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+  if (!filename || !approvedLegacyZeroBindings().includes(fingerprint)) return false;
+  const grantFile = await readTrustedControl(filename + '.legacy-zero-replacement');
+  if (!grantFile?.rootOnly) return false;
+  try {
+    const grant = JSON.parse(grantFile.contents);
+    if (grant?.mode !== 'legacy-zero-replacement' || Object.keys(grant).length !== 7
+      || grant.tenantId !== observation.tenantId || grant.policyDigest !== binding.policyDigest
+      || grant.purchases?.length !== 1 || !isRecoveryAdmitted(grant, fingerprint)) return false;
+    const control = await readTrustedControl(filename);
+    if (!control?.rootOnly) return false;
+    const current = JSON.parse(control.contents);
+    // The operator's one-instance grant has its own expiry. The tenant-wide
+    // payment window remains governed by its existing cutoff and expiry.
+    return current?.mode === 'autoactivate-paid' && current.scope === 'tenant' && current.policyDigest === binding.policyDigest
+      && isAutoactivationAdmitted(current, { tenantId: observation.tenantId,
+        providerClientId: observation.providerClientId, providerTransactionId: facts.transactionId,
+        clientSubscriptionId: facts.clientSubscriptionId }, { phase: 'preflight' }, true)
+      && isRecoveryAdmitted(grant, fingerprint);
+  } catch {
+    return false;
+  }
 }
 
 export async function residentDayEventAdmissionOpen(filename: string, scope: {
