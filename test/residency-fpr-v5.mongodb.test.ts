@@ -10,7 +10,7 @@ import { VivaAdminService, type VivaExerciseTypeCatalog } from '../src/integrati
 
 const fixture = process.env.R3_ISOLATED_MONGO;
 const promoFixture: { discountPrice?: unknown; discountPercent?: unknown } = {};
-if (fixture) assert.match(new URL(fixture).href, /^mongodb:\/\/127\.0\.0\.1:\d+\/\?replicaSet=r3isolated$/);
+if (fixture) assert.match(new URL(fixture).href, /^mongodb:\/\/127\.0\.0\.1:\d+\/\?replicaSet=(?:r3isolated|residency_test)$/);
 const event = { tenantKey: 'fixture-tenant', tournamentId: 'fixture-tournament', exerciseId: 'exercise-new', studioId: 'studio-a' };
 const now = Date.now();
 const at = (hours: number) => new Date(now + hours * 3600000).toISOString();
