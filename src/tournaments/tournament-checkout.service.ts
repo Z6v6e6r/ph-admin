@@ -912,6 +912,11 @@ export class TournamentCheckoutService {
     const rows = Array.isArray(payload) ? payload : envelopes.length === 1 ? envelopes[0] : undefined;
     if (!rows || !rows.every(record) || (record(payload)
       && ((payload.last !== undefined && payload.last !== true)
+        || (payload.first !== undefined && payload.first !== true)
+        || (payload.hasNext !== undefined && payload.hasNext !== false)
+        || (payload.number !== undefined && payload.number !== 0)
+        || (payload.totalPages !== undefined && payload.totalPages !== 1)
+        || (payload.numberOfElements !== undefined && payload.numberOfElements !== rows.length)
         || (payload.totalElements !== undefined && payload.totalElements !== rows.length)))) {
       throw new ServiceUnavailableException({ code: 'TOURNAMENT_CATALOG_INCOMPLETE' });
     }
@@ -920,6 +925,7 @@ export class TournamentCheckoutService {
     // The provider scopes the offer by widget and exercise. The admin catalogue verifies the studio's RUB organization.
     if (!tariff || !id(tariff.id) || !agree([tariff.exerciseId, tariff.exercise?.id], event.exerciseId)
       || !agree([tariff.studioId, tariff.studio?.id], event.studioId) || !agree([tariff.currency], 'RUB')
+      || (tariff.trialCost != null && tariff.trialCost !== tariff.cost)
       || tariff.discountPrice != null || (tariff.discountPercent != null && tariff.discountPercent !== 0)
       || (tariff.discount != null && tariff.discount !== 0)
       || (tariff.discountParts != null && (!Array.isArray(tariff.discountParts) || tariff.discountParts.length !== 0))) {

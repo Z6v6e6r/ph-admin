@@ -389,15 +389,24 @@ test('ordinary Viva tariff rejects contradictory or ambiguous offers', () => {
   const read = (payload: unknown) => checkout.readOrdinaryFprTariff(payload, event);
   const offer = { id: 'ordinary-service', productType: 'SERVICE', cost: 10999 };
   assert.deepEqual(read({ products: [offer], last: true, totalElements: 1 }), offer);
+  const liveShapeOffer = { ...offer, trialCost: 10999, discountPrice: null, discountPercent: null };
+  assert.deepEqual(read({ products: [liveShapeOffer], last: true, first: true, hasNext: false,
+    totalPages: 1, number: 0, numberOfElements: 1, totalElements: 1 }), liveShapeOffer);
   for (const payload of [
     [offer, { ...offer, id: 'other-service' }],
     [offer, null],
     { products: [offer], totalElements: 2 },
     { products: [offer], last: false },
+    { products: [offer], hasNext: true },
+    { products: [offer], totalPages: 2, number: 0 },
+    { products: [offer], number: 1, last: true },
+    { products: [offer], first: false },
+    { products: [offer], numberOfElements: 2 },
     { products: [offer], data: [offer] },
     [{ ...offer, exerciseId: 'unrelated' }],
     [{ ...offer, studio: { id: 'other' } }],
     [{ ...offer, currency: 'USD' }],
+    [{ ...offer, trialCost: 5000 }],
     [{ ...offer, discountPrice: 9000 }],
     [{ ...offer, discountParts: [{ amount: 2 }] }]
   ]) assert.throws(() => read(payload));
