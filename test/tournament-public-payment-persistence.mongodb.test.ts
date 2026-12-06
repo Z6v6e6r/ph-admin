@@ -226,6 +226,8 @@ async function main(): Promise<void> {
     assert.equal(storedAfterFinalize?.participants?.length, 2);
     assert.equal(storedAfterFinalize?.details?.booking?.pendingJoinPayments?.[0]?.transactionId, transactionId);
     assert.equal(storedAfterFinalize?.details?.booking?.pendingJoinPayments?.[0]?.state, 'OWNER_COMPLETED');
+    assert.equal(await repository.readTournamentCheckoutOperation('atomic-payment-cup', phone), null);
+    assert.equal(await repository.readTournamentCheckoutOperation('atomic-payment-cup', phone, { transactionId }), null);
 
     const replay = await repository.finalizePublicJoinPayment(
       'atomic-payment-cup',
