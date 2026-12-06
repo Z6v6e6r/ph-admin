@@ -1588,11 +1588,17 @@ export class TournamentsService {
   }
 
   private hasPublicPaidCopay(tournament: CustomTournament, bindings: ReadonlyMap<string, { bookingId: string; phone: string }>): boolean {
-    return tournament.participants.some(player => {
-      const binding = bindings.get(player.id ?? '');
-      return player.paymentStatus === 'PAID' && binding && binding.bookingId === player.vivaBookingId
-        && binding.phone === this.normalizePhone(player.phone);
-    });
+    return tournament.participants.some(player => this.isBoundPaidCopay(player, bindings.get(player.id ?? '')));
+  }
+
+  private isBoundPaidCopay(
+    player: TournamentParticipant, binding: { bookingId: string; phone: string } | undefined
+  ): boolean {
+    // The persisted roster reader omits internal booking IDs. The exact completed owner receipt
+    // is the authority for those rows after matching the owner participant ID and phone.
+    return player.paymentStatus === 'PAID' && Boolean(binding
+      && (player.vivaBookingId === undefined || player.vivaBookingId === binding.bookingId)
+      && binding.phone === this.normalizePhone(player.phone));
   }
 
   private async readPublicCopayRoster(
@@ -5825,8 +5831,7 @@ export class TournamentsService {
     const displayParticipants = [...sourceParticipants];
     for (const player of paidCopay) {
       const binding = publicCopays?.get(player.id ?? '');
-      if (!binding || binding.bookingId !== player.vivaBookingId || binding.phone !== this.normalizePhone(player.phone)
-        || emittedPaid.has(player.id ?? '')) continue;
+      if (!binding || !this.isBoundPaidCopay(player, binding) || emittedPaid.has(player.id ?? '')) continue;
       const newerThanRoster = options?.includeCompletedCopaysAfter && player.registeredAt
         && player.registeredAt > options.includeCompletedCopaysAfter;
       if ((options?.includeCompletedCopays || newerThanRoster) && !sourceParticipants.some(participant =>
@@ -8832,8 +8837,7 @@ export class TournamentsService {
     if (!bindings.size) return tournament;
     const participants = await Promise.all(tournament.participants.map(async (player) => {
       const binding = bindings.get(player.id ?? '');
-      if (!binding || player.paymentStatus !== 'PAID' || binding.bookingId !== player.vivaBookingId
-        || binding.phone !== this.normalizePhone(player.phone)) return player;
+      if (!binding || !this.isBoundPaidCopay(player, binding)) return player;
       const name = player.name === 'Player' ? undefined : player.name;
       if (name && player.levelLabel) return player;
       const display = await this.getPaidCopayDisplay({ clientId: binding.clientId, phone: binding.phone }, name);
