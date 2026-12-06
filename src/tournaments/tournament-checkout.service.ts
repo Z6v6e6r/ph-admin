@@ -546,7 +546,8 @@ export class TournamentCheckoutService {
       throw new ConflictException({ code: 'TOURNAMENT_CHECKOUT_TARGET_UNVERIFIED' });
     }
     // A newly linked CUP checkout also reads this claim before it can dispatch.
-    if (await this.persistence.hasVivaTennisCheckoutMapping(ref)) {
+    if (await this.persistence.hasVivaTennisCheckoutMapping(ref)
+      || await this.persistence.hasFprBookingAttempt(ref, actor.clientId)) {
       await this.persistence.withdrawVivaTennisCheckout(attempt, previous);
       throw new ConflictException({ code: 'TOURNAMENT_TARGET_CHANGED' });
     }
@@ -885,6 +886,9 @@ export class TournamentCheckoutService {
     const now = Date.now();
     const { organizationId, categoryIds, ...policy } = fprV5Publication(consumerDigest, event.tenantKey, now, event.studioId);
     this.tournaments.assertTournamentOwnerNewOperationsOpen();
+    if (preview && await this.persistence.hasFprBookingAttempt(event.exerciseId, actor.clientId)) {
+      return { state: 'ALREADY_STARTED' };
+    }
     if (!this.residencySync || !this.vivaAdmin || !this.tournaments.isFprNetworkWidget(event.tenantKey) || await this.readVivaTennisAttempt(context)) {
       throw new ServiceUnavailableException({ code: 'FPR_AUTHORITY_UNAVAILABLE' });
     }
@@ -1005,7 +1009,7 @@ export class TournamentCheckoutService {
         || Date.parse(exercise.timeFrom) !== startsAt || exercise.inBooking !== false
         || exercise.inWaitlist === true || exercise.inReserve === true || exercise.archived === true
         || exercise.deleted === true || hasCancellationOrRefund(exercise)) return fprUnverified;
-      if (!await guard() || !await this.persistence.claimTournamentCheckout(event.tournamentId, operation, rule, ctx.mappingChecks)) {
+      if (!await guard() || !await this.persistence.claimFprBooking(event.tournamentId, operation, rule, ctx.mappingChecks)) {
         return fprUnverified;
       }
       try {
@@ -1279,6 +1283,12 @@ export class TournamentCheckoutService {
     const reconciled = replay ? { operation: replay, context } : await this.reconcilePreviousCancellation(context, auth);
     const previous = reconciled.operation;
     context = reconciled.context;
+    const assertNoFprDispatch = async () => {
+      if (!residency7291 && await this.persistence.hasFprBookingAttempt(context.exerciseId, context.actor.clientId)) {
+        throw new ConflictException({ code: 'TOURNAMENT_OPERATION_ALREADY_STARTED' });
+      }
+    };
+    await assertNoFprDispatch();
     if (residency7291 && previous?.state === 'OWNER_CANCELLED') {
       throw new ConflictException({ code: 'TOURNAMENT_OPERATION_ALREADY_STARTED' });
     }
@@ -1304,9 +1314,13 @@ export class TournamentCheckoutService {
       const winner = await this.persistence.readTournamentCheckoutOperation(context.tournament.id, context.actor.phoneNorm);
       if (winner?.ownerCommand?.kind === 'SUBSCRIPTION' && (winner.ownerCommand.residency7291 === true) === residency7291
         && this.boundToContext(winner, context) && winner.ownerCommand.requestOperationId === body.operationId
-        && winner.ownerCommand.clientSubscriptionId === body.clientSubscriptionId) return this.view(winner);
+        && winner.ownerCommand.clientSubscriptionId === body.clientSubscriptionId) {
+        await assertNoFprDispatch();
+        return this.view(winner);
+      }
       throw new ConflictException({ code: 'TOURNAMENT_RULE_OR_CAPACITY_CHANGED' });
     }
+    await assertNoFprDispatch();
     return this.view(operation);
   }
 
