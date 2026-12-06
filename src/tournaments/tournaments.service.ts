@@ -2144,30 +2144,21 @@ export class TournamentsService {
     }
 
     const sourceProvider = this.resolveSourceTournamentProvider(tournament);
-    const widgetId = this.resolveBookingConfig(tournament, true).vivaWidgetId ?? this.vivaEndUserWidgetId;
-    const needsOwnerCheckout = isTournamentLevelRestricted(tournament)
-      || (sourceProvider === 'VIVA' && widgetId && this.isFprNetworkWidget(widgetId));
-    if (needsOwnerCheckout && sourceProvider === 'VIVA'
-        && this.vivaAdminService && input.vivaAuthorizationHeader) {
+    if (sourceProvider === 'VIVA' && this.vivaAdminService && input.vivaAuthorizationHeader) {
       return this.registerRestrictedFreeViva(tournament, participant, gender.decision, input, pendingFree);
     }
-    if ((gender.decision.gender !== 'MIXED' || needsOwnerCheckout) && sourceProvider !== 'NON_VIVA') {
+    if (sourceProvider === 'VIVA' || (sourceProvider === 'UNKNOWN'
+      && (gender.decision.gender !== 'MIXED' || isTournamentLevelRestricted(tournament)))) {
       return { ok: false, code: 'TOURNAMENT_SECURE_JOIN_REQUIRED', tournamentId: tournament.id,
         tournamentSlug: tournament.slug,
         message: 'Для этого турнира нужна защищённая запись. Бесплатная внешняя запись пока недоступна; выберите защищённый способ участия, если он предложен.' };
     }
     this.assertTournamentOwnerNewOperationsOpen();
-    const vivaBookingCreated = await this.createSourceTournamentBooking(tournament, {
-      name: participant.name,
-      phone: normalizedPhone,
-      notes: participant.notes,
-      vivaAuthorizationHeader: input.vivaAuthorizationHeader
-    });
-    if (!vivaBookingCreated.ok) {
+    if (sourceProvider === 'UNKNOWN') {
       return {
         ok: false,
         code: 'BOOKING_FAILED',
-        message: vivaBookingCreated.message,
+        message: 'Данные источника турнира временно недоступны. Запись не сохранена, чтобы не разойтись с внешней системой.',
         tournamentId: tournament.id,
         tournamentSlug: tournament.slug,
         payment
@@ -2270,7 +2261,7 @@ export class TournamentsService {
     }
     if (!await this.tournamentsPersistence.claimTournamentCheckout(tournament.id, operation, currentRule, current.mappingChecks)) return pending;
     const result = await this.vivaAdminService.createExerciseBooking({
-      exerciseId, clientId, phone: phoneNorm
+      exerciseId, clientId, phone: phoneNorm, forbidRedirect: true
     });
     if (result.outcome !== 'CREATED') return pending;
     if (!await this.tournamentsPersistence.recordFreeTournamentBookingReceipt(tournament.id, operation, result.bookingId)
@@ -6453,7 +6444,17 @@ export class TournamentsService {
     const actor = await this.resolveTournamentActor(authorizationHeader);
     return {
       ...await this.evaluateServerBookingAdmission(tournamentRef, actor),
-      refresh: () => this.evaluateServerBookingAdmission(tournamentRef, actor)
+      refresh: async () => {
+        const admission = await this.evaluateServerBookingAdmission(tournamentRef, actor);
+        if (admission.exerciseId) {
+          const current = await this.readCheckoutTarget(admission.exerciseId, actor.tenantKey);
+          if (current.tournament.id !== admission.tournamentId || current.studioId !== admission.studioId) {
+            // The coordinator still reports existing attempts by their original CUP ID.
+            return { ...admission, otherRefusal: { code: 'TOURNAMENT_RULE_CHANGED', message: 'Карточка турнира изменилась.' } };
+          }
+        }
+        return admission;
+      }
     };
   }
 
@@ -6686,57 +6687,6 @@ export class TournamentsService {
         ?? this.pickString(tournament.studioId)
         ?? this.pickString(this.getSourceTournamentSnapshot(tournament).studioId)
         ?? undefined
-    };
-  }
-
-  private async createSourceTournamentBooking(
-    tournament: CustomTournament,
-    input: {
-      name: string;
-      phone: string;
-      notes?: string;
-      vivaAuthorizationHeader?: string;
-    }
-  ): Promise<{ ok: true } | { ok: false; message: string }> {
-    const sourceProvider = this.resolveSourceTournamentProvider(tournament);
-    if (sourceProvider === 'NON_VIVA') {
-      return { ok: true };
-    }
-    if (sourceProvider === 'UNKNOWN') {
-      return {
-        ok: false,
-        message:
-          'Данные источника турнира временно недоступны. Запись не сохранена, чтобы не разойтись с внешней системой.'
-      };
-    }
-
-    const booking = this.resolveBookingConfig(tournament);
-    const exerciseId =
-      this.pickString(booking.vivaExerciseId)
-      ?? this.pickString(tournament.exerciseId)
-      ?? this.pickString(tournament.sourceTournamentId);
-    if (!exerciseId) {
-      return {
-        ok: false,
-        message: 'Не найден идентификатор групповой записи Viva для записи участника.'
-      };
-    }
-
-    const created = await this.vivaTournamentsService.createTournamentBooking({
-      exerciseId,
-      phone: input.phone,
-      name: input.name,
-      comment: input.notes,
-      authorizationHeader: input.vivaAuthorizationHeader
-    });
-    if (created) {
-      return { ok: true };
-    }
-
-    return {
-      ok: false,
-      message:
-        'Не удалось добавить участника в групповую запись Viva. Запись в локальную карточку не сохранена, чтобы счетчик не расходился с Viva.'
     };
   }
 

@@ -44,7 +44,6 @@ function fixture() {
     findPendingJoinPayment: () => null, getPendingJoinPayments: () => [],
     enrichTournamentParticipantWithViva: async (p: any) => p,
     resolveSourceTournamentProvider: () => 'NON_VIVA',
-    createSourceTournamentBooking: async () => ({ ok: true }),
     publishTournamentToSelectedCommunities: async () => {}, invalidatePublicDirectoryCache: () => {}
   });
   const input = { trustedIdentity: identity, phone, clientId: identity.clientId, name: 'Synthetic', levelLabel: '7' };
@@ -62,23 +61,24 @@ test('completed legacy payment history does not bind a new checkout to an old ph
     (error: any) => error.getResponse().code === 'TOURNAMENT_IDENTITY_MISMATCH');
 });
 
-test('public free registration for a network Viva tournament goes through the durable owner checkout', async () => {
+test('public free Viva registration uses the durable owner checkout after switching widgets', async () => {
   const f = fixture();
   f.row.accessLevels = [];
   f.service.resolveSourceTournamentProvider = () => 'VIVA';
-  f.service.vivaEndUserWidgetId = 'network-viva';
-  f.service.isFprNetworkWidget = (widgetId: string) => widgetId === 'network-viva';
   f.service.vivaAdminService = {};
-  f.service.createSourceTournamentBooking = async () => assert.fail('the unguarded provider path must not run');
-  let guarded = 0;
-  f.service.registerRestrictedFreeViva = async () => {
-    guarded++;
+  const guarded: string[] = [];
+  f.service.registerRestrictedFreeViva = async (target: typeof f.row) => {
+    guarded.push(target.details.booking.vivaWidgetId);
     return { ok: false, code: 'BOOKING_FAILED' };
   };
-  assert.equal((await f.service.registerPublicParticipant('synthetic', f.input)).code, 'TOURNAMENT_SECURE_JOIN_REQUIRED');
-  assert.equal((await f.service.registerPublicParticipant('synthetic',
-    { ...f.input, vivaAuthorizationHeader: 'Bearer fixture' })).code, 'BOOKING_FAILED');
-  assert.equal(guarded, 1);
+  for (const widget of ['network-viva', 'other-viva-widget']) {
+    f.row.details = { booking: { vivaWidgetId: widget } };
+    assert.equal((await f.service.registerPublicParticipant('synthetic', f.input)).code, 'TOURNAMENT_SECURE_JOIN_REQUIRED');
+    assert.equal((await f.service.registerPublicParticipant('synthetic',
+      { ...f.input, vivaAuthorizationHeader: 'Bearer fixture' })).code, 'BOOKING_FAILED');
+  }
+  assert.deepEqual(guarded, ['network-viva', 'other-viva-widget']);
+  assert.equal(f.writes, 0);
 });
 
 for (const [rating, allowed] of [[2.99999, false], [3, true], [3.25, true], [3.5, true], [3.50001, false]] as const) {

@@ -83,6 +83,7 @@ function harness(options: {
     assertNewOperationsOpen: () => {},
     admission: { admit: async () => { calls.admit += 1; return admission(); } },
     store,
+    claimBooking: async (doc, expectedRevision) => await store.replace(doc, expectedRevision) ? 'CLAIMED' : 'STALE',
     booking: {
       createBooking: async (input) => {
         calls.booking += 1;

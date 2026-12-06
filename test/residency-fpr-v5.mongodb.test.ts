@@ -2,8 +2,10 @@ import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { NotFoundException } from '@nestjs/common';
-import { MongoClient } from 'mongodb';
+import { MongoClient, type ClientSession } from 'mongodb';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
+import { TournamentServerBookingService } from '../src/tournaments/tournament-server-booking.service';
+import type { TournamentServerBookingAttempt } from '../src/tournaments/tournament-server-booking';
 import { TournamentsPersistenceService } from '../src/tournaments/tournaments-persistence.service';
 import { TournamentsService } from '../src/tournaments/tournaments.service';
 import { FPR_V5_COMPATIBILITY_DIGEST, FPR_V5_TOURNAMENT_CATEGORIES, classifyFprTournament, fprDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from '../src/tournaments/residency-fpr-v5';
@@ -794,6 +796,143 @@ test('ordinary checkout and FPR cannot both dispatch across a row replacement', 
     ]);
     assert.ok(permitted.filter(Boolean).length <= 1);
     assert.equal(await persistence.claimFprBooking(original.id, fpr, rule, mapping), false);
+  });
+});
+
+test('FREE, server-booking and FPR share the dispatch fence after widget and CUP row replacement', { skip: !fixture }, async t => {
+  for (const [first, second] of [['FPR', 'FREE'], ['FREE', 'FPR'], ['FPR', 'SERVER'], ['SERVER', 'FPR'],
+    ['FREE', 'SERVER'], ['SERVER', 'FREE'], ['FREE', 'FREE'], ['SERVER', 'SERVER']] as const) {
+    await t.test(`${first} before ${second}`, async () => {
+      await withFprFixture(async ({ persistence, effective, makeService, setPublication, call }) => {
+        setPublication(true);
+        assert.equal((await call(makeService(persistence), 'widget-original')).state, 'RESERVED');
+        const row = await effective.findOne({ id: event.tournamentId });
+        assert.ok(row);
+        const fpr = row.details.booking.pendingJoinPayments[0];
+        const alternateWidget = 'other-viva-widget';
+        const { _id, ...baseRow } = row;
+        const captured = (kind: typeof first | typeof second, widgetId: string) => ({
+          ...baseRow, gender: 'MIXED', startsAt: at(1), endsAt: at(3), details: {
+            sourceTournamentSnapshot: { source: 'VIVA' },
+            booking: { vivaExerciseId: event.exerciseId, vivaStudioId: event.studioId, vivaWidgetId: widgetId,
+              ...(kind === 'FPR' ? { pendingJoinPayments: [{ ...fpr, widgetId }] } : {}),
+              ...(kind === 'SERVER' ? { serverBooking: { baseAmountMinor: 5500, discountReason: 'Fixture' } } : {}) }
+          }
+        });
+        await effective.replaceOne({ _id }, captured(first, event.tenantKey));
+        const dispatches: string[] = [];
+        let nextProvider: string;
+        const provider: Partial<VivaAdminService> = {
+          createExerciseBooking: async input => {
+            assert.equal(input.forbidRedirect, true);
+            assert.equal(input.exerciseId, event.exerciseId);
+            assert.equal(input.clientId, fpr.clientId);
+            dispatches.push(nextProvider);
+            return { outcome: 'UNKNOWN', reasonCode: 'FIXTURE_NO_ACK' };
+          },
+          listExerciseBookings: async () => [{ id: 'foreign-match', exerciseId: event.exerciseId, clientId: fpr.clientId }],
+          createBookingPaymentCheckout: async () => assert.fail('an unattributed booking cannot start a payment')
+        };
+        const canonical = new TournamentsService(null as never, null as never, null as never, persistence, null as never,
+          null as never, provider as VivaAdminService, undefined, undefined, {
+            verifyTrustedBearer: async (auth: string) => ({ actor: {
+              verified: true, clientId: fpr.clientId, phoneNorm: fpr.phone, tenantKey: auth, name: 'Fixture'
+            } })
+          } as never);
+        const internals = canonical as any;
+        internals.hydrateCustomTournament = async (target: unknown) => target;
+        internals.fetchVivaJoinPurchaseOptions = async () => [];
+        internals.enrichTournamentParticipantWithViva = async (participant: unknown) => participant;
+        const server = new TournamentServerBookingService(canonical, persistence, provider as VivaAdminService);
+        const previousMode = process.env.TOURNAMENT_SERVER_BOOKING_MODE;
+        process.env.TOURNAMENT_SERVER_BOOKING_MODE = 'enabled';
+        const send = async (kind: string, id: string, slug: string, widgetId: string) => {
+          nextProvider = kind;
+          if (kind === 'FREE') {
+            return canonical.registerPublicParticipant(slug, { name: 'Fixture', phone: fpr.phone, clientId: fpr.clientId,
+              vivaAuthorizationHeader: widgetId });
+          }
+          if (kind === 'SERVER') return server.join(id, widgetId, 'widget-fixture-idempotency-key');
+          const target = await canonical.readCheckoutTarget(event.exerciseId, widgetId);
+          const rule = { gender: 'MIXED' as const, updatedAt: row.updatedAt, accessLevels: [] };
+          if (await persistence.claimFprBooking(id, { ...fpr, widgetId }, rule, target.mappingChecks)) dispatches.push(kind);
+        };
+        try {
+          await send(first, event.tournamentId, row.slug, event.tenantKey);
+          assert.deepEqual(dispatches, [first]);
+          await effective.updateOne({ _id }, { $set: { archived: true } });
+          await effective.insertOne({ ...captured(second, alternateWidget), id: 'replacement-row', slug: 'replacement-row' });
+          await send(second, 'replacement-row', 'replacement-row', alternateWidget);
+          await send(second, 'replacement-row', 'replacement-row', alternateWidget);
+          if (first === 'SERVER') {
+            const original = await server.status(event.tournamentId, event.tenantKey);
+            assert.equal(original.state, 'BOOKING_UNKNOWN');
+            assert.equal(original.errorCode, 'BOOKING_ATTRIBUTION_REQUIRED');
+            assert.equal(original.bookingId, null);
+          }
+          assert.deepEqual(dispatches, [first], 'one synthetic booking, zero retries after widget replacement');
+        } finally {
+          if (previousMode === undefined) delete process.env.TOURNAMENT_SERVER_BOOKING_MODE;
+          else process.env.TOURNAMENT_SERVER_BOOKING_MODE = previousMode;
+        }
+      });
+    });
+  }
+});
+
+test('FPR and server-booking stop when both phases commit before the final read', { skip: !fixture, timeout: 15000 }, async () => {
+  await withFprFixture(async ({ persistence, effective, makeService, setPublication, call }) => {
+    setPublication(true);
+    assert.equal((await call(makeService(persistence), 'parallel-server-original')).state, 'RESERVED');
+    const row = await effective.findOne({ id: event.tournamentId });
+    assert.ok(row);
+    const fpr = row.details.booking.pendingJoinPayments[0];
+    const server = await persistence.serverBookingAttemptsCollection();
+    const original = { _id: 'server-other-row:client-a', schemaVersion: 1, tournamentId: 'server-other-row',
+      clientId: fpr.clientId, exerciseId: fpr.exerciseId, studioId: fpr.studioId,
+      idempotencyKey: 'fixture-server-parallel-key', generation: 1, revision: 1, state: 'ADMITTED',
+      price: { baseAmountMinor: 5500, discountMinor: 0, discountReason: 'Fixture', productId: null },
+      startDecision: {} as TournamentServerBookingAttempt['startDecision'], providerDecision: null,
+      bookingId: null, payment: null, errorCode: null, createdAt: at(0), updatedAt: at(0) } as const;
+    const claiming = { ...original, revision: 2, state: 'BOOKING' as const };
+    await server.insertOne(original);
+    const internals = persistence as any;
+    const checkServer: (exerciseId: string, clientId: string, session: ClientSession, exceptId?: string) => Promise<boolean> =
+      internals.hasServerBookingDispatch.bind(persistence);
+    const checkFpr = persistence.hasFprBookingAttempt.bind(persistence);
+    let arrivals = 0;
+    let release!: () => void;
+    const both = new Promise<void>(resolve => { release = resolve; });
+    const arrive = async () => { if (++arrivals === 2) release(); await both; };
+    internals.hasServerBookingDispatch = async (...args: Parameters<typeof checkServer>) => {
+      if (!args[2].inTransaction() && !args[3]) await arrive();
+      return checkServer(...args);
+    };
+    persistence.hasFprBookingAttempt = async (...args) => {
+      if (args[2] && !args[2].inTransaction()) await arrive();
+      return checkFpr(...args);
+    };
+    const rule = { gender: row.gender, updatedAt: row.updatedAt, accessLevels: row.accessLevels };
+    assert.deepEqual(await Promise.all([
+      persistence.claimFprBooking(row.id, fpr, rule, [{ $eq: ['$exerciseId', fpr.exerciseId] }]),
+      persistence.claimServerBookingDispatch(claiming, 1)
+    ]), [false, 'BLOCKED']);
+    assert.equal(arrivals, 2);
+    internals.hasServerBookingDispatch = checkServer;
+    persistence.hasFprBookingAttempt = checkFpr;
+    assert.equal((await server.findOne({ _id: original._id }))?.state, 'BOOKING');
+    assert.equal(await persistence.claimServerBookingDispatch(claiming, 1), 'STALE');
+    assert.equal(await persistence.claimFprBooking(row.id, fpr, rule, [{ $eq: ['$exerciseId', fpr.exerciseId] }]), false);
+
+    // A read failure after a different durable phase also leaves that phase non-retryable.
+    const another = { ...original, _id: 'server-later-row:client-a', tournamentId: 'server-later-row' };
+    await server.insertOne(another);
+    persistence.hasFprBookingAttempt = async () => { throw new Error('injected read failure after commit'); };
+    await assert.rejects(persistence.claimServerBookingDispatch({ ...another, revision: 2, state: 'BOOKING' }, 1),
+      /injected read failure after commit/);
+    persistence.hasFprBookingAttempt = checkFpr;
+    assert.equal((await server.findOne({ _id: another._id }))?.state, 'BOOKING');
+    assert.equal(await persistence.claimServerBookingDispatch({ ...another, revision: 2, state: 'BOOKING' }, 1), 'STALE');
   });
 });
 

@@ -142,6 +142,7 @@ export interface VivaAdminBookingPaymentCheckoutInput {
   paymentMethod: 'SMS' | 'NO_PAYMENT';
   exactResidencyService?: boolean;
   exactFprService?: boolean;
+  forbidRedirect?: boolean;
   dispatchBeforeMs?: number;
   beforeResidencyDispatch?: () => Promise<boolean>;
   residencyZeroDispatch?: VivaResidencyZeroDispatch;
@@ -1695,7 +1696,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       token,
       resolved.config.baseUrl,
       payload,
-      exactResidencyCheckout ? 'error' : undefined,
+      exactResidencyCheckout || input.forbidRedirect ? 'error' : undefined,
       trace?.onResponse
     );
     let responsePayload: unknown;
