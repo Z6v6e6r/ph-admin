@@ -1,5 +1,7 @@
 import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
 import { test } from 'node:test';
 import { NotFoundException } from '@nestjs/common';
 import { MongoClient, type ClientSession } from 'mongodb';
@@ -1439,5 +1441,174 @@ test('a refund must be terminal, full, correlated and bound to the exact origina
       assert.equal(row?.participants.length, 0);
       assert.equal(row?.details.booking.pendingJoinPayments[0].state, 'OWNER_COMPLETED');
       assert.equal(row?.details.booking.pendingJoinPayments[0].fprRebooking.transactionId, transactionId);
+    });
+  });
+
+test('withdrawal and BOOKING serialize on the same FPR guard and retain all predecessor outcomes', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ db, effective, persistence, makeService, setPublication }) => {
+    setPublication(true);
+    let posts = 0;
+    let cancelled = false;
+    let notifyBooking: () => void = () => undefined;
+    let finishBooking: () => void = () => undefined;
+    const providerReached = new Promise<void>(resolve => { notifyBooking = resolve; });
+    const providerGate = new Promise<void>(resolve => { finishBooking = resolve; });
+    const service = makeService(persistence, {
+      createExerciseBooking: async () => {
+        if (++posts === 1) return { outcome: 'CREATED', bookingId: 'fixture-original-booking' };
+        notifyBooking();
+        await providerGate;
+        return { outcome: 'CREATED', bookingId: 'fixture-next-booking' };
+      },
+      readClientBookingHistory: async () => new Map([['fixture-original-booking', {
+        id: 'fixture-original-booking', exerciseId: event.exerciseId, studioId: event.studioId,
+        clientId: 'client-a', isCancelled: cancelled, settled: false
+      }]])
+    });
+    const route = [event.exerciseId, 'fixture-bearer', 'fixture-writer', FPR_V5_COMPATIBILITY_DIGEST] as const;
+    const body = (operationId: string) => ({ operationId, clientSubscriptionId: 'fixture-owned-right' });
+    const quote = () => service.residencyFprV5(...route, body('race-root'), false, true);
+    const admit = (input: Record<string, unknown>) => service.residencyFprV5(...route, input);
+    const withdraw = (input: Record<string, unknown>) => service.residencyFprV5(...route, input, true);
+    const dispatch = (input: Record<string, unknown>) => service.dispatchFprV5(...route, { ...input, phase: 'BOOKING' });
+    const prepare = async () => {
+      const view = await quote();
+      assert.equal(view.state, 'QUOTED');
+      const input = { ...body(view.operationId ?? 'race-root'), quoteDigest: view.quoteDigest };
+      assert.equal((await admit(input)).state, 'RESERVED');
+      return input;
+    };
+    assert.equal((await dispatch(await prepare())).state, 'BOOKING_ACKNOWLEDGED');
+    cancelled = true;
+    const revoked = await prepare();
+    const guards = db.collection('tournament_fpr_v5_operations');
+    const guard = () => guards.findOne({ generation: { $gte: 2 } });
+    const match = { id: event.tournamentId };
+    const history = async () => (await effective.findOne(match))!.details.booking.pendingJoinPayments;
+    let claimReady: () => void = () => undefined;
+    let letClaimProceed: () => void = () => undefined;
+    const awaitingClaim = new Promise<void>(resolve => { claimReady = resolve; });
+    const claimGate = new Promise<void>(resolve => { letClaimProceed = resolve; });
+    const realClaim = persistence.claimFprBooking.bind(persistence);
+    persistence.claimFprBooking = async (...input) => {
+      claimReady();
+      await claimGate;
+      return realClaim(...input);
+    };
+    const staleDispatch = dispatch(revoked);
+    try {
+      await awaitingClaim;
+      assert.equal((await withdraw(revoked)).state, 'REFUSED');
+      assert.equal((await guard())?.withdrawn, true);
+      assert.equal((await guard())?.reserved, undefined);
+    } finally { letClaimProceed(); }
+    assert.equal((await staleDispatch).state, 'PENDING_CONFIRMATION');
+    assert.equal(posts, 1);
+    persistence.claimFprBooking = realClaim;
+    assert.equal((await withdraw(revoked)).state, 'REFUSED');
+    assert.equal((await admit(revoked)).state, 'REFUSED');
+    const [original, withdrawn] = await history();
+    assert.equal(withdrawn.ownerNoDispatch, true);
+    assert.equal(withdrawn.providerCreateAttemptedAt, undefined);
+
+    // Check an older guard left reserved by the previous binary, and fail closed
+    // when the proof from its predecessor is missing.
+    await guards.updateOne({ generation: 2 }, { $unset: { withdrawn: '' }, $set: { reserved: true } });
+    await effective.updateOne(match, { $unset: { 'details.booking.pendingJoinPayments.0.fprRebooking': '' } });
+    await assert.rejects(admit(body('no-predecessor-proof')), /Conflict/);
+    await effective.updateOne(match, { $set: { 'details.booking.pendingJoinPayments.0.fprRebooking': original.fprRebooking } });
+
+    const winner = await prepare();
+    assert.notEqual(winner.operationId, revoked.operationId);
+    assert.equal((await guard())?.generation, 3);
+    const inProgress = dispatch(winner);
+    try {
+      await providerReached;
+      assert.equal((await withdraw(winner)).state, 'PENDING_CONFIRMATION');
+      assert.equal((await guard())?.withdrawn, undefined);
+      assert.equal((await guard())?.reserved, undefined);
+    } finally { finishBooking(); }
+    assert.equal((await inProgress).state, 'BOOKING_ACKNOWLEDGED');
+    await assert.rejects(admit(body('current-booking-still-active')), /Conflict/);
+    const after = await history();
+    assert.deepEqual(after[0], original, 'the first cancellation proof is immutable across withdrawal and dispatch');
+    assert.deepEqual(after[1].fprRebooking, { ...original.fprRebooking, generation: 2,
+      successorOperationId: after[2].transactionId, viaWithdrawnReservation: true });
+    assert.equal(posts, 2);
+  });
+});
+
+test('a fresh OS process reopens a withdrawn FPR guard and another recovers after a lost payment response',
+  { skip: !fixture, timeout: 45_000 }, async t => {
+    await withFprFixture(async ({ db, persistence, makeService, setPublication }) => {
+      let cancelled = false;
+      const bookingId = 'process-original-booking';
+      const originalKey = 'process-original-key';
+      const actor = { clientId: 'client-a', tenantKey: event.tenantKey, phoneNorm: '79990000001' };
+      const service = makeService(persistence, {
+        createExerciseBooking: async () => ({ outcome: 'CREATED', bookingId }),
+        readClientBookingHistory: async () => new Map([[bookingId, {
+          id: bookingId, exerciseId: event.exerciseId, studioId: event.studioId,
+          clientId: actor.clientId, isCancelled: cancelled, settled: false
+        }]])
+      });
+      const route = [event.exerciseId, 'fixture-bearer', 'fixture-writer', FPR_V5_COMPATIBILITY_DIGEST] as const;
+      const key = (operationId: string) => ({ operationId, clientSubscriptionId: 'fixture-owned-right' });
+      setPublication(true);
+      const initialQuote = await service.residencyFprV5(...route, key(originalKey), false, true);
+      await service.residencyFprV5(...route, key(originalKey));
+      assert.equal((await service.dispatchFprV5(...route, {
+        ...key(originalKey), quoteDigest: initialQuote.quoteDigest, phase: 'BOOKING'
+      })).state, 'BOOKING_ACKNOWLEDGED');
+      cancelled = true;
+      const revokedQuote = await service.residencyFprV5(...route, key(originalKey), false, true);
+      const revokedKey = revokedQuote.operationId;
+      assert.equal((await service.residencyFprV5(...route, key(revokedKey))).state, 'RESERVED');
+
+      const pids = new Set([process.pid]);
+      const guards = db.collection('tournament_fpr_v5_operations');
+      const runStage = async (stage: string, operationId?: string) => {
+        const recover = stage === 'recover';
+        const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+          /^(PATH|R3_ISOLATED_MONGO|TOURNAMENTS_MONGODB_(URI|DB|COLLECTION)|SUBSCRIPTIONS_RESIDENCY_FPR_V5_.*)$/.test(name)));
+        const child = fork(require.resolve('./fixtures/fprWithdrawRecoveryProcess.cjs'), [], {
+          execArgv: ['-r', require.resolve('ts-node/register/transpile-only')],
+          env: { ...env, SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED: String(!recover),
+            TOURNAMENT_OWNER_RECOVERY_ONLY: String(recover), SUBSCRIPTIONS_RESIDENCY_FPR_V5_RECOVERY_ENABLED: String(recover) }
+        });
+        t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+        const exited = once(child, 'exit');
+        const reply = once(child, 'message');
+        child.send({ stage, event, actor, exercise, catalog: catalog(Date.now()), originalKey, revokedKey,
+          nextKey: { value: operationId }, right: {
+            activeFrom: Date.parse(at(-2)), activeTo: Date.parse(at(8)), purchasedAt: Date.parse(at(-0.5))
+          } });
+        const message = await Promise.race([
+          reply.then(([payload]) => payload),
+          exited.then(([code, signal]) => { throw new Error('Child exited before reporting: ' + code + '/' + signal); })
+        ]) as { pid: number; kind: string; message?: string; operationId?: string };
+        assert.notEqual(message.kind, 'failure', message.message);
+        assert.equal(message.pid, child.pid);
+        assert.equal(pids.has(message.pid), false);
+        pids.add(message.pid);
+        if (!recover) child.kill('SIGKILL');
+        assert.deepEqual(await exited, recover ? [0, null] : [null, 'SIGKILL']);
+        return message;
+      };
+
+      assert.equal((await runStage('withdraw')).kind, 'withdrawn');
+      assert.equal((await guards.findOne({ generation: 2 }))?.withdrawn, true);
+      const lost = await runStage('reserve-and-crash');
+      assert.equal(lost.kind, 'payment-committed-without-ack');
+      assert.equal(typeof lost.operationId, 'string');
+      assert.equal((await guards.findOne({ generation: 3 }))?.reserved, undefined);
+      const pending = await persistence.listPendingFprPayments(0, 10);
+      assert.equal(pending.length, 1);
+      assert.equal(typeof pending[0].operation.fprPaymentAttemptedAt, 'string');
+      assert.equal(pending[0].operation.providerTransactionId, undefined);
+      const recovered = await runStage('recover', lost.operationId);
+      assert.equal(recovered.kind, 'recovered');
+      assert.equal(pids.size, 4);
+      assert.equal((await persistence.listPendingFprPayments(0, 10)).length, 0);
     });
   });

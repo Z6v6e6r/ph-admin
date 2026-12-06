@@ -36,16 +36,27 @@ export interface FprSeatOperation {
   originalEvent?: FprEvent;
 }
 
+export const FPR_WITHDRAWN_BEFORE_DISPATCH = 'FPR_V5_WITHDRAWN_BEFORE_DISPATCH';
+
+export function isFprWithdrawnBeforeDispatch(operation: Record<string, any>): boolean {
+  return operation.ownerCommand?.kind === 'FPR_V5' && operation.state === 'FAILED'
+    && operation.ownerNoDispatch === true && operation.ownerRefusal === FPR_WITHDRAWN_BEFORE_DISPATCH
+    && [operation.providerCreateAttemptedAt, operation.fprPaymentAttemptedAt, operation.fprBookingId,
+      operation.providerBookingId, operation.providerTransactionId, operation.ownerReceipt].every(value => value === undefined);
+}
+
 export interface FprRebookSource {
   tournamentId: string;
   generation: number;
   operation: Record<string, any>;
+  withdrawn: boolean;
 }
 
 export interface FprRebookProof extends FprRebookSource {
   bookingId: string;
   financialOutcome: 'NO_PAYMENT_DISPATCHED' | 'FULLY_REFUNDED';
   transactionId?: string;
+  verifiedAt?: string;
 }
 
 export interface FprClassification {

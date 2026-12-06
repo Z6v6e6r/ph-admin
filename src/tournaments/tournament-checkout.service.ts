@@ -1,4 +1,4 @@
-import { classifyFprTournament, FprAdmission, FprEvent, FprRebookProof, FprRebookSource, FprSeatOperation, fprDigest, fprEventDigest, fprRequestDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from './residency-fpr-v5';
+import { classifyFprTournament, FprAdmission, FprEvent, FprRebookProof, FprRebookSource, FprSeatOperation, FPR_WITHDRAWN_BEFORE_DISPATCH, fprDigest, fprEventDigest, fprRequestDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from './residency-fpr-v5';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -980,6 +980,10 @@ export class TournamentCheckoutService {
     if (!this.vivaAdmin) return;
     const source = stored ?? await this.persistence.readFprRebookSource(event.exerciseId, actor.clientId, actor.phoneNorm);
     if (!source) return;
+    if (source.withdrawn) {
+      if (source.operation.studioId !== event.studioId) return;
+      return this.persistence.readWithdrawnFprRebookingProof(source);
+    }
     const { operation, tournamentId } = source;
     const { fprBookingId: bookingId, widgetId: tenantKey, exerciseId, studioId, clientId, ownerCommand } = operation;
     const operationId = ownerCommand?.requestOperationId;
@@ -1337,9 +1341,9 @@ export class TournamentCheckoutService {
       || current.ownerCommand?.clientSubscriptionId !== clientSubscriptionId) {
       return fprUnverified;
     }
-    const code = 'FPR_V5_WITHDRAWN_BEFORE_DISPATCH';
+    const code = FPR_WITHDRAWN_BEFORE_DISPATCH;
     if (abort && current.state === 'PROVIDER_CREATE_PENDING' && !current.providerCreateAttemptedAt) {
-      await this.persistence.abortTournamentSubscription(event.tournamentId, current, code);
+      await this.persistence.withdrawFprReservation(event.tournamentId, current);
       const stored = await this.persistence.readTournamentCheckoutOperation(event.tournamentId, actor.phoneNorm,
         { transactionId: prior.ownerOperationId, requestKey: operationId });
       if (stored && this.boundToContext(stored, { ...event, actor }) && isDeepStrictEqual(stored.ownerCommand, current.ownerCommand)

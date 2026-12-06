@@ -1,4 +1,4 @@
-import { FprAdmission, FprEvent, FprException, FprOperationIdentity, FprRebookProof, FprRequest, fprDigest, fprEventDigest, fprOperationKey, fprRequestDigest } from './residency-fpr-v5';
+import { FprAdmission, FprEvent, FprException, FprOperationIdentity, FprRebookProof, FprRebookSource, FprRequest, FPR_WITHDRAWN_BEFORE_DISPATCH, fprDigest, fprEventDigest, fprOperationKey, fprRequestDigest, isFprWithdrawnBeforeDispatch } from './residency-fpr-v5';
 import type { ResidencyEntryDocument } from './residency-included-entry';
 import type { Residency7291Attempt } from './residency-7291-checkout';
 import type { ServerBookingDispatchClaim, TournamentServerBookingAttempt, TournamentServerBookingState } from './tournament-server-booking';
@@ -821,18 +821,43 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
   }
 
   async abortTournamentSubscription(id: string, operation: Record<string, any>, code: string): Promise<void> {
+    await this.markTournamentSubscriptionAborted(id, operation, code);
+  }
+
+  private async markTournamentSubscriptionAborted(id: string, operation: Record<string, any>, code: string,
+    session?: ClientSession): Promise<boolean> {
     const collection = await this.collection(false);
-    await collection.updateOne({ ...this.buildIdFilter(id), 'details.booking.pendingJoinPayments': { $elemMatch: {
+    const result = await collection.updateOne({ ...this.buildIdFilter(id), 'details.booking.pendingJoinPayments': { $elemMatch: {
       transactionId: operation.transactionId, phone: operation.phone, clientId: operation.clientId,
       ...(operation.ownerCommand?.kind === 'FPR_V5' ? { widgetId: operation.widgetId,
-        exerciseId: operation.exerciseId, studioId: operation.studioId } : {}),
+        exerciseId: operation.exerciseId, studioId: operation.studioId, fprBookingId: { $exists: false },
+        fprPaymentAttemptedAt: { $exists: false }, fprRebooking: { $exists: false } } : {}),
       ownerCommand: operation.ownerCommand, state: 'PROVIDER_CREATE_PENDING',
       providerCreateAttemptedAt: { $exists: false }, providerTransactionId: { $exists: false },
       providerBookingId: { $exists: false }, ownerReceipt: { $exists: false }
     } } }, { $set: { 'details.booking.pendingJoinPayments.$.state': 'FAILED',
       'details.booking.pendingJoinPayments.$.ownerNoDispatch': true,
       'details.booking.pendingJoinPayments.$.ownerRefusal': code } },
-      { writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
+      session ? { session } : { writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
+    return result.acknowledged && result.modifiedCount === 1;
+  }
+
+  async withdrawFprReservation(id: string, operation: Record<string, any>): Promise<void> {
+    if (operation.ownerCommand?.kind !== 'FPR_V5') return;
+    await this.withFprTransaction(async session => {
+      const guards = this.fprBookingGuards();
+      const _id = this.fprBookingGuardKey(operation.exerciseId, operation.clientId);
+      const guard = await guards.findOne({ _id }, { session });
+      const ownedGuard = guard && guard.ownerOperationId === operation.transactionId ? guard : null;
+      if (ownedGuard && (ownedGuard.reserved !== true || ownedGuard.withdrawn === true || (ownedGuard.generation ?? 1) < 2)) return;
+      if (!await this.markTournamentSubscriptionAborted(id, operation, FPR_WITHDRAWN_BEFORE_DISPATCH, session)) return;
+      if (!ownedGuard) return;
+      // The BOOKING claim updates the same operation and guard in a transaction.
+      const saved = await guards.updateOne({ _id, ownerOperationId: operation.transactionId,
+        generation: ownedGuard.generation, reserved: true, withdrawn: { $exists: false } },
+      { $set: { withdrawn: true }, $unset: { reserved: '' } }, { session });
+      if (saved.modifiedCount !== 1) throw new ConflictException({ code: 'FPR_ORIGINAL_STATE_UNVERIFIED' });
+    });
   }
 
   async recordFreeTournamentBookingReceipt(id: string, operation: Record<string, any>, bookingId: string): Promise<boolean> {
@@ -1091,7 +1116,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       const guards = this.fprBookingGuards();
       const _id = this.fprBookingGuardKey(exerciseId, clientId);
       const existing = await guards.findOne({ _id }, { session });
-      if ((existing ? existing.ownerOperationId !== transactionId || existing.reserved !== true
+      if ((existing ? existing.ownerOperationId !== transactionId || existing.reserved !== true || existing.withdrawn === true
         : await this.hasFprBookingAttempt(exerciseId, clientId, session))
         || await this.hasOrdinaryTournamentDispatch(exerciseId, clientId, session, operation.phone)
         || !await this.claimTournamentCheckout(id, operation, rule, mappingChecks, session)) return false;
@@ -1338,7 +1363,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
   private fprBookingGuards() {
     // A distinct _id namespace lets existing journals keep their original-key reads.
     return this.requireDb().collection<{
-      _id: string; ownerOperationId: string; generation?: number; reserved?: true;
+      _id: string; ownerOperationId: string; generation?: number; reserved?: true; withdrawn?: true;
     }>('tournament_fpr_v5_operations');
   }
 
@@ -1361,7 +1386,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     }, dispatchReadOptions(session)));
   }
 
-  async readFprRebookSource(exerciseId: string, clientId: string, phone: string) {
+  async readFprRebookSource(exerciseId: string, clientId: string, phone: string): Promise<FprRebookSource | undefined> {
     const collection = await this.collection(false);
     const options = { readConcern: { level: 'majority' as const }, readPreference: 'primary' as const, maxTimeMS: 3000 };
     const guard = await this.fprBookingGuards().findOne({ _id: this.fprBookingGuardKey(exerciseId, clientId) }, options);
@@ -1377,25 +1402,60 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     const operations = (row.details?.booking?.pendingJoinPayments ?? []).filter((operation: Record<string, any>) =>
       operation.transactionId === guard.ownerOperationId);
     if (operations.length !== 1) return;
-    return { tournamentId: String(row.id ?? row._id), operation: operations[0] as Record<string, any>, generation };
+    const operation = operations[0] as Record<string, any>;
+    const withdrawn = guard.withdrawn === true ||
+      (guard.reserved === true && generation >= 2 && isFprWithdrawnBeforeDispatch(operation));
+    return { tournamentId: String(row.id ?? row._id), operation, generation, withdrawn };
+  }
+
+  async readWithdrawnFprRebookingProof(source: FprRebookSource): Promise<FprRebookProof | undefined> {
+    const { operation, generation } = source;
+    if (!source.withdrawn || generation < 2 || operation.fprRebooking !== undefined
+      || !isFprWithdrawnBeforeDispatch(operation)) return;
+    const { exerciseId, studioId, clientId, phone, transactionId } = operation;
+    const path = 'details.booking.pendingJoinPayments';
+    const rows = await (await this.collection(false)).find({ [path]: { $elemMatch: {
+      exerciseId, studioId, clientId, phone, 'ownerCommand.kind': 'FPR_V5',
+      'fprRebooking.successorOperationId': transactionId, 'fprRebooking.generation': generation - 1
+    } } }, { ...dispatchReadOptions(), projection: { [path]: 1 } }).limit(2).toArray();
+    const matches = rows.flatMap(row => (row.details?.booking?.pendingJoinPayments ?? []).filter((prior: Record<string, any>) =>
+      prior.transactionId !== transactionId && prior.exerciseId === exerciseId && prior.studioId === studioId
+      && prior.clientId === clientId && prior.phone === phone && prior.ownerCommand?.kind === 'FPR_V5'
+      && prior.fprRebooking?.successorOperationId === transactionId && prior.fprRebooking.generation === generation - 1));
+    if (matches.length !== 1) return;
+    const { bookingId, financialOutcome, transactionId: originalTransactionId, verifiedAt } = matches[0].fprRebooking;
+    const validId = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9._:-]{1,200}$/.test(value);
+    if (!validId(bookingId) || typeof verifiedAt !== 'string' || !Number.isFinite(Date.parse(verifiedAt))
+      || (financialOutcome !== 'NO_PAYMENT_DISPATCHED' && financialOutcome !== 'FULLY_REFUNDED')
+      || (financialOutcome === 'FULLY_REFUNDED' ? !validId(originalTransactionId) : originalTransactionId !== undefined)) return;
+    return { ...source, bookingId, financialOutcome, transactionId: originalTransactionId, verifiedAt };
   }
 
   private async advanceFprRebooking(pending: Record<string, any>, proof: FprRebookProof, session: ClientSession) {
-    const { operation, tournamentId, generation, bookingId, financialOutcome, transactionId } = proof;
+    const { operation, tournamentId, generation, bookingId, financialOutcome, transactionId, withdrawn } = proof;
     const _id = this.fprBookingGuardKey(pending.exerciseId, pending.clientId);
     const refused = () => new ConflictException({ code: 'FPR_ORIGINAL_STATE_UNVERIFIED' });
     if (operation.clientId !== pending.clientId || operation.phone !== pending.phone
       || operation.exerciseId !== pending.exerciseId || operation.studioId !== pending.studioId
-      || operation.fprBookingId !== bookingId || operation.fprRebooking !== undefined
+      || (withdrawn ? !isFprWithdrawnBeforeDispatch(operation) : operation.fprBookingId !== bookingId)
+      || operation.fprRebooking !== undefined
       || await this.hasOrdinaryTournamentDispatch(pending.exerciseId, pending.clientId, session, pending.phone)) throw refused();
-    const guard = await this.fprBookingGuards().updateOne({ _id, ownerOperationId: operation.transactionId,
-      reserved: { $exists: false }, ...(generation === 1 ? { $or: [{ generation: { $exists: false } }, { generation }] } : { generation })
-    }, { $set: { ownerOperationId: pending.transactionId, generation: generation + 1, reserved: true } }, { session });
+    // Older reserved guards can still point at an already withdrawn journal. The exact
+    // FAILED/no-dispatch row and predecessor proof above are required in both cases.
+    const expectedGuard = withdrawn ? { generation, $or: [
+      { withdrawn: true as const, reserved: { $exists: false } },
+      { withdrawn: { $exists: false }, reserved: true as const }
+    ] } : { reserved: { $exists: false }, withdrawn: { $exists: false },
+      ...(generation === 1 ? { $or: [{ generation: { $exists: false } }, { generation }] } : { generation }) };
+    const guard = await this.fprBookingGuards().updateOne({ _id, ownerOperationId: operation.transactionId, ...expectedGuard },
+      { $set: { ownerOperationId: pending.transactionId, generation: generation + 1, reserved: true },
+        $unset: { withdrawn: '' } }, { session });
     if (guard.modifiedCount !== 1) throw refused();
 
     const path = 'details.booking.pendingJoinPayments';
     const evidence = { bookingId, financialOutcome, ...(transactionId ? { transactionId } : {}),
-      successorOperationId: pending.transactionId, generation, verifiedAt: new Date().toISOString() };
+      successorOperationId: pending.transactionId, generation, verifiedAt: proof.verifiedAt ?? new Date().toISOString(),
+      ...(withdrawn ? { viaWithdrawnReservation: true } : {}) };
     const ownedParticipant = { $and: [
       { $eq: ['$$participant.id', { $literal: 'owner:' + operation.transactionId }] },
       { $eq: ['$$participant.phone', { $literal: operation.phone }] },
@@ -1410,8 +1470,8 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
         { $eq: ['$$op', { $literal: operation }] },
         { $mergeObjects: ['$$op', { $literal: { fprRebooking: evidence } }] }, '$$op'
       ] } } },
-      participants: { $filter: { input: { $ifNull: ['$participants', []] }, as: 'participant',
-        cond: { $not: [ownedParticipant] } } }
+      ...(withdrawn ? {} : { participants: { $filter: { input: { $ifNull: ['$participants', []] }, as: 'participant',
+        cond: { $not: [ownedParticipant] } } } })
     } }], { session });
     if (result.modifiedCount !== 1) throw refused();
   }
