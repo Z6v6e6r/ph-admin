@@ -36,6 +36,18 @@ export interface FprSeatOperation {
   originalEvent?: FprEvent;
 }
 
+export interface FprRebookSource {
+  tournamentId: string;
+  generation: number;
+  operation: Record<string, any>;
+}
+
+export interface FprRebookProof extends FprRebookSource {
+  bookingId: string;
+  financialOutcome: 'NO_PAYMENT_DISPATCHED' | 'FULLY_REFUNDED';
+  transactionId?: string;
+}
+
 export interface FprClassification {
   directionId: string;
   exerciseTypeId: string;

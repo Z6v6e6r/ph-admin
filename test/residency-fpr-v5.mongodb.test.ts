@@ -1243,3 +1243,161 @@ test('ordinary Viva tariff rejects contradictory or ambiguous offers', () => {
     [{ ...offer, discountParts: [{ amount: 2 }] }]
   ]) assert.throws(() => read(payload));
 });
+
+test('confirmed FPR cancellation advances one generation and keeps exact original replay', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ db, effective, persistence, makeService, setPublication }) => {
+    const original = { operationId: 'original-rebook-key', clientSubscriptionId: 'fixture-owned-right' };
+    const bookingId = 'original-rebook-booking';
+    let booking: Record<string, any> | undefined;
+    let bookingPosts = 0;
+    let paymentPosts = 0;
+    const provider: Partial<VivaAdminService> = {
+      createExerciseBooking: async () => {
+        bookingPosts++;
+        if (bookingPosts > 1) return { outcome: 'CREATED', bookingId: 'successor-booking' };
+        booking = { id: bookingId, exerciseId: event.exerciseId, clientId: 'client-a',
+          studioId: event.studioId, isCancelled: false, settled: false };
+        return { outcome: 'CREATED', bookingId };
+      },
+      readClientBookingHistory: async () => booking ? new Map([[bookingId, booking]]) : new Map(),
+      createBookingPaymentCheckout: async () => { paymentPosts++; throw new Error('unexpected payment'); }
+    };
+    const service = makeService(persistence, provider);
+    const input = (operationId: string) => ({ ...original, operationId });
+    const admission = (instance: TournamentCheckoutService, operationId: string, preview = false) =>
+      instance.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, input(operationId), false, preview);
+    const status = (instance: TournamentCheckoutService, operationId: string) =>
+      instance.reconcileFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer', input(operationId));
+    const dispatch = (instance: TournamentCheckoutService, operationId: string, quoteDigest: string, phase: string) =>
+      instance.dispatchFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer', FPR_V5_COMPATIBILITY_DIGEST,
+        { ...input(operationId), quoteDigest, phase });
+    setPublication(true);
+    const first = await admission(service, original.operationId, true);
+    assert.equal((await admission(service, original.operationId)).state, 'RESERVED');
+    assert.equal((await dispatch(service, original.operationId, first.quoteDigest, 'BOOKING')).state, 'BOOKING_ACKNOWLEDGED');
+    const before = (await effective.findOne({ id: event.tournamentId }))!.details.booking.pendingJoinPayments[0];
+    const held = await status(service, original.operationId);
+    await assert.rejects(admission(service, 'different-key'), /Conflict/);
+    booking = undefined;
+    await assert.rejects(admission(service, 'different-key'), /Conflict/);
+    booking = { id: bookingId, exerciseId: event.exerciseId, clientId: 'other-client', studioId: event.studioId,
+      isCancelled: true, settled: false };
+    await assert.rejects(admission(service, 'different-key'), /Conflict/);
+    booking = { ...booking, clientId: 'client-a', status: 'CANCELLED', transactionId: 'unbound-tx' };
+    await assert.rejects(admission(service, 'different-key'), /Conflict/);
+    delete booking.transactionId;
+    const rebook = await admission(service, original.operationId, true);
+    assert.equal(rebook.state, 'QUOTED');
+    assert.match(rebook.operationId, /^fpr-rebook-sha256:[a-f0-9]{64}$/);
+
+    // Independent clients can receive valid quotes but only one can advance the guard.
+    const options = [rebook.operationId, 'concurrent-other-key'];
+    const results = await Promise.allSettled(options.map(key => admission(service, key)));
+    const winners = results.flatMap((result, index) =>
+      result.status === 'fulfilled' && result.value.state === 'RESERVED' ? [options[index]!] : []);
+    assert.equal(winners.length, 1);
+    const winner = winners[0]!;
+    const after = (await effective.findOne({ id: event.tournamentId }))!.details.booking.pendingJoinPayments;
+    assert.equal(after.length, 2);
+    const { fprRebooking, ...preserved } = after[0];
+    assert.deepEqual(preserved, before);
+    assert.equal(fprRebooking.financialOutcome, 'NO_PAYMENT_DISPATCHED');
+    assert.equal(fprRebooking.successorOperationId, after[1].transactionId);
+    assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments(), 3);
+
+    const rebooted = new TournamentsPersistenceService();
+    try {
+      const fresh = makeService(rebooted, provider);
+      assert.deepEqual(await status(fresh, original.operationId), held);
+      assert.deepEqual(await dispatch(fresh, original.operationId, first.quoteDigest, 'PAYMENT'), held);
+      assert.equal(paymentPosts, 0);
+      assert.equal((await admission(fresh, winner)).state, 'RESERVED');
+      const target = await effective.findOne({ id: event.tournamentId });
+      const rule = { updatedAt: target!.updatedAt, gender: target!.gender, accessLevels: target!.accessLevels };
+      const serverCollection = await rebooted.serverBookingAttemptsCollection();
+      const server = { _id: 'server-other-row:client-a', revision: 1, generation: 1, state: 'ADMITTED',
+        exerciseId: event.exerciseId, clientId: 'client-a' } as TournamentServerBookingAttempt;
+      await serverCollection.insertOne(server);
+      const alternate = 'legacy-after-rebook';
+      const phone = before.phone;
+      const legacy = { transactionId: alternate, operationType: 'TRANSACTION', exerciseId: event.exerciseId,
+        phone, state: 'PROVIDER_CREATE_PENDING' };
+      await effective.insertOne({ id: alternate, exerciseId: 'fixture-archived-map', gender: 'ANY', accessLevels: [],
+        status: 'OPEN', updatedAt: rule.updatedAt, details: { booking: { pendingJoinPayments: [legacy] } } });
+      const competitor = (kind: string) => ({ ...legacy, transactionId: alternate + kind, clientId: 'client-a',
+        ownerCommand: { kind } });
+      const [serverClaim, legacyClaim, freeClaim, ordinaryClaim] = await Promise.all([
+        rebooted.claimServerBookingDispatch({ ...server, state: 'BOOKING', revision: 2 }, 1),
+        rebooted.claimPublicJoinTransactionCreate(alternate, alternate, phone, at(0), rule),
+        rebooted.reservePublicJoinPayment(event.tournamentId, competitor('FREE_BOOKING'), rule),
+        rebooted.reservePublicJoinPayment(event.tournamentId, competitor('CHECKOUT'), rule),
+        ...Array.from({ length: 4 }, () => dispatch(fresh, winner, rebook.quoteDigest, 'BOOKING'))
+      ]);
+      assert.equal(serverClaim, 'STALE');
+      assert.equal((await serverCollection.findOne({ _id: server._id }))?.state, 'REJECTED');
+      assert.equal(legacyClaim, null);
+      assert.equal(freeClaim, null);
+      assert.equal(ordinaryClaim, null);
+      assert.equal(bookingPosts, 2);
+      assert.deepEqual(await status(fresh, winner), { state: 'BOOKING_ACKNOWLEDGED', bookingId: 'successor-booking' });
+      await assert.rejects(admission(fresh, 'generation-three-without-new-proof'), /Conflict/);
+    } finally { await rebooted.onModuleDestroy(); }
+  });
+});
+
+test('a refund must be terminal, full, correlated and bound to the exact original booking and transaction',
+  { skip: !fixture }, async () => {
+    await withFprFixture(async ({ effective, persistence, makeService, call, setPublication }) => {
+      const key = 'paid-rebook-original', bookingId = 'paid-rebook-booking', transactionId = 'paid-rebook-tx';
+      let booking: Record<string, any> | undefined;
+      let tx: Record<string, any> | undefined;
+      const provider: Partial<VivaAdminService> = {
+        createExerciseBooking: async () => {
+          booking = { id: bookingId, exerciseId: event.exerciseId, clientId: 'client-a',
+            studioId: event.studioId, isCancelled: false };
+          return { outcome: 'CREATED', bookingId };
+        },
+        createBookingPaymentCheckout: async input => {
+          booking = { ...booking, transactionId };
+          tx = { id: transactionId, clientId: 'client-a', studioId: event.studioId, currency: 'RUB',
+            discountReason: input.discountReason, sum: 10999, toPay: 5500, paymentMethod: 'SMS', status: 'PAID',
+            products: [{ id: input.productId, type: 'SERVICE', count: 1, discount: 5499, paymentBookingIds: [bookingId] }] };
+          throw new Error('lost payment acknowledgement');
+        },
+        readClientBookingHistory: async () => booking ? new Map([[bookingId, booking]]) : new Map(),
+        readTournamentCopayTransaction: async () => tx
+      };
+      const service = makeService(persistence, provider);
+      const input = { operationId: key, clientSubscriptionId: 'fixture-owned-right' };
+      setPublication(true);
+      const quote = await service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, input, false, true);
+      assert.equal((await call(service, key)).state, 'RESERVED');
+      const dispatch = (phase: string) => service.dispatchFprV5(event.exerciseId, 'fixture-bearer',
+        'fixture-writer', FPR_V5_COMPATIBILITY_DIGEST, { ...input, quoteDigest: quote.quoteDigest, phase });
+      assert.equal((await dispatch('BOOKING')).state, 'BOOKING_ACKNOWLEDGED');
+      const completed = await dispatch('PAYMENT');
+      assert.deepEqual(completed, { state: 'COMPLETED', bookingId, transactionId });
+      booking!.isCancelled = true;
+      const attempt = () => call(service, 'paid-rebook-new');
+      await assert.rejects(attempt(), /Conflict/);
+      Object.assign(tx!, { status: 'REFUND', refundSum: 5499, transactionRefunds: [{ status: 'COMPLETED' }] });
+      await assert.rejects(attempt(), /Conflict/);
+      Object.assign(tx!, { refundSum: 5500, transactionRefunds: [{ status: 'PENDING' }] });
+      await assert.rejects(attempt(), /Conflict/);
+      const correlation = tx!.discountReason;
+      Object.assign(tx!, { transactionRefunds: [{ status: 'COMPLETED' }], discountReason: 'unbound' });
+      await assert.rejects(attempt(), /Conflict/);
+      tx!.discountReason = correlation;
+      tx!.products[0].paymentBookingIds = ['wrong-booking'];
+      await assert.rejects(attempt(), /Conflict/);
+      tx!.products[0].paymentBookingIds = [bookingId];
+      assert.equal((await attempt()).state, 'RESERVED');
+      assert.deepEqual(await dispatch('PAYMENT'), completed);
+      const row = await effective.findOne({ id: event.tournamentId });
+      assert.equal(row?.participants.length, 0);
+      assert.equal(row?.details.booking.pendingJoinPayments[0].state, 'OWNER_COMPLETED');
+      assert.equal(row?.details.booking.pendingJoinPayments[0].fprRebooking.transactionId, transactionId);
+    });
+  });

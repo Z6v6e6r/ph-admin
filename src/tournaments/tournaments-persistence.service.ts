@@ -1,4 +1,4 @@
-import { FprAdmission, FprEvent, FprException, FprOperationIdentity, FprRequest, fprDigest, fprEventDigest, fprOperationKey, fprRequestDigest } from './residency-fpr-v5';
+import { FprAdmission, FprEvent, FprException, FprOperationIdentity, FprRebookProof, FprRequest, fprDigest, fprEventDigest, fprOperationKey, fprRequestDigest } from './residency-fpr-v5';
 import type { ResidencyEntryDocument } from './residency-included-entry';
 import type { Residency7291Attempt } from './residency-7291-checkout';
 import type { ServerBookingDispatchClaim, TournamentServerBookingAttempt, TournamentServerBookingState } from './tournament-server-booking';
@@ -668,10 +668,14 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     if (!this.client) throw new ServiceUnavailableException({ code: 'SERVER_BOOKING_STORE_CONFLICT' });
     return this.client.withSession({ causalConsistency: true }, async session => {
       const { _id, exerciseId, clientId } = attempt;
+      const rebookingOwnsDispatch = await this.hasFprRebookingGeneration(exerciseId, clientId, session);
+      const next = rebookingOwnsDispatch
+        ? { ...attempt, state: 'REJECTED' as const, errorCode: 'TOURNAMENT_OPERATION_ALREADY_STARTED' }
+        : attempt;
       const result = await collection.replaceOne({ _id, exerciseId, clientId, revision: expectedRevision, state: 'ADMITTED' },
-        attempt, { session, writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
+        next, { session, writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
       if (!result.acknowledged) throw new ServiceUnavailableException({ code: 'SERVER_BOOKING_STORE_CONFLICT' });
-      if (result.modifiedCount !== 1) return 'STALE';
+      if (result.modifiedCount !== 1 || rebookingOwnsDispatch) return 'STALE';
       // Each writer commits its original phase before the causal read of the other writers.
       // If they race, both can stop. Neither can miss a claim committed before its own phase.
       if (await this.hasFprBookingAttempt(exerciseId, clientId, session)
@@ -945,7 +949,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
   async listPendingFprPayments(offset: number, limit: number) {
     const operationPath = '$details.booking.pendingJoinPayments';
     const pending = { state: 'PROVIDER_RESULT_UNKNOWN', 'ownerCommand.kind': 'FPR_V5',
-      fprBookingId: { $type: 'string' }, fprPaymentAttemptedAt: { $type: 'string' } };
+      fprRebooking: { $exists: false }, fprBookingId: { $type: 'string' }, fprPaymentAttemptedAt: { $type: 'string' } };
     const tournaments = await this.collection(false);
     return tournaments.aggregate<{ tournamentId: string; operation: Record<string, any> }>([
       { $match: { 'details.booking.pendingJoinPayments': { $elemMatch: pending } } },
@@ -986,6 +990,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
         widgetId: operation.widgetId, fprBookingId: bookingId, fprPaymentAttemptedAt: operation.fprPaymentAttemptedAt,
         providerTransactionId: operation.providerTransactionId } : {}),
       state: { $in: ['PROVIDER_CREATE_PENDING', 'PROVIDER_RESULT_UNKNOWN'] },
+      ...(operation.ownerCommand?.kind === 'FPR_V5' ? { fprRebooking: { $exists: false } } : {}),
       providerBookingId: { $exists: false }
     } } }, [{ $set: {
       participants: { $cond: [{ $in: [operation.phone, { $ifNull: ['$participants.phone', []] }] }, '$participants',
@@ -1083,12 +1088,19 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     if (operation.ownerCommand?.kind !== 'FPR_V5' || typeof exerciseId !== 'string' || !exerciseId
       || typeof clientId !== 'string' || !clientId || typeof transactionId !== 'string' || !transactionId) return false;
     return this.withFprTransaction(async session => {
-      if (await this.hasFprBookingAttempt(exerciseId, clientId, session)
+      const guards = this.fprBookingGuards();
+      const _id = this.fprBookingGuardKey(exerciseId, clientId);
+      const existing = await guards.findOne({ _id }, { session });
+      if ((existing ? existing.ownerOperationId !== transactionId || existing.reserved !== true
+        : await this.hasFprBookingAttempt(exerciseId, clientId, session))
         || await this.hasOrdinaryTournamentDispatch(exerciseId, clientId, session, operation.phone)
         || !await this.claimTournamentCheckout(id, operation, rule, mappingChecks, session)) return false;
-      const guard = await this.fprBookingGuards().insertOne({
-        _id: this.fprBookingGuardKey(exerciseId, clientId), ownerOperationId: transactionId
-      }, { session });
+      const guard = existing
+        ? await guards.updateOne({ _id, ownerOperationId: transactionId, reserved: true }, { $unset: { reserved: '' } }, { session })
+        : await guards.insertOne({ _id, ownerOperationId: transactionId }, { session });
+      if ('modifiedCount' in guard && guard.modifiedCount !== 1) {
+        throw new ConflictException({ code: 'FPR_ORIGINAL_STATE_UNVERIFIED' });
+      }
       if (!guard.acknowledged) throw new ServiceUnavailableException({ code: 'FPR_ADMISSION_UNCONFIRMED' });
       return true;
     }, async (claimed, session) => claimed && !await this.hasOrdinaryTournamentDispatch(exerciseId, clientId, session, operation.phone));
@@ -1123,11 +1135,21 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       || await this.hasServerBookingDispatch(exerciseId, clientId, session);
   }
 
-  private async claimLegacyJoinDispatch(attemptId: string, phone: string,
+  private async claimLegacyJoinDispatch(tournamentId: string, attemptId: string, phone: string,
     claim: (session: ClientSession) => Promise<MongoCustomTournamentDocument | null>): Promise<CustomTournament | null> {
     const client = this.client;
     if (!client) return null;
     return client.withSession({ causalConsistency: true }, async session => {
+      const prepared = await this.readTournamentCheckoutOperation(tournamentId, phone, { transactionId: attemptId });
+      const exerciseIdBeforeClaim = this.pickString(prepared?.exerciseId);
+      const clientIdBeforeClaim = this.pickString(prepared?.clientId);
+      if (exerciseIdBeforeClaim && (clientIdBeforeClaim
+        ? await this.hasFprRebookingGeneration(exerciseIdBeforeClaim, clientIdBeforeClaim, session)
+        : await (await this.collection(false)).findOne({
+          'details.booking.pendingJoinPayments': { $elemMatch: {
+            exerciseId: exerciseIdBeforeClaim, phone, 'ownerCommand.kind': 'FPR_V5', fprRebooking: { $exists: true }
+          } }
+        }, dispatchReadOptions(session)))) return null;
       const document = await claim(session);
       if (!document) return null;
       const operations = document.details?.booking?.pendingJoinPayments;
@@ -1159,7 +1181,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       phone: operation.phone, exerciseId: operation.exerciseId, studioId: operation.studioId,
       widgetId: operation.widgetId, ownerCommand: operation.ownerCommand, state: 'PROVIDER_RESULT_UNKNOWN',
       providerCreateAttemptedAt: { $type: 'string' }, providerBookingId: { $exists: false },
-      providerTransactionId: { $exists: false }, ownerReceipt: { $exists: false } };
+      fprRebooking: { $exists: false }, providerTransactionId: { $exists: false }, ownerReceipt: { $exists: false } };
     const update: Document = {};
     if (transition.phase === 'BOOKING_ACK') {
       match.fprBookingId = { $exists: false };
@@ -1315,7 +1337,9 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
 
   private fprBookingGuards() {
     // A distinct _id namespace lets existing journals keep their original-key reads.
-    return this.requireDb().collection<{ _id: string; ownerOperationId: string }>('tournament_fpr_v5_operations');
+    return this.requireDb().collection<{
+      _id: string; ownerOperationId: string; generation?: number; reserved?: true;
+    }>('tournament_fpr_v5_operations');
   }
 
   async hasFprBookingAttempt(exerciseId: string, clientId: string, session?: ClientSession): Promise<boolean> {
@@ -1331,8 +1355,69 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     }, options));
   }
 
+  private async hasFprRebookingGeneration(exerciseId: string, clientId: string, session: ClientSession) {
+    return Boolean(await this.fprBookingGuards().findOne({
+      _id: this.fprBookingGuardKey(exerciseId, clientId), generation: { $gte: 2 }
+    }, dispatchReadOptions(session)));
+  }
+
+  async readFprRebookSource(exerciseId: string, clientId: string, phone: string) {
+    const collection = await this.collection(false);
+    const options = { readConcern: { level: 'majority' as const }, readPreference: 'primary' as const, maxTimeMS: 3000 };
+    const guard = await this.fprBookingGuards().findOne({ _id: this.fprBookingGuardKey(exerciseId, clientId) }, options);
+    if (!guard) return;
+    const generation = guard.generation ?? 1;
+    if (!Number.isSafeInteger(generation) || generation < 1 || generation >= Number.MAX_SAFE_INTEGER) return;
+    const match = { exerciseId, clientId, phone, transactionId: guard.ownerOperationId, 'ownerCommand.kind': 'FPR_V5' };
+    const path = 'details.booking.pendingJoinPayments';
+    const rows = await collection.find({ [path]: { $elemMatch: match } },
+      { ...options, projection: { id: 1, [path]: 1 } }).limit(2).toArray();
+    if (rows.length !== 1) return;
+    const row = rows[0]!;
+    const operations = (row.details?.booking?.pendingJoinPayments ?? []).filter((operation: Record<string, any>) =>
+      operation.transactionId === guard.ownerOperationId);
+    if (operations.length !== 1) return;
+    return { tournamentId: String(row.id ?? row._id), operation: operations[0] as Record<string, any>, generation };
+  }
+
+  private async advanceFprRebooking(pending: Record<string, any>, proof: FprRebookProof, session: ClientSession) {
+    const { operation, tournamentId, generation, bookingId, financialOutcome, transactionId } = proof;
+    const _id = this.fprBookingGuardKey(pending.exerciseId, pending.clientId);
+    const refused = () => new ConflictException({ code: 'FPR_ORIGINAL_STATE_UNVERIFIED' });
+    if (operation.clientId !== pending.clientId || operation.phone !== pending.phone
+      || operation.exerciseId !== pending.exerciseId || operation.studioId !== pending.studioId
+      || operation.fprBookingId !== bookingId || operation.fprRebooking !== undefined
+      || await this.hasOrdinaryTournamentDispatch(pending.exerciseId, pending.clientId, session, pending.phone)) throw refused();
+    const guard = await this.fprBookingGuards().updateOne({ _id, ownerOperationId: operation.transactionId,
+      reserved: { $exists: false }, ...(generation === 1 ? { $or: [{ generation: { $exists: false } }, { generation }] } : { generation })
+    }, { $set: { ownerOperationId: pending.transactionId, generation: generation + 1, reserved: true } }, { session });
+    if (guard.modifiedCount !== 1) throw refused();
+
+    const path = 'details.booking.pendingJoinPayments';
+    const evidence = { bookingId, financialOutcome, ...(transactionId ? { transactionId } : {}),
+      successorOperationId: pending.transactionId, generation, verifiedAt: new Date().toISOString() };
+    const ownedParticipant = { $and: [
+      { $eq: ['$$participant.id', { $literal: 'owner:' + operation.transactionId }] },
+      { $eq: ['$$participant.phone', { $literal: operation.phone }] },
+      { $eq: ['$$participant.vivaBookingId', { $literal: bookingId }] }
+    ] };
+    // Match the exact prior row. A concurrent payment claim changes its bytes and invalidates this proof.
+    const result = await (await this.collection(false)).updateOne({
+      ...this.buildIdFilter(tournamentId),
+      $expr: { $in: [{ $literal: operation }, { $ifNull: ['$' + path, []] }] }
+    }, [{ $set: {
+      [path]: { $map: { input: '$' + path, as: 'op', in: { $cond: [
+        { $eq: ['$$op', { $literal: operation }] },
+        { $mergeObjects: ['$$op', { $literal: { fprRebooking: evidence } }] }, '$$op'
+      ] } } },
+      participants: { $filter: { input: { $ifNull: ['$participants', []] }, as: 'participant',
+        cond: { $not: [ownedParticipant] } } }
+    } }], { session });
+    if (result.modifiedCount !== 1) throw refused();
+  }
+
   async reserveFprOperation(request: FprRequest, pending: Record<string, any>, admission: FprAdmission,
-    rule: TournamentAdmissionRule, mappingChecks: Document[]) {
+    rule: TournamentAdmissionRule, mappingChecks: Document[], rebook?: FprRebookProof) {
     const operations = await this.fprOperations();
     const _id = fprOperationKey(request);
     const requestDigest = fprRequestDigest(request);
@@ -1342,7 +1427,8 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
         if (prior.requestDigest !== requestDigest) throw new ConflictException({ code: 'FPR_OPERATION_BINDING_MISMATCH' });
         return prior;
       }
-      if (await this.hasFprBookingAttempt(request.exerciseId, request.clientId, session)) {
+      if (rebook) await this.advanceFprRebooking(pending, rebook, session);
+      else if (await this.hasFprBookingAttempt(request.exerciseId, request.clientId, session)) {
         throw new ConflictException({ code: 'FPR_ORIGINAL_STATE_UNVERIFIED' });
       }
       if (!await this.reservePublicJoinPayment(request.tournamentId, pending, rule, { session, mappingChecks, admission })) {
@@ -1415,6 +1501,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
                   : []),
                 {
                   phone,
+                  fprRebooking: { $exists: false },
                   $or: [
                     {
                       state: {
@@ -1444,8 +1531,9 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
                     $filter: {
                       input: { $ifNull: ['$details.booking.pendingJoinPayments', []] },
                       as: 'payment',
-                      cond: {
-                        $or: [
+                      cond: { $and: [
+                        { $eq: [{ $type: '$$payment.fprRebooking' }, 'missing'] },
+                        { $or: [
                           {
                             $in: [
                               '$$payment.state',
@@ -1459,8 +1547,8 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
                             ]
                           },
                           { $eq: [{ $ifNull: ['$$payment.state', null] }, null] }
-                        ]
-                      }
+                        ] }
+                      ] }
                     }
                   }
                 }
@@ -1505,7 +1593,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     admissionRule?: TournamentAdmissionRule
   ): Promise<CustomTournament | null> {
     const collection = await this.collection();
-    return this.claimLegacyJoinDispatch(attemptId, phone, session => collection.findOneAndUpdate(
+    return this.claimLegacyJoinDispatch(id, attemptId, phone, session => collection.findOneAndUpdate(
       {
         ...this.buildIdFilter(id), localParticipationOperations: { $exists: false }, tournamentOrganizerV1: { $exists: false }, tournamentChatV1: { $exists: false }, tournamentChatReadV1: { $exists: false },
         archived: { $ne: true },
@@ -1715,7 +1803,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     claimExpiresAt: string
   ): Promise<CustomTournament | null> {
     const collection = await this.collection();
-    return this.claimLegacyJoinDispatch(operationId, phone, session => collection.findOneAndUpdate(
+    return this.claimLegacyJoinDispatch(id, operationId, phone, session => collection.findOneAndUpdate(
       {
         ...this.buildIdFilter(id), localParticipationOperations: { $exists: false }, tournamentOrganizerV1: { $exists: false }, tournamentChatV1: { $exists: false }, tournamentChatReadV1: { $exists: false },
         archived: { $ne: true },
