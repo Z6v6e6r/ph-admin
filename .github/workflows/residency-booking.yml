@@ -41,6 +41,10 @@ jobs:
             sleep 1
           done
           exit 1
+      - name: Validate FPR v5 admission and recovery on isolated MongoDB
+        run: node -r ts-node/register --test test/residency-fpr-v5.mongodb.test.ts
+        env:
+          R3_ISOLATED_MONGO: mongodb://127.0.0.1:27017/?replicaSet=residency_test
       - run: npx ts-node test/residency-provider-sync.mongodb.test.ts
         env:
           RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test

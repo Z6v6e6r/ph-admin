@@ -82,9 +82,14 @@ where HTTP controllers normally supply those inputs.
 
 Experimental server booking uses one Mongo `_id` per tournament/player and revision CAS:
 `ADMITTED -> BOOKING -> BOOKED -> PAYMENT_CREATING -> PAYMENT_PENDING | CONFIRMED`.
-A fresh admission is evaluated before the BOOKING CAS, including unchanged target and price.
+A fresh admission and the active CUP mapping are checked before the BOOKING CAS. The CAS
+commits with majority write concern before a causal check of competing FPR, FREE and server
+booking claims for the same exercise and client, including claims on replaced rows or widgets.
+Public free Viva registration uses the same durable FREE checkout for every widget.
 Unknown booking results are never reposted or adopted merely because one matching booking exists:
 that could be an earlier paid/admin booking. They remain `BOOKING_UNKNOWN` with attribution required.
+First checkout requires the acknowledgement from the original booking POST. Historical `BOOKED`
+rows and previously created payment links remain readable through their original attempts.
 Expired `PAYMENT_CREATING` transitions to `PAYMENT_UNKNOWN`; unknown checkout is never reposted.
 Cancelled provider booking status strings are excluded from active matches.
 
