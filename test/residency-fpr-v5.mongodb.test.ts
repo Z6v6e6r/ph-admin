@@ -858,6 +858,31 @@ test('legacy public purchase and subscription claims share the FPR fence in both
   }
 });
 
+test('historical public Viva purchase on an archived row still fences FPR without an attempt timestamp', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ effective, persistence, makeService, setPublication, call }) => {
+    setPublication(true);
+    assert.equal((await call(makeService(persistence), 'fpr-with-historical-payment')).state, 'RESERVED');
+    const current = await effective.findOne({ id: event.tournamentId });
+    assert.ok(current);
+    const fpr = current.details.booking.pendingJoinPayments[0];
+    const legacy = { exerciseId: fpr.exerciseId, phone: fpr.phone, operationType: 'TRANSACTION',
+      transactionId: 'original-viva-transaction', state: 'PENDING_PAYMENT',
+      checkoutUrl: 'https://fixture.invalid/original-viva-transaction' };
+    await effective.insertOne({ id: 'legacy-payment-row', slug: 'legacy-payment-row', archived: true,
+      exerciseId: 'remapped-exercise', details: { booking: { pendingJoinPayments: [legacy] } } });
+    const rule = { updatedAt: current.updatedAt, gender: current.gender, accessLevels: current.accessLevels };
+    const claimFpr = () => persistence.claimFprBooking(current.id, fpr, rule, [{ $eq: ['$exerciseId', fpr.exerciseId] }]);
+    assert.equal(await claimFpr(), false);
+    await effective.updateOne({ id: 'legacy-payment-row' }, {
+      $set: { 'details.booking.pendingJoinPayments.0.clientId': fpr.clientId,
+        'details.booking.pendingJoinPayments.0.phone': '12025550102' } });
+    assert.equal(await claimFpr(), false, 'the saved client id still fences FPR after a phone change');
+    await effective.updateOne({ id: 'legacy-payment-row' }, {
+      $unset: { 'details.booking.pendingJoinPayments.0.checkoutUrl': '' } });
+    assert.equal(await claimFpr(), true, 'an old row without evidence of dispatch does not fence FPR');
+  });
+});
+
 test('FPR still sees an ordinary checkout claim after replacing its mapping details', { skip: !fixture }, async () => {
   await withFprFixture(async ({ effective, persistence, makeService, setPublication, call }) => {
     setPublication(true);

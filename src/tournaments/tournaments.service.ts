@@ -3305,7 +3305,8 @@ export class TournamentsService {
       const row = this.toRecord(item);
       const clientId = this.pickString(row?.clientId);
       const phone = this.normalizePhone(row?.phone);
-      if (!clientId || !phone || ['FAILED', 'EXPIRED', 'OWNER_CANCELLED'].includes(String(row?.state))) continue;
+      if (!clientId || !phone || ['FAILED', 'EXPIRED', 'OWNER_CANCELLED'].includes(String(row?.state))
+        || (row?.state === 'OWNER_COMPLETED' && row.ownerCommand == null)) continue;
       if ((clientId === actor.clientId) !== (phone === actor.phone)) {
         throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
       }

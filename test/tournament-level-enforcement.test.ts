@@ -52,6 +52,16 @@ function fixture() {
     get row() { return row; }, get writes() { return writes; }, get levelReads() { return levelReads; } };
 }
 
+test('completed legacy payment history does not bind a new checkout to an old phone', () => {
+  const f = fixture();
+  const payment = { clientId: f.input.clientId, phone: '12025550102', state: 'OWNER_COMPLETED' };
+  f.row.details = { booking: { pendingJoinPayments: [payment] } };
+  assert.doesNotThrow(() => f.service.assertTrustedRegistrationBinding(f.row, f.input.trustedIdentity));
+  f.row.details.booking.pendingJoinPayments[0] = { ...payment, state: 'PAID_PENDING_FINALIZATION' };
+  assert.throws(() => f.service.assertTrustedRegistrationBinding(f.row, f.input.trustedIdentity),
+    (error: any) => error.getResponse().code === 'TOURNAMENT_IDENTITY_MISMATCH');
+});
+
 test('public free registration for a network Viva tournament goes through the durable owner checkout', async () => {
   const f = fixture();
   f.row.accessLevels = [];

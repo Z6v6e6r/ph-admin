@@ -748,7 +748,9 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     const row = await collection.findOne(this.buildIdFilter(id), {
       projection: { 'details.booking.pendingJoinPayments': 1 }, readPreference: 'primary',
       readConcern: { level: 'majority' }, maxTimeMS: 5000 });
-    const rows = (row?.details?.booking?.pendingJoinPayments ?? []).filter((p: Record<string, unknown>) => p.phone === phone);
+    // Finalized public slug payments stay in the raw dispatch history, outside owner checkout replay.
+    const rows = (row?.details?.booking?.pendingJoinPayments ?? []).filter((p: Record<string, unknown>) =>
+      p.phone === phone && (p.state !== 'OWNER_COMPLETED' || p.ownerCommand != null));
     if (selector) return rows.find((p: Record<string, any>) =>
       (selector.requestKey === undefined || p.ownerCommand?.requestKey === selector.requestKey)
       && (selector.transactionId === undefined || p.transactionId === selector.transactionId)) ?? null;
@@ -1054,8 +1056,13 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
             $nor: [{ state: 'FAILED', ownerNoDispatch: true, providerCreateAttemptedAt: { $exists: false } }] },
           // Public signup predates ownerCommand and could capture only the verified phone.
           { ownerCommand: null, operationType: { $in: ['TRANSACTION', 'SUBSCRIPTION_BOOKING'] },
-            providerCreateAttemptedAt: { $exists: true },
-            $or: [{ clientId }, ...(phone ? [{ phone, clientId: { $in: [null, ''] } }] : [])] }
+            $and: [
+              { $or: [{ clientId }, ...(phone ? [{ phone, clientId: { $in: [null, ''] } }] : [])] },
+              { $or: [{ providerCreateAttemptedAt: { $exists: true } },
+                // Older purchases recorded the Viva transaction and checkout link after POST.
+                { operationType: 'TRANSACTION', checkoutUrl: { $type: 'string', $ne: '' },
+                  state: { $in: ['PENDING_PAYMENT', 'PAID_PENDING_FINALIZATION', 'OWNER_COMPLETED'] } }] }
+            ] }
         ]
       } }
     }, options)) return true;
