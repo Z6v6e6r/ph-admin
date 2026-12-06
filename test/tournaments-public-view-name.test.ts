@@ -1,4 +1,5 @@
 import * as assert from 'node:assert/strict';
+import { TournamentsPersistenceService } from '../src/tournaments/tournaments-persistence.service';
 import { TournamentsService } from '../src/tournaments/tournaments.service';
 import { CustomTournament, TournamentStatus } from '../src/tournaments/tournaments.types';
 
@@ -135,8 +136,10 @@ async function main(): Promise<void> {
   const source = { id: exerciseId, exerciseId, source: 'VIVA', name: cup.name, status: cup.status, participantsCount: 11 };
   const paidSourceRow = { id: clientId, vivaBookingId: bookingId, name: 'Paid Player' };
   const rosterRead = createService(cup) as any;
-  rosterRead.tournamentsPersistence.findCustomTournamentBySlug = async () => structuredClone(cup);
-  rosterRead.tournamentsPersistence.listCustomTournaments = async () => [structuredClone(cup)];
+  const repository = new TournamentsPersistenceService();
+  const normalizeStoredTournament = () => (repository as any).toCustomTournament(structuredClone(cup));
+  rosterRead.tournamentsPersistence.findCustomTournamentBySlug = async () => normalizeStoredTournament();
+  rosterRead.tournamentsPersistence.listCustomTournaments = async () => [normalizeStoredTournament()];
   rosterRead.tournamentsPersistence.readVivaMechanicsRoster = async () => null;
   rosterRead.vivaTournamentsService.findTournamentById = async () => ({ ...source,
     participantsCount: 12, participants: [...otherPlayers, paidSourceRow] });
@@ -172,6 +175,8 @@ async function main(): Promise<void> {
     status: 'REGISTERED', paymentStatus: 'PAID', registeredAt: new Date().toISOString() }];
   cup.details = { booking: { pendingJoinPayments: [{ transactionId: 'original', state: 'OWNER_COMPLETED', clientId, exerciseId,
     phone, providerBookingId: bookingId, ownerCommand: { kind: 'SUBSCRIPTION' }, ownerReceipt: { kind: 'COPAY', bookingId } }] } };
+  assert.equal(normalizeStoredTournament().participants[0].vivaBookingId, undefined,
+    'the Mongo reader omits internal booking IDs before building either public view');
   rosterRead.invalidatePublicDirectoryCache();
   const after = await rosterRead.listPublicDirectory({ includePast: true });
   assert.equal(after.items[0].participantsCount, 12);
