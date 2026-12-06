@@ -52,6 +52,25 @@ function fixture() {
     get row() { return row; }, get writes() { return writes; }, get levelReads() { return levelReads; } };
 }
 
+test('public free registration for a network Viva tournament goes through the durable owner checkout', async () => {
+  const f = fixture();
+  f.row.accessLevels = [];
+  f.service.resolveSourceTournamentProvider = () => 'VIVA';
+  f.service.vivaEndUserWidgetId = 'network-viva';
+  f.service.isFprNetworkWidget = (widgetId: string) => widgetId === 'network-viva';
+  f.service.vivaAdminService = {};
+  f.service.createSourceTournamentBooking = async () => assert.fail('the unguarded provider path must not run');
+  let guarded = 0;
+  f.service.registerRestrictedFreeViva = async () => {
+    guarded++;
+    return { ok: false, code: 'BOOKING_FAILED' };
+  };
+  assert.equal((await f.service.registerPublicParticipant('synthetic', f.input)).code, 'TOURNAMENT_SECURE_JOIN_REQUIRED');
+  assert.equal((await f.service.registerPublicParticipant('synthetic',
+    { ...f.input, vivaAuthorizationHeader: 'Bearer fixture' })).code, 'BOOKING_FAILED');
+  assert.equal(guarded, 1);
+});
+
 for (const [rating, allowed] of [[2.99999, false], [3, true], [3.25, true], [3.5, true], [3.50001, false]] as const) {
   test(`legacy server register reads canonical ${rating}: ${allowed ? 'allow' : 'refuse'}`, async () => {
     const f = fixture(); f.setRating(rating);

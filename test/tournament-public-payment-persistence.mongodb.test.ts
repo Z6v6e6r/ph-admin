@@ -224,7 +224,8 @@ async function main(): Promise<void> {
     assert.equal(finalized?.participants.length, 2);
     const storedAfterFinalize = await collection.findOne({ id: 'atomic-payment-cup' });
     assert.equal(storedAfterFinalize?.participants?.length, 2);
-    assert.equal(storedAfterFinalize?.details?.booking?.pendingJoinPayments?.length, 0);
+    assert.equal(storedAfterFinalize?.details?.booking?.pendingJoinPayments?.[0]?.transactionId, transactionId);
+    assert.equal(storedAfterFinalize?.details?.booking?.pendingJoinPayments?.[0]?.state, 'OWNER_COMPLETED');
 
     const replay = await repository.finalizePublicJoinPayment(
       'atomic-payment-cup',

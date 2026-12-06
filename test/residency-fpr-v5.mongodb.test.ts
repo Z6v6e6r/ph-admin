@@ -814,6 +814,83 @@ test('FPR cannot send when a different row granted ordinary subscription admissi
   });
 });
 
+test('legacy public purchase and subscription claims share the FPR fence in both orders', { skip: !fixture }, async t => {
+  for (const kind of ['TRANSACTION', 'SUBSCRIPTION_BOOKING'] as const) {
+    for (const first of ['legacy', 'fpr', 'concurrent'] as const) {
+      await t.test(`${kind}: ${first}`, async () => {
+        await withFprFixture(async ({ effective, persistence, makeService, setPublication, call }) => {
+          setPublication(true);
+          assert.equal((await call(makeService(persistence), 'fpr-public-race')).state, 'RESERVED');
+          const original = await effective.findOne({ id: event.tournamentId });
+          assert.ok(original);
+          const fpr = original.details.booking.pendingJoinPayments[0];
+          const { _id, ...mapped } = original;
+          const legacyId = 'legacy-public-row';
+          const legacy = { transactionId: 'legacy-public-attempt', operationType: kind, exerciseId: fpr.exerciseId,
+            phone: fpr.phone, clientId: kind === 'SUBSCRIPTION_BOOKING' ? fpr.clientId : undefined,
+            state: kind === 'TRANSACTION' ? 'PROVIDER_CREATE_PENDING' : 'PENDING_PAYMENT' };
+          await effective.insertOne({ ...mapped, id: legacyId, slug: legacyId,
+            details: { booking: { pendingJoinPayments: [legacy] } } });
+          const rule = { updatedAt: original.updatedAt, gender: original.gender, accessLevels: original.accessLevels };
+          const claimFpr = () => persistence.claimFprBooking(original.id, fpr, rule, [{ $eq: ['$exerciseId', event.exerciseId] }]);
+          const claimLegacy = async () => Boolean(kind === 'TRANSACTION'
+            ? await persistence.claimPublicJoinTransactionCreate(legacyId, legacy.transactionId, legacy.phone, at(0), rule)
+            : await persistence.claimPublicJoinSubscriptionBooking(legacyId, legacy.transactionId, legacy.phone,
+              'claim-public', at(0), at(0.1)));
+          if (first === 'legacy') {
+            assert.equal(await claimLegacy(), true);
+            await persistence.updateCustomTournament(legacyId, { exerciseId: 'replacement-legacy-map', details: {} });
+            const preserved = await effective.findOne({ id: legacyId });
+            assert.equal(preserved?.details.booking.pendingJoinPayments[0].providerCreateAttemptedAt, at(0));
+            assert.equal(await claimFpr(), false);
+          } else if (first === 'fpr') {
+            assert.equal(await claimFpr(), true);
+            assert.equal(await claimLegacy(), false);
+            assert.equal(await claimLegacy(), false);
+          } else {
+            const claims = await Promise.all([claimFpr(), claimLegacy()]);
+            assert.ok(claims.filter(Boolean).length <= 1);
+            assert.deepEqual(await Promise.all([claimFpr(), claimLegacy()]), [false, false]);
+          }
+        });
+      });
+    }
+  }
+});
+
+test('FPR still sees an ordinary checkout claim after replacing its mapping details', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ effective, persistence, makeService, setPublication, call }) => {
+    setPublication(true);
+    assert.equal((await call(makeService(persistence), 'fpr-with-edited-ordinary-row')).state, 'RESERVED');
+    const original = await effective.findOne({ id: event.tournamentId });
+    assert.ok(original);
+    const { _id, ...mapped } = original;
+    const fpr = original.details.booking.pendingJoinPayments[0];
+    const ordinary = { ...fpr, transactionId: 'ordinary-edited', ownerCommand: { kind: 'CHECKOUT' } };
+    const ordinaryId = 'ordinary-edited-row';
+    await effective.insertOne({ ...mapped, id: ordinaryId, slug: ordinaryId,
+      details: { booking: { pendingJoinPayments: [ordinary] } } });
+    const rule = { updatedAt: original.updatedAt, gender: original.gender, accessLevels: original.accessLevels };
+    const mapping = [{ $eq: ['$exerciseId', event.exerciseId] }];
+    assert.equal(await persistence.claimTournamentCheckout(ordinaryId, ordinary, rule, mapping), true);
+    await persistence.updateCustomTournament(ordinaryId, { exerciseId: 'edited-map',
+      details: { booking: { vivaExerciseId: 'edited-map', pendingJoinPayments: [] } } });
+    const edited = await effective.findOne({ id: ordinaryId });
+    assert.equal(edited?.details.booking.pendingJoinPayments[0].state, 'PROVIDER_RESULT_UNKNOWN');
+    assert.equal(await persistence.claimFprBooking(original.id, fpr, rule, mapping), false);
+    await effective.updateOne({ id: ordinaryId }, { $set: { 'details.booking.pendingJoinPayments.0.state': 'OWNER_CANCELLED' } });
+    assert.equal(await persistence.claimFprBooking(original.id, fpr, rule, mapping), false,
+      'cancellation alone does not grant a new FPR dispatch for the same exercise and client');
+    await effective.updateOne({ id: ordinaryId }, { $set: { archived: true, sourceTournamentId: 'legacy-import-source' },
+      $unset: { name: '' } });
+    await assert.rejects(persistence.createCustomTournament({ sourceTournamentId: 'legacy-import-source',
+      name: 'Restored public tournament', maxPlayers: 8 } as Parameters<TournamentsPersistenceService['createCustomTournament']>[0]),
+    (error: any) => error.getResponse().code === 'TOURNAMENT_LOCAL_OWNER_REQUIRED');
+    assert.equal((await effective.findOne({ id: ordinaryId }))?.details.booking.pendingJoinPayments[0].transactionId,
+      ordinary.transactionId);
+  });
+});
+
 test('FPR delta rejects promoted tariffs and recovers original seat after remap', { skip: !fixture }, async () => {
   await withFprFixture(async ({ db, persistence, effective, makeService, call, setPromo, retireMapping,
     setPublication, getProviderReads }) => {
