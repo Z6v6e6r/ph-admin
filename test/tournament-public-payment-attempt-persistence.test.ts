@@ -54,6 +54,7 @@ async function verifyExplicitClientWriteConcern(): Promise<void> {
 async function main(): Promise<void> {
   await verifyExplicitClientWriteConcern();
   const calls: CapturedCall[] = [];
+  const reads: Record<string, unknown>[] = [];
   const repository = new TournamentsPersistenceService();
   const session = {};
   Object.assign(repository, { client: {
@@ -61,6 +62,7 @@ async function main(): Promise<void> {
   } });
   (repository as unknown as {
     collection: () => Promise<{
+      findOne: (filter: Record<string, unknown>) => Promise<null>;
       findOneAndUpdate: (
         filter: Record<string, unknown>,
         update: Record<string, unknown>,
@@ -68,6 +70,10 @@ async function main(): Promise<void> {
       ) => Promise<null>;
     }>;
   }).collection = async () => ({
+    findOne: async (filter) => {
+      reads.push(filter);
+      return null;
+    },
     findOneAndUpdate: async (filter, update, options) => {
       calls.push({ filter, update, options });
       return null;
@@ -86,6 +92,8 @@ async function main(): Promise<void> {
   await repository.claimPublicJoinTransactionCreate(
     'cup-1', 'attempt-1', '79990001111', '2026-08-25T08:00:00.000Z'
   );
+  assert.equal(reads.length, 1, 'read the legacy preparation before publishing its dispatch claim');
+  assert.match(JSON.stringify(reads[0]), /cup-1/);
   const claimJson = JSON.stringify(calls.at(-1));
   assert.match(claimJson, /PROVIDER_CREATE_PENDING/);
   assert.match(claimJson, /PROVIDER_RESULT_UNKNOWN/);

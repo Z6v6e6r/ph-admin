@@ -1249,18 +1249,36 @@ test('confirmed FPR cancellation advances one generation and keeps exact origina
     const original = { operationId: 'original-rebook-key', clientSubscriptionId: 'fixture-owned-right' };
     const bookingId = 'original-rebook-booking';
     let booking: Record<string, any> | undefined;
+    const nextBookingId = 'successor-booking';
+    const nextTxId = 'successor-transaction';
+    let successorBooking: Record<string, any> | undefined;
+    let successorTx: Record<string, any> | undefined;
     let bookingPosts = 0;
     let paymentPosts = 0;
     const provider: Partial<VivaAdminService> = {
       createExerciseBooking: async () => {
         bookingPosts++;
-        if (bookingPosts > 1) return { outcome: 'CREATED', bookingId: 'successor-booking' };
+        if (bookingPosts > 1) {
+          successorBooking = { id: nextBookingId, exerciseId: event.exerciseId, clientId: 'client-a',
+            studioId: event.studioId, isCancelled: false };
+          return { outcome: 'CREATED', bookingId: nextBookingId };
+        }
         booking = { id: bookingId, exerciseId: event.exerciseId, clientId: 'client-a',
           studioId: event.studioId, isCancelled: false, settled: false };
         return { outcome: 'CREATED', bookingId };
       },
-      readClientBookingHistory: async () => booking ? new Map([[bookingId, booking]]) : new Map(),
-      createBookingPaymentCheckout: async () => { paymentPosts++; throw new Error('unexpected payment'); }
+      readClientBookingHistory: async () => new Map([booking, successorBooking].filter(row => !!row)
+        .map(row => [row!.id, row!])),
+      createBookingPaymentCheckout: async input => {
+        paymentPosts++;
+        assert.deepEqual(input.bookingIds, [nextBookingId]);
+        successorBooking!.transactionId = nextTxId;
+        successorTx = { id: nextTxId, clientId: 'client-a', studioId: event.studioId, currency: 'RUB',
+          discountReason: input.discountReason, sum: 10999, toPay: 5500, paymentMethod: 'SMS', status: 'UNPAID',
+          products: [{ id: input.productId, type: 'SERVICE', count: 1, discount: 5499, paymentBookingIds: [nextBookingId] }] };
+        throw new Error('lost successor payment acknowledgement');
+      },
+      readTournamentCopayTransaction: async id => id === nextTxId ? successorTx : undefined
     };
     const service = makeService(persistence, provider);
     const input = (operationId: string) => ({ ...original, operationId });
@@ -1342,7 +1360,29 @@ test('confirmed FPR cancellation advances one generation and keeps exact origina
       assert.equal(bookingPosts, 2);
       assert.deepEqual(await status(fresh, winner), { state: 'BOOKING_ACKNOWLEDGED', bookingId: 'successor-booking' });
       await assert.rejects(admission(fresh, 'generation-three-without-new-proof'), /Conflict/);
+      await Promise.all(Array.from({ length: 4 }, () => dispatch(fresh, winner, rebook.quoteDigest, 'PAYMENT')));
+      assert.equal(paymentPosts, 1);
+      assert.equal((await status(fresh, winner)).state, 'PAYMENT_PENDING');
     } finally { await rebooted.onModuleDestroy(); }
+
+    // Recover the new operation after a process restart with publication off.
+    const recovery = new TournamentsPersistenceService();
+    setPublication(false);
+    successorTx!.status = 'PAID';
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_RECOVERY_ENABLED = 'true';
+    try {
+      const reader = makeService(recovery, provider);
+      assert.deepEqual(await reader.reconcilePendingFprPayments(), { checked: 1, completed: 1 });
+      assert.deepEqual(await status(reader, winner), {
+        state: 'COMPLETED', bookingId: nextBookingId, transactionId: nextTxId
+      });
+      assert.deepEqual(await status(reader, original.operationId), held);
+      assert.equal(bookingPosts, 2);
+      assert.equal(paymentPosts, 1);
+    } finally {
+      delete process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_RECOVERY_ENABLED;
+      await recovery.onModuleDestroy();
+    }
   });
 });
 
