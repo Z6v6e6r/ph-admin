@@ -78,6 +78,8 @@ async function main(): Promise<void> {
     hasStaffAccess: () => true
   } as unknown as AuthService;
   const controller = new UiController(authService);
+  process.env.TRAINING_RESTRICTIONS_ADMIN_ENABLED = 'true';
+  process.env.GAME_RESTRICTIONS_ADMIN_ENABLED = 'true';
 
   const loginCapture = createResponseCapture();
   controller.adminLogin(createRequest(), loginCapture.response, {});
@@ -93,6 +95,8 @@ async function main(): Promise<void> {
   const config = parseAdminConfig(panelCapture.getHtml());
   assert.equal(config.cookieAuthOnly, true);
   assert.equal(config.authToken, undefined);
+  assert.equal(config.trainingRestrictionsAdminEnabled, true);
+  assert.equal(config.gameRestrictionsAdminEnabled, true);
   assert.equal(config.userId, piterAdmin.id);
   assert.deepEqual(config.roles, [Role.STATION_ADMIN]);
   assert.deepEqual(config.permissions, piterAdmin.permissions);
