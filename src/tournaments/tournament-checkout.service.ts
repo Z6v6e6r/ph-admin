@@ -169,7 +169,7 @@ function matchesCopayTransaction(transaction: Row, operation: Row, refunded = fa
 }
 
 function matchesCopayBooking(booking: Row, operation: Row, required: { client?: boolean; exercise?: boolean } = {}): boolean {
-  return !hasCancellationOrRefund(booking)
+  return !hasCancellationOrRefund(booking) && booking.isCanceled !== true
     && booking.waitlist !== true && booking.isWaitlist !== true
     && ![booking.status, booking.state, booking.bookingStatus].some(status =>
       /CANCEL|REFUND|FAIL|EXPIRE|DELETE|REJECT|WAIT(?:ING)?[_ -]?LIST/i.test(String(status ?? '')))
@@ -289,17 +289,14 @@ export class TournamentCheckoutService {
         || !agree([old.exerciseId, this.rowId(old.exercise)], operation.exerciseId, true)
         || !agree([old.transactionId, (record(old.transactionStatus) ? old.transactionStatus.transactionId : undefined)],
           receipt.transactionId, true)) return undefined;
-      return await this.persistence.cancelTournamentCheckout(tournamentId, operation, receipt.bookingId, target.mappingChecks)
-        ? 'CANCELLED' : undefined;
+      if (!await this.persistence.cancelTournamentCheckout(tournamentId, operation, receipt.bookingId, target.mappingChecks)) return;
+      this.tournaments.invalidatePublicDirectoryCache();
+      return 'CANCELLED';
     }
 
-    if (matches.length !== 1 || matches[0].isCancelled !== false
-      || !matchesCopayBooking(matches[0], operation, { client: true })
-      || !agree([matches[0].transactionId, record(matches[0].transactionStatus)
-        ? matches[0].transactionStatus.transactionId : undefined], receipt.transactionId)) return undefined;
-
-    return await this.persistence.completeTournamentCheckout(tournamentId, operation, receipt.bookingId, true,
-      undefined, target.mappingChecks) ? 'COMPLETED' : undefined;
+    const booking = this.exactActiveCopayBooking(matches, operation);
+    if (!booking) return undefined;
+    return await this.completePaidCopay(target, operation, booking) ? 'COMPLETED' : undefined;
   }
 
   private async reconcileSubscriptionPayment(context: CheckoutContext, operation: Row, auth?: string): Promise<Row> {
@@ -315,24 +312,58 @@ export class TournamentCheckoutService {
     if (await this.readCopayOutcome(operation) !== 'PAID') {
       return this.subscriptionPaymentView(operation);
     }
-    const bookings = await this.readProviderBookings(operation, auth, false, 'exact-copay-booking').catch(() => []);
-    const booking = bookings[0];
-    if (bookings.length !== 1 || !matchesCopayBooking(booking, operation)) {
-      return this.subscriptionPaymentView(operation);
-    }
-    if (!matchesCopayBooking(booking, operation, { client: true, exercise: true })) {
-      // The end-user list may omit the client ID. Read the exact exercise's active roster for that evidence.
-      const active = await this.vivaAdmin?.readActiveExerciseBookings(operation.exerciseId).catch(() => []);
-      const matches = (active ?? []).filter(row => row.id === receipt.bookingId);
-      if (matches.length !== 1 || matches[0].isCancelled !== false
-        || !matchesCopayBooking(matches[0], operation, { client: true })) {
+    let bookings: Row[];
+    try {
+      bookings = await this.readProviderBookings(operation, auth, false, 'exact-copay-booking');
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException && record(error.getResponse())
+        && (error.getResponse() as Row).code === 'TOURNAMENT_CATALOG_INCOMPLETE') {
         return this.subscriptionPaymentView(operation);
       }
+      bookings = [];
     }
-    if (await this.persistence.completeTournamentCheckout(context.tournament.id, operation, receipt.bookingId, true)) {
+    const booking = bookings[0];
+    // Missing data in the client list is recoverable. Contradictory data is not.
+    if (bookings.length > 1 || (booking && (!matchesCopayBooking(booking, operation)
+      || !this.matchesCopayBookingTransaction(booking, operation)))) {
+      return this.subscriptionPaymentView(operation);
+    }
+    let verified: Row | undefined = booking;
+    if (!verified || !matchesCopayBooking(verified, operation, { client: true, exercise: true })) {
+      const active = await this.vivaAdmin?.readActiveExerciseBookings(operation.exerciseId).catch(() => []);
+      verified = this.exactActiveCopayBooking((active ?? []).filter(row =>
+        row.id === receipt.bookingId || row.bookingId === receipt.bookingId), operation);
+    }
+    if (verified && await this.completePaidCopay(context, operation, verified, context.actor.name)) {
       return this.subscriptionPaymentView({ ...operation, state: 'OWNER_COMPLETED' });
     }
     return this.subscriptionPaymentView(operation);
+  }
+
+  private matchesCopayBookingTransaction(booking: Row, operation: Row): boolean {
+    return agree([booking.transactionId, record(booking.transactionStatus)
+      ? booking.transactionStatus.transactionId : undefined], operation.ownerReceipt.transactionId);
+  }
+
+  private exactActiveCopayBooking(matches: Row[], operation: Row): Row | undefined {
+    const booking = matches[0];
+    return matches.length === 1 && booking.isCancelled === false
+      && matchesCopayBooking(booking, operation, { client: true })
+      && this.matchesCopayBookingTransaction(booking, operation) ? booking : undefined;
+  }
+
+  private async completePaidCopay(
+    target: Awaited<ReturnType<TournamentsService['readCheckoutTarget']>>, operation: Row, booking: Row, actorName?: string
+  ): Promise<boolean> {
+    const client = record(booking.client) ? booking.client : {};
+    const name = str(client, ['displayName', 'fullName', 'name'])
+      ?? [str(client, ['firstName']), str(client, ['lastName'])].filter(Boolean).join(' ');
+    const display = await this.tournaments.getPaidCopayDisplay({ clientId: operation.clientId, phone: operation.phone },
+      name || str(booking, ['clientName']) || actorName);
+    const completed = await this.persistence.completeTournamentCheckout(target.tournament.id, operation,
+      operation.ownerReceipt.bookingId, true, display, target.mappingChecks);
+    if (completed) this.tournaments.invalidatePublicDirectoryCache();
+    return completed;
   }
 
   private async http(url: string, auth: string | undefined, body?: Row, allowMissing = false): Promise<unknown> {
@@ -887,10 +918,14 @@ export class TournamentCheckoutService {
     if (operation.ownerCommand?.kind === 'CHECKOUT' ? !id(tx) : !id(storedBooking)) return [];
     const page = history ? '/history?includeCanceled=true&size=1000' : '?size=1000';
     const raw = await this.http(`https://api.vivacrm.ru/end-user/api/v2/${encodeURIComponent(operation.widgetId)}/bookings${page}`, auth);
-    return this.rows(raw).filter(row => id(row.id)
+    const bookings = this.rows(raw);
+    if (binding === 'exact-copay-booking') {
+      return bookings.filter(row => row.id === storedBooking || row.bookingId === storedBooking);
+    }
+    return bookings.filter(row => id(row.id)
       && (!storedBooking || row.id === storedBooking)
-      && (binding === 'exact-copay-booking' || ((row.exerciseId ?? row.exercise?.id) === operation.exerciseId
-        && (row.clientId ?? row.client?.id) === operation.clientId))
+      && (row.exerciseId ?? row.exercise?.id) === operation.exerciseId
+      && (row.clientId ?? row.client?.id) === operation.clientId
       && (operation.ownerCommand.kind !== 'CHECKOUT' || (row.transactionId ?? row.transactionStatus?.transactionId) === tx));
   }
 
@@ -919,6 +954,7 @@ export class TournamentCheckoutService {
     let booking: Row | undefined;
     try { booking = await this.readCancelledBooking(operation, auth); } catch { return { operation, context }; }
     if (!booking || !await this.persistence.cancelTournamentCheckout(context.tournament.id, operation, booking.id)) return { operation, context };
+    if (operation.ownerReceipt?.kind === 'COPAY') this.tournaments.invalidatePublicDirectoryCache();
     // Re-read both the fresh rule revision and a possible concurrent successor.
     const refreshed = await this.tournaments.refreshCheckoutIdentity(context.exerciseId, context.actor);
     if (refreshed.tournament.id !== context.tournament.id || !this.boundToContext(operation, refreshed)) {
@@ -956,6 +992,7 @@ export class TournamentCheckoutService {
     try { cancelled = await this.readCancelledBooking(operation, auth, cancelledBookingId); }
     catch (error) { if (cancelledBookingId) throw error; }
     if (cancelled && await this.persistence.cancelTournamentCheckout(context.tournament.id, operation, cancelled.id)) {
+      if (operation.ownerReceipt?.kind === 'COPAY') this.tournaments.invalidatePublicDirectoryCache();
       return this.view({ ...operation, state: 'OWNER_CANCELLED' });
     }
     if (operation.ownerCommand?.kind === 'SUBSCRIPTION' && operation.ownerReceipt?.kind === 'COPAY') {

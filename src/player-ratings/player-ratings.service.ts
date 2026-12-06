@@ -141,6 +141,7 @@ export class PlayerRatingsService implements OnModuleDestroy {
   }): Promise<{
     playerKey: string;
     clientId?: string;
+    name: string;
     levelLabel: string;
     ratingNumeric: number;
   } | null> {
@@ -190,6 +191,7 @@ export class PlayerRatingsService implements OnModuleDestroy {
     return {
       playerKey: state.playerKey,
       ...(state.clientId ? { clientId: state.clientId } : {}),
+      name: state.name,
       levelLabel: String(normalizedRating),
       ratingNumeric: normalizedRating
     };
