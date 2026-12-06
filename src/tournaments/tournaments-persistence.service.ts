@@ -565,8 +565,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     if (nextDetails !== undefined) {
       const currentBooking = this.toRecord(existingDetails?.booking);
       const pending = currentBooking?.pendingJoinPayments;
-      if (Array.isArray(pending) && pending.some(operation =>
-        this.toRecord(this.toRecord(operation)?.ownerCommand)?.kind === 'FPR_V5')) {
+      if (Array.isArray(pending) && pending.length > 0) {
         // Admin mapping edits cannot replace the checkout journal or its phase markers.
         nextDetails = { ...nextDetails, booking: {
           ...this.toRecord(nextDetails?.booking), pendingJoinPayments: pending
@@ -1028,33 +1027,64 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       || typeof clientId !== 'string' || !clientId || typeof transactionId !== 'string' || !transactionId) return false;
     return this.withFprTransaction(async session => {
       if (await this.hasFprBookingAttempt(exerciseId, clientId, session)
-        || await this.hasOrdinaryTournamentDispatch(exerciseId, clientId, session)
+        || await this.hasOrdinaryTournamentDispatch(exerciseId, clientId, session, operation.phone)
         || !await this.claimTournamentCheckout(id, operation, rule, mappingChecks, session)) return false;
       const guard = await this.fprBookingGuards().insertOne({
         _id: this.fprBookingGuardKey(exerciseId, clientId), ownerOperationId: transactionId
       }, { session });
       if (!guard.acknowledged) throw new ServiceUnavailableException({ code: 'FPR_ADMISSION_UNCONFIRMED' });
       return true;
-    }, async (claimed, session) => claimed && !await this.hasOrdinaryTournamentDispatch(exerciseId, clientId, session));
+    }, async (claimed, session) => claimed && !await this.hasOrdinaryTournamentDispatch(exerciseId, clientId, session, operation.phone));
   }
 
-  private async hasOrdinaryTournamentDispatch(exerciseId: string, clientId: string, session: ClientSession): Promise<boolean> {
+  private async hasOrdinaryTournamentDispatch(exerciseId: string, clientId: string, session: ClientSession,
+    phone?: string): Promise<boolean> {
     const collection = await this.collection(false);
     const options = { session, projection: { _id: 1 }, maxTimeMS: 3000, ...(session.inTransaction() ? {} : {
       readPreference: 'primary' as const, readConcern: { level: 'majority' as const }
     }) };
     if (await collection.findOne({
       'details.booking.pendingJoinPayments': { $elemMatch: {
-        exerciseId, clientId, state: { $ne: 'OWNER_CANCELLED' },
+        exerciseId,
         $or: [
-          { 'ownerCommand.kind': { $in: ['CHECKOUT', 'FREE_BOOKING'] }, providerCreateAttemptedAt: { $exists: true } },
+          { clientId, 'ownerCommand.kind': { $in: ['CHECKOUT', 'FREE_BOOKING'] },
+            providerCreateAttemptedAt: { $exists: true } },
           // Non-B21 subscription admission can authorize its caller to send without another CUP claim.
-          { 'ownerCommand.kind': 'SUBSCRIPTION', 'ownerCommand.residency7291': { $ne: true },
-            $nor: [{ state: 'FAILED', ownerNoDispatch: true, providerCreateAttemptedAt: { $exists: false } }] }
+          { clientId, 'ownerCommand.kind': 'SUBSCRIPTION', 'ownerCommand.residency7291': { $ne: true },
+            $nor: [{ state: 'FAILED', ownerNoDispatch: true, providerCreateAttemptedAt: { $exists: false } }] },
+          // Public signup predates ownerCommand and could capture only the verified phone.
+          { ownerCommand: null, operationType: { $in: ['TRANSACTION', 'SUBSCRIPTION_BOOKING'] },
+            providerCreateAttemptedAt: { $exists: true },
+            $or: [{ clientId }, ...(phone ? [{ phone, clientId: { $in: [null, ''] } }] : [])] }
         ]
       } }
     }, options)) return true;
     return Boolean(await (await this.vivaTennisCheckoutCollection()).findOne({ exerciseId, clientId }, options));
+  }
+
+  private async claimLegacyJoinDispatch(attemptId: string, phone: string,
+    claim: (session: ClientSession) => Promise<MongoCustomTournamentDocument | null>): Promise<CustomTournament | null> {
+    const client = this.client;
+    if (!client) return null;
+    return client.withSession({ causalConsistency: true }, async session => {
+      const document = await claim(session);
+      if (!document) return null;
+      const operations = document.details?.booking?.pendingJoinPayments;
+      const pending = Array.isArray(operations) ? operations.find(operation =>
+        operation.transactionId === attemptId && operation.phone === phone) : undefined;
+      const exerciseId = this.pickString(pending?.exerciseId);
+      if (!exerciseId) return null;
+      const clientId = this.pickString(pending?.clientId);
+      // The write is durable before reading the other side of the fence. The
+      // historical phone-only path needs a causal read in the same session.
+      const fprStarted = clientId ? await this.hasFprBookingAttempt(exerciseId, clientId)
+        : await (await this.collection(false)).findOne({
+          'details.booking.pendingJoinPayments': { $elemMatch: {
+            exerciseId, phone, 'ownerCommand.kind': 'FPR_V5', providerCreateAttemptedAt: { $exists: true }
+          } }
+        }, { session, projection: { _id: 1 }, maxTimeMS: 3000, readPreference: 'primary', readConcern: { level: 'majority' } });
+      return fprStarted ? null : this.toCustomTournament(document);
+    });
   }
 
   async updateFprDispatch(tournamentId: string, operation: Record<string, any>,
@@ -1416,9 +1446,10 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     admissionRule?: TournamentAdmissionRule
   ): Promise<CustomTournament | null> {
     const collection = await this.collection();
-    const document = await collection.findOneAndUpdate(
+    return this.claimLegacyJoinDispatch(attemptId, phone, session => collection.findOneAndUpdate(
       {
         ...this.buildIdFilter(id), localParticipationOperations: { $exists: false }, tournamentOrganizerV1: { $exists: false }, tournamentChatV1: { $exists: false }, tournamentChatReadV1: { $exists: false },
+        archived: { $ne: true },
         ...(admissionRule ? { gender: admissionRule.gender, updatedAt: admissionRule.updatedAt,
           accessLevels: admissionRule.accessLevels, levelTolerance: admissionRule.levelTolerance ?? { $in: [null, 0] } } : {}),
         status: { $nin: [TournamentStatus.FINISHED, TournamentStatus.CANCELED, 'CANCELLED'] },
@@ -1448,11 +1479,10 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
           'payment.state': 'PROVIDER_CREATE_PENDING',
           'payment.providerCreateAttemptedAt': { $exists: false }
         }],
-        writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 },
+        session, writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 },
         returnDocument: 'after'
       }
-    );
-    return document ? this.toCustomTournament(document) : null;
+    ));
   }
 
   async bindPublicJoinTransaction(
@@ -1626,9 +1656,10 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     claimExpiresAt: string
   ): Promise<CustomTournament | null> {
     const collection = await this.collection();
-    const document = await collection.findOneAndUpdate(
+    return this.claimLegacyJoinDispatch(operationId, phone, session => collection.findOneAndUpdate(
       {
         ...this.buildIdFilter(id), localParticipationOperations: { $exists: false }, tournamentOrganizerV1: { $exists: false }, tournamentChatV1: { $exists: false }, tournamentChatReadV1: { $exists: false },
+        archived: { $ne: true },
         'details.booking.pendingJoinPayments': {
           $elemMatch: {
             transactionId: operationId,
@@ -1657,10 +1688,10 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
           'payment.state': 'PENDING_PAYMENT',
           'payment.providerBookingId': { $exists: false }
         }],
+        session, writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 },
         returnDocument: 'after'
       }
-    );
-    return document ? this.toCustomTournament(document) : null;
+    ));
   }
 
   async bindPublicJoinSubscriptionBooking(
@@ -1829,10 +1860,11 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       } as Filter<MongoCustomTournamentDocument>,
       {
         $push: { participants: participant },
-        $pull: { 'details.booking.pendingJoinPayments': { transactionId, phone } },
-        $set: { updatedAt }
+        $set: { updatedAt, 'details.booking.pendingJoinPayments.$[payment].state': 'OWNER_COMPLETED' }
       } as Document,
-      { returnDocument: 'after' }
+      { arrayFilters: [{ 'payment.transactionId': transactionId, 'payment.phone': phone,
+        'payment.state': 'PAID_PENDING_FINALIZATION' }],
+        writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 }, returnDocument: 'after' }
     );
     return document ? this.toCustomTournament(document) : null;
   }
@@ -2108,7 +2140,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     // tournament must not lose its saved rule or roster through a repeated import.
     const changed = await collection.updateOne({ ...this.buildDocumentFilter(existing),
       accessLevels: { $eq: [] }, participants: { $eq: [] }, waitlist: { $eq: [] },
-      'details.booking.pendingJoinPayments': { $not: { $elemMatch: { 'ownerCommand.kind': 'FPR_V5' } } },
+      'details.booking.pendingJoinPayments.0': { $exists: false },
       $expr: { $eq: ['$$ROOT', { $literal: existing }] },
       localParticipationOperations: { $exists: false }, tournamentOrganizerV1: { $exists: false }, tournamentChatV1: { $exists: false }, tournamentChatReadV1: { $exists: false } }, {
       $set: payload

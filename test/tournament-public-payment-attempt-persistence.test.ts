@@ -55,6 +55,10 @@ async function main(): Promise<void> {
   await verifyExplicitClientWriteConcern();
   const calls: CapturedCall[] = [];
   const repository = new TournamentsPersistenceService();
+  const session = {};
+  Object.assign(repository, { client: {
+    withSession: async (_options: unknown, run: (session: object) => Promise<unknown>) => run(session)
+  } });
   (repository as unknown as {
     collection: () => Promise<{
       findOneAndUpdate: (
@@ -86,6 +90,7 @@ async function main(): Promise<void> {
   assert.match(claimJson, /PROVIDER_CREATE_PENDING/);
   assert.match(claimJson, /PROVIDER_RESULT_UNKNOWN/);
   assert.match(claimJson, /providerCreateAttemptedAt/);
+  assert.equal(calls.at(-1)?.options.session, session);
 
   await repository.recordPublicJoinTransactionProviderIdentity(
     'cup-1', 'attempt-1', '79990001111', 'provider-transaction-1'

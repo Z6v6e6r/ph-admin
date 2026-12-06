@@ -2144,11 +2144,14 @@ export class TournamentsService {
     }
 
     const sourceProvider = this.resolveSourceTournamentProvider(tournament);
-    if (isTournamentLevelRestricted(tournament) && sourceProvider === 'VIVA'
+    const widgetId = this.resolveBookingConfig(tournament, true).vivaWidgetId ?? this.vivaEndUserWidgetId;
+    const needsOwnerCheckout = isTournamentLevelRestricted(tournament)
+      || (sourceProvider === 'VIVA' && widgetId && this.isFprNetworkWidget(widgetId));
+    if (needsOwnerCheckout && sourceProvider === 'VIVA'
         && this.vivaAdminService && input.vivaAuthorizationHeader) {
       return this.registerRestrictedFreeViva(tournament, participant, gender.decision, input, pendingFree);
     }
-    if ((gender.decision.gender !== 'MIXED' || isTournamentLevelRestricted(tournament)) && sourceProvider !== 'NON_VIVA') {
+    if ((gender.decision.gender !== 'MIXED' || needsOwnerCheckout) && sourceProvider !== 'NON_VIVA') {
       return { ok: false, code: 'TOURNAMENT_SECURE_JOIN_REQUIRED', tournamentId: tournament.id,
         tournamentSlug: tournament.slug,
         message: 'Для этого турнира нужна защищённая запись. Бесплатная внешняя запись пока недоступна; выберите защищённый способ участия, если он предложен.' };
@@ -7005,8 +7008,13 @@ export class TournamentsService {
       return this.buildProviderTransactionRecoveryRequired(current, input.payment);
     }
 
+    const booking = this.resolveBookingConfig(claimed);
+    if (booking.vivaExerciseId !== input.pending.exerciseId || booking.vivaStudioId !== input.pending.studioId
+      || (booking.vivaWidgetId ?? this.vivaEndUserWidgetId) !== input.pending.widgetId) {
+      return this.buildProviderTransactionRecoveryRequired(claimed, input.payment);
+    }
     const creation = await this.createVivaJoinTransaction({
-      booking: this.resolveBookingConfig(claimed),
+      booking,
       purchaseOption: input.purchaseOption,
       tournament: claimed,
       phone: input.pending.phone,
@@ -7417,7 +7425,7 @@ export class TournamentsService {
   private parsePendingJoinPayment(
     record: Record<string, unknown> | null
   ): PendingJoinPayment | null {
-    if (!record || (record.ownerCommand && ['OWNER_COMPLETED', 'OWNER_CANCELLED'].includes(String(record.state)))) {
+    if (!record || ['OWNER_COMPLETED', 'OWNER_CANCELLED'].includes(String(record.state))) {
       return null;
     }
     const transactionId = this.pickString(record.transactionId);
@@ -7895,6 +7903,7 @@ export class TournamentsService {
           || !claimedPending
           || claimedPending.state !== 'BOOKING_CREATION_IN_PROGRESS'
           || claimedPending.bookingClaimId !== claimId
+          || !this.isPendingJoinPaymentBoundToTournament(claimedPending, claimed, pending.phone)
         ) {
           return this.buildPaidJoinRecoveryRequired(tournament);
         }
