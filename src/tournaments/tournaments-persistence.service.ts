@@ -1,4 +1,4 @@
-import { FprAdmission, FprEvent, FprException, FprOperationIdentity, FprRequest, fprEventDigest, fprOperationKey, fprRequestDigest } from './residency-fpr-v5';
+import { FprAdmission, FprEvent, FprException, FprOperationIdentity, FprRequest, fprDigest, fprEventDigest, fprOperationKey, fprRequestDigest } from './residency-fpr-v5';
 import type { ResidencyEntryDocument } from './residency-included-entry';
 import type { Residency7291Attempt } from './residency-7291-checkout';
 import { readJoinTransition, readOrganizerTransition } from './tournament-chat-read.contract';
@@ -986,9 +986,11 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
   }
 
   async claimTournamentCheckout(id: string, operation: Record<string, any>, rule: TournamentAdmissionRule,
-    mappingChecks: Document[]): Promise<boolean> {
+    mappingChecks: Document[], session?: ClientSession): Promise<boolean> {
     const collection = await this.collection(false);
     const match = { transactionId: operation.transactionId, phone: operation.phone, clientId: operation.clientId,
+      ...(operation.ownerCommand?.kind === 'FPR_V5' ? { exerciseId: operation.exerciseId,
+        studioId: operation.studioId, widgetId: operation.widgetId } : {}),
       state: 'PROVIDER_CREATE_PENDING', ownerCommand: operation.ownerCommand, providerCreateAttemptedAt: { $exists: false } };
     const result = await collection.updateOne({ ...this.buildIdFilter(id),
       archived: { $ne: true }, $expr: { $and: mappingChecks },
@@ -998,8 +1000,24 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       'details.booking.pendingJoinPayments': { $elemMatch: match } }, { $set: {
         'details.booking.pendingJoinPayments.$.state': 'PROVIDER_RESULT_UNKNOWN',
         'details.booking.pendingJoinPayments.$.providerCreateAttemptedAt': new Date().toISOString() } },
-      { writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
+      session ? { session } : { writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
     return result.acknowledged && result.modifiedCount === 1;
+  }
+
+  async claimFprBooking(id: string, operation: Record<string, any>, rule: TournamentAdmissionRule,
+    mappingChecks: Document[]): Promise<boolean> {
+    const { exerciseId, clientId, transactionId } = operation;
+    if (operation.ownerCommand?.kind !== 'FPR_V5' || typeof exerciseId !== 'string' || !exerciseId
+      || typeof clientId !== 'string' || !clientId || typeof transactionId !== 'string' || !transactionId) return false;
+    return this.withFprTransaction(async session => {
+      if (await this.hasFprBookingAttempt(exerciseId, clientId, session)
+        || !await this.claimTournamentCheckout(id, operation, rule, mappingChecks, session)) return false;
+      const guard = await this.fprBookingGuards().insertOne({
+        _id: this.fprBookingGuardKey(exerciseId, clientId), ownerOperationId: transactionId
+      }, { session });
+      if (!guard.acknowledged) throw new ServiceUnavailableException({ code: 'FPR_ADMISSION_UNCONFIRMED' });
+      return true;
+    });
   }
 
   async updateFprDispatch(tournamentId: string, operation: Record<string, any>,
@@ -1162,6 +1180,29 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       { readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: 5000 });
   }
 
+  private fprBookingGuardKey(exerciseId: string, clientId: string): string {
+    // Viva books an exercise/client pair across CUP rows, widgets and payment rights.
+    return 'fpr-booking-dispatch:' + fprDigest([exerciseId, clientId]);
+  }
+
+  private fprBookingGuards() {
+    // A distinct _id namespace lets existing journals keep their original-key reads.
+    return this.requireDb().collection<{ _id: string; ownerOperationId: string }>('tournament_fpr_v5_operations');
+  }
+
+  async hasFprBookingAttempt(exerciseId: string, clientId: string, session?: ClientSession): Promise<boolean> {
+    const options = { projection: { _id: 1 }, maxTimeMS: 3000, ...(session ? { session } : {
+      readPreference: 'primary' as const, readConcern: { level: 'majority' as const }
+    }) };
+    if (await this.fprBookingGuards().findOne({ _id: this.fprBookingGuardKey(exerciseId, clientId) }, options)) return true;
+    // Pre-guard rows can be archived or have their current mapping removed. Use the captured identity.
+    return Boolean(await (await this.collection(false)).findOne({
+      'details.booking.pendingJoinPayments': { $elemMatch: {
+        'ownerCommand.kind': 'FPR_V5', exerciseId, clientId, providerCreateAttemptedAt: { $exists: true }
+      } }
+    }, options));
+  }
+
   async reserveFprOperation(request: FprRequest, pending: Record<string, any>, admission: FprAdmission,
     rule: TournamentAdmissionRule, mappingChecks: Document[]) {
     const operations = await this.fprOperations();
@@ -1172,6 +1213,9 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       if (prior) {
         if (prior.requestDigest !== requestDigest) throw new ConflictException({ code: 'FPR_OPERATION_BINDING_MISMATCH' });
         return prior;
+      }
+      if (await this.hasFprBookingAttempt(request.exerciseId, request.clientId, session)) {
+        throw new ConflictException({ code: 'FPR_ORIGINAL_STATE_UNVERIFIED' });
       }
       if (!await this.reservePublicJoinPayment(request.tournamentId, pending, rule, { session, mappingChecks, admission })) {
         throw new ConflictException({ code: 'FPR_RULE_OR_CAPACITY_CHANGED' });

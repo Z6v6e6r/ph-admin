@@ -885,6 +885,9 @@ export class TournamentCheckoutService {
     const now = Date.now();
     const { organizationId, categoryIds, ...policy } = fprV5Publication(consumerDigest, event.tenantKey, now, event.studioId);
     this.tournaments.assertTournamentOwnerNewOperationsOpen();
+    if (preview && await this.persistence.hasFprBookingAttempt(event.exerciseId, actor.clientId)) {
+      return { state: 'ALREADY_STARTED' };
+    }
     if (!this.residencySync || !this.vivaAdmin || !this.tournaments.isFprNetworkWidget(event.tenantKey) || await this.readVivaTennisAttempt(context)) {
       throw new ServiceUnavailableException({ code: 'FPR_AUTHORITY_UNAVAILABLE' });
     }
@@ -1005,7 +1008,7 @@ export class TournamentCheckoutService {
         || Date.parse(exercise.timeFrom) !== startsAt || exercise.inBooking !== false
         || exercise.inWaitlist === true || exercise.inReserve === true || exercise.archived === true
         || exercise.deleted === true || hasCancellationOrRefund(exercise)) return fprUnverified;
-      if (!await guard() || !await this.persistence.claimTournamentCheckout(event.tournamentId, operation, rule, ctx.mappingChecks)) {
+      if (!await guard() || !await this.persistence.claimFprBooking(event.tournamentId, operation, rule, ctx.mappingChecks)) {
         return fprUnverified;
       }
       try {

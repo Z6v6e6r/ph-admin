@@ -587,7 +587,7 @@ test('FPR reads the original key after full booking ACK loss without retrying or
           assert.deepEqual(await reader.dispatchFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
             FPR_V5_COMPATIBILITY_DIGEST, { ...original, phase }), expected);
         }
-        assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments(), 1);
+        assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments({ originalEvent: { $exists: true } }), 1);
         const row = await effective.findOne({ id: event.tournamentId });
         const pending = row?.details.booking.pendingJoinPayments;
         assert.equal(pending.length, 1);
@@ -603,6 +603,109 @@ test('FPR reads the original key after full booking ACK loss without retrying or
       assert.equal(providerReads, 0);
     });
   });
+
+test('FPR prevents a second booking under a different key when the original CUP row was archived',
+  { skip: !fixture }, async t => {
+    for (const originalHasGuard of [true, false]) {
+      await t.test(originalHasGuard ? 'with a dispatch guard' : 'with a historical FPR row', async () => {
+        await withFprFixture(async ({ db, effective, persistence, makeService, setPublication, call }) => {
+          const canonical = new TournamentsService(null as never, null as never, null as never, persistence,
+            null as never, null as never);
+          canonical.verifyCheckoutOwner = async () => ({ clientId: 'client-a', tenantKey: event.tenantKey,
+            phoneNorm: '79990000001' }) as Awaited<ReturnType<TournamentsService['verifyCheckoutOwner']>>;
+          canonical.isFprNetworkWidget = tenant => tenant === event.tenantKey;
+          canonical.resolveTournamentAdmissionLevel = async () => ({ status: 'OK', ratingNumeric: 3 });
+          let bookingPosts = 0;
+          const service = makeService(persistence, {
+            createExerciseBooking: async () => {
+              bookingPosts++;
+              throw new Error('fixture loses the entire booking response');
+            }
+          }, canonical);
+          const details = { booking: { vivaExerciseId: event.exerciseId, vivaStudioId: event.studioId,
+            vivaWidgetId: event.tenantKey } };
+          await effective.updateOne({ id: event.tournamentId }, { $set: { details, gender: 'MIXED' } });
+          setPublication(true);
+          const dispatch = async (operationId: string) => {
+            const admission = await call(service, operationId);
+            assert.equal(admission.state, 'RESERVED');
+            assert.ok('admission' in admission);
+            return service.dispatchFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+              FPR_V5_COMPATIBILITY_DIGEST, { operationId, clientSubscriptionId: 'fixture-owned-right',
+                quoteDigest: fprDigest(admission.admission), phase: 'BOOKING' });
+          };
+          assert.equal((await dispatch('original-before-remap')).state, 'PENDING_CONFIRMATION');
+          assert.equal(bookingPosts, 1);
+          const original = await effective.findOne({ id: event.tournamentId });
+          assert.ok(original);
+          const { _id, ...newMapping } = original;
+          await effective.updateOne({ _id }, { $set: { archived: true }, $unset: {
+            exerciseId: '', studioId: '', 'details.booking.vivaExerciseId': '', 'details.booking.vivaWidgetId': '',
+            'details.booking.vivaStudioId': ''
+          } });
+          await effective.insertOne({ ...newMapping, id: 'replacement-cup-tournament', slug: 'replacement-cup-tournament', details });
+          const journal = db.collection<{ _id: string }>('tournament_fpr_v5_operations');
+          const dispatchGuard = { _id: /^fpr-booking-dispatch:/ };
+          assert.equal(await journal.countDocuments(dispatchGuard), 1);
+          if (!originalHasGuard) await journal.deleteOne(dispatchGuard);
+
+          assert.deepEqual(await service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+            FPR_V5_COMPATIBILITY_DIGEST, { operationId: 'replacement-quote', clientSubscriptionId: 'fixture-owned-right' },
+            false, true), { state: 'ALREADY_STARTED' });
+          const attempts = await Promise.allSettled([dispatch('replacement-key-one'), dispatch('replacement-key-two')]);
+          assert.equal(bookingPosts, 1, 'a new CUP row and request key must not cause another provider send');
+          for (const attempt of attempts) {
+            assert.equal(attempt.status, 'rejected');
+            assert.equal(attempt.reason.getResponse().code, 'FPR_ORIGINAL_STATE_UNVERIFIED');
+          }
+          assert.equal(await journal.countDocuments({ originalEvent: { $exists: true } }), 1);
+          assert.equal((await service.reconcileFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+            { operationId: 'original-before-remap', clientSubscriptionId: 'fixture-owned-right' })).state, 'PENDING_CONFIRMATION');
+        });
+      });
+    }
+  });
+
+test('FPR commits only one booking claim across two independently reserved CUP rows', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ db, effective, persistence, makeService, setPublication, call }) => {
+    const service = makeService(persistence);
+    setPublication(true);
+    const first = await call(service, 'first-reservation');
+    assert.equal(first.state, 'RESERVED');
+    const old = await effective.findOne({ id: event.tournamentId });
+    assert.ok(old);
+    const { _id, ...mapped } = old;
+    await effective.updateOne({ _id }, { $set: { archived: true }, $unset: { exerciseId: '' } });
+    const replacementId = 'replacement-for-booking-race';
+    await effective.insertOne({ ...mapped, id: replacementId, details: {} });
+    assert.equal((await call(service, 'second-reservation')).state, 'RESERVED');
+    await effective.updateOne({ _id }, { $set: { archived: false, exerciseId: event.exerciseId } });
+
+    // Both contenders already hold a reservation from a time when their mapping was unique.
+    const claim = async (id: string) => {
+      const current = await effective.findOne({ id });
+      assert.ok(current);
+      return persistence.claimFprBooking(id, current.details.booking.pendingJoinPayments[0], {
+        updatedAt: current.updatedAt, gender: current.gender, accessLevels: current.accessLevels
+      }, [{ $eq: ['$exerciseId', event.exerciseId] }]);
+    };
+    const journal = db.collection<{ _id: string }>('tournament_fpr_v5_operations');
+    const guard = { _id: /^fpr-booking-dispatch:/ };
+    await db.command({ collMod: 'tournament_fpr_v5_operations', validator: { $nor: [guard] } });
+    await assert.rejects(claim(event.tournamentId), /Service Unavailable/);
+    const restored = await effective.findOne({ _id });
+    assert.equal(restored?.details.booking.pendingJoinPayments[0].state, 'PROVIDER_CREATE_PENDING');
+    assert.equal(await journal.countDocuments(guard), 0);
+
+    await db.command({ collMod: 'tournament_fpr_v5_operations', validator: {} });
+    const claims = await Promise.allSettled([claim(event.tournamentId), claim(replacementId)]);
+    assert.equal(claims.filter(result => result.status === 'fulfilled' && result.value).length, 1);
+    assert.equal(await journal.countDocuments(guard), 1);
+    const attempts = await effective.find({ id: { $in: [event.tournamentId, replacementId] } }).toArray();
+    assert.deepEqual(attempts.map(row => row.details.booking.pendingJoinPayments[0].state).sort(),
+      ['PROVIDER_CREATE_PENDING', 'PROVIDER_RESULT_UNKNOWN']);
+  });
+});
 
 test('FPR delta rejects promoted tariffs and recovers original seat after remap', { skip: !fixture }, async () => {
   await withFprFixture(async ({ db, persistence, effective, makeService, call, setPromo, retireMapping,
