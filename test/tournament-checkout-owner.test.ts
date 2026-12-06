@@ -65,7 +65,7 @@ function fixture() {
     }
   };
   const tournaments: any = Object.create(TournamentsService.prototype);
-  Object.assign(tournaments, { tournamentsPersistence: persistence, trustedRegistrationIdentities: new WeakMap(),
+  Object.assign(tournaments, { tournamentsPersistence: persistence, publicDirectoryCache: new Map(), publicDirectoryInFlight: new Map(), trustedRegistrationIdentities: new WeakMap(),
     requireCustomByPublicRef: async () => clone(row),
     requireCustomByPublicRefReadModel: async () => clone(row),
     requireCustomBySlug: async () => clone(row),
