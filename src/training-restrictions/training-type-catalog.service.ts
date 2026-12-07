@@ -66,6 +66,13 @@ export class TrainingTypeCatalogService {
     return this.selectGroupType(await this.getCatalog(), typeId);
   }
 
+  async requireGroupDirection(
+    typeId: number,
+    directionId: number
+  ): Promise<TrainingTypeCatalogEntry> {
+    return this.selectGroupDirection(await this.getCatalog(), typeId, directionId).type;
+  }
+
   async requireAdmissionGroupType(typeId: number): Promise<TrainingTypeCatalogEntry> {
     const result = await this.getCatalog();
     if (result.view.source !== 'LIVE') {
@@ -77,6 +84,20 @@ export class TrainingTypeCatalogService {
     return this.selectGroupType(result, typeId);
   }
 
+  async requireAdmissionGroupDirection(
+    typeId: number,
+    directionId: number
+  ): Promise<TrainingTypeCatalogEntry> {
+    const result = await this.getCatalog();
+    if (result.view.source !== 'LIVE') {
+      throw new ServiceUnavailableException({
+        code: 'TRAINING_TYPE_CATALOG_UNAVAILABLE',
+        message: 'Admission requires a fresh, successful Viva catalogue refresh'
+      });
+    }
+    return this.selectGroupDirection(result, typeId, directionId).type;
+  }
+
   /**
    * The provider may repeat a type id while paging. A repeated id must never become a
    * second CUP row or a second rule target, so the catalogue keeps one entry per id and
@@ -86,7 +107,24 @@ export class TrainingTypeCatalogService {
     const byId = new Map<number, TrainingTypeCatalogEntry>();
     for (const type of types) {
       if (!Number.isFinite(type.typeId)) continue;
-      byId.set(Math.trunc(type.typeId), type);
+      const normalized: TrainingTypeCatalogEntry = { ...type, typeId: Math.trunc(type.typeId) };
+      if (Array.isArray(type.directions)) {
+        // A repeated provider record wins as a whole; within one record a repeated
+        // direction id also keeps the newest entry. Direction ids are scoped by type.
+        const directions = new Map<number, NonNullable<TrainingTypeCatalogEntry['directions']>[number]>();
+        for (const direction of type.directions) {
+          if (!Number.isInteger(direction.directionId) || direction.directionId <= 0) continue;
+          directions.set(direction.directionId, {
+            ...direction,
+            directionId: Math.trunc(direction.directionId)
+          });
+        }
+        normalized.directions = Array.from(directions.values()).sort(
+          (left, right) => left.directionId - right.directionId
+        );
+        normalized.directionCount = normalized.directions.length;
+      }
+      byId.set(normalized.typeId, normalized);
     }
     return Array.from(byId.values()).sort((left, right) => left.typeId - right.typeId);
   }
@@ -121,6 +159,40 @@ export class TrainingTypeCatalogService {
       });
     }
     return type;
+  }
+
+  private selectGroupDirection(
+    result: TrainingTypeCatalogResult,
+    typeId: number,
+    directionId: number
+  ): { type: TrainingTypeCatalogEntry; direction: NonNullable<TrainingTypeCatalogEntry['directions']>[number] } {
+    const type = this.selectGroupType(result, typeId);
+    if (!Array.isArray(type.directions)) {
+      throw new ServiceUnavailableException({
+        code: 'TRAINING_DIRECTION_CATALOG_UNAVAILABLE',
+        message: 'The saved Viva catalogue has no direction list; refresh the catalogue first'
+      });
+    }
+    const direction = type.directions.find((entry) => entry.directionId === directionId);
+    if (!direction) {
+      throw new NotFoundException({
+        code: 'TRAINING_DIRECTION_NOT_FOUND',
+        message: 'Viva direction is not present in this exercise type'
+      });
+    }
+    if (direction.deleted) {
+      throw new ConflictException({
+        code: 'TRAINING_DIRECTION_DELETED',
+        message: 'Viva direction is deleted'
+      });
+    }
+    return { type, direction };
+  }
+
+  private directionsReady(types: TrainingTypeCatalogEntry[]): boolean {
+    return types
+      .filter((type) => String(type.format).toUpperCase() === 'GROUP' && !type.deleted)
+      .every((type) => Array.isArray(type.directions));
   }
 
   private async fetchAndStoreCatalog(): Promise<TrainingTypeCatalogResult> {
@@ -190,10 +262,11 @@ export class TrainingTypeCatalogService {
         observedAt: snapshot.observedAt,
         request: snapshot.providerRequest,
         types: snapshot.types
-      });
+      }, false);
     } catch (error) {
       return this.unavailable(refreshError ?? this.summarizeError(error, 'VIVA_CATALOG_INVALID'));
     }
+    const directionsReady = this.directionsReady(snapshot.types);
     if (this.unpublishedFailure) {
       if (snapshot.fetchedAt > this.unpublishedFailure.at) this.unpublishedFailure = null;
       else errorCode ??= this.unpublishedFailure.errorCode;
@@ -206,7 +279,8 @@ export class TrainingTypeCatalogService {
         observedAt: snapshot.observedAt,
         fetchedAt: snapshot.fetchedAt,
         stale: Boolean(errorCode),
-        errorCode
+        errorCode,
+        directionsReady
       },
       types: snapshot.types,
       snapshot
@@ -230,7 +304,7 @@ export class TrainingTypeCatalogService {
     observedAt: string;
     request: TrainingTypeCatalogSnapshotDocument['providerRequest'];
     types: TrainingTypeCatalogEntry[];
-  }): void {
+  }, requireDirections = true): void {
     if (!live || !Array.isArray(live.types)) {
       throw new VivaExerciseTypeCatalogError(
         'VIVA_CATALOG_INVALID',
@@ -268,6 +342,49 @@ export class TrainingTypeCatalogService {
           'the live catalogue contains a malformed exercise type'
         );
       }
+      const group = String(type.format).toUpperCase() === 'GROUP';
+      if (group && requireDirections && !Array.isArray(type.directions)) {
+        throw new VivaExerciseTypeCatalogError(
+          'VIVA_CATALOG_INCOMPLETE',
+          'the live catalogue has a group type without a direction list'
+        );
+      }
+      if (type.directions !== undefined) {
+        if (!Array.isArray(type.directions)) {
+          throw new VivaExerciseTypeCatalogError(
+            'VIVA_CATALOG_INVALID',
+            'the live catalogue has a non-array direction list'
+          );
+        }
+        const seen = new Set<number>();
+        for (const direction of type.directions) {
+          if (
+            !direction ||
+            !Number.isInteger(direction.directionId) ||
+            direction.directionId <= 0 ||
+            typeof direction.name !== 'string' ||
+            !direction.name.trim()
+          ) {
+            throw new VivaExerciseTypeCatalogError(
+              'VIVA_CATALOG_INVALID',
+              'the live catalogue contains a malformed direction'
+            );
+          }
+          if (seen.has(direction.directionId)) {
+            throw new VivaExerciseTypeCatalogError(
+              'VIVA_CATALOG_INVALID',
+              'the live catalogue repeats a direction id inside one type'
+            );
+          }
+          seen.add(direction.directionId);
+        }
+        if (type.directionCount > type.directions.length) {
+          throw new VivaExerciseTypeCatalogError(
+            'VIVA_CATALOG_INCOMPLETE',
+            'the live catalogue reports more directions than it delivered'
+          );
+        }
+      }
     }
   }
 
@@ -279,7 +396,8 @@ export class TrainingTypeCatalogService {
         observedAt: null,
         fetchedAt: null,
         stale: true,
-        errorCode
+        errorCode,
+        directionsReady: false
       },
       types: [],
       snapshot: null

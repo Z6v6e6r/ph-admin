@@ -33,6 +33,26 @@ const plan = [
     { name: 'training_level_rule_event_type_time_id' }
   ],
   [
+    'training_direction_rule',
+    { tenantId: 1, typeId: 1, directionId: 1 },
+    { name: 'training_direction_rule_key_uq', unique: true }
+  ],
+  [
+    'training_direction_rule_event',
+    { idempotencyKey: 1 },
+    { name: 'training_direction_rule_event_idem_uq', unique: true }
+  ],
+  [
+    'training_direction_rule_event',
+    { occurredAt: -1, id: -1 },
+    { name: 'training_direction_rule_event_time_id' }
+  ],
+  [
+    'training_direction_rule_event',
+    { tenantId: 1, typeId: 1, directionId: 1, occurredAt: -1, id: -1 },
+    { name: 'training_direction_rule_event_key_time_id' }
+  ],
+  [
     'training_type_catalog',
     { tenantId: 1 },
     { name: 'training_type_catalog_tenant_uq', unique: true }

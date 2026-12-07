@@ -17,8 +17,9 @@ SHADOW и ENFORCE фиксируются отдельными решениями
   - `shadow=true` → решение считается, но `enforced=false` (would-deny);
   - `guard=true, shadow=false` → `enforced=true`.
 - Хранилище TRAINING — отдельные коллекции `training_type_catalog`,
-  `training_level_rule`, `training_level_rule_event`,
-  `training_restrictions_meta`; GAME-правила живут в своих коллекциях.
+  `training_direction_rule`, `training_direction_rule_event`,
+  `training_restrictions_meta`; legacy `training_level_rule`/`training_level_rule_event`
+  сохраняются read-only. GAME-правила живут в своих коллекциях.
 - Общий модуль: `TrainingRestrictionsModule` импортирует `GameRestrictionsModule` и
   регистрирует `GameEligibilityController`. Поэтому «независимость TRAINING» — это
   независимость **флагов и данных**, а не отдельный деплой. При выпуске нужно явно
@@ -28,10 +29,12 @@ SHADOW и ENFORCE фиксируются отдельными решениями
 
 1. T05 закрыт независимой приёмкой (серверное разрешение/отказ на границах), #70.
 2. Принятый каталог сохранён в целевом ЦУП (см. `level-02-catalog-refresh-runbook.md`,
-   раздел 5a) и readback совпал; rules SHA-256 не изменился.
+   раздел 5a) и readback совпал; rules SHA-256 не изменился. Снимок содержит
+   `directions` (`directionsReady=true`).
 3. Каталог LIVE и не старше `TRAINING_TYPE_CATALOG_MAX_STALENESS_MS` (по умолчанию 24 ч)
    на момент SHADOW/ENFORCE; иначе evaluate вернёт `SOURCE_UNAVAILABLE`.
-4. Существующие диапазоны сохранены; ни один тип не получил чужое правило.
+4. Существующие диапазоны сохранены; ни одно направление не получило чужое правило.
+   Legacy-правила категорий явно перенесены на направления до ENFORCE.
 5. GAME-флаги OFF, GAME-маршрут без нового трафика.
 
 ## 3. Этапы (каждый — отдельное решение владельца)

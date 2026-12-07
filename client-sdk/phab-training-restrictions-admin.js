@@ -214,7 +214,21 @@
       '.phab-tr-inline-note{margin:10px 0 0;padding:10px 12px;border-radius:12px;background:rgba(255,200,90,.16);border:1px solid rgba(190,140,20,.24);font-size:11px;line-height:1.45;color:rgba(51,0,32,.72)}',
       '.phab-tr-check{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;margin:4px 0 10px}',
       '.phab-tr-check input{accent-color:#330020}',
-      '@media(max-width:820px){.phab-tr-table thead{display:none}.phab-tr-table tr{display:grid;grid-template-columns:1fr;gap:2px;padding:12px 14px;border-top:1px solid rgba(51,0,32,.08)}.phab-tr-table td{border:0;padding:2px 0}.phab-tr-actions{margin-top:6px}.phab-tr-hero{padding:16px}.phab-tr-chips{justify-content:flex-start}.phab-tr-audit-row{grid-template-columns:1fr;gap:4px}.phab-tr-audit-time{white-space:normal}.phab-tr-two{grid-template-columns:1fr}.phab-tr-settings-grid{grid-template-columns:1fr}.phab-tr-corridor-row{grid-template-columns:1fr}}'
+      '.phab-tr-cat-row{background:rgba(51,0,32,.03)}',
+      '.phab-tr-type-title{display:flex;align-items:center;gap:8px;min-width:0}',
+      '.phab-tr-expand{appearance:none;width:24px;height:24px;flex:0 0 24px;border:1px solid rgba(51,0,32,.2);border-radius:7px;background:#fff;color:#330020;font:800 13px/1 "Manrope",sans-serif;cursor:pointer}',
+      '.phab-tr-expand[aria-expanded="true"]{background:#330020;color:#fff;border-color:#330020}',
+      '.phab-tr-dir-row{background:#fff}',
+      '.phab-tr-dir-row td:first-child{padding-left:38px}',
+      '.phab-tr-dir-row .phab-tr-type strong{font-weight:700}',
+      '.phab-tr-dir-row .phab-tr-type span{font-size:10px}',
+      '.phab-tr-dir-empty td{padding-left:38px;color:rgba(51,0,32,.55);font-size:11px;line-height:1.5}',
+      '.phab-tr-legacy-row td{padding:0 14px 12px}',
+      '.phab-tr-legacy{display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;padding:10px 12px;border:1px solid rgba(190,140,20,.28);border-radius:12px;background:rgba(255,200,90,.14);font-size:11px;line-height:1.45;color:rgba(51,0,32,.76)}',
+      '.phab-tr-legacy strong{color:#7a5403}',
+      '.phab-tr-badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;background:rgba(190,140,20,.18);color:#7a5403;font:800 9px/1.2 "Manrope",sans-serif;letter-spacing:.04em;text-transform:uppercase}',
+      '.phab-tr-badge.missing{background:rgba(143,31,31,.12);color:#8f1f1f}',
+      '@media(max-width:820px){.phab-tr-table thead{display:none}.phab-tr-table tr{display:grid;grid-template-columns:1fr;gap:2px;padding:12px 14px;border-top:1px solid rgba(51,0,32,.08)}.phab-tr-table td{border:0;padding:2px 0}.phab-tr-actions{margin-top:6px}.phab-tr-hero{padding:16px}.phab-tr-chips{justify-content:flex-start}.phab-tr-audit-row{grid-template-columns:1fr;gap:4px}.phab-tr-audit-time{white-space:normal}.phab-tr-two{grid-template-columns:1fr}.phab-tr-settings-grid{grid-template-columns:1fr}.phab-tr-corridor-row{grid-template-columns:1fr}.phab-tr-cat-row,.phab-tr-dir-row{grid-template-columns:1fr}.phab-tr-dir-row td:first-child{padding-left:0}.phab-tr-dir-empty td{padding-left:0}.phab-tr-legacy-row td{padding:0 0 12px}}'
     ].join('\n');
     document.head.appendChild(style);
   }
@@ -310,6 +324,8 @@
       eventsError: '',
       eventsBefore: null,
       eventsTypeId: null,
+      eventsDirectionId: null,
+      expanded: {},
       editor: null,
       toast: '',
       toastTimer: null,
@@ -342,7 +358,7 @@
       '<span class="phab-tr-subnav-note">' +
       (canReadGames
         ? 'Ограничения игр и тренировок независимы'
-        : 'Правило действует на тип Viva, пока обе границы установлены') +
+        : 'Правило действует на направление внутри категории Viva') +
       '</span>';
     ratingsSection.insertBefore(subnav, shell);
 
@@ -416,8 +432,71 @@
         if (state.filter === 'unrestricted' && type.restricted) return false;
         if (state.filter === 'group' && String(type.format).toUpperCase() !== 'GROUP' && !type.restricted) return false;
         if (!query) return true;
-        return String(type.name).toLowerCase().indexOf(query) >= 0 || String(type.typeId).indexOf(query) >= 0;
+        if (String(type.name).toLowerCase().indexOf(query) >= 0 || String(type.typeId).indexOf(query) >= 0) return true;
+        return (type.directions || []).some(function (direction) {
+          return String(direction.name).toLowerCase().indexOf(query) >= 0 ||
+            String(direction.directionId).indexOf(query) >= 0;
+        });
       });
+    }
+
+    function directionById(type, directionId) {
+      if (!type) return null;
+      return (type.directions || []).find(function (direction) {
+        return direction.directionId === directionId;
+      }) || null;
+    }
+
+    function categorySummary(type) {
+      if (!type.directionsAvailable) return 'список направлений не сохранён';
+      if (!type.directions || !type.directions.length) return 'направлений нет';
+      return type.restrictedDirectionCount + ' из ' + type.directions.length + ' ограничены';
+    }
+
+    function renderDirectionRows(type, expanded) {
+      if (!expanded) return '';
+      var rows = '';
+      if (!type.directionsAvailable) {
+        rows += '<tr class="phab-tr-dir-row phab-tr-dir-empty" data-type-id="' + type.typeId + '"><td colspan="3">' +
+          'Список направлений этой категории не сохранён в снимке каталога. Нажмите «Обновить», чтобы загрузить направления; ' +
+          'сохранённые правила по ID не удаляются.</td></tr>';
+      } else if (!type.directions || !type.directions.length) {
+        rows += '<tr class="phab-tr-dir-row phab-tr-dir-empty" data-type-id="' + type.typeId + '"><td colspan="3">' +
+          'В этой категории пока нет направлений. Новое направление появится после обновления каталога и будет без ограничения.</td></tr>';
+      } else {
+        rows += type.directions.map(function (direction) {
+          var rule = direction.rule;
+          var canEdit = canWriteTraining && direction.catalogued && !direction.deleted;
+          var canReset = canWriteTraining && Boolean(rule);
+          var status = !direction.catalogued
+            ? '<span class="phab-tr-badge missing">нет в каталоге</span>'
+            : direction.deleted
+              ? '<span class="phab-tr-badge missing">удалено</span>'
+              : '';
+          return '<tr class="phab-tr-dir-row" data-direction-row data-type-id="' + type.typeId +
+            '" data-direction-id="' + direction.directionId + '">' +
+            '<td><div class="phab-tr-type"><strong>' + escapeHtml(direction.name) + ' ' + status + '</strong>' +
+            '<span>Направление ID ' + direction.directionId + '</span></div></td>' +
+            '<td><span class="phab-tr-range' + (rule ? '' : ' empty') + '">' +
+            '<i class="phab-tr-dot' + (rule ? '' : ' off') + '"></i>' + escapeHtml(rangeLabel(rule)) + '</span>' +
+            (rule ? '<div class="phab-tr-hint">Обновлено ' + escapeHtml(formatTime(rule.updatedAt)) + '</div>' : '') +
+            '</td>' +
+            '<td><div class="phab-tr-actions">' +
+            '<button type="button" class="phab-tr-mini" data-tr-edit-direction="' + type.typeId + ':' + direction.directionId + '"' +
+            (canEdit ? '' : ' disabled') + '>' + (rule ? 'Изменить' : 'Задать') + '</button>' +
+            (rule ? '<button type="button" class="phab-tr-mini danger" data-tr-reset-direction="' +
+              type.typeId + ':' + direction.directionId + '"' + (canReset ? '' : ' disabled') + '>Снять</button>' : '') +
+            '</div></td></tr>';
+        }).join('');
+      }
+      if (type.legacyRule) {
+        rows += '<tr class="phab-tr-legacy-row"><td colspan="3"><div class="phab-tr-legacy">' +
+          '<strong>Правило категории (legacy):</strong> ' + escapeHtml(rangeLabel(type.legacyRule)) +
+          '. Оно больше не применяется ко всем направлениям автоматически: guard читает только правило конкретного ' +
+          'направления. Настройка сохранена; перенесите её на нужные направления вручную или выполните согласованную ' +
+          'миграцию, чтобы не потерять ограничение.</div></td></tr>';
+      }
+      return rows;
     }
 
     function renderRows() {
@@ -429,21 +508,28 @@
           : '<div class="phab-tr-state"><strong>Ничего не найдено</strong>Измените поиск или фильтр.</div>';
       }
       var rows = types.map(function (type) {
-        var rule = type.rule;
-        return '<tr data-type-id="' + type.typeId + '">' +
-          '<td><div class="phab-tr-type"><strong>' + escapeHtml(type.name) + '</strong>' +
+        var expanded = Boolean(state.expanded[type.typeId]);
+        var summary = categorySummary(type);
+        var range = type.restrictedDirectionCount > 0
+          ? '<span class="phab-tr-range"><i class="phab-tr-dot"></i>' + escapeHtml(summary) + '</span>'
+          : '<span class="phab-tr-range empty"><i class="phab-tr-dot off"></i>' + escapeHtml(summary) + '</span>';
+        return '<tr class="phab-tr-cat-row" data-type-id="' + type.typeId + '">' +
+          '<td><div class="phab-tr-type"><div class="phab-tr-type-title">' +
+          '<button type="button" class="phab-tr-expand" data-tr-toggle="' + type.typeId +
+          '" aria-expanded="' + (expanded ? 'true' : 'false') +
+          '" aria-label="' + (expanded ? 'Свернуть' : 'Раскрыть') + ' направления категории ' + escapeHtml(type.name) + '">' +
+          (expanded ? '−' : '+') + '</button>' +
+          '<strong>' + escapeHtml(type.name) + '</strong></div>' +
           '<span>ID ' + type.typeId + ' · ' + escapeHtml(type.format || 'UNKNOWN') +
-          ' · направлений: ' + Number(type.directionCount || 0) + '</span></div></td>' +
-          '<td><span class="phab-tr-range' + (rule ? '' : ' empty') + '">' +
-          '<i class="phab-tr-dot' + (rule ? '' : ' off') + '"></i>' + escapeHtml(rangeLabel(rule)) + '</span>' +
-          (rule ? '<div class="phab-tr-hint">Обновлено ' + escapeHtml(formatTime(rule.updatedAt)) + '</div>' : '') +
-          '</td>' +
+          ' · направлений: ' + Number(type.directionCount || 0) +
+          (type.legacyRule ? ' · <span class="phab-tr-badge">legacy</span>' : '') + '</span></div></td>' +
+          '<td>' + range + '</td>' +
           '<td><div class="phab-tr-actions">' +
-          '<button type="button" class="phab-tr-mini" data-tr-edit="' + type.typeId + '"' + (canWriteTraining ? '' : ' disabled') + '>' + (rule ? 'Изменить' : 'Задать') + '</button>' +
-          (rule ? '<button type="button" class="phab-tr-mini danger" data-tr-reset="' + type.typeId + '"' + (canWriteTraining ? '' : ' disabled') + '>Снять</button>' : '') +
-          '</div></td></tr>';
+          '<button type="button" class="phab-tr-mini" data-tr-toggle="' + type.typeId + '">' +
+          (expanded ? 'Свернуть' : 'Направления') + '</button>' +
+          '</div></td></tr>' + renderDirectionRows(type, expanded);
       }).join('');
-      return '<table class="phab-tr-table"><thead><tr><th>Тип Viva</th><th>Уровень</th><th>Действия</th></tr></thead><tbody>' + rows + '</tbody></table>';
+      return '<table class="phab-tr-table"><thead><tr><th>Категория Viva</th><th>Ограничения</th><th>Действия</th></tr></thead><tbody>' + rows + '</tbody></table>';
     }
 
     function renderAudit() {
@@ -459,10 +545,13 @@
           var before = event.before ? rangeLabel(event.before) : 'без ограничения';
           var after = event.after ? rangeLabel(event.after) : 'без ограничения';
           var actor = event.actor && (event.actor.title || event.actor.login || event.actor.id) || 'неизвестно';
+          var target = event.directionId === null || event.directionId === undefined
+            ? 'Тип ' + event.typeId + ' (legacy)'
+            : 'Тип ' + event.typeId + ' · направление ' + event.directionId;
           return '<div class="phab-tr-audit-row">' +
             '<span class="phab-tr-audit-action" data-action="' + escapeHtml(event.action) + '">' +
             (event.action === 'RESET' ? 'Снятие' : 'Диапазон') + '</span>' +
-            '<div class="phab-tr-audit-body"><strong>Тип ' + event.typeId + ':</strong> ' +
+            '<div class="phab-tr-audit-body"><strong>' + escapeHtml(target) + ':</strong> ' +
             escapeHtml(before) + ' → ' + escapeHtml(after) +
             '<small>' + escapeHtml(actor) + ' · ' + escapeHtml(event.reason) + '</small></div>' +
             '<span class="phab-tr-audit-time">' + escapeHtml(formatTime(event.occurredAt)) + '</span>' +
@@ -491,8 +580,9 @@
       }
       return '<div class="phab-tr-modal" data-tr-modal>' +
         '<div class="phab-tr-editor" role="dialog" aria-modal="true" aria-labelledby="phab-tr-editor-title">' +
-        '<h3 id="phab-tr-editor-title">Ограничение уровня</h3>' +
-        '<p class="phab-tr-sub">' + escapeHtml(editor.name) + ' · тип Viva ID ' + editor.typeId + '</p>' +
+        '<h3 id="phab-tr-editor-title">Ограничение направления</h3>' +
+        '<p class="phab-tr-sub">' + escapeHtml(editor.categoryName) + ' · направление ID ' + editor.directionId +
+        (editor.name ? ' · ' + escapeHtml(editor.name) : '') + '</p>' +
         '<div class="phab-tr-two">' +
         '<div class="phab-tr-field"><label for="phab-tr-min">Минимальный уровень (1–7)</label>' +
         '<input id="phab-tr-min" data-tr-field="min" type="number" min="1" max="7" step="0.01" value="' + escapeHtml(min) + '" inputmode="decimal"></div>' +
@@ -522,6 +612,7 @@
           : '<strong>Каталог ещё не обновлялся</strong>');
         if (catalog.source === 'CACHED') parts.push('показан сохранённый снимок — Viva недоступна');
         if (catalog.source === 'UNAVAILABLE') parts.push('сохранённые правила продолжают действовать');
+        if (catalog.directionsReady === false) parts.push('список направлений не сохранён — нажмите «Обновить»');
       }
       if (state.refreshError) {
         parts.push('<span class="phab-tr-status-error">Ошибка обновления: ' + escapeHtml(state.refreshError) + '</span>');
@@ -532,7 +623,7 @@
     function render() {
       var overview = state.overview;
       var header = '<div class="phab-tr-hero"><div><h2>Уровень → Ограничения тренировок</h2>' +
-        '<p>Каноническая шкала ЦУП: 1–7 (D, D+, C, C+, B, B+, A). Границы включительные. Обе границы отсутствуют — ограничения нет; новый тип Viva без правила доступен всем. Тип привязан по устойчивому ID Viva, переименование не меняет правило.</p></div>' +
+        '<p>Каноническая шкала ЦУП: 1–7 (D, D+, C, C+, B, B+, A). Ограничение задаётся отдельно для каждого направления внутри категории Viva. Границы включительные; новое направление без правила доступно всем. Ключ — устойчивая пара «категория + направление», переименование не меняет правило, а правило соседнего направления не применяется.</p></div>' +
         '<div class="phab-tr-chips">' +
         (overview ? '<span class="phab-tr-chip" data-tone="' + catalogTone(overview.catalog) + '">Каталог ' + escapeHtml(overview.catalog.source) + (overview.catalog.stale ? ' · устарел' : '') + '</span>' +
         '<span class="phab-tr-chip">Ревизия ' + Number(overview.revision) + '</span>' +
@@ -550,8 +641,12 @@
           ? '<div class="phab-tr-card" style="margin-bottom:12px"><div class="phab-tr-state" style="text-align:left"><strong>Каталог типов Viva не обновлён</strong>' +
             escapeHtml(overview.catalog.errorCode || 'источник недоступен') +
             (overview.catalog.observedAt ? ' · последнее наблюдение ' + escapeHtml(formatTime(overview.catalog.observedAt)) : '') +
-            '. Новые типы могут отсутствовать в списке, но правила по сохранённым ID продолжают действовать.</div></div>'
-          : '';
+            '. Новые категории и направления могут отсутствовать в списке, но правила по сохранённым ID продолжают действовать.</div></div>'
+          : (overview.catalog.directionsReady === false
+            ? '<div class="phab-tr-card" style="margin-bottom:12px"><div class="phab-tr-state" style="text-align:left"><strong>Список направлений не сохранён</strong>' +
+              'Снимок каталога создан до появления гранулярности по направлениям. Нажмите «Обновить», чтобы прочитать направления; ' +
+              'сохранённые правила по ID не удаляются, а guard до обновления откажет в допуске по направлению.</div></div>'
+            : '');
         var toolbar = '<div class="phab-tr-toolbar">' +
           '<label class="phab-tr-search"><input type="search" data-tr-search placeholder="Поиск по названию или ID" aria-label="Поиск типа Viva" value="' + escapeHtml(state.search) + '"></label>' +
           '<select class="phab-tr-select" data-tr-filter aria-label="Фильтр типов">' +
@@ -953,11 +1048,24 @@
     }
 
     function bindRowActions() {
-      Array.prototype.forEach.call(page.querySelectorAll('[data-tr-edit]'), function (button) {
-        button.addEventListener('click', function () { openEditor(Number(button.getAttribute('data-tr-edit'))); });
+      Array.prototype.forEach.call(page.querySelectorAll('[data-tr-toggle]'), function (button) {
+        button.addEventListener('click', function () {
+          var typeId = Number(button.getAttribute('data-tr-toggle'));
+          state.expanded[typeId] = !state.expanded[typeId];
+          render();
+        });
       });
-      Array.prototype.forEach.call(page.querySelectorAll('[data-tr-reset]'), function (button) {
-        button.addEventListener('click', function () { void resetType(Number(button.getAttribute('data-tr-reset'))); });
+      Array.prototype.forEach.call(page.querySelectorAll('[data-tr-edit-direction]'), function (button) {
+        button.addEventListener('click', function () {
+          var pair = String(button.getAttribute('data-tr-edit-direction')).split(':');
+          openEditor(Number(pair[0]), Number(pair[1]));
+        });
+      });
+      Array.prototype.forEach.call(page.querySelectorAll('[data-tr-reset-direction]'), function (button) {
+        button.addEventListener('click', function () {
+          var pair = String(button.getAttribute('data-tr-reset-direction')).split(':');
+          void resetDirection(Number(pair[0]), Number(pair[1]));
+        });
       });
     }
 
@@ -978,22 +1086,26 @@
       return state.overview.types.find(function (type) { return type.typeId === typeId; }) || null;
     }
 
-    function openEditor(typeId) {
+    function openEditor(typeId, directionId) {
       var type = typeById(typeId);
-      if (!type) return;
+      var direction = directionById(type, directionId);
+      if (!type || !direction || !direction.catalogued || direction.deleted) return;
       lastFocus = document.activeElement;
+      state.expanded[type.typeId] = true;
       state.editor = {
         typeId: type.typeId,
-        name: type.name,
-        hasRule: Boolean(type.rule),
-        min: type.rule ? formatNumber(type.rule.minLevel) : '',
-        max: type.rule ? formatNumber(type.rule.maxLevel) : '',
+        directionId: direction.directionId,
+        categoryName: type.name,
+        name: direction.name,
+        hasRule: Boolean(direction.rule),
+        min: direction.rule ? formatNumber(direction.rule.minLevel) : '',
+        max: direction.rule ? formatNumber(direction.rule.maxLevel) : '',
         reason: '',
         error: '',
         busy: false
       };
       render();
-      void loadEventsForType(type.typeId);
+      void loadEventsForType(type.typeId, direction.directionId);
     }
 
     function closeEditor() {
@@ -1035,7 +1147,8 @@
       if (save) { save.disabled = true; save.textContent = 'Сохраняем…'; }
       var overview = state.overview;
       try {
-        await apiRequest('/admin/training-restrictions/' + state.editor.typeId, {
+        await apiRequest('/admin/training-restrictions/' + state.editor.typeId +
+          '/directions/' + state.editor.directionId, {
           method: 'PUT',
           body: {
             minLevel: Number(state.editor.min),
@@ -1061,21 +1174,27 @@
 
     async function resetFromEditor() {
       if (!state.editor) return;
-      await resetType(state.editor.typeId, String(state.editor.reason || '').trim());
+      await resetDirection(
+        state.editor.typeId,
+        state.editor.directionId,
+        String(state.editor.reason || '').trim()
+      );
     }
 
-    async function resetType(typeId, reasonFromEditor) {
+    async function resetDirection(typeId, directionId, reasonFromEditor) {
       var type = typeById(typeId);
-      if (!type || !type.rule) return;
+      var direction = directionById(type, directionId);
+      if (!type || !direction || !direction.rule) return;
       var reason = reasonFromEditor && reasonFromEditor.length >= 10
         ? reasonFromEditor
         : window.prompt('Причина снятия ограничения (минимум 10 символов)');
       if (!reason || reason.trim().length < 10) return;
-      var confirmed = window.confirm('Снять ограничение уровня для типа «' + type.name + '»? Новые записи станут доступны всем уровням.');
+      var confirmed = window.confirm('Снять ограничение уровня для направления «' + direction.name +
+        '» категории «' + type.name + '»? Соседние направления не изменятся, новые записи на это направление станут доступны всем уровням.');
       if (!confirmed) return;
       var overview = state.overview;
       try {
-        await apiRequest('/admin/training-restrictions/' + typeId, {
+        await apiRequest('/admin/training-restrictions/' + typeId + '/directions/' + directionId, {
           method: 'DELETE',
           body: {
             expectedRevision: overview ? Number(overview.revision) : 0,
@@ -1085,7 +1204,7 @@
         });
         state.editor = null;
         await loadOverview(true);
-        showToast('Ограничение снято');
+        showToast('Ограничение направления снято');
       } catch (error) {
         if (error && error.status === 409 && error.code === 'TRAINING_RULE_REVISION_CONFLICT') {
           state.editor = null;
@@ -1112,6 +1231,11 @@
         state.overview = overview;
         state.loaded = true;
         state.error = '';
+        (overview.types || []).forEach(function (type) {
+          if (state.expanded[type.typeId] === undefined && type.restrictedDirectionCount > 0) {
+            state.expanded[type.typeId] = true;
+          }
+        });
       } catch (error) {
         state.error = error && error.message ? error.message : 'Не удалось загрузить ограничения';
       } finally {
@@ -1153,12 +1277,14 @@
       if (state.overview) await loadEvents(false);
     }
 
-    async function loadEventsForType(typeId) {
+    async function loadEventsForType(typeId, directionId) {
       state.eventsTypeId = typeId;
+      state.eventsDirectionId = directionId || null;
       state.events = [];
       state.eventsBefore = null;
       await loadEvents(false);
-      if (state.editor && state.editor.typeId === typeId) render();
+      if (state.editor && state.editor.typeId === typeId &&
+          state.editor.directionId === directionId) render();
     }
 
     async function loadEvents(append) {
@@ -1171,6 +1297,7 @@
       }
       try {
         var query = '?limit=' + EVENT_LIMIT + (state.eventsTypeId ? '&typeId=' + state.eventsTypeId : '') +
+          (state.eventsDirectionId ? '&directionId=' + state.eventsDirectionId : '') +
           (append && state.eventsBefore ? '&before=' + encodeURIComponent(state.eventsBefore) : '');
         var result = await apiRequest('/admin/training-restrictions/events' + query);
         state.events = append ? state.events.concat(result.items || []) : (result.items || []);

@@ -229,6 +229,16 @@ export interface VivaExerciseTypeCatalog {
     deleted: boolean;
     showToUser: boolean;
     directionCount: number;
+    /**
+     * Direction identity is nested under its category. An absent field means the
+     * provider shape did not include directions and must not be treated as an
+     * empty, unrestricted set.
+     */
+    directions?: Array<{
+      directionId: number;
+      name: string;
+      deleted: boolean;
+    }>;
   }>;
 }
 
@@ -963,18 +973,77 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     // LEVEL-02 RC-DIRECTION-COUNT: the raw provider shape counts directions, the CUP
     // shape carries the already normalised count. Dropping the normalised field turns a
     // known direction count into zero and silently changes the stored metadata.
-    const directions = Array.isArray(record.directions) ? record.directions : [];
-    const directionCount = directions.length > 0
-      ? directions.length
-      : this.readCatalogCount(record.directionCount) ?? 0;
+    //
+    // Direction identity is scoped by category: Viva reuses the same direction id in
+    // different categories (for example 2617 in 839 and 840), so only the pair
+    // (typeId, directionId) identifies a direction.
+    const parsedDirections = this.parseExerciseDirections(record, path, pageIndex);
     return {
       typeId,
       name,
       format: (this.pickString(record.format) ?? 'UNKNOWN').toUpperCase(),
       deleted: record.deleted === true,
       showToUser: record.showToUser !== false,
-      directionCount
+      directionCount: parsedDirections.directionCount,
+      ...(parsedDirections.directions ? { directions: parsedDirections.directions } : {})
     };
+  }
+
+  private parseExerciseDirections(
+    record: Record<string, unknown>,
+    path: string,
+    pageIndex: number
+  ): {
+    directions?: VivaExerciseTypeCatalog['types'][number]['directions'];
+    directionCount: number;
+  } {
+    const raw = record.directions;
+    const reportedCount = this.readCatalogCount(record.directionCount);
+    if (raw === undefined || raw === null) {
+      // Old/partial provider shapes stay distinguishable from a real empty list.
+      return { directionCount: reportedCount ?? 0 };
+    }
+    if (!Array.isArray(raw)) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INVALID',
+        `${path} page ${pageIndex} has a non-array directions field`
+      );
+    }
+    const byId = new Map<number, NonNullable<VivaExerciseTypeCatalog['types'][number]['directions']>[number]>();
+    for (const entry of raw) {
+      if (!this.isRecord(entry)) {
+        throw new VivaExerciseTypeCatalogError(
+          'VIVA_CATALOG_INVALID',
+          `${path} page ${pageIndex} contains a non-object direction record`
+        );
+      }
+      const numeric = this.pickFiniteNumber(entry.id ?? entry.directionId);
+      if (numeric === undefined || !Number.isInteger(numeric) || numeric <= 0) {
+        throw new VivaExerciseTypeCatalogError(
+          'VIVA_CATALOG_INVALID',
+          `${path} page ${pageIndex} contains a direction without a usable id`
+        );
+      }
+      const directionId = Math.trunc(numeric);
+      const name = this.pickString(entry.name) ?? `Направление Viva #${directionId}`;
+      byId.set(directionId, {
+        directionId,
+        name,
+        deleted: entry.deleted === true
+      });
+    }
+    const directions = Array.from(byId.values()).sort(
+      (left, right) => left.directionId - right.directionId
+    );
+    // A provider that reports more directions than it delivered was truncated. It is
+    // not a smaller list: an omitted direction would become silently unrestricted.
+    if (reportedCount !== undefined && reportedCount > directions.length) {
+      throw new VivaExerciseTypeCatalogError(
+        'VIVA_CATALOG_INCOMPLETE',
+        `${path} page ${pageIndex} reported ${reportedCount} directions but delivered ${directions.length}`
+      );
+    }
+    return { directions, directionCount: directions.length };
   }
 
   /**

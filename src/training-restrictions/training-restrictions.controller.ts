@@ -39,11 +39,13 @@ export class TrainingRestrictionsController {
   @Permissions('training-restrictions:read')
   events(
     @Query('typeId') typeId?: string,
+    @Query('directionId') directionId?: string,
     @Query('before') before?: string,
     @Query('limit') limit?: string
   ): Promise<TrainingRestrictionEventsResult> {
     return this.service.listEvents({
       typeId: typeId === undefined || typeId === '' ? undefined : Number(typeId),
+      directionId: directionId === undefined || directionId === '' ? undefined : Number(directionId),
       before,
       limit: limit === undefined || limit === '' ? undefined : Number(limit)
     });
@@ -56,23 +58,25 @@ export class TrainingRestrictionsController {
     return this.service.refreshCatalog();
   }
 
-  @Put(':typeId')
+  @Put(':typeId/directions/:directionId')
   @Permissions('training-restrictions:write')
-  set(
+  setDirection(
     @Param('typeId') typeId: string,
+    @Param('directionId') directionId: string,
     @Body() dto: SetTrainingRestrictionDto,
     @CurrentUser() user?: RequestUser
   ): Promise<TrainingRestrictionMutationResult> {
-    return this.service.setRange(Number(typeId), dto, user);
+    return this.service.setDirectionRange(Number(typeId), Number(directionId), dto, user);
   }
 
-  @Delete(':typeId')
+  @Delete(':typeId/directions/:directionId')
   @Permissions('training-restrictions:write')
-  reset(
+  resetDirection(
     @Param('typeId') typeId: string,
+    @Param('directionId') directionId: string,
     @Body() dto: ResetTrainingRestrictionDto,
     @CurrentUser() user?: RequestUser
   ): Promise<TrainingRestrictionMutationResult> {
-    return this.service.resetRange(Number(typeId), dto, user);
+    return this.service.resetDirectionRange(Number(typeId), Number(directionId), dto, user);
   }
 }

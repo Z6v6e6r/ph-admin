@@ -18,21 +18,28 @@ import { SetTrainingRestrictionDto } from './dto/set-training-restriction.dto';
 import { TrainingRestrictionsRepository } from './training-restrictions.repository';
 import { TrainingTypeCatalogResult, TrainingTypeCatalogService } from './training-type-catalog.service';
 import {
+  TRAINING_DIRECTION_RULE_SCHEMA_VERSION,
   TRAINING_LEVEL_GRADE_BANDS,
   TRAINING_LEVEL_MAX,
   TRAINING_LEVEL_MIN,
   TRAINING_RESTRICTIONS_DEFAULT_LIMIT,
   TRAINING_RESTRICTIONS_MAX_LIMIT,
   TRAINING_RESTRICTIONS_SCHEMA_VERSION,
+  TrainingDirectionCatalogEntry,
+  TrainingDirectionKey,
+  TrainingDirectionRuleDocument,
+  TrainingDirectionRuleEventDocument,
   TrainingEligibilityResult,
   TrainingLevelRange,
   TrainingLevelRuleDocument,
   TrainingLevelRuleEventDocument,
+  TrainingRestrictionDirectionView,
   TrainingRestrictionEventView,
   TrainingRestrictionRuleView,
   TrainingRestrictionsActor,
   TrainingRestrictionsOverview,
   TrainingRestrictionTypeView,
+  normalizeTrainingIdentifier,
   normalizeTrainingLevel,
   readTrainingRestrictionsFlags,
   trainingGrade,
@@ -46,6 +53,7 @@ export type TrainingRestrictionMutationResult = {
   replayed: boolean;
   revision: number;
   typeId: number;
+  directionId: number;
   rule: TrainingRestrictionRuleView | null;
   event: TrainingRestrictionEventView | null;
 };
@@ -82,40 +90,35 @@ export class TrainingRestrictionsService implements OnModuleInit {
   }
 
   private async buildOverview(catalogResult: TrainingTypeCatalogResult): Promise<TrainingRestrictionsOverview> {
-    const [rules, meta] = await Promise.all([
+    const [directionRules, legacyRules, meta] = await Promise.all([
+      this.call(() => this.repository.listDirectionRules(this.tenantId)),
       this.call(() => this.repository.listRules()),
       this.call(() => this.repository.meta())
     ]);
-    const rulesByType = new Map(rules.map((rule) => [rule.typeId, rule]));
+    const rulesByType = new Map<number, TrainingDirectionRuleDocument[]>();
+    for (const rule of directionRules) {
+      const bucket = rulesByType.get(rule.typeId) ?? [];
+      bucket.push(rule);
+      rulesByType.set(rule.typeId, bucket);
+    }
+    const legacyByType = new Map(legacyRules.map((rule) => [rule.typeId, rule]));
     const types: TrainingRestrictionTypeView[] = catalogResult.types.map((type) => {
-      const rule = rulesByType.get(type.typeId) ?? null;
+      const typeRules = rulesByType.get(type.typeId) ?? [];
       rulesByType.delete(type.typeId);
-      return {
-        typeId: type.typeId,
-        name: type.name,
-        format: type.format,
-        deleted: type.deleted,
-        showToUser: type.showToUser,
-        directionCount: type.directionCount,
-        restricted: Boolean(rule),
-        rule: rule ? this.toRuleView(rule) : null
-      };
+      const legacy = legacyByType.get(type.typeId) ?? null;
+      legacyByType.delete(type.typeId);
+      return this.buildTypeView(type, typeRules, legacy);
     });
-    // Rules must stay visible even when their Viva type disappeared: a deleted or
-    // renamed type must never be silently detached from its persisted rule. While the
-    // catalog itself is unavailable, absence proves nothing, so the type is not marked deleted.
     const catalogUnavailable = catalogResult.view.source === 'UNAVAILABLE';
-    for (const rule of rulesByType.values()) {
-      types.push({
-        typeId: rule.typeId,
-        name: `Тип Viva #${rule.typeId}`,
-        format: 'UNKNOWN',
-        deleted: !catalogUnavailable,
-        showToUser: false,
-        directionCount: 0,
-        restricted: true,
-        rule: this.toRuleView(rule)
-      });
+    // A rule must stay visible when its type or direction disappeared: deletion or a
+    // failed catalogue refresh must never silently detach persisted settings.
+    for (const [typeId, typeRules] of rulesByType) {
+      const legacy = legacyByType.get(typeId) ?? null;
+      legacyByType.delete(typeId);
+      types.push(this.buildOrphanTypeView(typeId, typeRules, legacy, catalogUnavailable));
+    }
+    for (const [typeId, legacy] of legacyByType) {
+      types.push(this.buildOrphanTypeView(typeId, [], legacy, catalogUnavailable));
     }
     types.sort((left, right) => left.name.localeCompare(right.name, 'ru') || left.typeId - right.typeId);
     return {
@@ -134,16 +137,106 @@ export class TrainingRestrictionsService implements OnModuleInit {
     };
   }
 
+  private buildTypeView(
+    type: TrainingTypeCatalogResult['types'][number],
+    rules: TrainingDirectionRuleDocument[],
+    legacy: TrainingLevelRuleDocument | null
+  ): TrainingRestrictionTypeView {
+    const directionsAvailable = Array.isArray(type.directions);
+    const catalogDirections: TrainingDirectionCatalogEntry[] = directionsAvailable
+      ? type.directions as TrainingDirectionCatalogEntry[]
+      : [];
+    const byDirection = new Map(rules.map((rule) => [rule.directionId, rule]));
+    const directions: TrainingRestrictionDirectionView[] = catalogDirections.map((direction) => {
+      const rule = byDirection.get(direction.directionId) ?? null;
+      byDirection.delete(direction.directionId);
+      return this.toDirectionView(direction, rule, true);
+    });
+    for (const rule of byDirection.values()) {
+      directions.push(this.toDirectionView({
+        directionId: rule.directionId,
+        name: `Направление Viva #${rule.directionId}`,
+        deleted: true
+      }, rule, false));
+    }
+    directions.sort(
+      (left, right) => left.name.localeCompare(right.name, 'ru') || left.directionId - right.directionId
+    );
+    const legacyRule = legacy ? this.toRuleView(legacy) : null;
+    const restrictedDirectionCount = directions.filter((direction) => direction.restricted).length;
+    return {
+      typeId: type.typeId,
+      name: type.name,
+      format: type.format,
+      deleted: type.deleted,
+      showToUser: type.showToUser,
+      directionCount: directionsAvailable ? directions.length : type.directionCount,
+      directionsAvailable,
+      restricted: restrictedDirectionCount > 0 || Boolean(legacyRule),
+      restrictedDirectionCount,
+      rule: legacyRule,
+      legacyRule,
+      directions
+    };
+  }
+
+  private buildOrphanTypeView(
+    typeId: number,
+    rules: TrainingDirectionRuleDocument[],
+    legacy: TrainingLevelRuleDocument | null,
+    catalogUnavailable: boolean
+  ): TrainingRestrictionTypeView {
+    const directions = rules
+      .map((rule) => this.toDirectionView({
+        directionId: rule.directionId,
+        name: `Направление Viva #${rule.directionId}`,
+        deleted: true
+      }, rule, false))
+      .sort((left, right) => left.directionId - right.directionId);
+    const legacyRule = legacy ? this.toRuleView(legacy) : null;
+    return {
+      typeId,
+      name: `Тип Viva #${typeId}`,
+      format: 'UNKNOWN',
+      deleted: !catalogUnavailable,
+      showToUser: false,
+      directionCount: directions.length,
+      directionsAvailable: false,
+      restricted: directions.length > 0 || Boolean(legacyRule),
+      restrictedDirectionCount: directions.length,
+      rule: legacyRule,
+      legacyRule,
+      directions
+    };
+  }
+
+  private toDirectionView(
+    direction: TrainingDirectionCatalogEntry,
+    rule: TrainingDirectionRuleDocument | null,
+    catalogued: boolean
+  ): TrainingRestrictionDirectionView {
+    return {
+      directionId: direction.directionId,
+      name: direction.name,
+      deleted: direction.deleted,
+      catalogued,
+      restricted: Boolean(rule),
+      rule: rule ? this.toRuleView(rule) : null
+    };
+  }
+
   async refreshCatalog(): Promise<TrainingRestrictionsOverview> {
     return this.buildOverview(await this.catalog.refreshCatalog());
   }
 
-  async setRange(
+  async setDirectionRange(
     typeId: number,
+    directionId: number,
     dto: SetTrainingRestrictionDto,
     user?: RequestUser
   ): Promise<TrainingRestrictionMutationResult> {
     const normalizedTypeId = this.normalizeTypeId(typeId);
+    const normalizedDirectionId = this.normalizeDirectionId(directionId);
     const minLevel = normalizeTrainingLevel(dto.minLevel);
     const maxLevel = normalizeTrainingLevel(dto.maxLevel);
     if (minLevel === null || maxLevel === null) {
@@ -162,37 +255,45 @@ export class TrainingRestrictionsService implements OnModuleInit {
     const idempotencyKey = this.requireIdempotencyKey(dto.idempotencyKey);
     const expectedRevision = this.requireRevision(dto.expectedRevision);
     const actor = this.actorFromUser(user);
+    const key: TrainingDirectionKey = {
+      tenantId: this.tenantId,
+      typeId: normalizedTypeId,
+      directionId: normalizedDirectionId
+    };
 
     const replayed = await this.call(() =>
-      this.repository.eventByIdempotencyKey(idempotencyKey)
+      this.repository.directionEventByIdempotencyKey(idempotencyKey)
     );
     if (replayed) {
-      return this.replayMutation(replayed, normalizedTypeId, 'SET');
+      return this.replayMutation(replayed, key, 'SET');
     }
 
-    await this.catalog.requireGroupType(normalizedTypeId);
+    await this.catalog.requireGroupDirection(normalizedTypeId, normalizedDirectionId);
 
     const meta = await this.call(() => this.repository.meta());
     if (meta.revision !== expectedRevision) {
       throw this.revisionConflict(meta.revision);
     }
-    const current = await this.call(() => this.repository.ruleByTypeId(normalizedTypeId));
+    const current = await this.call(() => this.repository.directionRule(key));
     if (current && current.minLevel === minLevel && current.maxLevel === maxLevel) {
       return {
         changed: false,
         replayed: false,
         revision: meta.revision,
         typeId: normalizedTypeId,
+        directionId: normalizedDirectionId,
         rule: this.toRuleView(current),
         event: null
       };
     }
 
     const now = new Date().toISOString();
-    const event: TrainingLevelRuleEventDocument = {
-      id: `training_rule_evt:${randomUUID()}`,
-      schemaVersion: TRAINING_RESTRICTIONS_SCHEMA_VERSION,
+    const event: TrainingDirectionRuleEventDocument = {
+      id: `training_direction_rule_evt:${randomUUID()}`,
+      schemaVersion: TRAINING_DIRECTION_RULE_SCHEMA_VERSION,
+      tenantId: this.tenantId,
       typeId: normalizedTypeId,
+      directionId: normalizedDirectionId,
       action: 'SET',
       before: current ? { minLevel: current.minLevel, maxLevel: current.maxLevel } : null,
       after: { minLevel, maxLevel },
@@ -203,27 +304,29 @@ export class TrainingRestrictionsService implements OnModuleInit {
       reason,
       idempotencyKey
     };
-    const nextRule: TrainingLevelRuleDocument = {
+    const nextRule: TrainingDirectionRuleDocument = {
+      tenantId: this.tenantId,
       typeId: normalizedTypeId,
+      directionId: normalizedDirectionId,
       minLevel,
       maxLevel,
       revision: event.revisionAfter,
-      schemaVersion: TRAINING_RESTRICTIONS_SCHEMA_VERSION,
+      schemaVersion: TRAINING_DIRECTION_RULE_SCHEMA_VERSION,
       updatedAt: now,
       updatedBy: actor,
       lastEventId: event.id
     };
     const applied = await this.call(() =>
-      this.repository.applyRuleChange({
+      this.repository.applyDirectionRuleChange({
         event,
         nextRule,
-        typeId: normalizedTypeId,
+        key,
         expectedRevision,
         now
       })
     );
     if (applied === 'duplicate') {
-      return this.replayDuplicate(idempotencyKey, normalizedTypeId, 'SET');
+      return this.replayDuplicate(idempotencyKey, key, 'SET');
     }
     if (applied !== 'ok') {
       const latest = await this.call(() => this.repository.meta());
@@ -234,46 +337,56 @@ export class TrainingRestrictionsService implements OnModuleInit {
       replayed: false,
       revision: event.revisionAfter,
       typeId: normalizedTypeId,
+      directionId: normalizedDirectionId,
       rule: this.toRuleView(nextRule),
-      event: this.toEventView(event)
+      event: this.toDirectionEventView(event)
     };
   }
 
-  async resetRange(
+  async resetDirectionRange(
     typeId: number,
+    directionId: number,
     dto: ResetTrainingRestrictionDto,
     user?: RequestUser
   ): Promise<TrainingRestrictionMutationResult> {
     const normalizedTypeId = this.normalizeTypeId(typeId);
+    const normalizedDirectionId = this.normalizeDirectionId(directionId);
     const reason = this.requireReason(dto.reason);
     const idempotencyKey = this.requireIdempotencyKey(dto.idempotencyKey);
     const expectedRevision = this.requireRevision(dto.expectedRevision);
     const actor = this.actorFromUser(user);
+    const key: TrainingDirectionKey = {
+      tenantId: this.tenantId,
+      typeId: normalizedTypeId,
+      directionId: normalizedDirectionId
+    };
 
     const replayed = await this.call(() =>
-      this.repository.eventByIdempotencyKey(idempotencyKey)
+      this.repository.directionEventByIdempotencyKey(idempotencyKey)
     );
     if (replayed) {
-      return this.replayMutation(replayed, normalizedTypeId, 'RESET');
+      return this.replayMutation(replayed, key, 'RESET');
     }
 
     const meta = await this.call(() => this.repository.meta());
     if (meta.revision !== expectedRevision) {
       throw this.revisionConflict(meta.revision);
     }
-    const current = await this.call(() => this.repository.ruleByTypeId(normalizedTypeId));
+    const current = await this.call(() => this.repository.directionRule(key));
     if (!current) {
       throw new NotFoundException({
         code: 'TRAINING_RESTRICTION_NOT_FOUND',
-        message: 'Training restriction is not configured for this Viva type'
+        message: 'Training restriction is not configured for this Viva direction'
       });
     }
 
     const now = new Date().toISOString();
-    const event: TrainingLevelRuleEventDocument = {
-      id: `training_rule_evt:${randomUUID()}`,
-      schemaVersion: TRAINING_RESTRICTIONS_SCHEMA_VERSION,
+    const event: TrainingDirectionRuleEventDocument = {
+      id: `training_direction_rule_evt:${randomUUID()}`,
+      schemaVersion: TRAINING_DIRECTION_RULE_SCHEMA_VERSION,
+      tenantId: this.tenantId,
       typeId: normalizedTypeId,
+      directionId: normalizedDirectionId,
       action: 'RESET',
       before: { minLevel: current.minLevel, maxLevel: current.maxLevel },
       after: null,
@@ -285,16 +398,16 @@ export class TrainingRestrictionsService implements OnModuleInit {
       idempotencyKey
     };
     const applied = await this.call(() =>
-      this.repository.applyRuleChange({
+      this.repository.applyDirectionRuleChange({
         event,
         nextRule: null,
-        typeId: normalizedTypeId,
+        key,
         expectedRevision,
         now
       })
     );
     if (applied === 'duplicate') {
-      return this.replayDuplicate(idempotencyKey, normalizedTypeId, 'RESET');
+      return this.replayDuplicate(idempotencyKey, key, 'RESET');
     }
     if (applied !== 'ok') {
       const latest = await this.call(() => this.repository.meta());
@@ -305,27 +418,47 @@ export class TrainingRestrictionsService implements OnModuleInit {
       replayed: false,
       revision: event.revisionAfter,
       typeId: normalizedTypeId,
+      directionId: normalizedDirectionId,
       rule: null,
-      event: this.toEventView(event)
+      event: this.toDirectionEventView(event)
     };
   }
 
   async listEvents(input: {
     typeId?: number;
+    directionId?: number;
     before?: string;
     limit?: number;
   }): Promise<TrainingRestrictionEventsResult> {
     const limit = this.clampLimit(input.limit);
     const typeId = input.typeId === undefined ? undefined : this.normalizeTypeId(input.typeId);
+    const directionId = input.directionId === undefined
+      ? undefined
+      : this.normalizeDirectionId(input.directionId);
     const cursor = this.parseEventCursor(input.before);
-    const rows = await this.call(() =>
-      this.repository.listEvents({ typeId, before: cursor, limit: limit + 1 })
+    const [legacyRows, directionRows] = await Promise.all([
+      directionId === undefined
+        ? this.call(() => this.repository.listEvents({ typeId, before: cursor, limit: limit + 1 }))
+        : Promise.resolve([]),
+      this.call(() => this.repository.listDirectionEvents({
+        tenantId: this.tenantId,
+        typeId,
+        directionId,
+        before: cursor,
+        limit: limit + 1
+      }))
+    ]);
+    const merged = [
+      ...legacyRows.map((event) => this.toLegacyEventView(event)),
+      ...directionRows.map((event) => this.toDirectionEventView(event))
+    ].sort((left, right) =>
+      right.occurredAt.localeCompare(left.occurredAt) || right.id.localeCompare(left.id)
     );
-    const page = rows.slice(0, limit);
+    const page = merged.slice(0, limit);
     const last = page[page.length - 1];
     return {
-      items: page.map((event) => this.toEventView(event)),
-      nextBefore: rows.length > limit && last ? `${last.occurredAt}|${last.id}` : null
+      items: page,
+      nextBefore: merged.length > limit && last ? `${last.occurredAt}|${last.id}` : null
     };
   }
 
@@ -356,7 +489,9 @@ export class TrainingRestrictionsService implements OnModuleInit {
   async evaluate(input: EvaluateTrainingEligibilityDto): Promise<TrainingEligibilityResult> {
     const flags = readTrainingRestrictionsFlags();
     const typeId = this.normalizeTypeId(input.vivaTypeId);
-    const directionId = input.directionId === undefined ? null : this.normalizeTypeId(input.directionId);
+    const directionId = input.directionId === undefined
+      ? null
+      : this.normalizeDirectionId(input.directionId);
     const clientId = String(input.clientId ?? '').trim() || undefined;
     const phone = String(input.phone ?? '').trim() || undefined;
     const requestId = String(input.requestId ?? '').trim() || null;
@@ -380,13 +515,29 @@ export class TrainingRestrictionsService implements OnModuleInit {
         flags
       });
     }
+    // A category rule must never stand in for a missing direction. The caller must
+    // pass the server-owned exercise direction; without it the decision fails closed.
+    if (directionId === null) {
+      return this.result({
+        typeId,
+        directionId: null,
+        requestId,
+        decision: 'DENY',
+        code: 'DIRECTION_REQUIRED',
+        retryable: false,
+        enforced: flags.guardEnabled && !flags.shadow,
+        rule: null,
+        level: null,
+        flags
+      });
+    }
 
-    // Resolve the server-owned Viva target before treating a missing rule as
-    // unrestricted. A stale/absent catalog or an unknown/deleted type must fail
-    // closed, never become an implicit ALLOW.
     const enforced = flags.guardEnabled && !flags.shadow;
+    // Resolve the exact (type, direction) target before treating a missing rule as
+    // unrestricted. A stale/absent catalogue or an unknown/deleted direction must
+    // fail closed, never become an implicit ALLOW.
     try {
-      await this.catalog.requireAdmissionGroupType(typeId);
+      await this.catalog.requireAdmissionGroupDirection(typeId, directionId);
     } catch (error) {
       if (error instanceof ServiceUnavailableException) {
         return this.result({
@@ -408,7 +559,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
         // on non-200 and the booking would be blocked without an enforcing decision.
         this.logger.warn(
           `Training eligibility target rejected in shadow mode: type=${typeId} ` +
-            `request=${requestId ?? 'none'} code=${this.errorCode(error)}`
+            `direction=${directionId} request=${requestId ?? 'none'} code=${this.errorCode(error)}`
         );
         return this.result({
           typeId,
@@ -426,21 +577,14 @@ export class TrainingRestrictionsService implements OnModuleInit {
       throw error;
     }
 
-    let rule: TrainingLevelRuleDocument | null;
+    let rule: TrainingDirectionRuleDocument | null;
+    const key: TrainingDirectionKey = { tenantId: this.tenantId, typeId, directionId };
     try {
-      rule = await this.call(() => this.repository.ruleByTypeId(typeId));
-      if (rule !== null && (
-        rule.typeId !== typeId ||
-        rule.schemaVersion !== TRAINING_RESTRICTIONS_SCHEMA_VERSION ||
-        typeof rule.minLevel !== 'number' ||
-        typeof rule.maxLevel !== 'number' ||
-        rule.minLevel !== normalizeTrainingLevel(rule.minLevel) ||
-        rule.maxLevel !== normalizeTrainingLevel(rule.maxLevel) ||
-        rule.minLevel > rule.maxLevel
-      )) {
+      rule = await this.call(() => this.repository.directionRule(key));
+      if (rule !== null && !this.isValidDirectionRule(rule, key)) {
         throw new ServiceUnavailableException({
           code: 'TRAINING_RULE_INVALID',
-          message: 'Stored training restriction rule is not a valid canonical range'
+          message: 'Stored training restriction rule is not a valid direction rule'
         });
       }
     } catch (error) {
@@ -452,7 +596,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
         decision: 'DENY',
         code: 'SOURCE_UNAVAILABLE',
         retryable: true,
-        enforced: flags.guardEnabled && !flags.shadow,
+        enforced,
         rule: null,
         level: null,
         flags
@@ -467,7 +611,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
         decision: 'ALLOW',
         code: 'UNRESTRICTED',
         retryable: false,
-        enforced: flags.guardEnabled && !flags.shadow,
+        enforced,
         rule: null,
         level: null,
         flags
@@ -488,7 +632,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
         decision: 'DENY',
         code: conflict ? 'LEVEL_IDENTITY_CONFLICT' : 'SOURCE_UNAVAILABLE',
         retryable: !conflict,
-        enforced: flags.guardEnabled && !flags.shadow,
+        enforced,
         rule: range,
         level: null,
         flags
@@ -503,7 +647,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
         decision: 'DENY',
         code: 'LEVEL_UNKNOWN',
         retryable: false,
-        enforced: flags.guardEnabled && !flags.shadow,
+        enforced,
         rule: range,
         level: null,
         flags
@@ -518,11 +662,23 @@ export class TrainingRestrictionsService implements OnModuleInit {
       decision: inRange ? 'ALLOW' : 'DENY',
       code: inRange ? 'ELIGIBLE' : 'OUT_OF_RANGE',
       retryable: false,
-      enforced: flags.guardEnabled && !flags.shadow,
+      enforced,
       rule: range,
       level: level.ratingNumeric,
       flags
     });
+  }
+
+  private isValidDirectionRule(rule: TrainingDirectionRuleDocument, key: TrainingDirectionKey): boolean {
+    return rule.tenantId === key.tenantId
+      && rule.typeId === key.typeId
+      && rule.directionId === key.directionId
+      && rule.schemaVersion === TRAINING_DIRECTION_RULE_SCHEMA_VERSION
+      && typeof rule.minLevel === 'number'
+      && typeof rule.maxLevel === 'number'
+      && rule.minLevel === normalizeTrainingLevel(rule.minLevel)
+      && rule.maxLevel === normalizeTrainingLevel(rule.maxLevel)
+      && rule.minLevel <= rule.maxLevel;
   }
 
   private result(input: {
@@ -558,11 +714,11 @@ export class TrainingRestrictionsService implements OnModuleInit {
 
   private async replayDuplicate(
     idempotencyKey: string,
-    typeId: number,
+    key: TrainingDirectionKey,
     action: 'SET' | 'RESET'
   ): Promise<TrainingRestrictionMutationResult> {
     const existing = await this.call(() =>
-      this.repository.eventByIdempotencyKey(idempotencyKey)
+      this.repository.directionEventByIdempotencyKey(idempotencyKey)
     );
     if (!existing) {
       throw new ServiceUnavailableException({
@@ -570,15 +726,20 @@ export class TrainingRestrictionsService implements OnModuleInit {
         message: 'Concurrent training restriction write has no readable event yet'
       });
     }
-    return this.replayMutation(existing, typeId, action);
+    return this.replayMutation(existing, key, action);
   }
 
   private replayMutation(
-    event: TrainingLevelRuleEventDocument,
-    typeId: number,
+    event: TrainingDirectionRuleEventDocument,
+    key: TrainingDirectionKey,
     action: 'SET' | 'RESET'
   ): TrainingRestrictionMutationResult {
-    if (event.typeId !== typeId || event.action !== action) {
+    if (
+      event.tenantId !== key.tenantId ||
+      event.typeId !== key.typeId ||
+      event.directionId !== key.directionId ||
+      event.action !== action
+    ) {
       throw new ConflictException({
         code: 'IDEMPOTENCY_KEY_REUSED',
         message: 'Idempotency key belongs to a different restriction change'
@@ -586,7 +747,9 @@ export class TrainingRestrictionsService implements OnModuleInit {
     }
     const rule = event.after
       ? this.toRuleView({
+          tenantId: event.tenantId,
           typeId: event.typeId,
+          directionId: event.directionId,
           minLevel: event.after.minLevel,
           maxLevel: event.after.maxLevel,
           revision: event.revisionAfter,
@@ -601,12 +764,13 @@ export class TrainingRestrictionsService implements OnModuleInit {
       replayed: true,
       revision: event.revisionAfter,
       typeId: event.typeId,
+      directionId: event.directionId,
       rule,
-      event: this.toEventView(event)
+      event: this.toDirectionEventView(event)
     };
   }
 
-  private toRuleView(rule: TrainingLevelRuleDocument): TrainingRestrictionRuleView {
+  private toRuleView(rule: TrainingLevelRuleDocument | TrainingDirectionRuleDocument): TrainingRestrictionRuleView {
     return {
       minLevel: rule.minLevel,
       maxLevel: rule.maxLevel,
@@ -618,10 +782,31 @@ export class TrainingRestrictionsService implements OnModuleInit {
     };
   }
 
-  private toEventView(event: TrainingLevelRuleEventDocument): TrainingRestrictionEventView {
+  private toLegacyEventView(event: TrainingLevelRuleEventDocument): TrainingRestrictionEventView {
     return {
       id: event.id,
+      scope: 'TYPE',
+      tenantId: null,
       typeId: event.typeId,
+      directionId: null,
+      action: event.action,
+      before: event.before,
+      after: event.after,
+      revisionBefore: event.revisionBefore,
+      revisionAfter: event.revisionAfter,
+      occurredAt: event.occurredAt,
+      actor: event.actor,
+      reason: event.reason
+    };
+  }
+
+  private toDirectionEventView(event: TrainingDirectionRuleEventDocument): TrainingRestrictionEventView {
+    return {
+      id: event.id,
+      scope: 'DIRECTION',
+      tenantId: event.tenantId,
+      typeId: event.typeId,
+      directionId: event.directionId,
       action: event.action,
       before: event.before,
       after: event.after,
@@ -643,9 +828,20 @@ export class TrainingRestrictionsService implements OnModuleInit {
   }
 
   private normalizeTypeId(value: unknown): number {
-    const numeric = Number(value);
-    if (!Number.isFinite(numeric) || numeric <= 0 || !Number.isInteger(numeric)) {
+    const numeric = normalizeTrainingIdentifier(value);
+    if (numeric === null) {
       throw new BadRequestException({ code: 'INVALID_VIVA_TYPE_ID', message: 'Viva type id must be a positive integer' });
+    }
+    return numeric;
+  }
+
+  private normalizeDirectionId(value: unknown): number {
+    const numeric = normalizeTrainingIdentifier(value);
+    if (numeric === null) {
+      throw new BadRequestException({
+        code: 'INVALID_VIVA_DIRECTION_ID',
+        message: 'Viva direction id must be a positive integer'
+      });
     }
     return numeric;
   }

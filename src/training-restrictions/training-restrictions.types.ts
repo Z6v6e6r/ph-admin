@@ -6,7 +6,16 @@ import {
   ratingNumericToGrade
 } from '../player-ratings/player-ratings.types';
 
+/**
+ * Wire contract version. Kept at 1 so existing #69/T05 consumers do not have to
+ * negotiate a new envelope; the additive direction fields are optional/backward-safe.
+ */
 export const TRAINING_RESTRICTIONS_SCHEMA_VERSION = 1 as const;
+/**
+ * Stored direction-rule schema. Legacy type rules stay schemaVersion 1 and are kept
+ * read-only; every new rule/event uses this version and the direction-scoped key.
+ */
+export const TRAINING_DIRECTION_RULE_SCHEMA_VERSION = 2 as const;
 export const TRAINING_RESTRICTIONS_META_ID = 'ruleset';
 export const TRAINING_LEVEL_MIN = PLAYER_RATING_MIN;
 export const TRAINING_LEVEL_MAX = PLAYER_RATING_MAX;
@@ -39,6 +48,18 @@ export type TrainingLevelRange = {
   maxLevel: number;
 };
 
+/**
+ * Direction identity is scoped by Viva category: the provider reuses the same
+ * direction id in different categories (for example 2617 exists in 839 and 840).
+ * A direction id alone is never a key.
+ */
+export type TrainingDirectionKey = {
+  tenantId: string;
+  typeId: number;
+  directionId: number;
+};
+
+/** Legacy category-level rule. Retained for compatibility and explicit migration only. */
 export type TrainingLevelRuleDocument = {
   typeId: number;
   minLevel: number;
@@ -50,12 +71,38 @@ export type TrainingLevelRuleDocument = {
   lastEventId: string;
 };
 
+/** Direction-scoped rule. The only rule shape the admission guard evaluates. */
+export type TrainingDirectionRuleDocument = TrainingDirectionKey & {
+  minLevel: number;
+  maxLevel: number;
+  revision: number;
+  schemaVersion: number;
+  updatedAt: string;
+  updatedBy: TrainingRestrictionsActor;
+  lastEventId: string;
+};
+
 export type TrainingLevelRuleEventAction = 'SET' | 'RESET';
 
+/** Legacy category event, kept for an unbroken audit trail. */
 export type TrainingLevelRuleEventDocument = {
   id: string;
   schemaVersion: number;
   typeId: number;
+  action: TrainingLevelRuleEventAction;
+  before: TrainingLevelRange | null;
+  after: TrainingLevelRange | null;
+  revisionBefore: number;
+  revisionAfter: number;
+  occurredAt: string;
+  actor: TrainingRestrictionsActor;
+  reason: string;
+  idempotencyKey: string;
+};
+
+export type TrainingDirectionRuleEventDocument = TrainingDirectionKey & {
+  id: string;
+  schemaVersion: number;
   action: TrainingLevelRuleEventAction;
   before: TrainingLevelRange | null;
   after: TrainingLevelRange | null;
@@ -73,6 +120,12 @@ export type TrainingRestrictionsMetaDocument = {
   updatedAt: string;
 };
 
+export type TrainingDirectionCatalogEntry = {
+  directionId: number;
+  name: string;
+  deleted: boolean;
+};
+
 export type TrainingTypeCatalogEntry = {
   typeId: number;
   name: string;
@@ -80,6 +133,12 @@ export type TrainingTypeCatalogEntry = {
   deleted: boolean;
   showToUser: boolean;
   directionCount: number;
+  /**
+   * Optional for snapshots written before the direction-granularity release.
+   * A present array (including an empty one) is authoritative; an absent array
+   * means the CUP cannot resolve a direction and must not infer "unrestricted".
+   */
+  directions?: TrainingDirectionCatalogEntry[];
 };
 
 export type TrainingTypeCatalogRefreshFailure = { at: string; errorCode: string };
@@ -116,6 +175,11 @@ export type TrainingTypeCatalogView = {
   fetchedAt: string | null;
   stale: boolean;
   errorCode: string | null;
+  /**
+   * True when every group type in the snapshot carries a direction array.
+   * Old snapshots remain readable, but admission refuses an un-resolvable direction.
+   */
+  directionsReady: boolean;
 };
 
 export type TrainingRestrictionRuleView = TrainingLevelRange & {
@@ -126,6 +190,16 @@ export type TrainingRestrictionRuleView = TrainingLevelRange & {
   updatedBy: TrainingRestrictionsActor;
 };
 
+export type TrainingRestrictionDirectionView = {
+  directionId: number;
+  name: string;
+  deleted: boolean;
+  /** False for an orphan rule whose direction is no longer in the catalogue. */
+  catalogued: boolean;
+  restricted: boolean;
+  rule: TrainingRestrictionRuleView | null;
+};
+
 export type TrainingRestrictionTypeView = {
   typeId: number;
   name: string;
@@ -133,8 +207,14 @@ export type TrainingRestrictionTypeView = {
   deleted: boolean;
   showToUser: boolean;
   directionCount: number;
+  directionsAvailable: boolean;
   restricted: boolean;
+  restrictedDirectionCount: number;
+  /** Legacy category rule, if one exists. Never applied by the guard. */
   rule: TrainingRestrictionRuleView | null;
+  /** Explicit alias of rule for the direction-granularity UI and contract. */
+  legacyRule: TrainingRestrictionRuleView | null;
+  directions: TrainingRestrictionDirectionView[];
 };
 
 export type TrainingRestrictionsOverview = {
@@ -173,7 +253,8 @@ export type TrainingEligibilityCode =
   | 'LEVEL_UNKNOWN'
   | 'LEVEL_IDENTITY_CONFLICT'
   | 'SOURCE_UNAVAILABLE'
-  | 'GUARD_DISABLED';
+  | 'GUARD_DISABLED'
+  | 'DIRECTION_REQUIRED';
 
 export type TrainingEligibilityResult = {
   schemaVersion: number;
@@ -196,7 +277,10 @@ export type TrainingEligibilityResult = {
 
 export type TrainingRestrictionEventView = {
   id: string;
+  scope: 'TYPE' | 'DIRECTION';
+  tenantId: string | null;
   typeId: number;
+  directionId: number | null;
   action: TrainingLevelRuleEventAction;
   before: TrainingLevelRange | null;
   after: TrainingLevelRange | null;
@@ -211,6 +295,12 @@ export function normalizeTrainingLevel(value: unknown): number | null {
   const numeric = normalizeRatingNumeric(value);
   if (numeric === null) return null;
   if (numeric < TRAINING_LEVEL_MIN || numeric > TRAINING_LEVEL_MAX) return null;
+  return numeric;
+}
+
+export function normalizeTrainingIdentifier(value: unknown): number | null {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0 || !Number.isInteger(numeric)) return null;
   return numeric;
 }
 

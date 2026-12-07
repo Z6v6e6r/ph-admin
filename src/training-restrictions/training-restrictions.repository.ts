@@ -9,6 +9,9 @@ import {
 import { ensureMongoIndex } from '../common/mongo-index.guard';
 import {
   TRAINING_RESTRICTIONS_META_ID,
+  TrainingDirectionKey,
+  TrainingDirectionRuleDocument,
+  TrainingDirectionRuleEventDocument,
   TrainingLevelRuleDocument,
   TrainingLevelRuleEventDocument,
   TrainingRestrictionsMetaDocument,
@@ -23,9 +26,19 @@ export type TrainingRestrictionsEventCursor = {
 };
 
 export type TrainingRestrictionsEventFilter = {
+  tenantId?: string;
   typeId?: number;
+  directionId?: number;
   before?: TrainingRestrictionsEventCursor;
   limit: number;
+};
+
+export type TrainingDirectionRuleChangeInput = {
+  event: TrainingDirectionRuleEventDocument;
+  nextRule: TrainingDirectionRuleDocument | null;
+  key: TrainingDirectionKey;
+  expectedRevision: number;
+  now: string;
 };
 
 export class TrainingRestrictionsRepository {
@@ -89,6 +102,7 @@ export class TrainingRestrictionsRepository {
     this.db = undefined;
   }
 
+  /** Legacy category rules. Read-only for admission and new writes. */
   async listRules(): Promise<TrainingLevelRuleDocument[]> {
     return this.rules()
       .find({}, { projection: { _id: 0 } })
@@ -98,6 +112,21 @@ export class TrainingRestrictionsRepository {
 
   async ruleByTypeId(typeId: number): Promise<TrainingLevelRuleDocument | null> {
     return this.rules().findOne({ typeId }, { projection: { _id: 0 } });
+  }
+
+  /** Direction rules for one tenant only; the tenant is part of the rule identity. */
+  async listDirectionRules(tenantId: string): Promise<TrainingDirectionRuleDocument[]> {
+    return this.directionRules()
+      .find({ tenantId }, { projection: { _id: 0 } })
+      .sort({ typeId: 1, directionId: 1 })
+      .toArray();
+  }
+
+  async directionRule(key: TrainingDirectionKey): Promise<TrainingDirectionRuleDocument | null> {
+    return this.directionRules().findOne(
+      { tenantId: key.tenantId, typeId: key.typeId, directionId: key.directionId },
+      { projection: { _id: 0 } }
+    );
   }
 
   async meta(): Promise<TrainingRestrictionsMetaDocument> {
@@ -111,6 +140,12 @@ export class TrainingRestrictionsRepository {
 
   async eventByIdempotencyKey(key: string): Promise<TrainingLevelRuleEventDocument | null> {
     return this.events().findOne({ idempotencyKey: key }, { projection: { _id: 0 } });
+  }
+
+  async directionEventByIdempotencyKey(
+    key: string
+  ): Promise<TrainingDirectionRuleEventDocument | null> {
+    return this.directionEvents().findOne({ idempotencyKey: key }, { projection: { _id: 0 } });
   }
 
   async listEvents(filter: TrainingRestrictionsEventFilter): Promise<TrainingLevelRuleEventDocument[]> {
@@ -135,6 +170,36 @@ export class TrainingRestrictionsRepository {
       .toArray();
   }
 
+  async listDirectionEvents(
+    filter: TrainingRestrictionsEventFilter
+  ): Promise<TrainingDirectionRuleEventDocument[]> {
+    const query: Filter<TrainingDirectionRuleEventDocument> = {};
+    if (filter.tenantId !== undefined) query.tenantId = filter.tenantId;
+    if (filter.typeId !== undefined) query.typeId = filter.typeId;
+    if (filter.directionId !== undefined) query.directionId = filter.directionId;
+    if (filter.before?.at) {
+      const at = filter.before.at;
+      const id = filter.before.id;
+      if (id) {
+        (query as Record<string, unknown>).$or = [
+          { occurredAt: { $lt: at } },
+          { occurredAt: at, id: { $lt: id } }
+        ];
+      } else {
+        query.occurredAt = { $lt: at };
+      }
+    }
+    return this.directionEvents()
+      .find(query, { projection: { _id: 0 } })
+      .sort({ occurredAt: -1, id: -1 })
+      .limit(filter.limit)
+      .toArray();
+  }
+
+  /**
+   * Legacy category change. Kept for existing callers/tests and for a controlled
+   * migration window; the admission guard never calls this method.
+   */
   async applyRuleChange(input: {
     event: TrainingLevelRuleEventDocument;
     nextRule: TrainingLevelRuleDocument | null;
@@ -142,6 +207,44 @@ export class TrainingRestrictionsRepository {
     expectedRevision: number;
     now: string;
   }): Promise<'ok' | 'conflict' | 'duplicate'> {
+    return this.applyInTransaction(
+      input.event,
+      input.nextRule,
+      { typeId: input.typeId },
+      input.expectedRevision,
+      input.now,
+      this.rules(),
+      this.events()
+    );
+  }
+
+  async applyDirectionRuleChange(
+    input: TrainingDirectionRuleChangeInput
+  ): Promise<'ok' | 'conflict' | 'duplicate'> {
+    return this.applyInTransaction(
+      input.event,
+      input.nextRule,
+      {
+        tenantId: input.key.tenantId,
+        typeId: input.key.typeId,
+        directionId: input.key.directionId
+      },
+      input.expectedRevision,
+      input.now,
+      this.directionRules(),
+      this.directionEvents()
+    );
+  }
+
+  private async applyInTransaction<T extends { revision: number; lastEventId: string }>(
+    event: TrainingLevelRuleEventDocument | TrainingDirectionRuleEventDocument,
+    nextRule: T | null,
+    filter: Record<string, unknown>,
+    expectedRevision: number,
+    now: string,
+    collection: Collection<any>,
+    eventsCollection: Collection<any>
+  ): Promise<'ok' | 'conflict' | 'duplicate'> {
     const client = this.requireClient();
     const session = client.startSession();
     const options: TransactionOptions = {
@@ -158,24 +261,20 @@ export class TrainingRestrictionsRepository {
           { session }
         );
         const currentRevision = meta?.revision ?? 0;
-        if (currentRevision !== input.expectedRevision) return 'conflict' as const;
+        if (currentRevision !== expectedRevision) return 'conflict' as const;
 
-        await this.events().insertOne(input.event, { session });
-        if (input.nextRule) {
-          await this.rules().replaceOne(
-            { typeId: input.typeId },
-            input.nextRule,
-            { upsert: true, session }
-          );
+        await eventsCollection.insertOne(event, { session });
+        if (nextRule) {
+          await collection.replaceOne(filter, nextRule, { upsert: true, session });
         } else {
-          await this.rules().deleteOne({ typeId: input.typeId }, { session });
+          await collection.deleteOne(filter, { session });
         }
         await this.metaCollection().updateOne(
           { _id: TRAINING_RESTRICTIONS_META_ID },
           {
             $set: {
-              revision: input.event.revisionAfter,
-              updatedAt: input.now
+              revision: event.revisionAfter,
+              updatedAt: now
             }
           },
           { upsert: true, session }
@@ -251,6 +350,18 @@ export class TrainingRestrictionsRepository {
     );
   }
 
+  private directionRules(): Collection<TrainingDirectionRuleDocument> {
+    return this.requireDb().collection<TrainingDirectionRuleDocument>(
+      'training_direction_rule'
+    );
+  }
+
+  private directionEvents(): Collection<TrainingDirectionRuleEventDocument> {
+    return this.requireDb().collection<TrainingDirectionRuleEventDocument>(
+      'training_direction_rule_event'
+    );
+  }
+
   private metaCollection(): Collection<TrainingRestrictionsMetaDocument> {
     return this.requireDb().collection<TrainingRestrictionsMetaDocument>(
       'training_restrictions_meta'
@@ -276,8 +387,13 @@ export class TrainingRestrictionsRepository {
   private async ensureIndexes(db: Db): Promise<void> {
     const rules = db.collection<TrainingLevelRuleDocument>('training_level_rule');
     const events = db.collection<TrainingLevelRuleEventDocument>('training_level_rule_event');
+    const directionRules = db.collection<TrainingDirectionRuleDocument>('training_direction_rule');
+    const directionEvents = db.collection<TrainingDirectionRuleEventDocument>(
+      'training_direction_rule_event'
+    );
     const catalog = db.collection<TrainingTypeCatalogRecord>('training_type_catalog');
     await Promise.all([
+      // Legacy category indexes are retained read-only; no runtime path writes them.
       ensureMongoIndex(rules, { typeId: 1 }, { unique: true, name: 'training_level_rule_type_uq' }),
       ensureMongoIndex(
         events,
@@ -293,6 +409,27 @@ export class TrainingRestrictionsRepository {
         events,
         { typeId: 1, occurredAt: -1, id: -1 },
         { name: 'training_level_rule_event_type_time_id' }
+      ),
+      // Direction identity includes the category and the organization/tenant.
+      ensureMongoIndex(
+        directionRules,
+        { tenantId: 1, typeId: 1, directionId: 1 },
+        { unique: true, name: 'training_direction_rule_key_uq' }
+      ),
+      ensureMongoIndex(
+        directionEvents,
+        { idempotencyKey: 1 },
+        { unique: true, name: 'training_direction_rule_event_idem_uq' }
+      ),
+      ensureMongoIndex(
+        directionEvents,
+        { occurredAt: -1, id: -1 },
+        { name: 'training_direction_rule_event_time_id' }
+      ),
+      ensureMongoIndex(
+        directionEvents,
+        { tenantId: 1, typeId: 1, directionId: 1, occurredAt: -1, id: -1 },
+        { name: 'training_direction_rule_event_key_time_id' }
       ),
       ensureMongoIndex(
         catalog,

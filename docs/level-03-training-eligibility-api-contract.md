@@ -1,5 +1,12 @@
 # LEVEL-03 · Контракт API допуска по уровню для Codex (#66/#69)
 
+> **Direction-level update 2026-12-07.** Ниже сохранён исторический контракт уровня
+> категории. Он заменён контрактом
+> [`level-03-direction-granularity-contract.md`](./level-03-direction-granularity-contract.md):
+> правило хранится по `(tenantId, typeId, directionId)`, а `directionId` обязателен для
+> enforcement. Фразы «правило на тип» и «directionId — необязательный контекст» ниже
+> устарели и не должны использоваться в T05.
+
 Статус: **кандидат PR #184, не установлен**. Документ фиксирует точный контракт, который
 Codex использует в серверных точках записи. Он совместим с LEVEL-00 v1.1 (#65) и не
 разрешает production, merge, деплой или изменение Viva.
@@ -19,9 +26,12 @@ Guard отвечает на один вопрос: **можно ли конкр�
 создаёт бронь, не резервирует место, не списывает право и не заменяет существующие
 owner/admission/recovery контуры.
 
-Правило хранится по `type.id` Viva. Имя типа, направление и станция не являются ключом.
-Новый GROUP-тип без правила — unrestricted **только после успешного разрешения типа**.
-Неизвестный/удалённый тип, недоступный каталог или сбой хранилища — fail closed.
+Правило хранится по `(tenantId, type.id, direction.id)` Viva. Имя типа, имя направления и
+станция не являются ключом. `directionId` нельзя использовать без `typeId`: провайдер
+повторяет direction id в разных категориях.
+Новое направление без правила — unrestricted **только после успешного разрешения пары
+(type, direction)**. Неизвестный/удалённый тип или направление, недоступный/старый каталог
+или сбой хранилища — fail closed. Категория не подставляется вместо направления.
 
 ## 2. Внутренний endpoint
 
@@ -44,7 +54,7 @@ response, логи, URL или клиентский конфиг. В CORS allowl
 | Поле | Тип | Обяз. | Смысл |
 | --- | --- | --- | --- |
 | `vivaTypeId` | integer > 0 | да | `type.id` actual exercise из server-owned проверки |
-| `directionId` | integer > 0 | нет | контекст направления; MVP не применяет станционные исключения |
+| `directionId` | integer > 0 | да для enforcement | `exerciseDirection.id` того же exercise; без него `DIRECTION_REQUIRED` |
 | `clientId` | string ≤ 120 | один из | Viva client id; должен быть получен из verified identity |
 | `phone` | string ≤ 40 | один из | телефон; нормализуется внутри ЦУП |
 | `requestId` | string ≤ 80 | нет | correlation id попытки; возвращается эхом, не является capability |
@@ -178,15 +188,17 @@ entitlement reserve, создания exercise/booking, покупки прав�
 
 ## 5. Правила, каталог и storage
 
-- Коллекции: `training_level_rule`, `training_level_rule_event`,
-  `training_type_catalog`, `training_restrictions_meta`.
-- Уникальные индексы: `training_level_rule_type_uq`, `training_level_rule_event_idem_uq`,
-  `training_type_catalog_tenant_uq`; журнал также `training_level_rule_event_time_id`,
-  `training_level_rule_event_type_time_id`.
+- Коллекции: `training_direction_rule`, `training_direction_rule_event`,
+  `training_type_catalog`, `training_restrictions_meta`; legacy `training_level_rule` и
+  `training_level_rule_event` сохраняются read-only для истории/миграции.
+- Уникальные индексы: `training_direction_rule_key_uq`
+  (`{tenantId:1,typeId:1,directionId:1}`), `training_direction_rule_event_idem_uq`,
+  `training_type_catalog_tenant_uq`; журнал также `training_direction_rule_event_time_id`,
+  `training_direction_rule_event_key_time_id`.
 - Изменение правила — транзакция: CAS по `expectedRevision`, событие, upsert/delete,
   инкремент ревизии. Конкурентный writer получает 409.
 - `idempotencyKey` уникален; повтор возвращает `replayed=true` без второго события.
-- Rule = `{ typeId, minLevel, maxLevel, revision, schemaVersion, updatedAt, updatedBy, lastEventId }`.
+- Rule = `{ tenantId, typeId, directionId, minLevel, maxLevel, revision, schemaVersion:2, updatedAt, updatedBy, lastEventId }`.
   Персональные данные и телефоны не хранятся.
 - `LIVE` — сохранённый успешный ответ после кнопки «Обновить» в пределах срока свежести.
   `CACHED` — снимок после сбоя обновления или за пределами срока свежести. При `UNAVAILABLE`
@@ -217,9 +229,9 @@ Base: `/api/admin/training-restrictions`, staff auth + RBAC.
 | --- | --- | --- | --- |
 | GET | `/` | `training-restrictions:read` | overview: scale, flags, catalog, types, rules |
 | GET | `/events?typeId=&limit=&before=` | read | журнал, новые сверху, `nextBefore` |
-| PUT | `/:typeId` | `training-restrictions:write` | `{changed,replayed,revision,typeId,rule,event}` |
-| DELETE | `/:typeId` | write | то же, `rule=null` |
-| POST | `/catalog/refresh` | write | 200 overview после GET-only чтения Viva |
+| PUT | `/:typeId/directions/:directionId` | `training-restrictions:write` | `{changed,replayed,revision,typeId,directionId,rule,event}` |
+| DELETE | `/:typeId/directions/:directionId` | write | то же, `rule=null` |
+| POST | `/catalog/refresh` | write | 200 overview после GET-only чтения Viva и направлений |
 
 Обезличенный PUT:
 
@@ -298,7 +310,9 @@ SHADOW (would deny, not enforced):
 
 - [ ] Использовать endpoint/header/DTO/коды из этого документа; не создавать второй evaluator.
 - [ ] Вызывать guard после server-owned auth/target и до первого эффекта.
-- [ ] Не принимать level/type/identity из browser body как authority.
+- [ ] Передавать `directionId` из того же server-owned exercise, что и `vivaTypeId`;
+      не подставлять категорию и не вызывать evaluator без направления.
+- [ ] Не принимать level/type/direction/identity из browser body как authority.
 - [ ] Сохранить original operation для replay/paid finalize/status/reconcile; не создавать
       новый key из-за level outage.
 - [ ] Реализовать публичный error mapping из §4 без изменения цен/скидок/прав/резидентства.
