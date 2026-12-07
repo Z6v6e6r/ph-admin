@@ -541,8 +541,12 @@ export class TournamentCheckoutService {
       throw new ConflictException({ code: 'RESIDENCY_7291_OPERATION_MISMATCH' });
     }
     const refused = prior?.stage === 'REFUSED';
-    const mayReadBack = !!prior && (refused || ['PAYMENT_DISPATCHED', 'PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED'].includes(prior.stage));
-    const [verifiedTarget, right] = await Promise.all([
+    const bookingDispatchReviewEnabled = process.env.SUBSCRIPTIONS_RESIDENCY_7291_BOOKING_REVIEW_ENABLED === 'true';
+    const bookingReadbackOnly = bookingDispatchReviewEnabled && prior?.stage === 'BOOKING_DISPATCHED'
+      && !!prior.bookingDispatch;
+    const mayReadBack = !!prior && (bookingReadbackOnly || refused
+      || ['PAYMENT_DISPATCHED', 'PAYMENT_LINKED', 'ZERO_CONFIRM_DISPATCHED'].includes(prior.stage));
+    const [verifiedTarget, right] = bookingReadbackOnly ? [undefined, undefined] : await Promise.all([
       this.readResidency7291Target(context, auth).catch(error => { if (!mayReadBack) throw error; return undefined; }),
       this.residencySync!.readTournamentRight(auth, { tenantId: tenantKey, clientId: actor.clientId,
         clientSubscriptionId: request.clientSubscriptionId }).catch(error => { if (!mayReadBack) throw error; return undefined; })
@@ -557,7 +561,7 @@ export class TournamentCheckoutService {
       || command.target.endsAt > command.activeTo || command.target.startsAt < command.activeFrom) {
       throw new ConflictException({ code: 'RESIDENCY_7291_WINDOW_MISMATCH' });
     }
-    const newDispatchEnabled = !refused && Date.now() >= effectiveAt && !!right && command.target.startsAt > Date.now()
+    const newDispatchEnabled = !bookingReadbackOnly && !refused && Date.now() >= effectiveAt && !!right && command.target.startsAt > Date.now()
       && JSON.stringify(verifiedTarget) === JSON.stringify(command.target)
       && process.env.SUBSCRIPTIONS_RESIDENCY_7291_ZERO_CONFIRM_ENABLED === 'true'
       && process.env.TOURNAMENT_OWNER_RECOVERY_ONLY !== 'true';
@@ -604,6 +608,7 @@ export class TournamentCheckoutService {
     }
     const result = await settleResidency7291({ command, phone: actor.phoneNorm, visitsNow: right?.visits, provider,
       quota: ledger, attempts, formAdmission, readAdmission, claimAdmissionDispatch, releaseAdmissionBeforeDispatch, newDispatchEnabled,
+      bookingDispatchReviewEnabled, bookingDispatchReviewOnly: bookingReadbackOnly,
       expectedAmountMinor: body.expectedAmountMinor });
     if (result.state === 'QUOTE_CHANGED') throw new ConflictException({ code: 'RESIDENCY_7291_QUOTE_CHANGED' });
     if (result.state === 'ADMISSION_REFUSED') throw new ConflictException({ code: 'RESIDENCY_7291_ADMISSION_REFUSED' });
