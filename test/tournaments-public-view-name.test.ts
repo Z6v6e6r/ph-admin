@@ -237,6 +237,55 @@ async function main(): Promise<void> {
   assert.equal(cancelled.items[0].participants.filter((p: any) => p.name === second.name).length, 1);
   assert.equal(rosterReads, 3, 'the cancelled booking is removed even from a cached roster while another paid row remains');
 
+  const legacy = createCustomTournament();
+  legacy.sourceTournamentId = legacy.exerciseId = exerciseId;
+  const otherId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const conflictId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const secondConflictId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const typedSource = { ...source, startsAt: legacy.startsAt, participantsCount: 6, participants: [
+    { id: clientId, name: 'Verified participant', phone, vivaBookingId: 'active-replacement' },
+    { id: clientId, name: 'Cancelled participant', vivaBookingId: bookingId },
+    { id: otherId, name: 'Phone conflict', phone: '12025550122', vivaBookingId: 'other-booking' },
+    { id: otherId, name: 'Summary-only participant' },
+    { id: conflictId, name: 'Ambiguous booking A', vivaBookingId: 'conflicting-booking' },
+    { id: secondConflictId, name: 'Ambiguous booking B', vivaBookingId: 'conflicting-booking' },
+    { id: secondConflictId, name: 'Existing grade', vivaBookingId: 'existing-grade-booking', levelLabel: '2.5' }
+  ] };
+  legacy.details = { booking: { pendingJoinPayments: [{ ...operations[0] }] } };
+  const legacyService = createService(legacy) as any;
+  legacyService.vivaTournamentsService.findTournamentById = async () => typedSource;
+  let batchReads = 0;
+  let ratingsUnavailable = false;
+  legacyService.playerRatingsService = { resolveCanonicalDisplayRatingsByClientIds: async (ids: Set<string>) => {
+    batchReads++;
+    assert.deepEqual(ids, new Set([clientId, otherId]));
+    if (ratingsUnavailable) throw new Error('Synthetic CUP rating outage');
+    return new Map([[clientId, { levelLabel: '3.03614', phoneNorm: phone }],
+      [otherId, { levelLabel: '3.2', phoneNorm: '12025550133' }]]);
+  } };
+  const storedBefore = structuredClone(legacy);
+  const sourceBefore = structuredClone(typedSource);
+  const historical = await legacyService.getPublicBySlug(legacy.slug);
+  assert.deepEqual(historical.participants.map((player: any) => [player.name, player.levelLabel]), [
+    ['Verified participant', '3.03614'], ['Phone conflict', undefined], ['Summary-only participant', undefined],
+    ['Ambiguous booking A', undefined], ['Ambiguous booking B', undefined], ['Existing grade', '2.5']
+  ]);
+  assert.equal(batchReads, 1);
+  assert.deepEqual(legacy, storedBefore);
+  assert.deepEqual(typedSource, sourceBefore);
+  assert.ok(!JSON.stringify(historical).includes('active-replacement'));
+  assert.ok(!JSON.stringify(historical).includes(phone));
+
+  ratingsUnavailable = true;
+  const fallback = await legacyService.getPublicBySlug(legacy.slug);
+  assert.equal(fallback.participants[0].name, 'Verified participant');
+  assert.equal(fallback.participants[0].levelLabel, undefined);
+  assert.equal(batchReads, 2);
+
+  legacyService.vivaTournamentsService.findTournamentById = async () => ({ ...typedSource, exerciseId: otherId });
+  assert.equal((await legacyService.getPublicBySlug(legacy.slug)).participants[0].levelLabel, undefined);
+  assert.equal(batchReads, 2, 'cross-exercise source rows do not open the rating lookup');
+
   console.log('Public tournament display name test passed');
 }
 

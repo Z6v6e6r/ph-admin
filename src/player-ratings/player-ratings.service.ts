@@ -45,6 +45,15 @@ const MANUAL_DOMAINS = ['ADMIN_MANUAL', 'CUP_ADMIN'];
 
 const STATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
+function readCanonicalRatingNumeric(
+  state: Pick<PlayerRatingStateDocument, 'ownership' | 'rating' | 'ratingNumeric'>
+): number | null {
+  const numeric = normalizeRatingNumeric(state.ratingNumeric);
+  if (state.ownership !== 'CUP_CANONICAL' || numeric === null) return null;
+  const grade = ratingNumericToGrade(numeric);
+  return grade && grade === state.rating ? numeric : null;
+}
+
 /**
  * Effective station scope of one rating permission from the staff session:
  * `null` covers every station, a non-empty list covers only those stations.
@@ -173,16 +182,8 @@ export class PlayerRatingsService implements OnModuleDestroy {
         message: 'Canonical rating identity is inconsistent'
       });
     }
-    const normalizedRating = normalizeRatingNumeric(state.ratingNumeric);
-    const expectedGrade = normalizedRating === null
-      ? null
-      : ratingNumericToGrade(normalizedRating);
-    if (
-      state.ownership !== 'CUP_CANONICAL'
-      || normalizedRating === null
-      || !expectedGrade
-      || state.rating !== expectedGrade
-    ) {
+    const normalizedRating = readCanonicalRatingNumeric(state);
+    if (normalizedRating === null) {
       throw new ConflictException({
         code: 'RATING_STATE_NOT_CANONICAL',
         message: 'Canonical rating state is invalid'
@@ -195,6 +196,28 @@ export class PlayerRatingsService implements OnModuleDestroy {
       levelLabel: String(normalizedRating),
       ratingNumeric: normalizedRating
     };
+  }
+
+  async resolveCanonicalDisplayRatingsByClientIds(
+    clientIds: ReadonlySet<string>
+  ): Promise<Map<string, { levelLabel: string; phoneNorm?: string }>> {
+    const display = new Map<string, { levelLabel: string; phoneNorm?: string }>();
+    if (!clientIds.size) return display;
+
+    const seen = new Set<string>();
+    const states = await this.call(() => this.repository.displayRatingStatesByClientIds([...clientIds]));
+    for (const state of states) {
+      const { clientId } = state;
+      if (!clientId || !clientIds.has(clientId)) continue;
+      if (seen.has(clientId)) {
+        display.delete(clientId);
+        continue;
+      }
+      seen.add(clientId);
+      const numeric = readCanonicalRatingNumeric(state);
+      if (numeric !== null) display.set(clientId, { levelLabel: String(numeric), phoneNorm: state.phoneNorm });
+    }
+    return display;
   }
 
   async events(playerKey: string, input: { limit?: number; cursor?: string; eventType?: string; dateFrom?: string; dateTo?: string }): Promise<PlayerRatingEventsResult> {

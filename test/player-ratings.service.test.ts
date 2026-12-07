@@ -85,6 +85,25 @@ async function main(): Promise<void> {
   });
   assert.equal(missingCanonicalLevel, null, 'missing CUP rating remains missing');
 
+  repository.displayRatingStatesByClientIds = async (clientIds: string[]) => {
+    assert.deepEqual(clientIds, ['client-1', 'legacy', 'invalid-grade', 'ambiguous', 'missing']);
+    return [
+      state,
+      { ...state, clientId: 'legacy', ownership: 'VIVA_LEGACY' },
+      { ...state, clientId: 'invalid-grade', rating: 'B' },
+      { ...state, clientId: 'ambiguous' },
+      { ...state, clientId: 'ambiguous', ratingNumeric: 3.3 },
+      { ...state, clientId: 'outside-scope' }
+    ];
+  };
+  assert.deepEqual(await service.resolveCanonicalDisplayRatingsByClientIds(new Set()), new Map());
+  const display = await service.resolveCanonicalDisplayRatingsByClientIds(
+    new Set(['client-1', 'legacy', 'invalid-grade', 'ambiguous', 'missing'])
+  );
+  assert.deepEqual(display, new Map([['client-1', { levelLabel: '3.2', phoneNorm: state.phoneNorm }]]));
+  assert.deepEqual({ written, emittedEvents: events.length }, { written: null, emittedEvents: 0 });
+
+
   const changed = await service.change('player:1', {
     ratingNumeric: 3.45,
     reason: 'Уточнение после контрольной игры',

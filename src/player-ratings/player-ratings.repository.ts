@@ -107,6 +107,15 @@ export class PlayerRatingRepository {
       .toArray();
   }
 
+  async displayRatingStatesByClientIds(clientIds: readonly string[]) {
+    return this.states().find({ clientId: { $in: [...clientIds] } })
+      .project<Pick<PlayerRatingStateDocument, 'clientId' | 'phoneNorm' | 'ownership' | 'rating' | 'ratingNumeric'>>({
+        _id: 0, clientId: 1, phoneNorm: 1, ownership: 1, rating: 1, ratingNumeric: 1
+      })
+      .maxTimeMS(5000)
+      .toArray();
+  }
+
   async eventById(id: string): Promise<PlayerRatingEventDocument | null> {
     return this.events().findOne({ id }, { projection: { _id: 0 } });
   }
