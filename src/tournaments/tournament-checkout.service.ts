@@ -1,4 +1,4 @@
-import { classifyFprTournament, FprAdmission, FprEvent, FprRebookProof, FprRebookSource, FprSeatOperation, FPR_WITHDRAWN_BEFORE_DISPATCH, fprDigest, fprEventDigest, fprRequestDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from './residency-fpr-v5';
+import { classifyFprTournament, FprAdmission, FprEvent, FprRebookProof, FprRebookSource, FprSeatOperation, FPR_WITHDRAWN_BEFORE_DISPATCH, fprDigest, fprEventDigest, fprRequestDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey, matchesFprV5BookingMapping } from './residency-fpr-v5';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -1104,10 +1104,8 @@ export class TournamentCheckoutService {
     if (bookingPhase) {
       const exercise = await this.http('https://api.vivacrm.ru/end-user/api/v1/'
         + encodeURIComponent(event.tenantKey) + '/exercises/' + encodeURIComponent(event.exerciseId), auth);
-      if (!record(exercise) || exercise.id !== event.exerciseId || exercise.studio?.id !== event.studioId
-        || Date.parse(exercise.timeFrom) !== startsAt || exercise.inBooking !== false
-        || exercise.inWaitlist === true || exercise.inReserve === true || exercise.archived === true
-        || exercise.deleted === true || hasCancellationOrRefund(exercise)) return fprUnverified;
+      if (!record(exercise) || hasCancellationOrRefund(exercise)
+        || !matchesFprV5BookingMapping(event, exercise, saved.admission.mappingDigest, Date.now())) return fprUnverified;
       if (!await guard() || !await this.persistence.claimFprBooking(event.tournamentId, operation, rule, ctx.mappingChecks)) {
         return fprUnverified;
       }

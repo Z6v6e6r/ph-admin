@@ -10,7 +10,7 @@ import { TournamentServerBookingService } from '../src/tournaments/tournament-se
 import type { TournamentServerBookingAttempt } from '../src/tournaments/tournament-server-booking';
 import { TournamentsPersistenceService } from '../src/tournaments/tournaments-persistence.service';
 import { TournamentsService } from '../src/tournaments/tournaments.service';
-import { FPR_V5_COMPATIBILITY_DIGEST, FPR_V5_TOURNAMENT_CATEGORIES, classifyFprTournament, fprDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from '../src/tournaments/residency-fpr-v5';
+import { FPR_V5_COMPATIBILITY_DIGEST, classifyFprTournament, fprDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from '../src/tournaments/residency-fpr-v5';
 import { VivaAdminService, type VivaExerciseTypeCatalog } from '../src/integrations/viva/viva-admin.service';
 
 const fixture = process.env.R3_ISOLATED_MONGO;
@@ -20,23 +20,33 @@ const event = { tenantKey: 'fixture-tenant', tournamentId: 'fixture-tournament',
 const now = Date.now();
 const at = (hours: number) => new Date(now + hours * 3600000).toISOString();
 const exercise = { id: event.exerciseId, studio: { id: event.studioId },
-  type: { id: 1013, format: 'GROUP' }, direction: { id: 5280 }, timeFrom: at(1), timeTo: at(5),
+  type: { id: 839, format: 'GROUP' }, direction: { id: 5278 }, timeFrom: at(1), timeTo: at(5),
   inBooking: false, isCancelled: false };
 const organizationId = 'fixture-organization';
-const categoryIds = FPR_V5_TOURNAMENT_CATEGORIES;
+const categoryIds = [839];
+const directionIds = [2617, 5278];
 const catalog = (when: number): VivaExerciseTypeCatalog => ({
   observedAt: new Date(when).toISOString(),
   studioScope: { studioId: event.studioId, organizationId },
   request: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=100' },
   types: categoryIds.map(typeId => ({ typeId, name: 'Provider category', format: 'GROUP', deleted: false,
-    showToUser: true, directionCount: 1, directions: [{ id: 5280, deleted: false }] }))
+    showToUser: true, directionCount: 5, directions: [2617, 5278, 7291, 7108, 910001]
+      .map(id => ({ id, deleted: false })) }))
 });
 
 test('verified classification and existing B21 rounding', () => {
   const types = fprV5Dictionary(event, catalog(now), organizationId, categoryIds, now).categories;
-  assert.equal(classifyFprTournament(event, exercise, types, now).exerciseTypeId, '1013');
+  assert.equal(classifyFprTournament(event, exercise, types, now).exerciseTypeId, '839');
   const { isCancelled: _absentInVivaDto, ...publicExercise } = exercise;
-  assert.equal(classifyFprTournament(event, publicExercise, types, now).exerciseTypeId, '1013');
+  assert.equal(classifyFprTournament(event, publicExercise, types, now).exerciseTypeId, '839');
+  assert.equal(classifyFprTournament(event, { ...exercise, direction: { id: 2617 } }, types, now).directionId, '2617');
+  for (const id of [7108, 910001]) {
+    assert.throws(() => classifyFprTournament(event, { ...exercise, direction: { id } }, types, now),
+      (error: unknown) => (error as { response?: { code: string } }).response?.code === 'FPR_TOURNAMENT_UNVERIFIED');
+  }
+  assert.throws(() => classifyFprTournament(event, { ...exercise, direction: { id: 5280 },
+    type: { id: 1013, format: 'GROUP' } }, new Map([[1013, [5280]]]), now));
+  assert.throws(() => classifyFprTournament(event, exercise, new Map([[839, [2617]]]), now));
   for (const flag of ['cancelled', 'canceled', 'isCancelled', 'archived', 'deleted']) {
     assert.throws(() => classifyFprTournament(event, { ...publicExercise, [flag]: true }, types, now));
   }
@@ -50,13 +60,13 @@ test('verified classification and existing B21 rounding', () => {
   assert.throws(() => fprV5Price(0));
 });
 
-test('publication allows only the two confirmed Viva tournament categories', t => {
+test('publication binds category 839 and both confirmed directions', t => {
   const values = {
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED: 'true',
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT: at(-1),
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_TENANTS: event.tenantKey,
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_ORGANIZATION: organizationId,
-    SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS: '1013,839',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS: '839',
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: ''
   };
   const saved = new Map(Object.keys(values).map(key => [key, process.env[key]]));
@@ -66,13 +76,18 @@ test('publication allows only the two confirmed Viva tournament categories', t =
       else process.env[key] = value;
     }
   });
-  const expected = fprDigest([FPR_V5_COMPATIBILITY_DIGEST, at(-1), organizationId, [event.tenantKey], categoryIds]);
+  const expected = fprDigest([FPR_V5_COMPATIBILITY_DIGEST, at(-1), organizationId, [event.tenantKey], categoryIds, directionIds]);
   Object.assign(process.env, { ...values, SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: expected });
   assert.deepEqual(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now).categoryIds, categoryIds);
-  for (const unverified of [[839], [839, 839], [839, 2349], [839, 1013, 2572]]) {
-    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS = unverified.join(',');
+  for (const invalidCategory of ['', '839,839', '839,1013', '1013']) {
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS = invalidCategory;
+    assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now));
+  }
+  process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS = '839';
+  for (const invalidScope of [[], [5278], [2617, 5278, 910001]]) {
+    const tuple = [FPR_V5_COMPATIBILITY_DIGEST, at(-1), organizationId, [event.tenantKey], categoryIds];
     process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = fprDigest(
-      [FPR_V5_COMPATIBILITY_DIGEST, at(-1), organizationId, [event.tenantKey], unverified]);
+      invalidScope.length ? [...tuple, invalidScope] : tuple);
     assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now));
   }
 });
@@ -81,7 +96,7 @@ test('publication binds each exact widget/studio to its RUB organization and rej
   const values = {
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED: 'true',
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT: at(-1),
-    SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS: '1013,839',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS: '839',
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS: '',
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: ''
   };
@@ -96,7 +111,7 @@ test('publication binds each exact widget/studio to its RUB organization and rej
   const b = [event.tenantKey, 'studio-other', 'org-other'];
   const secondWidget = ['widget-other', event.studioId, 'org-third'];
   const digest = fprDigest([FPR_V5_COMPATIBILITY_DIGEST, at(-1), 'VIVA_STUDIO_ORGANIZATIONS_V1',
-    [a, b, secondWidget], categoryIds]);
+    [a, b, secondWidget], categoryIds, directionIds]);
   Object.assign(process.env, { ...values,
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS: JSON.stringify([secondWidget, b, a]),
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: digest });
@@ -123,7 +138,7 @@ test('Viva-only identification uses a verified stable event key and preserves th
     process.env[field] = JSON.stringify(scope);
     process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = fprDigest([
       FPR_V5_COMPATIBILITY_DIGEST, process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT,
-      'VIVA_STUDIO_ORGANIZATIONS_V1', scope, categoryIds]);
+      'VIVA_STUDIO_ORGANIZATIONS_V1', scope, categoryIds, directionIds]);
     try {
       const service = makeService(persistence);
       await assert.rejects(service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
@@ -163,7 +178,7 @@ test('a Viva-only event uses the exact canonical CUP mapping and its current adm
     process.env[field] = JSON.stringify(scope);
     process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = fprDigest([
       FPR_V5_COMPATIBILITY_DIGEST, process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT,
-      'VIVA_STUDIO_ORGANIZATIONS_V1', scope, categoryIds]);
+      'VIVA_STUDIO_ORGANIZATIONS_V1', scope, categoryIds, directionIds]);
     setPublication(true);
     try {
       await rejectsCode(quote(), 'FPR_VIVA_ONLY_ADMISSION_REQUIRED');
@@ -260,6 +275,7 @@ async function withFprFixture(run: (fixtureContext: {
   changeRightOwner: (value: string) => void;
   changeRightEnd: (value: number) => void;
   changePurchase: (value: number) => void;
+  changeDirection: (value: number) => void;
   changeCurrency: (value: string | undefined) => void;
   changeAmount: (value: number) => void;
   getProviderReads: () => number;
@@ -271,7 +287,7 @@ async function withFprFixture(run: (fixtureContext: {
   process.env.TOURNAMENTS_MONGODB_COLLECTION = 'custom_tournaments';
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED = 'false';
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = fprDigest(
-    [FPR_V5_COMPATIBILITY_DIGEST, effectiveAt, organizationId, [event.tenantKey], categoryIds]);
+    [FPR_V5_COMPATIBILITY_DIGEST, effectiveAt, organizationId, [event.tenantKey], categoryIds, directionIds]);
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_TENANTS = event.tenantKey;
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_ORGANIZATION = organizationId;
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS = categoryIds.join(',');
@@ -283,6 +299,7 @@ async function withFprFixture(run: (fixtureContext: {
   let rightOwner = 'client-a';
   let rightEnd = Date.parse(at(8));
   let amount = 10999;
+  let directionId = exercise.direction.id;
   let purchasedAt = Date.parse(at(-0.5));
   let tariffCurrency: string | undefined = 'RUB';
   let promo = promoFixture;
@@ -331,7 +348,7 @@ async function withFprFixture(run: (fixtureContext: {
       return path.includes('/products/')
         ? { products: [{ id: 'authoritative-tariff', productType: 'SERVICE', cost: amount,
           currency: tariffCurrency, ...promo }], totalElements: 1 }
-        : { ...exercise, id: exerciseId };
+        : { ...exercise, id: exerciseId, direction: { id: directionId } };
     };
     return service;
   };
@@ -351,7 +368,8 @@ async function withFprFixture(run: (fixtureContext: {
       retireMapping: id => { retiredExerciseId = id; },
       setPublication: value => { process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED = String(value); },
       changeRightOwner: value => { rightOwner = value; }, changeRightEnd: value => { rightEnd = value; },
-      changePurchase: value => { purchasedAt = value; }, changeCurrency: value => { tariffCurrency = value; },
+      changePurchase: value => { purchasedAt = value; }, changeDirection: value => { directionId = value; },
+      changeCurrency: value => { tariffCurrency = value; },
       changeAmount: value => { amount = value; }, getProviderReads: () => providerReads });
   } finally {
     await persistence.onModuleDestroy();
@@ -419,7 +437,7 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
       assert.equal(withdrawn.state, 'REFUSED');
       assert.deepEqual(await call(successor, 'original-key'), withdrawn);
       setPublication(true);
-      // Another verified event is automatically in scope, with its own operation.
+      // Another verified event in a confirmed direction gets its own operation.
       const next = await call(successor, 'next-original', { exerciseId: 'exercise-next' });
       assert.equal(next.state, 'RESERVED');
       assert.ok('admission' in next);
@@ -433,9 +451,31 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
   });
 });
 
+test('FPR rejects unconfirmed catalogue directions for quote and reservation', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ db, makeService, persistence, call, setPublication, changeDirection }) => {
+    const service = makeService(persistence);
+    const operationId = 'direction-scope';
+    const quote = () => service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+      FPR_V5_COMPATIBILITY_DIGEST, { operationId, clientSubscriptionId: 'fixture-owned-right' }, false, true);
+    const unverified = (error: unknown) =>
+      (error as { response?: { code: string } }).response?.code === 'FPR_TOURNAMENT_UNVERIFIED';
+
+    setPublication(true);
+    changeDirection(910001);
+    await assert.rejects(quote, unverified);
+    await assert.rejects(call(service, operationId), unverified);
+    assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments(), 0);
+
+    changeDirection(2617);
+    assert.equal((await quote()).state, 'QUOTED');
+    assert.equal((await call(service, operationId)).state, 'RESERVED');
+  });
+});
+
 test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET on the original binding',
   { skip: !fixture }, async () => {
-    await withFprFixture(async ({ persistence, effective, makeService, call, setPublication, retireMapping }) => {
+    await withFprFixture(async ({ persistence, effective, makeService, call, setPublication, retireMapping,
+      changeDirection }) => {
       const exerciseId = event.exerciseId, bookingId = 'booking-one', transactionId = 'transaction-one';
       let bookingPosts = 0, paymentPosts = 0;
       let booking: Record<string, unknown> | undefined;
@@ -483,7 +523,13 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
       assert.equal((await call(main, original.operationId)).state, 'RESERVED');
       await assert.rejects(main.dispatchFprV5(exerciseId, 'fixture-bearer', 'fixture-writer',
         FPR_V5_COMPATIBILITY_DIGEST, { ...original, phase: 'BOOKING', quoteDigest: 'altered' }), /Conflict/);
+      for (const directionId of [910001, 2617]) {
+        changeDirection(directionId);
+        assert.equal((await dispatch(main, 'BOOKING')).state, 'PENDING_CONFIRMATION');
+      }
       assert.equal(bookingPosts, 0);
+      assert.equal(paymentPosts, 0);
+      changeDirection(5278);
       await Promise.all(Array.from({ length: 5 }, () => dispatch(main, 'BOOKING')));
       assert.equal(bookingPosts, 1);
       assert.equal((await call(main, original.operationId, { abort: true })).state, 'PENDING_CONFIRMATION');
@@ -1172,8 +1218,8 @@ test('FPR exception editor receives remap metadata while admission fails closed'
 
 test('Viva catalogue proves studio and organization and refreshes direction membership', async () => {
   const calls: string[] = [];
-  let providerTypes = [{ id: 1013, name: 'Fixture category', format: 'GROUP', deleted: false,
-    directions: [{ id: 5280, deleted: false }] }];
+  let providerTypes = [{ id: 839, name: 'Fixture category', format: 'GROUP', deleted: false,
+    directions: [{ id: 5278, deleted: false }] }];
   const viva = new VivaAdminService() as any;
   viva.resolveExistingAccessToken = async () => 'fixture-only';
   viva.getResolvedSettings = async () => ({ config: { baseUrl: 'https://api.vivacrm.ru' } });
@@ -1188,16 +1234,16 @@ test('Viva catalogue proves studio and organization and refreshes direction memb
   const studioScope = { studioId: event.studioId, organizationId };
   const read = async () => {
     const snapshot: VivaExerciseTypeCatalog = await viva.listExerciseTypes({ studioScope });
-    return fprV5Dictionary(event, snapshot, organizationId, [1013], Date.now());
+    return fprV5Dictionary(event, snapshot, organizationId, categoryIds, Date.now());
   };
   const first = await read();
-  assert.equal(first.categories.get(1013)?.length, 1);
-  const freshDirection = { ...exercise, direction: { id: 6000 } };
+  assert.equal(first.categories.get(839)?.length, 1);
+  const freshDirection = { ...exercise, direction: { id: 2617 } };
   assert.throws(() => classifyFprTournament(event, freshDirection, first.categories, now));
-  providerTypes[0].directions.push({ id: 6000, deleted: false });
+  providerTypes[0].directions.push({ id: 2617, deleted: false });
   const second = await read();
   assert.notEqual(first.dictionaryRevision, second.dictionaryRevision);
-  assert.equal(classifyFprTournament(event, freshDirection, second.categories, now).directionId, '6000');
+  assert.equal(classifyFprTournament(event, freshDirection, second.categories, now).directionId, '2617');
   providerTypes[0].directions[1].deleted = true;
   const third = await read();
   assert.equal(first.dictionaryRevision, third.dictionaryRevision);

@@ -2,7 +2,11 @@ import { createHash } from 'node:crypto';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { VivaExerciseTypeCatalog } from '../integrations/viva/viva-admin.service';
 
+// Keep the wire contract stable. The publication below is the narrower commercial scope.
 export const FPR_V5_TOURNAMENT_CATEGORIES = Object.freeze([839, 1013] as const);
+const confirmedCategoryId = 839;
+const confirmedDirectionIds = Object.freeze([2617, 5278] as const);
+const confirmedDirections = new Map<number, readonly number[]>([[confirmedCategoryId, confirmedDirectionIds]]);
 
 export const FPR_V5_CONTRACT = Object.freeze({
   policyVersion: 5, contractVersion: 3, category: 'TOURNAMENT', action: 'BOOK_TOURNAMENT',
@@ -110,7 +114,8 @@ export function classifyFprTournament(
     || (exercise.exerciseTypeId !== undefined && identity(exercise.exerciseTypeId) !== type)
     || (exercise.directionId !== undefined && identity(exercise.directionId) !== direction)
     || !/^[1-9][0-9]{0,9}$/.test(direction) || !/^[1-9][0-9]{0,9}$/.test(type) || exercise.type?.format !== 'GROUP'
-    || type === '2572' || !categories.get(Number(type))?.includes(Number(direction))
+    || !confirmedDirections.get(Number(type))?.includes(Number(direction))
+    || !categories.get(Number(type))?.includes(Number(direction))
     || exercise.inBooking !== false || exercise.inWaitlist === true || exercise.inReserve === true
     || [exercise.cancelled, exercise.canceled, exercise.isCancelled, exercise.archived, exercise.deleted]
       .some(flag => flag !== undefined && flag !== false)
@@ -120,6 +125,17 @@ export function classifyFprTournament(
   return { directionId: direction, exerciseTypeId: type, startsAt, endsAt,
     mappingDigest: fprDigest([event.tenantKey, event.tournamentId, event.exerciseId, event.studioId,
       direction, type, startsAt, endsAt]) };
+}
+
+export function matchesFprV5BookingMapping(
+  event: FprEvent, exercise: Record<string, any>, mappingDigest: string, now: number
+): boolean {
+  try {
+    return classifyFprTournament(event, exercise, confirmedDirections, now).mappingDigest === mappingDigest;
+  } catch (error) {
+    if (error instanceof ConflictException) return false;
+    throw error;
+  }
 }
 
 const fprScopeId = (value: unknown): value is string =>
@@ -156,18 +172,17 @@ export function fprV5Publication(consumerDigest: string | undefined, tenantKey: 
     : process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_ORGANIZATION ?? '';
   const tenants = (process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_TENANTS ?? '')
     .split(',').map(value => value.trim()).sort();
-  const rawIds = (process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS ?? '')
-    .split(',').map(value => value.trim());
-  const categoryIds = rawIds.map(Number).sort((left, right) => left - right);
+  const categoryIds = [confirmedCategoryId];
+  const matchesCategory = process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS?.trim()
+    === String(confirmedCategoryId);
   const tenantAllowed = studioScope !== undefined || (tenants.length <= 64
     && new Set(tenants).size === tenants.length && tenants.every(fprScopeId) && tenants.includes(tenantKey));
-  const scopeValid = fprScopeId(organizationId) && tenantAllowed && rawIds.length === FPR_V5_TOURNAMENT_CATEGORIES.length
-    && FPR_V5_TOURNAMENT_CATEGORIES.every(category => rawIds.includes(String(category)));
-  const policyDigest = fprDigest(studioScope
-    ? [FPR_V5_COMPATIBILITY_DIGEST, effectiveAt, 'VIVA_STUDIO_ORGANIZATIONS_V1', studioScope, categoryIds]
-    : [FPR_V5_COMPATIBILITY_DIGEST, effectiveAt, organizationId, tenants, categoryIds]);
+  const publicationScope = studioScope ? ['VIVA_STUDIO_ORGANIZATIONS_V1', studioScope] : [organizationId, tenants];
+  const policyDigest = fprDigest([
+    FPR_V5_COMPATIBILITY_DIGEST, effectiveAt, ...publicationScope, categoryIds, confirmedDirectionIds
+  ]);
   if (process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED !== 'true'
-    || !scopeValid || !effectiveAt || !Number.isFinite(ts) || new Date(ts).toISOString() !== effectiveAt || ts > now
+    || !fprScopeId(organizationId) || !tenantAllowed || !matchesCategory || !effectiveAt || !Number.isFinite(ts) || new Date(ts).toISOString() !== effectiveAt || ts > now
     || process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST !== policyDigest
     || consumerDigest !== FPR_V5_COMPATIBILITY_DIGEST) {
     throw new ServiceUnavailableException({ code: 'FPR_V5_NOT_PUBLISHED' });
