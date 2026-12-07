@@ -43,6 +43,7 @@ import { LkPadelHubClientService } from '../integrations/lk-padelhub/lk-padelhub
 import { LkIdentityService } from '../lk-identity/lk-identity.service';
 import type { LkIdentityActor } from '../lk-identity/lk-identity.types';
 import { PlayerRatingsService } from '../player-ratings/player-ratings.service';
+import { normalizePlayerPhone } from '../player-ratings/player-ratings.types';
 import {
   VivaAdminService,
   VivaAdminTournamentEnergyCheckoutResult,
@@ -5756,14 +5757,64 @@ export class TournamentsService {
           if (roster) return roster;
         }
       }
-      return this.mergeCustomWithSourceTournament(tournament, sourceTournament, {
+      const merged = this.mergeCustomWithSourceTournament(tournament, sourceTournament, {
         includeCompletedCopays: summaryOnly, excludeCancelledCopays: publicRoster
       });
+      return publicRoster && sourceTournament
+        ? this.enrichPublicVivaRosterRatings(merged, sourceTournament)
+        : merged;
     } catch (error) {
       this.logger.warn(
         `Failed to hydrate source data for custom tournament ${tournament.id}: ${String(error)}`
       );
       return this.mergeCustomWithSourceTournament(tournament, undefined, { excludeCancelledCopays: publicRoster });
+    }
+  }
+
+  private async enrichPublicVivaRosterRatings(
+    tournament: CustomTournament, source: Tournament
+  ): Promise<CustomTournament> {
+    const ratings = this.playerRatingsService;
+    const exerciseId = this.resolveRosterExerciseId(tournament);
+    if (!ratings || source.source !== 'VIVA' || !exerciseId
+      || (source.exerciseId ?? source.id) !== exerciseId || tournament.sourceTournamentId !== exerciseId) {
+      return tournament;
+    }
+
+    // Viva detail reads carry internal booking IDs only after validating active admin bookings.
+    // Match the displayed row to that live evidence before looking up the exact client ID.
+    const verifiedBookings = new Map<string, TournamentParticipant | null>();
+    for (const player of source.participants ?? []) {
+      if (!player.vivaBookingId || !uuid(player.id) || player.status === 'WAITLIST') continue;
+      const previous = verifiedBookings.get(player.vivaBookingId);
+      if (previous === undefined) verifiedBookings.set(player.vivaBookingId, player);
+      else if (previous?.id !== player.id) verifiedBookings.set(player.vivaBookingId, null);
+    }
+
+    const eligible = new Map<TournamentParticipant, TournamentParticipant>();
+    const clientIds = new Set<string>();
+    for (const player of tournament.participants) {
+      if (player.levelLabel || !player.vivaBookingId || !uuid(player.id) || player.status === 'WAITLIST') continue;
+      const verified = verifiedBookings.get(player.vivaBookingId);
+      if (verified?.id !== player.id) continue;
+      eligible.set(player, verified);
+      clientIds.add(player.id);
+    }
+    if (!clientIds.size) return tournament;
+
+    try {
+      const displayRatings = await ratings.resolveCanonicalDisplayRatingsByClientIds(clientIds);
+      const participants = tournament.participants.map(player => {
+        const verified = eligible.get(player);
+        const display = verified?.id ? displayRatings.get(verified.id) : undefined;
+        const verifiedPhone = normalizePlayerPhone(verified?.phone);
+        if (!display || (verifiedPhone && display.phoneNorm && display.phoneNorm !== verifiedPhone)) return player;
+        return { ...player, levelLabel: display.levelLabel };
+      });
+      return { ...tournament, participants };
+    } catch (error) {
+      this.logger.warn(`Could not read the public Viva roster ratings: ${this.summarizeLogError(error)}`);
+      return tournament;
     }
   }
 
