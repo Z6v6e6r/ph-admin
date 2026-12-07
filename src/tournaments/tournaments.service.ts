@@ -1483,8 +1483,8 @@ export class TournamentsService {
 
   async getPublicBySlug(slug: string): Promise<TournamentPublicView> {
     this.ensurePersistenceEnabled();
-    const tournament = await this.enrichTournamentVivaProfiles(await this.requireCustomBySlug(slug));
-    return this.toPublicView(tournament);
+    const tournament = await this.enrichPaidCopayParticipants(await this.requireCustomBySlug(slug, true));
+    return this.toPublicView(await this.enrichTournamentVivaProfiles(tournament));
   }
 
   async listPublicDirectory(options?: {
@@ -1517,21 +1517,26 @@ export class TournamentsService {
     }
 
     const responsePromise = this.buildPublicDirectoryResponse({
-      cacheKey,
       limit,
       stationIds,
       includePast,
       forwardDays,
       date
+    }).then(response => {
+      if (this.publicDirectoryInFlight.get(cacheKey) === responsePromise) {
+        this.setCachedPublicDirectory(cacheKey, response);
+      }
+      return response;
     }).finally(() => {
-      this.publicDirectoryInFlight.delete(cacheKey);
+      if (this.publicDirectoryInFlight.get(cacheKey) === responsePromise) {
+        this.publicDirectoryInFlight.delete(cacheKey);
+      }
     });
     this.publicDirectoryInFlight.set(cacheKey, responsePromise);
     return responsePromise;
   }
 
   private async buildPublicDirectoryResponse(input: {
-    cacheKey: string;
     limit: number;
     stationIds: string[];
     includePast: boolean;
@@ -1555,24 +1560,68 @@ export class TournamentsService {
       includeDetailedSource: false,
       readModelOnly: true
     });
-    const hydrated = await Promise.all(
-      candidates.map((tournament) => this.hydrateCustomTournamentFromSourceMap(
-        tournament,
-        sourceTournamentsById
-      ))
-    );
-    const items = hydrated
-      .filter((tournament) => !this.isCanceledTournamentStatus(tournament.status))
-      .map((tournament) => this.toPublicView(tournament));
+    const items = (await Promise.all(candidates.map(async (tournament) => {
+      const source = tournament.sourceTournamentId ? sourceTournamentsById.get(tournament.sourceTournamentId) : undefined;
+      const summary = this.mergeDirectorySource(tournament, source);
+      if (this.isCanceledTournamentStatus(summary.status)) return null;
+      const paid = this.publicCopayBindings(tournament);
+      if (!this.hasPublicPaidCopay(tournament, paid)) return this.toPublicView(summary);
 
-    const response: TournamentPublicDirectoryResponse = {
+      const detailed = await this.readPublicCopayRoster(tournament, source, paid);
+      const view = this.toPublicView(await this.enrichPaidCopayParticipants(detailed ?? summary));
+      // Keep directory source metadata sourced from the read model.
+      return { ...view, sourceTournament: this.toPublicView(summary).sourceTournament };
+    }))).filter((item): item is TournamentPublicView => item !== null);
+
+    return {
       generatedAt: new Date().toISOString(),
       count: items.length,
       items,
       ...this.buildPublicDirectorySnapshotMetadata()
     };
-    this.setCachedPublicDirectory(input.cacheKey, response);
-    return response;
+  }
+
+  private mergeDirectorySource(tournament: CustomTournament, source?: Tournament): CustomTournament {
+    return tournament.sourceTournamentId ? this.mergeCustomWithSourceTournament(tournament, source, {
+      includeCompletedCopays: true, excludeCancelledCopays: true
+    }) : this.ensureTournamentDefaults(tournament);
+  }
+
+  private hasPublicPaidCopay(tournament: CustomTournament, bindings: ReadonlyMap<string, { bookingId: string; phone: string }>): boolean {
+    return tournament.participants.some(player => this.isBoundPaidCopay(player, bindings.get(player.id ?? '')));
+  }
+
+  private isBoundPaidCopay(
+    player: TournamentParticipant, binding: { bookingId: string; phone: string } | undefined
+  ): boolean {
+    // The persisted roster reader omits internal booking IDs. The exact completed owner receipt
+    // is the authority for those rows after matching the owner participant ID and phone.
+    return player.paymentStatus === 'PAID' && Boolean(binding
+      && (player.vivaBookingId === undefined || player.vivaBookingId === binding.bookingId)
+      && binding.phone === this.normalizePhone(player.phone));
+  }
+
+  private async readPublicCopayRoster(
+    tournament: CustomTournament, source: Tournament | undefined, paid: ReadonlyMap<string, { bookingId: string }>
+  ): Promise<CustomTournament | undefined> {
+    if (source?.participants?.length === source?.participantsCount && source?.participants
+      && [...paid.values()].every(binding => source.participants?.some(player => player.vivaBookingId === binding.bookingId))) return;
+    const exerciseId = this.resolveRosterExerciseId(tournament);
+    if (!exerciseId || !this.vivaAdminService || this.isTournamentPastForSchedule(tournament, new Date())) return;
+    try {
+      const roster = await this.loadVivaMechanicsRoster(tournament.id, exerciseId, false);
+      const participants: TournamentParticipant[] = roster.participants.map(participant => ({
+        id: participant.id, vivaBookingId: participant.vivaBookingId, name: participant.name,
+        levelLabel: participant.levelLabel, avatarUrl: participant.avatarUrl,
+        paymentStatus: participant.paymentStatus, status: 'REGISTERED'
+      }));
+      return this.mergeCustomWithSourceTournament(tournament, {
+        ...(source ?? this.buildPersistedSourceTournamentReadModel(tournament, exerciseId)),
+        participants, participantsCount: participants.length
+      }, { includeCompletedCopaysAfter: roster.fetchedAt, excludeCancelledCopays: true });
+    } catch (error) {
+      this.logger.warn(`Could not read the public copay roster: ${this.summarizeLogError(error)}`);
+    }
   }
 
   getVivaTournamentSnapshotDiagnostics(): VivaTournamentSnapshotDiagnostics | {
@@ -5572,12 +5621,12 @@ export class TournamentsService {
     }
   }
 
-  private async requireCustomBySlug(slug: string): Promise<CustomTournament> {
+  private async requireCustomBySlug(slug: string, publicRoster = false): Promise<CustomTournament> {
     const tournament = await this.tournamentsPersistence.findCustomTournamentBySlug(slug);
     if (!tournament) {
       throw new NotFoundException(`Public tournament with slug ${slug} not found`);
     }
-    return this.hydrateCustomTournament(tournament);
+    return this.hydrateCustomTournament(tournament, publicRoster);
   }
 
   private async requireCustomByPublicRef(ref: string): Promise<CustomTournament> {
@@ -5692,19 +5741,29 @@ export class TournamentsService {
     };
   }
 
-  private async hydrateCustomTournament(tournament: CustomTournament): Promise<CustomTournament> {
+  private async hydrateCustomTournament(tournament: CustomTournament, publicRoster = false): Promise<CustomTournament> {
     if (!tournament.sourceTournamentId) {
       return this.ensureTournamentDefaults(tournament);
     }
 
     try {
-      const sourceTournament = await this.findSourceTournamentById(tournament.sourceTournamentId);
-      return this.mergeCustomWithSourceTournament(tournament, sourceTournament ?? undefined);
+      const sourceTournament = await this.findSourceTournamentById(tournament.sourceTournamentId) ?? undefined;
+      const summaryOnly = publicRoster && !sourceTournament?.participants?.some(participant => participant.vivaBookingId);
+      if (summaryOnly) {
+        const bindings = this.publicCopayBindings(tournament);
+        if (this.hasPublicPaidCopay(tournament, bindings)) {
+          const roster = await this.readPublicCopayRoster(tournament, sourceTournament, bindings);
+          if (roster) return roster;
+        }
+      }
+      return this.mergeCustomWithSourceTournament(tournament, sourceTournament, {
+        includeCompletedCopays: summaryOnly, excludeCancelledCopays: publicRoster
+      });
     } catch (error) {
       this.logger.warn(
         `Failed to hydrate source data for custom tournament ${tournament.id}: ${String(error)}`
       );
-      return this.mergeCustomWithSourceTournament(tournament);
+      return this.mergeCustomWithSourceTournament(tournament, undefined, { excludeCancelledCopays: publicRoster });
     }
   }
 
@@ -5727,6 +5786,9 @@ export class TournamentsService {
     options?: {
       sourceParticipantStateAuthoritative?: boolean;
       preserveCustomDetails?: boolean;
+      includeCompletedCopays?: boolean;
+      includeCompletedCopaysAfter?: string;
+      excludeCancelledCopays?: boolean;
     }
   ): CustomTournament {
     const sourceTournamentSnapshot = sourceTournament
@@ -5739,20 +5801,25 @@ export class TournamentsService {
     const reserved = this.getPendingJoinPayments(tournament).filter(payment =>
       payment.ownerSubscription && this.isCapacityHoldingPendingJoinPayment(payment));
     const completedCopays = this.completedCopayBookings(tournament);
+    const cancelledCopays = options?.excludeCancelledCopays
+      ? new Set([...this.publicCopayBindings(tournament, 'OWNER_CANCELLED').values()].map(row => row.bookingId)) : undefined;
     const paidCopay = customParticipants.filter(p => p.paymentStatus === 'PAID' && completedCopays.has(p.id ?? ''));
+    const publicCopays = options?.excludeCancelledCopays ? this.publicCopayBindings(tournament) : undefined;
     const sourceParticipants: TournamentParticipant[] = [];
     const emittedPaid = new Set<string>();
     for (const participant of sourceRoster) {
       const phone = this.normalizePhone(participant.phone);
       const bookingId = participant.vivaBookingId;
+      if (bookingId && cancelledCopays?.has(bookingId)) continue;
       if (!(bookingId && participant.paymentStatus === 'PAID') && reserved.some(payment => {
         const reservedBookingId = payment.copayBookingId ?? payment.providerBookingId;
         if (bookingId) return reservedBookingId === bookingId;
         if (payment.clientId && participant.id) return payment.clientId === participant.id;
         return Boolean(phone) && payment.phone === phone;
       })) continue;
-      const settled = paidCopay.find(player => bookingId
-        ? completedCopays.get(player.id ?? '') === bookingId : this.normalizePhone(player.phone) === phone);
+      const settled = paidCopay.find(player => bookingId ? completedCopays.get(player.id ?? '') === bookingId
+        : (participant.id && publicCopays?.get(player.id ?? '')?.clientId === participant.id)
+          || (phone && this.normalizePhone(player.phone) === phone));
       if (!settled) sourceParticipants.push(participant);
       else if (!emittedPaid.has(settled.id ?? '')) {
         emittedPaid.add(settled.id ?? '');
@@ -5761,6 +5828,16 @@ export class TournamentsService {
       }
     }
     const hiddenCarriers = sourceRoster.length - sourceParticipants.length;
+    const displayParticipants = [...sourceParticipants];
+    for (const player of paidCopay) {
+      const binding = publicCopays?.get(player.id ?? '');
+      if (!binding || !this.isBoundPaidCopay(player, binding) || emittedPaid.has(player.id ?? '')) continue;
+      const newerThanRoster = options?.includeCompletedCopaysAfter && player.registeredAt
+        && player.registeredAt > options.includeCompletedCopaysAfter;
+      if ((options?.includeCompletedCopays || newerThanRoster) && !sourceParticipants.some(participant =>
+        (participant.id && participant.id === binding.clientId)
+        || this.buildParticipantKey(participant) === this.buildParticipantKey(player))) displayParticipants.push(player);
+    }
     const sourceParticipantsCount =
       this.pickNumber(sourceTournament?.participantsCount)
       ?? this.pickNumber(sourceTournamentSnapshot.participantsCount);
@@ -5768,7 +5845,7 @@ export class TournamentsService {
       options?.sourceParticipantStateAuthoritative !== false
       && this.isLiveVivaParticipantState(sourceTournament, sourceTournamentSnapshot);
     const participants = this.mergeTournamentParticipants(
-      sourceParticipants,
+      displayParticipants,
       customParticipants,
       {
         includeCustomOnly: !sourceProvidesParticipantState
@@ -8726,6 +8803,49 @@ export class TournamentsService {
     return result;
   }
 
+  private publicCopayBindings(tournament: CustomTournament, state: 'OWNER_COMPLETED' | 'OWNER_CANCELLED' = 'OWNER_COMPLETED') {
+    const bindings = new Map<string, { bookingId: string; clientId: string; phone: string }>();
+    const exerciseId = this.resolveRosterExerciseId(tournament);
+    if (!exerciseId) return bindings;
+    const operations = this.toRecord(this.toRecord(tournament.details)?.booking)?.pendingJoinPayments;
+    for (const operation of Array.isArray(operations) ? operations : []) {
+      const phone = this.normalizePhone(operation?.phone);
+      if (operation?.state === state && operation.exerciseId === exerciseId && phone
+        && operation.ownerCommand?.kind === 'SUBSCRIPTION' && operation.ownerReceipt?.kind === 'COPAY'
+        && typeof operation?.transactionId === 'string' && typeof operation.clientId === 'string'
+        && typeof operation.providerBookingId === 'string' && operation.providerBookingId === operation.ownerReceipt.bookingId) {
+        bindings.set(`owner:${operation.transactionId}`, { bookingId: operation.providerBookingId, clientId: operation.clientId, phone });
+      }
+    }
+    return bindings;
+  }
+
+  async getPaidCopayDisplay(identity: { clientId: string; phone: string }, name?: string): Promise<TournamentParticipant> {
+    const fallbackName = this.resolveTournamentParticipantName(name === 'Player' ? undefined : name);
+    try {
+      const profile = await this.playerRatingsService?.resolveCanonicalLevelByIdentity(identity);
+      return { name: fallbackName === 'Игрок' ? this.resolveTournamentParticipantName(profile?.name) : fallbackName,
+        ...(profile?.levelLabel ? { levelLabel: profile.levelLabel } : {}) };
+    } catch (error) {
+      this.logger.warn(`Could not read the copay participant rating: ${this.summarizeLogError(error)}`);
+      return { name: fallbackName };
+    }
+  }
+
+  private async enrichPaidCopayParticipants(tournament: CustomTournament): Promise<CustomTournament> {
+    const bindings = this.publicCopayBindings(tournament);
+    if (!bindings.size) return tournament;
+    const participants = await Promise.all(tournament.participants.map(async (player) => {
+      const binding = bindings.get(player.id ?? '');
+      if (!binding || !this.isBoundPaidCopay(player, binding)) return player;
+      const name = player.name === 'Player' ? undefined : player.name;
+      if (name && player.levelLabel) return player;
+      const display = await this.getPaidCopayDisplay({ clientId: binding.clientId, phone: binding.phone }, name);
+      return { ...player, name: display.name, levelLabel: player.levelLabel ?? display.levelLabel };
+    }));
+    return { ...tournament, participants };
+  }
+
   private getPendingJoinPayments(tournament: CustomTournament): PendingJoinPayment[] {
     const details = this.toRecord(tournament.details) ?? {};
     const booking = this.toRecord(details.booking) ?? {};
@@ -9285,8 +9405,9 @@ export class TournamentsService {
     });
   }
 
-  private invalidatePublicDirectoryCache(): void {
+  invalidatePublicDirectoryCache(): void {
     this.publicDirectoryCache.clear();
+    this.publicDirectoryInFlight.clear();
   }
 
   private normalizeFilterValues(values?: string[]): string[] {

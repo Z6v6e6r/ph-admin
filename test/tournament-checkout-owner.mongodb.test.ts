@@ -41,7 +41,7 @@ async function main() {
   function instance(n = 1) {
     const repo = new TournamentsPersistenceService(); repositories.push(repo);
     const tournaments: any = Object.create(TournamentsService.prototype);
-    Object.assign(tournaments, { tournamentsPersistence: repo, trustedRegistrationIdentities: new WeakMap(),
+    Object.assign(tournaments, { tournamentsPersistence: repo, publicDirectoryCache: new Map(), publicDirectoryInFlight: new Map(), trustedRegistrationIdentities: new WeakMap(),
       vivaEndUserWidgetId: 'fixture-tenant',
       lkIdentityService: { verifyTrustedBearer: async (header: string) => {
         assert.equal(header, 'Bearer synthetic-token'); return { actor: actor(n) };
@@ -525,7 +525,11 @@ async function main() {
       const name = 'subscription-copay';
       const exerciseId = 'exercise-' + name;
       await seedLastSeat(name);
+      await collection.updateOne({ id: name }, { $set: { startsAt: '2032-05-01T15:00:00Z' } });
       const f = owner(355);
+      const writesBeforeConfirmation = postCount;
+      let unexpectedProviderWrites = 0;
+      let scheduledClientReads = 0;
       const token = 'Bearer synthetic-token';
       const integration = 'synthetic-owner-token';
       const grant = await f.service.subscriptionAdmission(exerciseId, token, subscription('copay-key'));
@@ -595,19 +599,23 @@ async function main() {
       assert.equal((await query()).state, 'PAYMENT_PENDING');
       assert.deepEqual(await collection.findOne({ id: name }), before);
       readbackUnavailable = false;
-      const adminBooking = { id: booking.id, client: { id: booking.clientId }, isCancelled: false };
-      adminBookings = [adminBooking];
+      const adminBooking = { id: booking.id, client: { id: booking.clientId, fullName: 'Synthetic Player' }, isCancelled: false };
       activeBooking = null;
       assert.equal((await query()).state, 'PAYMENT_PENDING');
       activeReadUnavailable = true;
       assert.equal((await query()).state, 'PAYMENT_PENDING');
       assert.deepEqual(await collection.findOne({ id: name }), before);
       activeReadUnavailable = false;
+      adminBookings = [adminBooking];
       activeBooking = { ...booking, isCancelled: true };
       assert.equal((await query()).state, 'PAYMENT_PENDING');
+      activeBooking = { ...booking, id: 'foreign-booking', bookingId: booking.id, isCancelled: true };
+      assert.equal((await query()).state, 'PAYMENT_PENDING');
+      assert.deepEqual(await collection.findOne({ id: name }), before);
       const incompleteBooking = { id: booking.id, exercise: { id: exerciseId }, isCancelled: false };
       for (const invalid of [
-        { isCancelled: true }, { state: 'CANCELLED' }, { client: { id: 'another-client' } },
+        { isCancelled: true }, { isCanceled: true }, { state: 'CANCELLED' }, { client: { id: 'another-client' } },
+        { transactionId: 'another-transaction' },
         { exercise: { id: 'another-exercise' } }
       ]) {
         activeBooking = { ...incompleteBooking, ...invalid };
@@ -619,7 +627,7 @@ async function main() {
       for (const invalid of [
         { id: 'another-booking' }, { bookingId: 'another-booking' }, { client: { id: 'another-client' } },
         { exerciseId: 'another-exercise' }, { studioId: 'another-studio' },
-        { isCancelled: true }, { isCancelled: undefined }, { status: 'WAITLIST' },
+        { isCancelled: true }, { isCancelled: undefined }, { transactionId: 'another-transaction' }, { status: 'WAITLIST' },
         { state: 'WAITLIST' }, { status: 'ACTIVE', state: 'CANCELLED' }, { bookingStatus: 'REFUNDED' }
       ]) {
         adminBookings = [{ ...adminBooking, ...invalid }];
@@ -633,17 +641,45 @@ async function main() {
       assert.equal((await query()).state, 'PAYMENT_PENDING');
       assert.deepEqual(await collection.findOne({ id: name }), before);
       adminReadUnavailable = false;
-      for (const reply of await Promise.all([query(), query(), query()])) {
+      activeBooking = null;
+      const separateCaller = new TournamentCheckoutService(f.tournaments, f.repo, viva);
+      const scheduled = new TournamentCheckoutService(f.tournaments, f.repo, viva);
+      const providerWriteGuard = async (_url: string, _auth: unknown, body?: unknown) => {
+        if (body !== undefined) unexpectedProviderWrites++;
+        throw new Error('Synthetic Viva client list unavailable');
+      };
+      (reconciler as any).http = providerWriteGuard;
+      (separateCaller as any).http = async (_url: string, _auth: unknown, body?: unknown) => {
+        if (body !== undefined) unexpectedProviderWrites++;
+        return [];
+      };
+      (scheduled as any).http = async () => {
+        scheduledClientReads++;
+        throw new Error('Scheduled settlement must use exact admin reads');
+      };
+      // The exact admin booking is enough when the personal list omits the booking, even during replay.
+      const [replies] = await Promise.all([
+        Promise.all([query(), query(), separateCaller.reconcile(exerciseId, token)]),
+        scheduled.reconcilePendingSubscriptionCopays(new Date('2032-05-01T10:00:00Z'))
+      ]);
+      for (const reply of replies) {
         assert.deepEqual(reply, { state: 'COMPLETED', bookingId: booking.id, transactionId: transaction.id,
           requestOperationId: request.operationId });
       }
       assert.equal((await f.service.completeSubscription(exerciseId, token, integration, request, true)).state, 'COMPLETED');
       const after = (await collection.findOne({ id: name }))!;
+      assert.equal(postCount, writesBeforeConfirmation);
+      assert.equal(unexpectedProviderWrites, 0);
+      assert.equal(scheduledClientReads, 0);
+      assert.equal(after.details.booking.pendingJoinPayments.length, 1);
       assert.equal(after.details.booking.pendingJoinPayments[0].state, 'OWNER_COMPLETED');
       assert.equal(after.details.booking.pendingJoinPayments[0].providerTransactionId, transaction.id);
+      assert.equal(after.details.booking.pendingJoinPayments[0].providerBookingId, booking.id);
       assert.equal(after.participants.length, 2);
       assert.equal(after.participants[1].paymentStatus, 'PAID');
       assert.equal(after.participants[1].vivaBookingId, booking.id);
+      assert.equal(after.participants[1].levelLabel, String(rating));
+      assert.equal(after.participants[1].name, 'Synthetic Player');
       const storedView = await f.repo.findCustomTournamentBySlug(name);
       const afterView = f.tournaments.mergeCustomWithSourceTournament(storedView, staleViva);
       assert.equal(afterView.participants.length, 2);
