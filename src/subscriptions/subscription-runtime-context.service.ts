@@ -89,6 +89,14 @@ export class SubscriptionRuntimeContextService {
     return (await this.validateOwnedInstance(await this.readOwnedInstance(actor, dto), actor)).context;
   }
 
+  async authorizeRaBoostContext(authorizationHeader?: string, integrationToken?: string) {
+    if (!this.flag('SUBSCRIPTIONS_RA_BOOST_ADDON_CONTEXT_ENABLED')) {
+      throw new ServiceUnavailableException({ code: 'RA_BOOST_ADDON_CONTEXT_DISABLED' });
+    }
+    this.assertEnabled();
+    return this.verifiedIdentity(authorizationHeader, integrationToken);
+  }
+
   /** Internal identity boundary for the separately named, explicitly mutating refresh route. */
   async authorizeResidencyRefresh(authorizationHeader?: string, integrationToken?: string): Promise<SubscriptionRuntimeIdentity> {
     this.assertEnabled();

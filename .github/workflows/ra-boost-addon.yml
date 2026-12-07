@@ -1,0 +1,46 @@
+name: ra-boost-addon
+
+# Dedicated registration for the RA Boost domain candidate (ECP #6, C05/C07).
+# It intentionally does not touch the shared subscriptions workflow owned by
+# Codex: the path trigger below is the whole registration.
+on:
+  pull_request:
+    paths:
+      - 'src/subscriptions/ra-boost/**'
+      - 'test/ra-boost-addon*.test.ts'
+      - 'docs/subscriptions/ra-boost-addon-cup.md'
+      - 'package*.json'
+      - 'tsconfig*.json'
+      - '.github/workflows/ra-boost-addon.yml'
+  push:
+    branches:
+      - 'agent/ra-boost-addon-181-20261202'
+permissions:
+  contents: read
+jobs:
+  focused:
+    name: exact-head ra-boost suites
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Exact-head identity
+        run: |
+          test "${GITHUB_REPOSITORY}" = "Z6v6e6r/ph-admin"
+          test "$(git rev-parse HEAD)" = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
+          git rev-parse HEAD
+          git rev-parse 'HEAD^{tree}'
+      - name: Typecheck
+        run: npx tsc -p tsconfig.build.json --noEmit --incremental false
+      - name: Named RA Boost suite
+        run: npx ts-node test/ra-boost-addon.test.ts
+      - name: Targeted F1-F3 regressions
+        run: npx ts-node test/ra-boost-addon-regressions.test.ts

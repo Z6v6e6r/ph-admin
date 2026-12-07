@@ -1,0 +1,33 @@
+name: ra-boost-runtime
+
+on:
+  pull_request:
+    paths:
+      - 'src/subscriptions/ra-boost-runtime.*.ts'
+      - 'src/subscriptions/ra-boost/**'
+      - 'src/subscriptions/subscription-runtime-context.service.ts'
+      - 'src/subscriptions/subscriptions.module.ts'
+      - 'src/subscriptions/subscriptions.repository.ts'
+      - 'test/ra-boost-runtime.test.ts'
+      - '.github/workflows/ra-boost-runtime.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  runtime-readback:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Exact candidate typecheck
+        run: npx tsc -p tsconfig.build.json --noEmit --incremental false
+      - name: RA Boost trusted runtime readback
+        run: npx ts-node test/ra-boost-runtime.test.ts
