@@ -6,11 +6,10 @@ import {
   ratingNumericToGrade
 } from '../player-ratings/player-ratings.types';
 
-/**
- * Wire contract version. Kept at 1 so existing #69/T05 consumers do not have to
- * negotiate a new envelope; the additive direction fields are optional/backward-safe.
- */
-export const TRAINING_RESTRICTIONS_SCHEMA_VERSION = 1 as const;
+export const TRAINING_RESTRICTIONS_OVERVIEW_SCHEMA_VERSION = 1 as const;
+export const TRAINING_ELIGIBILITY_LEGACY_WIRE_VERSION = 1 as const;
+export const TRAINING_ELIGIBILITY_DIRECTION_WIRE_VERSION = 2 as const;
+export const TRAINING_DIRECTION_TARGET_SCOPE = 'DIRECTION' as const;
 /**
  * Stored direction-rule schema. Legacy type rules stay schemaVersion 1 and are kept
  * read-only; every new rule/event uses this version and the direction-scoped key.
@@ -256,8 +255,14 @@ export type TrainingEligibilityCode =
   | 'GUARD_DISABLED'
   | 'DIRECTION_REQUIRED';
 
-export type TrainingEligibilityResult = {
-  schemaVersion: number;
+export type TrainingEligibilityWireContract =
+  | { schemaVersion: typeof TRAINING_ELIGIBILITY_LEGACY_WIRE_VERSION; targetScope?: never }
+  | {
+    schemaVersion: typeof TRAINING_ELIGIBILITY_DIRECTION_WIRE_VERSION;
+    targetScope: typeof TRAINING_DIRECTION_TARGET_SCOPE;
+  };
+
+export type TrainingEligibilityResult = TrainingEligibilityWireContract & {
   requestId: string | null;
   tenantId: string;
   typeId: number;

@@ -53,8 +53,9 @@ URL или клиентский конфиг.
 
 | Поле | Тип | Обяз. | Смысл |
 | --- | --- | --- | --- |
+| `targetScope` | literal `DIRECTION` | да для T05 | выбирает wire v2 |
 | `vivaTypeId` | integer > 0 | да | `type.id` actual exercise |
-| `directionId` | integer > 0 | да для enforcement | `exerciseDirection.id` того же exercise |
+| `directionId` | integer > 0 | да с `targetScope: "DIRECTION"` | `exerciseDirection.id` того же exercise |
 | `clientId` | string ≤ 120 | один из | Viva client id из verified identity |
 | `phone` | string ≤ 40 | один из | телефон; нормализуется внутри ЦУП |
 | `requestId` | string ≤ 80 | нет | correlation id попытки; возвращается эхом |
@@ -66,6 +67,7 @@ URL или клиентский конфиг.
 
 ```json
 {
+  "targetScope": "DIRECTION",
   "vivaTypeId": 605,
   "directionId": 3137,
   "clientId": "client-0000-0000-0000-000000000001",
@@ -75,11 +77,17 @@ URL или клиентский конфиг.
 
 ### 2.2 Response 200
 
+Для явного запроса `targetScope: "DIRECTION"` ЦУП возвращает wire
+`schemaVersion: 2` и `targetScope: "DIRECTION"` на всех HTTP 200.
+ЛК сверяет оба поля, а также `requestId`, `tenantId`, `typeId` и
+`directionId`. Запросы без `targetScope` сохраняют формат v1 без поля scope.
+Версия документов правил в MongoDB задаётся отдельно и не меняется.
 Решение всегда в теле. `decision=DENY` при HTTP 200 — не разрешение.
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
+  "targetScope": "DIRECTION",
   "requestId": "lk1-t05-7f3c2a",
   "tenantId": "iSkq6G",
   "typeId": 605,
@@ -100,7 +108,7 @@ URL или клиентский конфиг.
 | `ELIGIBLE` | ALLOW | false | правило есть, уровень внутри включительно |
 | `UNRESTRICTED` | ALLOW | false | правило именно этого направления отсутствует |
 | `OUT_OF_RANGE` | DENY | false | уровень ниже/выше диапазона |
-| `DIRECTION_REQUIRED` | DENY | false | `directionId` не передан; категория не подставляется |
+| `DIRECTION_REQUIRED` | DENY | false | legacy-запрос без scope и `directionId`; категория не подставляется |
 | `LEVEL_UNKNOWN` | DENY | false | canonical read успешен, уровня нет |
 | `LEVEL_IDENTITY_CONFLICT` | DENY | false | противоречивая идентичность/состояние |
 | `SOURCE_UNAVAILABLE` | DENY | true* | правило/уровень/каталог недостоверны |
@@ -129,13 +137,13 @@ URL или клиентский конфиг.
 | 401 | `TRAINING_ELIGIBILITY_UNAUTHORIZED` | токен отсутствует/неверен |
 | 503 | `TRAINING_ELIGIBILITY_TOKEN_NOT_CONFIGURED` | секрет не настроен |
 | 400 | `PLAYER_IDENTITY_REQUIRED` | нет `clientId`/`phone` |
-| 400 | (class-validator; без машинного `code`) | `vivaTypeId`/`directionId` не positive integer; DTO отклоняется до сервиса |
+| 400 | (class-validator; без машинного `code`) | неверный `targetScope`, отсутствующий `directionId` с `DIRECTION`, невалидный ID или неизвестное поле |
 | 400 | `TRAINING_TYPE_NOT_GROUP` | категория PERSONAL/не GROUP |
 | 404 | `TRAINING_TYPE_NOT_FOUND` | категории нет в каталоге |
 | 404 | `TRAINING_DIRECTION_NOT_FOUND` | направления нет **в этой категории** |
 | 409 | `TRAINING_TYPE_DELETED` | категория deleted |
 | 409 | `TRAINING_DIRECTION_DELETED` | направление deleted |
-| 200 | `DIRECTION_REQUIRED` | `directionId` не передан (fail closed, не 400) |
+| 200 | `DIRECTION_REQUIRED` | legacy-запрос без scope и `directionId` при включённом guard |
 | 200 | `SOURCE_UNAVAILABLE` | каталог UNAVAILABLE/не-LIVE/старый; retryable=true |
 
 Для T05: любой non-200, таймаут или невалидный JSON — **fail closed** для новой записи.
@@ -196,7 +204,7 @@ URL или клиентский конфиг.
 | --- | --- |
 | Два направления одной категории, разные диапазоны | разные решения для одного уровня |
 | Направление A restricted, B unrestricted | A `OUT_OF_RANGE`, B `UNRESTRICTED` (B не читает уровень) |
-| `directionId` отсутствует | T05 отклоняет до evaluator. Если evaluator вызван: ENFORCE — 200 `DENY/DIRECTION_REQUIRED`; SHADOW — 200, `enforced=false`; OFF — `GUARD_DISABLED` |
+| `directionId` отсутствует | T05 отклоняет до evaluator. DTO запроса `DIRECTION` возвращает HTTP 400 |
 | `directionId` из другой категории | ENFORCE — 404; SHADOW — 200 `SOURCE_UNAVAILABLE`, `enforced=false`; запись не создаётся |
 | Направление deleted | ENFORCE — 409; SHADOW — 200 `SOURCE_UNAVAILABLE`, `enforced=false` |
 | Каталог CACHED/старый | `SOURCE_UNAVAILABLE` fail closed |

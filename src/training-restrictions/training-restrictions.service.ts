@@ -19,17 +19,21 @@ import { TrainingRestrictionsRepository } from './training-restrictions.reposito
 import { TrainingTypeCatalogResult, TrainingTypeCatalogService } from './training-type-catalog.service';
 import {
   TRAINING_DIRECTION_RULE_SCHEMA_VERSION,
+  TRAINING_DIRECTION_TARGET_SCOPE,
+  TRAINING_ELIGIBILITY_DIRECTION_WIRE_VERSION,
+  TRAINING_ELIGIBILITY_LEGACY_WIRE_VERSION,
   TRAINING_LEVEL_GRADE_BANDS,
   TRAINING_LEVEL_MAX,
   TRAINING_LEVEL_MIN,
   TRAINING_RESTRICTIONS_DEFAULT_LIMIT,
   TRAINING_RESTRICTIONS_MAX_LIMIT,
-  TRAINING_RESTRICTIONS_SCHEMA_VERSION,
+  TRAINING_RESTRICTIONS_OVERVIEW_SCHEMA_VERSION,
   TrainingDirectionCatalogEntry,
   TrainingDirectionKey,
   TrainingDirectionRuleDocument,
   TrainingDirectionRuleEventDocument,
   TrainingEligibilityResult,
+  TrainingEligibilityWireContract,
   TrainingLevelRange,
   TrainingLevelRuleDocument,
   TrainingLevelRuleEventDocument,
@@ -122,7 +126,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
     }
     types.sort((left, right) => left.name.localeCompare(right.name, 'ru') || left.typeId - right.typeId);
     return {
-      schemaVersion: TRAINING_RESTRICTIONS_SCHEMA_VERSION,
+      schemaVersion: TRAINING_RESTRICTIONS_OVERVIEW_SCHEMA_VERSION,
       revision: meta.revision,
       tenantId: this.tenantId,
       scale: {
@@ -490,6 +494,9 @@ export class TrainingRestrictionsService implements OnModuleInit {
 
   async evaluate(input: EvaluateTrainingEligibilityDto): Promise<TrainingEligibilityResult> {
     const flags = readTrainingRestrictionsFlags();
+    const wire: TrainingEligibilityWireContract = input.targetScope === TRAINING_DIRECTION_TARGET_SCOPE
+      ? { schemaVersion: TRAINING_ELIGIBILITY_DIRECTION_WIRE_VERSION, targetScope: TRAINING_DIRECTION_TARGET_SCOPE }
+      : { schemaVersion: TRAINING_ELIGIBILITY_LEGACY_WIRE_VERSION };
     const typeId = this.normalizeTypeId(input.vivaTypeId);
     const directionId = input.directionId === undefined
       ? null
@@ -504,7 +511,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
       });
     }
     if (!flags.guardEnabled && !flags.shadow) {
-      return this.result({
+      return this.result(wire, {
         typeId,
         directionId,
         requestId,
@@ -520,7 +527,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
     // A category rule must never stand in for a missing direction. The caller must
     // pass the server-owned exercise direction; without it the decision fails closed.
     if (directionId === null) {
-      return this.result({
+      return this.result(wire, {
         typeId,
         directionId: null,
         requestId,
@@ -542,7 +549,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
       await this.catalog.requireAdmissionGroupDirection(typeId, directionId);
     } catch (error) {
       if (error instanceof ServiceUnavailableException) {
-        return this.result({
+        return this.result(wire, {
           typeId,
           directionId,
           requestId,
@@ -563,7 +570,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
           `Training eligibility target rejected in shadow mode: type=${typeId} ` +
             `direction=${directionId} request=${requestId ?? 'none'} code=${this.errorCode(error)}`
         );
-        return this.result({
+        return this.result(wire, {
           typeId,
           directionId,
           requestId,
@@ -591,7 +598,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
       }
     } catch (error) {
       this.logger.warn(`Training eligibility rule read failed: ${this.summarizeError(error)}`);
-      return this.result({
+      return this.result(wire, {
         typeId,
         directionId,
         requestId,
@@ -606,7 +613,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
     }
 
     if (!rule) {
-      return this.result({
+      return this.result(wire, {
         typeId,
         directionId,
         requestId,
@@ -627,7 +634,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
     } catch (error) {
       const conflict = error instanceof ConflictException;
       this.logger.warn(`Training eligibility level read failed: ${this.summarizeError(error)}`);
-      return this.result({
+      return this.result(wire, {
         typeId,
         directionId,
         requestId,
@@ -642,7 +649,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
     }
 
     if (!level) {
-      return this.result({
+      return this.result(wire, {
         typeId,
         directionId,
         requestId,
@@ -657,7 +664,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
     }
 
     const inRange = level.ratingNumeric >= rule.minLevel && level.ratingNumeric <= rule.maxLevel;
-    return this.result({
+    return this.result(wire, {
       typeId,
       directionId,
       requestId,
@@ -683,7 +690,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
       && rule.minLevel <= rule.maxLevel;
   }
 
-  private result(input: {
+  private result(wire: TrainingEligibilityWireContract, input: {
     typeId: number;
     directionId: number | null;
     requestId: string | null;
@@ -696,7 +703,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
     flags: { shadow: boolean };
   }): TrainingEligibilityResult {
     return {
-      schemaVersion: TRAINING_RESTRICTIONS_SCHEMA_VERSION,
+      ...wire,
       requestId: input.requestId,
       tenantId: this.tenantId,
       typeId: input.typeId,

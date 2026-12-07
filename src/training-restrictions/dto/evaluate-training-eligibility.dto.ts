@@ -1,17 +1,26 @@
 import {
+  Equals,
   IsInt,
   IsOptional,
   IsString,
   MaxLength,
-  Min
+  Min,
+  ValidateIf
 } from 'class-validator';
+import { TRAINING_DIRECTION_TARGET_SCOPE } from '../training-restrictions.types';
 
 export class EvaluateTrainingEligibilityDto {
+  @ValidateIf((_dto, value) => value !== undefined)
+  @Equals(TRAINING_DIRECTION_TARGET_SCOPE)
+  targetScope?: typeof TRAINING_DIRECTION_TARGET_SCOPE;
+
   @IsInt()
   @Min(1)
   vivaTypeId!: number;
 
-  @IsOptional()
+  @ValidateIf((dto: EvaluateTrainingEligibilityDto, value) =>
+    dto.targetScope === TRAINING_DIRECTION_TARGET_SCOPE || value != null
+  )
   @IsInt()
   @Min(1)
   directionId?: number;
