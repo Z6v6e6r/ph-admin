@@ -127,17 +127,6 @@ export function classifyFprTournament(
       direction, type, startsAt, endsAt]) };
 }
 
-export function matchesFprV5BookingMapping(
-  event: FprEvent, exercise: Record<string, any>, mappingDigest: string, now: number
-): boolean {
-  try {
-    return classifyFprTournament(event, exercise, confirmedDirections, now).mappingDigest === mappingDigest;
-  } catch (error) {
-    if (error instanceof ConflictException) return false;
-    throw error;
-  }
-}
-
 const fprScopeId = (value: unknown): value is string =>
   typeof value === 'string' && /^[A-Za-z0-9._:-]{1,200}$/.test(value);
 

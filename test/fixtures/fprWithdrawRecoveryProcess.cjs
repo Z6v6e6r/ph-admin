@@ -27,8 +27,9 @@ process.once('message', async ({ stage, event, actor, exercise, catalog, right, 
   const providerWriteAllowed = stage === 'reserve-and-crash';
   const provider = {
     listExerciseTypes: async () => ({ ...catalog, observedAt: new Date().toISOString() }),
-    createExerciseBooking: async () => {
+    createExerciseBooking: async input => {
       assert.equal(providerWriteAllowed, true, 'this process must not dispatch bookings');
+      assert.equal(await input.beforeResidencyDispatch(), true);
       await providerStore.insertOne({ _id: 'booking-post', booking: {
         id: bookingId, exerciseId: event.exerciseId, clientId: actor.clientId, studioId: event.studioId, isCancelled: false
       } });

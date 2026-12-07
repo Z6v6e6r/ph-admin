@@ -1,4 +1,4 @@
-import { classifyFprTournament, FprAdmission, FprEvent, FprRebookProof, FprRebookSource, FprSeatOperation, FPR_WITHDRAWN_BEFORE_DISPATCH, fprDigest, fprEventDigest, fprRequestDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey, matchesFprV5BookingMapping } from './residency-fpr-v5';
+import { classifyFprTournament, FprAdmission, FprEvent, FprRebookProof, FprRebookSource, FprSeatOperation, FPR_WITHDRAWN_BEFORE_DISPATCH, fprDigest, fprEventDigest, fprRequestDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from './residency-fpr-v5';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -1078,7 +1078,8 @@ export class TournamentCheckoutService {
       throw new BadRequestException({ code: 'FPR_DISPATCH_PHASE_INVALID' });
     }
     const original = await this.loadFprDispatch(ref, auth, token, body);
-    if (!original || !this.vivaAdmin) return fprUnverified;
+    const viva = this.vivaAdmin;
+    if (!original || !viva) return fprUnverified;
     const { event, actor, saved, operation } = original;
     if (body.quoteDigest !== fprDigest(saved.admission)) throw new ConflictException({ code: 'FPR_QUOTE_CHANGED' });
     if (operation.fprRebooking || operation.state === 'OWNER_COMPLETED') return this.fprDispatchView(operation);
@@ -1102,18 +1103,36 @@ export class TournamentCheckoutService {
     };
 
     if (bookingPhase) {
-      const exercise = await this.http('https://api.vivacrm.ru/end-user/api/v1/'
-        + encodeURIComponent(event.tenantKey) + '/exercises/' + encodeURIComponent(event.exerciseId), auth);
-      if (!record(exercise) || hasCancellationOrRefund(exercise)
-        || !matchesFprV5BookingMapping(event, exercise, saved.admission.mappingDigest, Date.now())) return fprUnverified;
-      if (!await guard() || !await this.persistence.claimFprBooking(event.tournamentId, operation, rule, ctx.mappingChecks)) {
-        return fprUnverified;
-      }
+      let claimed = false;
+      const claimBeforePost = async () => {
+        if (claimed || !await guard()) return false;
+        const path = 'https://api.vivacrm.ru/end-user/api';
+        const tenant = encodeURIComponent(event.tenantKey), exerciseId = encodeURIComponent(event.exerciseId);
+        const { organizationId, categoryIds } = publication;
+        const [exercise, catalogue, offers] = await Promise.all([
+          this.http(`${path}/v1/${tenant}/exercises/${exerciseId}`, auth),
+          viva.listExerciseTypes({ studioScope: { studioId: event.studioId, organizationId } }),
+          this.http(`${path}/v2/${tenant}/products/one-times?exerciseId=${exerciseId}`, auth)
+        ]);
+        if (!record(exercise) || hasCancellationOrRefund(exercise)) return false;
+        const now = Date.now();
+        const dictionary = fprV5Dictionary(event, catalogue, organizationId, categoryIds, now);
+        const current = classifyFprTournament(event, exercise, dictionary.categories, now);
+        const tariff = this.readOrdinaryFprTariff(offers, event);
+        if (current.mappingDigest !== saved.admission.mappingDigest || tariff.id !== saved.admission.tariffId
+          || tariff.cost !== saved.admission.baseMinor || Date.now() >= dictionary.validUntil || !await guard()) return false;
+        // The atomic claim also checks the CUP row/version and the admitted exception revision.
+        const mappingChecks = [...ctx.mappingChecks, { $eq: [
+          { $ifNull: ['$residencyFprV5Exception.revision', 0] }, saved.admission.exceptionRevision
+        ] }];
+        claimed = await this.persistence.claimFprBooking(event.tournamentId, operation, rule, mappingChecks);
+        return claimed && Date.now() < dictionary.validUntil && await guard();
+      };
       try {
-        const response = await this.vivaAdmin.createExerciseBooking({ exerciseId: event.exerciseId,
+        const response = await viva.createExerciseBooking({ exerciseId: event.exerciseId,
           clientId: actor.clientId, phone: actor.phoneNorm, forbidRedirect: true, recoverCreatedLocation: true,
-          dispatchBeforeMs: startsAt, beforeResidencyDispatch: guard });
-        if (response.outcome === 'CREATED' && id(response.bookingId)
+          dispatchBeforeMs: startsAt, beforeResidencyDispatch: claimBeforePost });
+        if (claimed && response.outcome === 'CREATED' && id(response.bookingId)
           && await this.persistence.updateFprDispatch(event.tournamentId, operation,
             { phase: 'BOOKING_ACK', bookingId: response.bookingId })) {
           return this.fprDispatchView({ ...operation, state: 'PROVIDER_RESULT_UNKNOWN', fprBookingId: response.bookingId });
@@ -1130,7 +1149,7 @@ export class TournamentCheckoutService {
       phase: 'PAYMENT_CLAIM', bookingId: operation.fprBookingId, at: new Date().toISOString()
     })) return fprUnverified;
     try {
-      await this.vivaAdmin.createBookingPaymentCheckout({
+      await viva.createBookingPaymentCheckout({
         clientPhone: actor.phoneNorm, clientId: actor.clientId, studioId: event.studioId,
         bookingIds: [operation.fprBookingId], paymentMethod: 'SMS', exactFprService: true,
         dispatchBeforeMs: startsAt, beforeResidencyDispatch: guard,

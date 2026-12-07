@@ -276,6 +276,7 @@ async function withFprFixture(run: (fixtureContext: {
   changeRightEnd: (value: number) => void;
   changePurchase: (value: number) => void;
   changeDirection: (value: number) => void;
+  changeCatalogue: (value?: VivaExerciseTypeCatalog) => void;
   changeCurrency: (value: string | undefined) => void;
   changeAmount: (value: number) => void;
   getProviderReads: () => number;
@@ -300,6 +301,7 @@ async function withFprFixture(run: (fixtureContext: {
   let rightEnd = Date.parse(at(8));
   let amount = 10999;
   let directionId = exercise.direction.id;
+  let currentCatalogue: VivaExerciseTypeCatalog | undefined;
   let purchasedAt = Date.parse(at(-0.5));
   let tariffCurrency: string | undefined = 'RUB';
   let promo = promoFixture;
@@ -330,10 +332,17 @@ async function withFprFixture(run: (fixtureContext: {
     canonical?: TournamentsService) => {
     const service = new TournamentCheckoutService(canonical ?? authorities as never, storage, {
       ...provider,
+      createExerciseBooking: provider?.createExerciseBooking && (async (input: Parameters<VivaAdminService['createExerciseBooking']>[0]) => {
+        if (input.beforeResidencyDispatch && !await input.beforeResidencyDispatch()) {
+          return { outcome: 'REJECTED', reasonCode: 'FIXTURE_PRE_POST_REFUSED' };
+        }
+        return provider.createExerciseBooking!({ ...input,
+          beforeResidencyDispatch: input.beforeResidencyDispatch && (async () => true) });
+      }),
       listExerciseTypes: async (options: unknown) => {
         assert.deepEqual(options, { studioScope: { studioId: event.studioId, organizationId } });
         providerReads++;
-        return catalog(Date.now());
+        return currentCatalogue ?? catalog(Date.now());
       }
     } as never, {
       readFprV5TournamentRight: async (_auth: string, expected: { clientId: string }) => {
@@ -370,6 +379,7 @@ async function withFprFixture(run: (fixtureContext: {
       changeRightOwner: value => { rightOwner = value; }, changeRightEnd: value => { rightEnd = value; },
       changePurchase: value => { purchasedAt = value; }, changeDirection: value => { directionId = value; },
       changeCurrency: value => { tariffCurrency = value; },
+      changeCatalogue: value => { currentCatalogue = value; },
       changeAmount: value => { amount = value; }, getProviderReads: () => providerReads });
   } finally {
     await persistence.onModuleDestroy();
@@ -475,7 +485,7 @@ test('FPR rejects unconfirmed catalogue directions for quote and reservation', {
 test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET on the original binding',
   { skip: !fixture }, async () => {
     await withFprFixture(async ({ persistence, effective, makeService, call, setPublication, retireMapping,
-      changeDirection }) => {
+      changeDirection, changeCatalogue, changeAmount }) => {
       const exerciseId = event.exerciseId, bookingId = 'booking-one', transactionId = 'transaction-one';
       let bookingPosts = 0, paymentPosts = 0;
       let booking: Record<string, unknown> | undefined;
@@ -530,6 +540,32 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
       assert.equal(bookingPosts, 0);
       assert.equal(paymentPosts, 0);
       changeDirection(5278);
+      const withoutDirection = catalog(Date.now());
+      withoutDirection.types[0].directions = [{ id: 2617, deleted: false }];
+      withoutDirection.types[0].directionCount = 1;
+      changeCatalogue(withoutDirection);
+      assert.equal((await dispatch(main, 'BOOKING')).state, 'PENDING_CONFIRMATION');
+
+      for (const scope of [{ studioId: 'other-studio', organizationId },
+        { studioId: event.studioId, organizationId: 'other-organization' }]) {
+        changeCatalogue({ ...catalog(Date.now()), studioScope: scope });
+        assert.equal((await dispatch(main, 'BOOKING')).state, 'PENDING_CONFIRMATION');
+      }
+      changeCatalogue();
+      changeAmount(12000);
+      assert.equal((await dispatch(main, 'BOOKING')).state, 'PENDING_CONFIRMATION');
+      changeAmount(10999);
+
+      const claimBooking = persistence.claimFprBooking.bind(persistence);
+      persistence.claimFprBooking = async (...args) => {
+        await effective.updateOne({ id: event.tournamentId }, { $set: { updatedAt: at(-2) } });
+        return claimBooking(...args);
+      };
+      assert.equal((await dispatch(main, 'BOOKING')).state, 'PENDING_CONFIRMATION');
+      persistence.claimFprBooking = claimBooking;
+      assert.equal(bookingPosts, 0);
+      assert.equal((await effective.findOne({ id: event.tournamentId }))?.details.booking.pendingJoinPayments[0]
+        .providerCreateAttemptedAt, undefined);
       await Promise.all(Array.from({ length: 5 }, () => dispatch(main, 'BOOKING')));
       assert.equal(bookingPosts, 1);
       assert.equal((await call(main, original.operationId, { abort: true })).state, 'PENDING_CONFIRMATION');
@@ -541,6 +577,7 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
       assert.ok('quoteDigest' in resumed);
       assert.equal(resumed.quoteDigest, original.quoteDigest);
 
+      changeAmount(12000); // An already acknowledged booking keeps its saved amount.
       await Promise.all(Array.from({ length: 5 }, () => dispatch(main, 'PAYMENT')));
       assert.equal(paymentPosts, 1);
       assert.deepEqual(await readback(main), { state: 'PAYMENT_PENDING', bookingId, transactionId });
