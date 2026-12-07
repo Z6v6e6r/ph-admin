@@ -4,7 +4,19 @@ import { buildMigrationPlan } from './training-direction-migration-plan.mjs';
 
 const apply = process.argv.includes('--apply');
 const typeArgIndex = process.argv.indexOf('--type');
-const typeId = typeArgIndex >= 0 ? process.argv[typeArgIndex + 1] : undefined;
+const typeRaw = typeArgIndex >= 0 ? process.argv[typeArgIndex + 1] : undefined;
+if (typeArgIndex >= 0 && (typeRaw === undefined || typeRaw.startsWith('--'))) {
+  console.error('--type requires a positive integer value');
+  process.exit(2);
+}
+if (typeRaw !== undefined) {
+  const parsed = Number(typeRaw);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    console.error('--type must be a positive integer');
+    process.exit(2);
+  }
+}
+const typeId = typeRaw === undefined ? undefined : Number(typeRaw);
 const uri = String(
   process.env.TRAINING_RESTRICTIONS_MONGODB_URI
   || process.env.PLAYER_RATINGS_MONGODB_URI
@@ -93,6 +105,15 @@ async function applyTypeGroup(client, db, entries) {
             directionId: entry.directionId
           }, { session });
           if (existing) continue;
+          const migrated = await db.collection('training_direction_rule_event').findOne({
+            tenantId: entry.tenantId,
+            idempotencyKey: entry.idempotencyKey
+          }, { session });
+          if (migrated) {
+            // The direction was migrated and later deliberately reset. The event is
+            // the durable proof; re-running the migration must not recreate the rule.
+            continue;
+          }
           const event = eventFor(entry, revision);
           await db.collection('training_direction_rule_event').insertOne(event, { session });
           await db.collection('training_direction_rule').insertOne(ruleFor(entry, event), { session });
@@ -123,17 +144,22 @@ const client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000, maxPoolSiz
 try {
   await client.connect();
   const db = client.db(dbName);
-  const [legacyRules, catalogRecord, directionRules] = await Promise.all([
+  const [legacyRules, catalogRecord, directionRules, migrationEvents] = await Promise.all([
     db.collection('training_level_rule').find({}).toArray(),
     db.collection('training_type_catalog').findOne({ tenantId }),
-    db.collection('training_direction_rule').find({ tenantId }).toArray()
+    db.collection('training_direction_rule').find({ tenantId }).toArray(),
+    db.collection('training_direction_rule_event').find({
+      tenantId,
+      idempotencyKey: { $regex: '^training-direction-migration:' }
+    }).toArray()
   ]);
   const plan = buildMigrationPlan({
     tenantId,
     typeId,
     legacyRules,
     catalogTypes: catalogRecord?.types || [],
-    directionRules
+    directionRules,
+    migrationEvents
   });
   console.log(JSON.stringify({
     mode: apply ? 'apply' : 'check',

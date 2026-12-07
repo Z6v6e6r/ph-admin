@@ -52,8 +52,11 @@ test('UI talks to the documented direction-scoped admin endpoints and never inve
   assert.match(controller, /@Put\(':typeId\/directions\/:directionId'\)/);
   assert.match(controller, /@Delete\(':typeId\/directions\/:directionId'\)/);
   assert.match(eligibilityController, /@Post\('evaluate'\)/);
-  assert.doesNotMatch(controller, /@Put\(':typeId'\)/);
-  assert.doesNotMatch(controller, /@Delete\(':typeId'\)/);
+  assert.match(controller, /@Put\(':typeId'\)/);
+  assert.match(controller, /@Delete\(':typeId'\)/);
+  assert.match(controller, /DIRECTION_SCOPE_REQUIRED/);
+  assert.doesNotMatch(controller, /legacySet[\s\S]{0,400}setDirectionRange/);
+  assert.doesNotMatch(controller, /legacyReset[\s\S]{0,400}resetDirectionRange/);
 });
 
 test('the UI exposes a category tree with per-direction bounds and reset', () => {

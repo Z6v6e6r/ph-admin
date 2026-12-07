@@ -227,7 +227,9 @@ async function main(): Promise<void> {
     const ruleIndexes = await db.collection('training_direction_rule').indexes();
     assert.ok(ruleIndexes.some((index: any) => index.name === 'training_direction_rule_key_uq' && index.unique === true));
     const eventIndexes = await db.collection('training_direction_rule_event').indexes();
-    assert.ok(eventIndexes.some((index: any) => index.name === 'training_direction_rule_event_idem_uq' && index.unique === true));
+    const idemIndex: any = eventIndexes.find((index: any) => index.name === 'training_direction_rule_event_idem_uq');
+    assert.ok(idemIndex && idemIndex.unique === true);
+    assert.deepEqual(idemIndex.key, { tenantId: 1, idempotencyKey: 1 });
     assert.ok(eventIndexes.some((index: any) => index.name === 'training_direction_rule_event_key_time_id'));
     const metaDoc = await db.collection('training_restrictions_meta').findOne({ _id: 'ruleset' } as any);
     assert.equal(metaDoc?.revision, 2);
@@ -239,6 +241,25 @@ async function main(): Promise<void> {
     assert.equal(type605.directions.find((d: any) => d.directionId === 3107).rule.minLevel, 2);
     assert.equal(type605.directions.find((d: any) => d.directionId === 3137).rule.minLevel, 5);
     assert.equal(type605.directions.find((d: any) => d.directionId === 3686).restricted, false);
+
+    // 3b. The pre-direction API is an explicit tombstone, never a category write.
+    const legacyPut = await request('/admin/training-restrictions/605', jsonInit('PUT', {
+      minLevel: 2,
+      maxLevel: 4,
+      expectedRevision: 2,
+      idempotencyKey: 'itest-legacy-put-0001',
+      reason: 'Проверка запрета категорийной записи'
+    }));
+    assert.equal(legacyPut.status, 409, legacyPut.text);
+    assert.equal(legacyPut.json.code, 'DIRECTION_SCOPE_REQUIRED');
+    const legacyDelete = await request('/admin/training-restrictions/605', jsonInit('DELETE', {
+      expectedRevision: 2,
+      idempotencyKey: 'itest-legacy-delete-0001',
+      reason: 'Проверка запрета категорийного снятия'
+    }));
+    assert.equal(legacyDelete.status, 409, legacyDelete.text);
+    assert.equal(legacyDelete.json.code, 'DIRECTION_SCOPE_REQUIRED');
+    assert.equal(await db.collection('training_level_rule').countDocuments(), 0);
 
     // 4. Admission uses the exact direction; an unrestricted neighbour never reads the level.
     ratings.level = 3;

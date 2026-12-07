@@ -21,6 +21,7 @@ test('the operator index plan covers the direction rule and event collections', 
   assert.match(script, /'training_direction_rule'/);
   assert.match(script, /'training_direction_rule_event'/);
   assert.match(script, /tenantId: 1, typeId: 1, directionId: 1/);
+  assert.match(script, /\{ tenantId: 1, idempotencyKey: 1 \}/, 'direction event keys are tenant-scoped');
 });
 
 test('the runtime still verifies the legacy and catalogue indexes', () => {

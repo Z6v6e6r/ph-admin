@@ -119,7 +119,7 @@ response, логи, URL или клиентский конфиг. В CORS allowl
 - `GUARD_DISABLED` не читает ни правило, ни уровень;
 - `enforced=false` при shadow или OFF; `shadow` отражает флаг;
 - `rule` присутствует только когда правило реально прочитано;
-- `player` отсутствует для no-rule/disabled/source failure.
+- `player=null` для no-rule/disabled/source failure.
 
 ### 2.3 Ошибки транспорта и target
 
@@ -128,7 +128,7 @@ response, логи, URL или клиентский конфиг. В CORS allowl
 | 401 | `TRAINING_ELIGIBILITY_UNAUTHORIZED` | токен отсутствует/неверен |
 | 503 | `TRAINING_ELIGIBILITY_TOKEN_NOT_CONFIGURED` | секрет не настроен |
 | 400 | `PLAYER_IDENTITY_REQUIRED` | нет `clientId`/`phone` |
-| 400 | `INVALID_VIVA_TYPE_ID` | typeId не positive integer |
+| 400 | (class-validator; без машинного `code`) | typeId/directionId не positive integer |
 | 400 | `TRAINING_TYPE_NOT_GROUP` | тип PERSONAL/не GROUP |
 | 404 | `TRAINING_TYPE_NOT_FOUND` | типа нет в актуальном/сохранённом каталоге |
 | 409 | `TRAINING_TYPE_DELETED` | тип помечен deleted |
@@ -228,7 +228,7 @@ Base: `/api/admin/training-restrictions`, staff auth + RBAC.
 | Метод | Путь | Право | Ответ |
 | --- | --- | --- | --- |
 | GET | `/` | `training-restrictions:read` | overview: scale, flags, catalog, types, rules |
-| GET | `/events?typeId=&limit=&before=` | read | журнал, новые сверху, `nextBefore` |
+| GET | `/events?typeId=&directionId=&limit=&before=` | read | журнал, новые сверху, `nextBefore` |
 | PUT | `/:typeId/directions/:directionId` | `training-restrictions:write` | `{changed,replayed,revision,typeId,directionId,rule,event}` |
 | DELETE | `/:typeId/directions/:directionId` | write | то же, `rule=null` |
 | POST | `/catalog/refresh` | write | 200 overview после GET-only чтения Viva и направлений |

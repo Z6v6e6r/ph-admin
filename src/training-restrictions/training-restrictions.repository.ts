@@ -143,9 +143,13 @@ export class TrainingRestrictionsRepository {
   }
 
   async directionEventByIdempotencyKey(
+    tenantId: string,
     key: string
   ): Promise<TrainingDirectionRuleEventDocument | null> {
-    return this.directionEvents().findOne({ idempotencyKey: key }, { projection: { _id: 0 } });
+    return this.directionEvents().findOne(
+      { tenantId, idempotencyKey: key },
+      { projection: { _id: 0 } }
+    );
   }
 
   async listEvents(filter: TrainingRestrictionsEventFilter): Promise<TrainingLevelRuleEventDocument[]> {
@@ -418,7 +422,7 @@ export class TrainingRestrictionsRepository {
       ),
       ensureMongoIndex(
         directionEvents,
-        { idempotencyKey: 1 },
+        { tenantId: 1, idempotencyKey: 1 },
         { unique: true, name: 'training_direction_rule_event_idem_uq' }
       ),
       ensureMongoIndex(

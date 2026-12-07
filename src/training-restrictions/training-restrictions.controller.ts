@@ -1,5 +1,6 @@
 import {
   Body,
+  ConflictException,
   Controller,
   Delete,
   Get,
@@ -78,5 +79,28 @@ export class TrainingRestrictionsController {
     @CurrentUser() user?: RequestUser
   ): Promise<TrainingRestrictionMutationResult> {
     return this.service.resetDirectionRange(Number(typeId), Number(directionId), dto, user);
+  }
+
+  /**
+   * Compatibility tombstone for the pre-direction API. It must never create or
+   * change a category-wide rule; a bare 404 would be ambiguous for an old admin tab,
+   * so the server says explicitly that a direction is required.
+   */
+  @Put(':typeId')
+  @Permissions('training-restrictions:write')
+  legacySet(): never {
+    throw new ConflictException({
+      code: 'DIRECTION_SCOPE_REQUIRED',
+      message: 'Training restrictions are direction-scoped; use /:typeId/directions/:directionId'
+    });
+  }
+
+  @Delete(':typeId')
+  @Permissions('training-restrictions:write')
+  legacyReset(): never {
+    throw new ConflictException({
+      code: 'DIRECTION_SCOPE_REQUIRED',
+      message: 'Training restrictions are direction-scoped; use /:typeId/directions/:directionId'
+    });
   }
 }

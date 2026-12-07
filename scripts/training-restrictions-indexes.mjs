@@ -39,7 +39,7 @@ const plan = [
   ],
   [
     'training_direction_rule_event',
-    { idempotencyKey: 1 },
+    { tenantId: 1, idempotencyKey: 1 },
     { name: 'training_direction_rule_event_idem_uq', unique: true }
   ],
   [

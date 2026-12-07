@@ -68,6 +68,22 @@ test('already scoped directions are skipped, not overwritten', () => {
   assert.ok(plan.skipped.some((entry) => entry.code === 'ALREADY_DIRECTION_SCOPED' && entry.directionId === 3107));
 });
 
+test('a migrated direction reset later is not recreated on rerun', () => {
+  const plan = buildMigrationPlan({
+    tenantId,
+    legacyRules: [{ typeId: 605, minLevel: 2, maxLevel: 4, revision: 3 }],
+    catalogTypes,
+    directionRules: [],
+    migrationEvents: [{
+      tenantId,
+      idempotencyKey: 'training-direction-migration:iSkq6G:605:3107:3'
+    }]
+  });
+  assert.equal(plan.entries.length, 1);
+  assert.equal(plan.entries[0].directionId, 3137);
+  assert.ok(plan.skipped.some((entry) => entry.code === 'ALREADY_MIGRATED' && entry.directionId === 3107));
+});
+
 test('missing direction lists block the migration instead of dropping the setting', () => {
   const plan = buildMigrationPlan({
     tenantId,

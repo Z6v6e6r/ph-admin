@@ -448,9 +448,17 @@
     }
 
     function categorySummary(type) {
-      if (!type.directionsAvailable) return 'список направлений не сохранён';
-      if (!type.directions || !type.directions.length) return 'направлений нет';
-      return type.restrictedDirectionCount + ' из ' + type.directions.length + ' ограничены';
+      if (!type.directionsAvailable) {
+        return type.restrictedDirectionCount > 0
+          ? type.restrictedDirectionCount + ' ограничены · список направлений не сохранён'
+          : 'список направлений не сохранён';
+      }
+      if (!type.directionCount) {
+        return type.restrictedDirectionCount > 0
+          ? type.restrictedDirectionCount + ' ограничены (вне каталога)'
+          : 'направлений нет';
+      }
+      return type.restrictedDirectionCount + ' из ' + type.directionCount + ' ограничены';
     }
 
     function renderDirectionRows(type, expanded) {
@@ -459,10 +467,13 @@
       if (!type.directionsAvailable) {
         rows += '<tr class="phab-tr-dir-row phab-tr-dir-empty" data-type-id="' + type.typeId + '"><td colspan="3">' +
           'Список направлений этой категории не сохранён в снимке каталога. Нажмите «Обновить», чтобы загрузить направления; ' +
-          'сохранённые правила по ID не удаляются.</td></tr>';
-      } else if (!type.directions || !type.directions.length) {
-        rows += '<tr class="phab-tr-dir-row phab-tr-dir-empty" data-type-id="' + type.typeId + '"><td colspan="3">' +
-          'В этой категории пока нет направлений. Новое направление появится после обновления каталога и будет без ограничения.</td></tr>';
+          'сохранённые правила по ID не удаляются и показаны ниже.</td></tr>';
+      }
+      if (!type.directions || !type.directions.length) {
+        if (type.directionsAvailable) {
+          rows += '<tr class="phab-tr-dir-row phab-tr-dir-empty" data-type-id="' + type.typeId + '"><td colspan="3">' +
+            'В этой категории пока нет направлений. Новое направление появится после обновления каталога и будет без ограничения.</td></tr>';
+        }
       } else {
         rows += type.directions.map(function (direction) {
           var rule = direction.rule;
@@ -525,7 +536,8 @@
           (type.legacyRule ? ' · <span class="phab-tr-badge">legacy</span>' : '') + '</span></div></td>' +
           '<td>' + range + '</td>' +
           '<td><div class="phab-tr-actions">' +
-          '<button type="button" class="phab-tr-mini" data-tr-toggle="' + type.typeId + '">' +
+          '<button type="button" class="phab-tr-mini" data-tr-toggle="' + type.typeId +
+          '" aria-expanded="' + (expanded ? 'true' : 'false') + '">' +
           (expanded ? 'Свернуть' : 'Направления') + '</button>' +
           '</div></td></tr>' + renderDirectionRows(type, expanded);
       }).join('');
@@ -594,7 +606,7 @@
         '<textarea id="phab-tr-reason" data-tr-field="reason" maxlength="1000">' + escapeHtml(editor.reason) + '</textarea></div>' +
         '<div class="phab-tr-error" data-tr-editor-error>' + escapeHtml(editor.error || '') + '</div>' +
         '<div class="phab-tr-editor-actions">' +
-        (editor.hasRule ? '<button type="button" class="phab-tr-btn danger" data-tr-editor-reset>Снять ограничение</button>' : '') +
+        (editor.hasRule ? '<button type="button" class="phab-tr-btn danger" data-tr-editor-reset' + (canWriteTraining ? '' : ' disabled') + '>Снять ограничение</button>' : '') +
         '<button type="button" class="phab-tr-btn secondary" data-tr-editor-cancel>Отмена</button>' +
         '<button type="button" class="phab-tr-btn" data-tr-editor-save' + (editor.busy ? ' disabled' : '') + (canWriteTraining ? '' : ' disabled') + '>' + (editor.busy ? 'Сохраняем…' : 'Сохранить') + '</button>' +
         '</div></div></div>';
@@ -648,7 +660,7 @@
               'сохранённые правила по ID не удаляются, а guard до обновления откажет в допуске по направлению.</div></div>'
             : '');
         var toolbar = '<div class="phab-tr-toolbar">' +
-          '<label class="phab-tr-search"><input type="search" data-tr-search placeholder="Поиск по названию или ID" aria-label="Поиск типа Viva" value="' + escapeHtml(state.search) + '"></label>' +
+          '<label class="phab-tr-search"><input type="search" data-tr-search placeholder="Поиск по категории, направлению или ID" aria-label="Поиск категории, направления или ID" value="' + escapeHtml(state.search) + '"></label>' +
           '<select class="phab-tr-select" data-tr-filter aria-label="Фильтр типов">' +
           '<option value="all"' + (state.filter === 'all' ? ' selected' : '') + '>Все типы</option>' +
           '<option value="group"' + (state.filter === 'group' ? ' selected' : '') + '>Только GROUP</option>' +
@@ -1110,7 +1122,9 @@
 
     function closeEditor() {
       state.editor = null;
+      state.eventsDirectionId = null;
       render();
+      if (state.eventsTypeId) void loadEvents(false);
       if (lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus();
     }
 
@@ -1159,6 +1173,7 @@
           }
         });
         state.editor = null;
+        state.eventsDirectionId = null;
         await loadOverview(true);
         showToast('Ограничение сохранено');
       } catch (error) {
@@ -1173,7 +1188,7 @@
     }
 
     async function resetFromEditor() {
-      if (!state.editor) return;
+      if (!state.editor || !canWriteTraining) return;
       await resetDirection(
         state.editor.typeId,
         state.editor.directionId,
@@ -1203,6 +1218,7 @@
           }
         });
         state.editor = null;
+        state.eventsDirectionId = null;
         await loadOverview(true);
         showToast('Ограничение направления снято');
       } catch (error) {
@@ -1231,8 +1247,10 @@
         state.overview = overview;
         state.loaded = true;
         state.error = '';
+        state.refreshError = '';
         (overview.types || []).forEach(function (type) {
-          if (state.expanded[type.typeId] === undefined && type.restrictedDirectionCount > 0) {
+          if (state.expanded[type.typeId] === undefined &&
+              (type.restrictedDirectionCount > 0 || Boolean(type.legacyRule))) {
             state.expanded[type.typeId] = true;
           }
         });

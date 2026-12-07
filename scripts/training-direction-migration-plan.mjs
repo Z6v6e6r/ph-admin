@@ -30,6 +30,9 @@ export function buildMigrationPlan(input) {
   const existing = new Set((input.directionRules || [])
     .filter((rule) => rule.tenantId === tenantId)
     .map((rule) => Number(rule.typeId) + ':' + Number(rule.directionId)));
+  const migratedKeys = new Set((input.migrationEvents || [])
+    .filter((event) => event.tenantId === tenantId)
+    .map((event) => String(event.idempotencyKey)));
   const legacyByType = new Map();
   for (const rule of input.legacyRules || []) {
     const typeId = Number(rule.typeId);
@@ -84,6 +87,20 @@ export function buildMigrationPlan(input) {
         });
         continue;
       }
+      const idempotencyKey = migrationKey(tenantId, typeId, directionId, legacy.revision);
+      if (migratedKeys.has(idempotencyKey)) {
+        // The rule may have been deliberately reset after a previous migration.
+        // The immutable event still proves the migration happened; never emit a
+        // second event with the same deterministic key.
+        skipped.push({
+          typeId,
+          directionId,
+          code: 'ALREADY_MIGRATED',
+          typeName: type.name,
+          directionName: direction.name
+        });
+        continue;
+      }
       entries.push({
         tenantId,
         typeId,
@@ -93,7 +110,7 @@ export function buildMigrationPlan(input) {
         legacyRevision: legacy.revision,
         typeName: type.name,
         directionName: direction.name,
-        idempotencyKey: migrationKey(tenantId, typeId, directionId, legacy.revision)
+        idempotencyKey
       });
     }
     for (const direction of type.directions.filter((direction) => direction.deleted)) {

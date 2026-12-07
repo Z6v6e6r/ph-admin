@@ -119,7 +119,7 @@ URL или клиентский конфиг.
 - `GUARD_DISABLED` не читает ни правило, ни уровень;
 - `enforced=false` при shadow или OFF; `shadow` отражает флаг;
 - `rule` присутствует только когда правило реально прочитано;
-- `player` отсутствует для no-rule/disabled/source failure/direction required;
+- `player=null` для no-rule/disabled/source failure/direction required;
 - категория никогда не используется как fallback для правила направления.
 
 ## 3. Ошибки транспорта и target
@@ -129,8 +129,7 @@ URL или клиентский конфиг.
 | 401 | `TRAINING_ELIGIBILITY_UNAUTHORIZED` | токен отсутствует/неверен |
 | 503 | `TRAINING_ELIGIBILITY_TOKEN_NOT_CONFIGURED` | секрет не настроен |
 | 400 | `PLAYER_IDENTITY_REQUIRED` | нет `clientId`/`phone` |
-| 400 | `INVALID_VIVA_TYPE_ID` | `vivaTypeId` не positive integer |
-| 400 | `INVALID_VIVA_DIRECTION_ID` | `directionId` передан, но не positive integer |
+| 400 | (class-validator; без машинного `code`) | `vivaTypeId`/`directionId` не positive integer; DTO отклоняется до сервиса |
 | 400 | `TRAINING_TYPE_NOT_GROUP` | категория PERSONAL/не GROUP |
 | 404 | `TRAINING_TYPE_NOT_FOUND` | категории нет в каталоге |
 | 404 | `TRAINING_DIRECTION_NOT_FOUND` | направления нет **в этой категории** |
@@ -141,7 +140,10 @@ URL или клиентский конфиг.
 
 Для T05: любой non-200, таймаут или невалидный JSON — **fail closed** для новой записи.
 `SOURCE_UNAVAILABLE` можно повторить с backoff; `LEVEL_UNKNOWN`, `OUT_OF_RANGE` и
-`DIRECTION_REQUIRED` — нет (это не transient).
+`DIRECTION_REQUIRED` — нет (это не transient). Коды `INVALID_VIVA_TYPE_ID`/
+`INVALID_VIVA_DIRECTION_ID` остаются сервисными (admin/direct call); HTTP evaluator с
+глобальным `ValidationPipe` отдаёт generic 400 без `code`, поэтому T05 не должен
+полагаться на машинный код для невалидного DTO.
 
 ## 4. Точка вставки в T05
 
@@ -157,14 +159,15 @@ URL или клиентский конфиг.
 5. `decision=DENY && enforced=true` → существующий публичный error mapping, zero new
    effects.
 6. `enforced=false` → продолжить, записать наблюдаемое решение.
-7. Только после ALLOW — существующий reserve/provider write.
+7. Только после `ALLOW` либо при `enforced=false` после логирования наблюдаемого решения —
+   существующий reserve/provider write.
 
-Публичный маппинг, согласованный в LEVEL-00 v1.1:
+Черновой публичный маппинг (подлежит ACK Codex #69; базовые коды LEVEL-00 v1.1 сохранены):
 
 | `code` | Публичная ошибка writer-а |
 | --- | --- |
 | `OUT_OF_RANGE` | 409 `LEVEL_NOT_ALLOWED` |
-| `DIRECTION_REQUIRED` | 409 `LEVEL_NOT_ALLOWED` (target contract error; отдельный лог) |
+| `DIRECTION_REQUIRED` | 409 `LEVEL_NOT_ALLOWED` (draft; target contract error, отдельный лог) |
 | `LEVEL_UNKNOWN` | 409 `PLAYER_LEVEL_REQUIRED` |
 | `LEVEL_IDENTITY_CONFLICT` | 409 (отдельный identity conflict code) |
 | `SOURCE_UNAVAILABLE` | 503 `PARTICIPATION_LEVEL_UNAVAILABLE` |
@@ -193,14 +196,18 @@ URL или клиентский конфиг.
 | --- | --- |
 | Два направления одной категории, разные диапазоны | разные решения для одного уровня |
 | Направление A restricted, B unrestricted | A `OUT_OF_RANGE`, B `UNRESTRICTED` (B не читает уровень) |
-| `directionId` отсутствует | HTTP 200 `DIRECTION_REQUIRED`, запись не создаётся |
-| `directionId` из другой категории | 404, запись не создаётся |
-| Направление deleted | 409 (ENFORCE) / 200 `SOURCE_UNAVAILABLE` (SHADOW) |
+| `directionId` отсутствует | T05 отклоняет до evaluator. Если evaluator вызван: ENFORCE — 200 `DENY/DIRECTION_REQUIRED`; SHADOW — 200, `enforced=false`; OFF — `GUARD_DISABLED` |
+| `directionId` из другой категории | ENFORCE — 404; SHADOW — 200 `SOURCE_UNAVAILABLE`, `enforced=false`; запись не создаётся |
+| Направление deleted | ENFORCE — 409; SHADOW — 200 `SOURCE_UNAVAILABLE`, `enforced=false` |
 | Каталог CACHED/старый | `SOURCE_UNAVAILABLE` fail closed |
 | Переименование | правило сохраняется по ID |
 | Снятие ограничения | только выбранное направление становится unrestricted |
 | Legacy-правило категории | не применяется без явной миграции |
 | GAME/турниры | не меняются; отдельные коллекции/флаги |
+
+Матрица предполагает, что T05 передаёт `directionId` всегда. Строка «направление отсутствует»
+описывает только защиту evaluator-а; T05 не должен использовать её как разрешение вызвать
+guard без направления.
 
 ## 7. Открытые вопросы для Codex #69
 

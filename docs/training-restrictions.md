@@ -43,7 +43,7 @@ guard для ЛК1/ЛК2. Viva и production не изменяются; выкл
 | Коллекция | Назначение | Индексы |
 | --- | --- | --- |
 | `training_direction_rule` | текущее правило на направление | unique `{tenantId:1,typeId:1,directionId:1}` — `training_direction_rule_key_uq` |
-| `training_direction_rule_event` | неизменяемый журнал изменений направления | unique `{idempotencyKey:1}` — `training_direction_rule_event_idem_uq`; `{occurredAt:-1,id:-1}` — `training_direction_rule_event_time_id`; `{tenantId:1,typeId:1,directionId:1,occurredAt:-1,id:-1}` — `training_direction_rule_event_key_time_id` |
+| `training_direction_rule_event` | неизменяемый журнал изменений направления | unique `{tenantId:1,idempotencyKey:1}` — `training_direction_rule_event_idem_uq`; `{occurredAt:-1,id:-1}` — `training_direction_rule_event_time_id`; `{tenantId:1,typeId:1,directionId:1,occurredAt:-1,id:-1}` — `training_direction_rule_event_key_time_id` |
 | `training_level_rule` | **legacy** правило категории; read-only для guard | unique `{typeId:1}` — `training_level_rule_type_uq` (сохраняется) |
 | `training_level_rule_event` | **legacy** журнал категории | `training_level_rule_event_idem_uq`, `training_level_rule_event_time_id`, `training_level_rule_event_type_time_id` |
 | `training_type_catalog` | последний доверенный снимок каталога Viva с направлениями | unique `{tenantId:1}` — `training_type_catalog_tenant_uq` |
@@ -167,6 +167,8 @@ Base: `/api/admin/training-restrictions`.
 }
 ```
 
+- `restricted` отражает только правила направлений; legacy-правило категории `restricted`
+  не включает и показывается отдельно через `legacyRule` + badge.
 - `rule` — legacy-правило категории (alias `legacyRule`); оно **не применяется** guard-ом.
 - `directions` строится из каталога и сохранённых правил. Правило удалённого/исчезнувшего
   направления остаётся видимым с `catalogued=false`, `deleted=true` и именем
@@ -222,6 +224,10 @@ Base: `/api/admin/training-restrictions`.
 
 Удаляет правило только этого направления. `404 TRAINING_RESTRICTION_NOT_FOUND`, если правила
 нет. Ответ: `{ changed, replayed, revision, typeId, directionId, rule: null, event }`.
+
+> Совместимость: старые `PUT /:typeId` и `DELETE /:typeId` оставлены как tombstone и
+> возвращают `409 DIRECTION_SCOPE_REQUIRED`. Они никогда не создают и не меняют правило
+> категории; старый UI/автоматизация получают явную ошибку вместо неоднозначного 404.
 
 ### `GET /api/admin/training-restrictions/events?typeId=605&directionId=3137&limit=20&before=<cursor>`
 
@@ -385,7 +391,8 @@ live-снимке от 2026-12-05 направления есть; в operator-�
    Миграция копирует legacy-диапазон на **существующие на момент запуска** направления,
    пропускает уже настроенные и удалённые, не удаляет legacy-правило и не создаёт правила
    для будущих направлений. Повторный запуск идемпотентен по детерминированному
-   `idempotencyKey`.
+   `idempotencyKey`, в том числе если перенесённое правило позже сняли вручную: событие
+   миграции остаётся доказательством и правило не создаётся снова.
 6. Включить `TRAINING_LEVEL_GUARD_SHADOW=true` — решения считаются, но `enforced=false`;
    сверить распределение `code`.
 7. Включить `TRAINING_LEVEL_GUARD_ENABLED=true`, снять shadow после согласования.
@@ -425,6 +432,12 @@ npx ts-node test/training-restrictions.integration.test.ts  # real Mongo replica
 - Legacy-правила не удаляются миграцией; они остаются в `training_level_rule` как история и
   отображаются в UI. Если оператор не выполнит миграцию, старое ограничение перестанет
   применяться к направлениям — это осознанный fail-safe против неявного наследования.
+- Legacy-документы `training_level_rule` не содержат `tenantId`; в мультитенантной БД они
+  отображаются как legacy без организации, а миграция относит их к текущему `VIVA_TENANT_ID`.
+  До появления `tenantId` в legacy-документе это считается single-tenant остатком.
+- `training_restrictions_meta.revision` остаётся общей на deployment. Правила изолированы по
+  `tenantId`, но CAS-ревизия общая; при нескольких организациях с высокой конкуренцией нужна
+  отдельная ревизия на тенант.
 - Mongo-транзакции, HTTP API и UI проверены локальными тестами на synthetic данных; на
   стенде с доверенным доступом и в браузере не проверялись.
 - В репозитории пока нет вызывающего кода для guard: end-to-end enforcement появится в

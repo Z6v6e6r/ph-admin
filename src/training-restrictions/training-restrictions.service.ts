@@ -170,9 +170,11 @@ export class TrainingRestrictionsService implements OnModuleInit {
       format: type.format,
       deleted: type.deleted,
       showToUser: type.showToUser,
-      directionCount: directionsAvailable ? directions.length : type.directionCount,
+      directionCount: directionsAvailable ? catalogDirections.length : type.directionCount,
       directionsAvailable,
-      restricted: restrictedDirectionCount > 0 || Boolean(legacyRule),
+      // Only direction-scoped rules are enforced. A legacy category rule is exposed
+      // through legacyRule (and the UI badge) but must not look effective.
+      restricted: restrictedDirectionCount > 0,
       restrictedDirectionCount,
       rule: legacyRule,
       legacyRule,
@@ -200,9 +202,9 @@ export class TrainingRestrictionsService implements OnModuleInit {
       format: 'UNKNOWN',
       deleted: !catalogUnavailable,
       showToUser: false,
-      directionCount: directions.length,
+      directionCount: 0,
       directionsAvailable: false,
-      restricted: directions.length > 0 || Boolean(legacyRule),
+      restricted: directions.length > 0,
       restrictedDirectionCount: directions.length,
       rule: legacyRule,
       legacyRule,
@@ -262,7 +264,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
     };
 
     const replayed = await this.call(() =>
-      this.repository.directionEventByIdempotencyKey(idempotencyKey)
+      this.repository.directionEventByIdempotencyKey(this.tenantId, idempotencyKey)
     );
     if (replayed) {
       return this.replayMutation(replayed, key, 'SET');
@@ -362,7 +364,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
     };
 
     const replayed = await this.call(() =>
-      this.repository.directionEventByIdempotencyKey(idempotencyKey)
+      this.repository.directionEventByIdempotencyKey(this.tenantId, idempotencyKey)
     );
     if (replayed) {
       return this.replayMutation(replayed, key, 'RESET');
@@ -718,7 +720,7 @@ export class TrainingRestrictionsService implements OnModuleInit {
     action: 'SET' | 'RESET'
   ): Promise<TrainingRestrictionMutationResult> {
     const existing = await this.call(() =>
-      this.repository.directionEventByIdempotencyKey(idempotencyKey)
+      this.repository.directionEventByIdempotencyKey(key.tenantId, idempotencyKey)
     );
     if (!existing) {
       throw new ServiceUnavailableException({

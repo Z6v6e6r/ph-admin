@@ -110,8 +110,8 @@ async function makeHarness(tenantId = 'iSkq6G'): Promise<Harness> {
     meta: async () => ({ _id: 'ruleset', revision, updatedAt: new Date(0).toISOString() }),
     eventByIdempotencyKey: async (key: string) =>
       legacyEvents.find((event) => event.idempotencyKey === key) ?? null,
-    directionEventByIdempotencyKey: async (key: string) =>
-      directionEvents.find((event) => event.idempotencyKey === key) ?? null,
+    directionEventByIdempotencyKey: async (tenant: string, key: string) =>
+      directionEvents.find((event) => event.tenantId === tenant && event.idempotencyKey === key) ?? null,
     listEvents: async (filter: { typeId?: number; before?: { at: string; id?: string }; limit: number }) => {
       let rows = legacyEvents.slice();
       if (filter.typeId !== undefined) rows = rows.filter((event) => event.typeId === filter.typeId);
@@ -472,6 +472,11 @@ async function main(): Promise<void> {
     };
     const legacySnapshot = await h.service.overview();
     assert.equal(legacySnapshot.catalog.directionsReady, false);
+    const orphanDirections = legacySnapshot.types.find((type) => type.typeId === 605)?.directions || [];
+    assert.ok(
+      orphanDirections.some((direction) => direction.directionId === 3137 && !direction.catalogued && direction.restricted),
+      'a persisted direction rule stays visible when the old snapshot has no direction list'
+    );
     const noDirections = await h.service.evaluate({ vivaTypeId: 605, directionId: 3107, clientId: 'client-1' });
     assert.equal(noDirections.code, 'SOURCE_UNAVAILABLE');
     assert.equal(noDirections.retryable, true);
