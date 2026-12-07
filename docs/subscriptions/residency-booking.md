@@ -303,3 +303,20 @@ writer is safe only with provider sync, CUP context and Node-RED residency flags
 OFF. That writer does not protect the new immutable origin fields and must not be
 re-enabled against this read model. Retain the forward-compatible writer or ship
 a reviewed forward fix; do not remove the stored financial-origin evidence.
+
+## Resident Day booking dispatch review
+
+`SUBSCRIPTIONS_RESIDENCY_7291_BOOKING_REVIEW_ENABLED` defaults to OFF. With the
+existing checkout gates satisfied and booking review enabled, a complete Viva
+client booking read with cancelled rows precedes the majority dispatch claim.
+The claim retains a digest of the original target and pre-dispatch booking IDs.
+Viva's booking transport checks the dispatch deadline after resolving credentials
+and settings. A late acknowledgement leaves the attempt pending.
+
+The authenticated owner of a dispatched operation can collect an advisory
+observation after the dispatch lease. A majority read lease bounds concurrent
+provider reads. After an empty observation, one spaced follow-up can observe a
+delayed booking and both observations are retained. The response remains
+`PENDING_CONFIRMATION`. Candidate linkage, quota release, expiry and payment
+require separate authority and evidence. Older attempts without a dispatch
+snapshot retain their existing handling.
