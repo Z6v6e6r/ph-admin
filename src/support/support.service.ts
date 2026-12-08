@@ -1,4 +1,9 @@
-import { supportClientReplyBinding, supportDialogHistoryBinding } from './support-persistence.service';
+import {
+  SupportDialogResolutionChange,
+  supportClientReplyBinding,
+  supportDialogHistoryBinding,
+  supportDialogResolutionSnapshot
+} from './support-persistence.service';
 import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { maxOutboxMode, containsMaxReceiptFields } from '../common/release-capabilities';
@@ -157,6 +162,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
   private persistenceSyncTimer?: ReturnType<typeof setInterval>;
   private noReplyQuickReplyTimer?: ReturnType<typeof setInterval>;
   private isPersistenceSyncInProgress = false;
+  private storedResolutionWrites = 0;
   private initialPersistenceSyncCompleted = false;
   private lastPersistenceSyncStartedAt?: string;
   private lastPersistenceSyncCompletedAt?: string;
@@ -377,7 +383,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
   }
 
   private async syncFromPersistence(): Promise<boolean> {
-    if (!this.persistence.isEnabled() || this.isPersistenceSyncInProgress) {
+    if (!this.persistence.isEnabled() || this.isPersistenceSyncInProgress || this.storedResolutionWrites > 0) {
       return false;
     }
 
@@ -1375,39 +1381,81 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     return { dialog, message, outbox };
   }
 
-  setDialogResolution(
+  async setDialogResolution(
     dialogId: string,
     resolved: boolean,
     user: RequestUser
-  ): SupportDialogSummary {
+  ): Promise<SupportDialogSummary> {
+    const cached = this.dialogs.get(dialogId);
+    if (!cached && (this.persistence.isEnabled() || this.persistence.isConfigured())) {
+      return this.setStoredDialogResolution(dialogId, resolved, user);
+    }
+
     const dialog = this.getDialogOrThrow(dialogId);
+    this.ensureDialogResolutionAccess(dialog, user);
+    Object.assign(dialog, this.dialogResolutionChange(resolved, user.id));
+    this.persistDialog(dialog);
+    return this.toDialogSummary(dialog, undefined, user);
+  }
+
+  private async setStoredDialogResolution(
+    dialogId: string,
+    resolved: boolean,
+    user: RequestUser
+  ): Promise<SupportDialogSummary> {
+    this.ensureStaff(user);
+    if (this.isPersistenceSyncInProgress) {
+      throw new ConflictException({ code: 'SUPPORT_DIALOG_RESOLUTION_CONFLICT' });
+    }
+    // A full sync must not publish a Mongo snapshot taken before this write.
+    this.storedResolutionWrites += 1;
+    try {
+      const change = this.dialogResolutionChange(resolved, user.id);
+      const updated = await this.persistence.updateStoredDialogResolution(dialogId, change, (stored) => {
+        this.ensureDialogResolutionAccess(this.normalizeLoadedDialog(stored, false), user);
+        if (this.dialogs.has(dialogId)) {
+          throw new ConflictException({ code: 'SUPPORT_DIALOG_RESOLUTION_CONFLICT' });
+        }
+      });
+      if (!updated) throw new NotFoundException(`Support dialog ${dialogId} not found`);
+      const cached = this.dialogs.get(dialogId);
+      if (cached) {
+        const before = this.normalizeLoadedDialog(updated.before, false);
+        if (isDeepStrictEqual(supportDialogResolutionSnapshot(cached), supportDialogResolutionSnapshot(before))) {
+          Object.assign(cached, change);
+        }
+      }
+      const dialog = this.normalizeDialogForList(updated.dialog);
+      return this.toDialogSummary(dialog, undefined, user, updated.client, true);
+    } finally {
+      this.storedResolutionWrites -= 1;
+    }
+  }
+
+  private ensureDialogResolutionAccess(dialog: SupportDialog, user: RequestUser): void {
     this.ensureDialogAccess(dialog, user);
     this.ensureStaff(user);
     if (!this.isDialogActiveForUser(dialog, user)) {
       throw new ForbiddenException('Dialog is inactive for your station');
     }
+  }
 
-    const now = new Date().toISOString();
-    if (resolved) {
-      dialog.isResolved = true;
-      dialog.resolvedAt = now;
-      dialog.resolvedByUserId = user.id;
-      dialog.unreadCount = 0;
-      dialog.pendingClientMessageIds = [];
-      dialog.waitingForStaffSince = undefined;
-    } else {
-      dialog.isResolved = false;
-      dialog.resolvedAt = undefined;
-      dialog.resolvedByUserId = undefined;
+  private dialogResolutionChange(resolved: boolean, userId: string): SupportDialogResolutionChange {
+    const updatedAt = new Date().toISOString();
+    if (!resolved) {
+      return { isResolved: false, resolvedAt: undefined, resolvedByUserId: undefined, updatedAt };
     }
-    dialog.updatedAt = now;
-    this.persistDialog(dialog);
-
-    return this.toDialogSummary(
-      dialog,
-      this.resolvePreferredDialogConnector(dialog, user),
-      user
-    );
+    return {
+      isResolved: true,
+      resolvedAt: updatedAt,
+      resolvedByUserId: userId,
+      unreadCount: 0,
+      hasUnreadMessages: false,
+      hasNewMessages: false,
+      pendingClientMessageIds: [],
+      waitingForStaffSince: undefined,
+      updatedAt
+    };
   }
 
   pullOutbox(
