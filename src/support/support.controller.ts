@@ -260,7 +260,7 @@ export class SupportController {
     @Param('dialogId') dialogId: string,
     @Body() body: { resolved?: boolean } = {},
     @CurrentUser() user?: RequestUser
-  ): SupportDialogSummary {
+  ): Promise<SupportDialogSummary> {
     if (!user) {
       throw new UnauthorizedException('User context is missing');
     }
