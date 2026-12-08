@@ -691,8 +691,10 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       client.currentStationId = stationId;
       client.currentStationName = stationName;
       client.updatedAt = createdAt;
-      this.persistClient(client);
     }
+    // Queue one profile snapshot after applying the station to avoid an older
+    // asynchronous write restoring the previous station.
+    this.persistClient(client);
 
     const dialog = this.resolveDialog(
       client,
@@ -2629,8 +2631,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       client.displayName = this.buildClientDisplayName(client, dto);
     }
 
-    this.persistClient(client);
-    this.collapseOpenDialogsForClient(client.id, dto.connector);
     return client;
   }
 
@@ -5198,15 +5198,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     return canonical;
   }
 
-  private collapseOpenDialogsForClient(
-    clientId: string,
-    connector?: SupportConnectorRoute
-  ): void {
-    if (connector) {
-      this.collapseOpenDialogs(clientId, connector);
-      return;
-    }
-
+  private collapseOpenDialogsForClient(clientId: string): void {
     const groupedByConnector = new Map<string, SupportDialog[]>();
     for (const dialog of this.findOpenDialogs(clientId)) {
       const key = this.resolveDialogPrimaryConnector(dialog) ?? '__unknown__';

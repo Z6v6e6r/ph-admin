@@ -106,6 +106,14 @@ async function checkStationContact() {
       SupportClientAuthStatus.VERIFIED);
     assert.deepEqual(await controller.confirmMaxStationContact(contactToken, dto), confirmed);
     assert.equal(persistence.state.messages.filter(row => row.externalMessageId === raw.externalMessageId).length, 1);
+    persistence.writes = [];
+    await current.ingestEvent({ connector: SupportConnectorRoute.MAX_BOT,
+      externalUserId: raw.externalUserId, externalChatId: raw.externalChatId,
+      selectedStationId: 'Terehovo', selectedStationName: 'Терехово',
+      kind: SupportMessageKind.STATION_SELECTION });
+    assert.deepEqual(persistence.writes.filter(write => write.kind === 'clients'),
+      [{ kind: 'clients', id: confirmed.clientId }]);
+    assert.equal(persistence.state.clients.find(row => row.id === confirmed.clientId)?.currentStationId, 'Terehovo');
 
     const snapshot = structuredClone(persistence.state);
     await assert.rejects(controller.confirmMaxStationContact(contactToken, {
