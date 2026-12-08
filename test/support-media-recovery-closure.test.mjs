@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { MEDIA_RECOVERY_SOURCES, verifyMediaRecoverySources, verifyMediaRecoveryCompilation, restoreEquivalentRecoveryDeclarations, verifyMediaRecoveryCandidateHash, MEDIA_RECOVERY_SDK_SHA256, MEDIA_FPR_CANDIDATE_SDK_SHA256, MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256, MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256, MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256, MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
-test('actual recovery patch derives exactly21 reviewed sources with the pinned historical photo SDK', t => {
-  assert.equal(MEDIA_RECOVERY_SOURCES.length, 21);
+test('actual recovery patch derives 22 reviewed sources with the pinned historical photo SDK', t => {
+  assert.equal(MEDIA_RECOVERY_SOURCES.length, 22);
   const root = path.resolve(import.meta.dirname, '..'), derived = fs.mkdtempSync(path.join(os.tmpdir(), 'media-recovery-source-'));
   t.after(() => fs.rmSync(derived, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', args, { cwd: derived, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -22,7 +22,8 @@ test('actual recovery patch derives exactly21 reviewed sources with the pinned h
   git('apply', '--index', '--unidiff-zero', path.join(root, 'deploy/recovery/support-media-custody-83.patch'));
   verifyMediaRecoverySources(root, derived, MEDIA_RECOVERY_SOURCES);
   assert.throws(() => verifyMediaRecoverySources(root, derived, [...MEDIA_RECOVERY_SOURCES, 'src/foreign.ts']), /closure/);
-  for (const file of ['src/integrations/viva/viva-request-governor.service.ts', 'src/integrations/viva/viva-tournaments.service.ts']) {
+  for (const file of ['src/integrations/viva/viva-request-governor.service.ts', 'src/integrations/viva/viva-tournaments.service.ts',
+    'src/support/dto/confirm-max-station-contact.dto.ts']) {
     const target = path.join(derived, file), original = fs.readFileSync(target);
     fs.appendFileSync(target, '\n// stale governor\n');
     assert.throws(() => verifyMediaRecoverySources(root, derived, MEDIA_RECOVERY_SOURCES), /source drift/);
@@ -50,7 +51,9 @@ test('media-aware recovery requires the explicit reader, custody and SDK closure
     .concat('phab-admin-panel.js', 'client-sdk/phab-admin-panel.js');
   const before = [row('unrelated/payment.js', 'unchanged')];
   const after = before.concat(executables.map(p => row(p, 'new')));
-  assert.equal(verifyMediaRecoveryCompilation(before, after).length, 19);
+  assert.equal(verifyMediaRecoveryCompilation(before, after).length, 20);
+  assert.throws(() => verifyMediaRecoveryCompilation(before,
+    after.filter(p => p.path !== 'support/dto/confirm-max-station-contact.dto.js')), /incomplete/);
   for (const name of ['viva-request-governor.service', 'viva-tournaments.service']) {
     assert.throws(() => verifyMediaRecoveryCompilation(before, after.filter(p => p.path !== `integrations/viva/${name}.js`)), /incomplete/);
   }

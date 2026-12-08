@@ -36,6 +36,7 @@ import {
 } from './connectors/support-connector-adapter';
 import { SupportConnectorRegistry } from './connectors/support-connector.registry';
 import { IngestSupportEventDto } from './dto/ingest-support-event.dto';
+import { ConfirmMaxStationContactDto } from './dto/confirm-max-station-contact.dto';
 import { ReplySupportDialogDto } from './dto/reply-support-dialog.dto';
 import {
   SupportStationMapping,
@@ -550,7 +551,33 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     if (this.isMaxConnector(connector) || this.isLkConnector(connector)) authorizeSupportMedia(token);
   }
 
+  async confirmMaxStationContact(dto: ConfirmMaxStationContactDto): Promise<SupportIngestEventResult> {
+    if (!this.persistence.isEnabled()) {
+      throw new ServiceUnavailableException('Support persistence is unavailable');
+    }
+    return this.ingestEventInternal({
+      connector: SupportConnectorRoute.MAX_BOT,
+      externalUserId: dto.externalUserId,
+      externalChatId: dto.externalChatId,
+      externalMessageId: dto.externalMessageId,
+      phone: dto.phone,
+      direction: SupportMessageDirection.INBOUND,
+      senderIsBot: false,
+      deliverToClient: false,
+      kind: SupportMessageKind.CONTACT,
+      eventType: 'CONTACT_SHARED',
+      text: 'Номер MAX подтверждён для поддержки.'
+    }, true);
+  }
+
   async ingestEvent(dto: IngestSupportEventDto): Promise<SupportIngestEventResult> {
+    return this.ingestEventInternal(dto, false);
+  }
+
+  private async ingestEventInternal(
+    dto: IngestSupportEventDto,
+    verifiedMaxContact: boolean
+  ): Promise<SupportIngestEventResult> {
     // References belong to storage/read paths only. A raw ingress must never persist a forged
     // reference that later prevents reading the whole history page, even with media disabled.
     if (Array.isArray(dto.attachments) && dto.attachments.some(a => a &&
@@ -572,8 +599,24 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     const createdAt = this.resolveEventTimestamp(normalizedDto.timestamp);
     let normalizedPhone = this.normalizePhone(normalizedDto.phone);
     let normalizedEmail = this.normalizeEmail(normalizedDto.email);
+    let phoneOwners: SupportClientProfile[] = [];
+    if (verifiedMaxContact) {
+      try {
+        phoneOwners = await this.persistence.findClients({ phone: normalizedPhone, requireAllBackends: true });
+      } catch {
+        throw new ServiceUnavailableException('Support phone ownership lookup is unavailable');
+      }
+    }
     const identityOwner = await this.loadIngestIdentityOwner(normalizedDto);
-    if (!identityOwner) {
+    if (verifiedMaxContact && normalizedPhone) {
+      const phone = normalizedPhone;
+      if (phoneOwners.some(owner => owner.id !== identityOwner?.id) ||
+          [...this.clients.values()].some(owner => owner.id !== identityOwner?.id && owner.phones.includes(phone)) ||
+          (identityOwner?.authStatus === SupportClientAuthStatus.VERIFIED &&
+            this.normalizePhone(identityOwner.primaryPhone) !== phone)) {
+        throw new ConflictException({ code: 'MAX_STATION_CONTACT_CONFLICT' });
+      }
+    } else if (!identityOwner) {
       await this.ensureClientLoadedForIngestEvent(normalizedDto, normalizedPhone, normalizedEmail);
     }
     supportDiagnostics.observe(dto, 'max_binding', { connector: normalizedDto.connector,
@@ -583,7 +626,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
         && (!normalizedDto.externalChatId || identity.externalChatId === normalizedDto.externalChatId))) });
     const incomingKind = this.resolveMessageKind(normalizedDto, normalizedPhone, normalizedEmail);
     const ownedContact =
-      incomingKind === SupportMessageKind.CONTACT &&
+      !verifiedMaxContact && incomingKind === SupportMessageKind.CONTACT &&
       this.resolveIncomingDirection(normalizedDto, incomingKind) === SupportMessageDirection.INBOUND &&
       identityOwner?.authStatus === SupportClientAuthStatus.VERIFIED;
 
@@ -621,7 +664,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       createdAt,
       // A validated channel owner outranks incidental phone/email matches for
       // every event, including text. Never merge historical profiles on send.
-      identityOwner?.id
+      identityOwner?.id ?? (verifiedMaxContact ? null : undefined)
     );
 
     const selectedStationId = this.normalizeStationId(normalizedDto.selectedStationId);
@@ -648,8 +691,10 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       client.currentStationId = stationId;
       client.currentStationName = stationName;
       client.updatedAt = createdAt;
-      this.persistClient(client);
     }
+    // Queue one profile snapshot after applying the station to avoid an older
+    // asynchronous write restoring the previous station.
+    this.persistClient(client);
 
     const dialog = this.resolveDialog(
       client,
@@ -2478,7 +2523,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     normalizedPhone: string | undefined,
     normalizedEmail: string | undefined,
     createdAt: string,
-    identityOwnerClientId?: string
+    identityOwnerClientId?: string | null
   ): SupportClientProfile {
     const resolvedDisplayName = this.resolveIncomingDisplayName(dto);
     const matchingIds = new Set<string>();
@@ -2521,9 +2566,9 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       }
     );
 
-    if (identityOwnerClientId) {
+    if (identityOwnerClientId !== undefined) {
       matchingIds.clear();
-      matchingIds.add(identityOwnerClientId);
+      if (identityOwnerClientId !== null) matchingIds.add(identityOwnerClientId);
     }
 
     let client: SupportClientProfile;
@@ -2586,8 +2631,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       client.displayName = this.buildClientDisplayName(client, dto);
     }
 
-    this.persistClient(client);
-    this.collapseOpenDialogsForClient(client.id, dto.connector);
     return client;
   }
 
@@ -5155,15 +5198,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     return canonical;
   }
 
-  private collapseOpenDialogsForClient(
-    clientId: string,
-    connector?: SupportConnectorRoute
-  ): void {
-    if (connector) {
-      this.collapseOpenDialogs(clientId, connector);
-      return;
-    }
-
+  private collapseOpenDialogsForClient(clientId: string): void {
     const groupedByConnector = new Map<string, SupportDialog[]>();
     for (const dialog of this.findOpenDialogs(clientId)) {
       const key = this.resolveDialogPrimaryConnector(dialog) ?? '__unknown__';

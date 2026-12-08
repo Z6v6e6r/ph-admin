@@ -1,4 +1,5 @@
 import { MaxReceipt, isMaxConnector } from './max-outbox-store';
+import { timingSafeEqual } from 'node:crypto';
 import { containsMaxReceiptFields, maxOutboxMode } from '../common/release-capabilities';
 import {
   BadRequestException,
@@ -25,6 +26,7 @@ import { Role } from '../common/rbac/role.enum';
 import { Roles } from '../common/rbac/roles.decorator';
 import { Permissions } from '../common/rbac/permissions.decorator';
 import { IngestSupportEventDto } from './dto/ingest-support-event.dto';
+import { ConfirmMaxStationContactDto } from './dto/confirm-max-station-contact.dto';
 import { ReplySupportDialogDto } from './dto/reply-support-dialog.dto';
 import { SupportService } from './support.service';
 import {
@@ -74,6 +76,33 @@ export class SupportController {
     this.assertIntegrationToken(token);
     if (dto.attachments?.length) this.supportService.authorizeMediaIngest(dto, mediaToken ?? token);
     return this.supportService.ingestEvent(dto);
+  }
+
+  @Post('max/station-contact')
+  async confirmMaxStationContact(
+    @Headers('x-max-station-contact-token') token: string | undefined,
+    @Body() dto: ConfirmMaxStationContactDto
+  ) {
+    const expected = process.env.SUPPORT_MAX_STATION_CONTACT_TOKEN?.trim();
+    const otherCredentials = [
+      process.env.SUPPORT_INTEGRATION_TOKEN?.trim(),
+      process.env.SUPPORT_MAX_OUTBOX_INTEGRATION_TOKEN?.trim(),
+      process.env.SUPPORT_MEDIA_INTEGRATION_TOKEN?.trim()
+    ];
+    if (!expected || expected.length < 32 || otherCredentials.includes(expected)) {
+      throw new ServiceUnavailableException({ code: 'MAX_STATION_CONTACT_UNCONFIGURED' });
+    }
+    const provided = Buffer.from(typeof token === 'string' ? token : '');
+    const credential = Buffer.from(expected);
+    if (provided.length !== credential.length || !timingSafeEqual(provided, credential)) {
+      throw new ForbiddenException('Invalid MAX station contact token');
+    }
+    const result = await this.supportService.confirmMaxStationContact(dto);
+    return {
+      clientId: result.client.id,
+      dialogId: result.dialog.id,
+      messageId: result.message?.id
+    };
   }
 
   @Get('connectors')

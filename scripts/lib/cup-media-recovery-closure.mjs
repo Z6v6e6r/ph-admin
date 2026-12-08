@@ -9,6 +9,7 @@ export const MEDIA_RECOVERY_TS = Object.freeze([
   ...CUSTODY_FILES.map(n => `src/support/${n}.ts`),
   ...['support-media-auth', 'support-media.controller', 'support-media-download', 'support-media.interceptor',
     'support-media.service', 'support-media-store'].map(n => `src/support/${n}.ts`),
+  'src/support/dto/confirm-max-station-contact.dto.ts',
   'src/support/support.controller.ts', 'src/support/support.module.ts',
   'src/messenger/messenger.controller.ts', 'src/messenger/messenger.service.ts',
   'src/common/messages/message-attachment.types.ts',
