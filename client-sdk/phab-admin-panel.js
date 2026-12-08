@@ -7834,8 +7834,10 @@
   var communityTemplateLoads = {};
   function loadCommunityResultsTemplates(baseUrl) {
     var base = String(baseUrl).replace(/\/+$/, '');
+    var version = 'vnd-results-figma-v3';
     if (!communityTemplateLoads[base]) {
-      var ready = window.PHABCommunityResultsTemplates ? Promise.resolve() : new Promise(function (resolve, reject) {
+      var existing = window.PHABCommunityResultsTemplates;
+      var ready = existing && existing.version === version ? Promise.resolve() : new Promise(function (resolve, reject) {
         var script = document.createElement('script');
         var timer = setTimeout(function () {script.remove(); reject(new Error('Не удалось загрузить шаблоны.'));}, 15000);
         script.src = base + '/client-script/community-results-templates.js';
@@ -7851,7 +7853,8 @@
           if (!response.ok) throw new Error('Не удалось загрузить оформление шаблонов.');
           var assets = await response.json();
           var renderer = window.PHABCommunityResultsTemplates;
-          if (!renderer || typeof renderer.render !== 'function' || assets.version !== 'vnd-results-figma-v2') throw new Error('Версия шаблонов недоступна.');
+          if (!renderer || typeof renderer.render !== 'function' || renderer.version !== version ||
+              assets.version !== renderer.version) throw new Error('Версия шаблонов недоступна.');
           return {renderer: renderer, assets: assets};
         } finally {clearTimeout(timer);}
       }).catch(function (error) {delete communityTemplateLoads[base]; throw error;});
@@ -8058,6 +8061,12 @@
   }
 
   function createCommunityResultsExportDialog(community, loadRanking, loadTemplates) {
+    var divisions = [
+      ['ultranovice', 'Ультрановичок · D'],
+      ['start', 'Старт · D/D+'],
+      ['rokot', 'Рокот · D+/C'],
+      ['smash', 'Смеш · C/C+']
+    ];
     var opener = document.activeElement;
     var dialog = document.createElement('dialog');
     dialog.className = 'phab-community-results-export';
@@ -8081,7 +8090,9 @@
       '@media(max-width:480px){.phab-community-results-export{padding:16px}.phab-community-results-export .phab-results-fields{grid-template-columns:1fr}}' +
       '</style><header><h2>Выгрузить результаты</h2><button type="button" class="phab-admin-modal-close" aria-label="Закрыть выгрузку">×</button></header>' +
       '<p data-community></p><form><p>Макет результатов Лиги «Время на друзей»</p>' +
-      '<label>Дивизион<select name="division" required><option value="">Выберите дивизион</option><option value="start">Старт · D</option><option value="rokot">Рокот · D+/C</option><option value="smash">Смэш · C/C+</option></select><small>Оформление своего сообщества; состав игроков не меняется.</small></label>' +
+      '<label>Дивизион<select name="division" required><option value="">Выберите дивизион</option>' +
+      divisions.map(function (entry) {return '<option value="' + entry[0] + '">' + entry[1] + '</option>';}).join('') +
+      '</select><small>Дивизион задаёт оформление. В таблице — рейтинг выбранного сообщества.</small></label>' +
       '<div class="phab-results-fields"><label>Количество мест<input name="places" type="number" min="1" max="50" step="1" value="10" required></label>' +
       '<label>Период<select name="period"><option value="month">Текущий месяц</option><option value="week">Текущая неделя</option><option value="all">Всё время</option><option value="custom">Дата от — до</option></select></label></div>' +
       '<div class="phab-results-fields" data-dates hidden><label>Дата от<input name="from" type="date"></label><label>Дата до<input name="to" type="date"></label></div>' +
@@ -8151,7 +8162,7 @@
         var options = communityResultsExportOptions(period.value, form.elements.from.value, form.elements.to.value, form.elements.places.value);
         var chosenTemplate = 'figma';
         var division = form.elements.division.value;
-        if (['start', 'rokot', 'smash'].indexOf(division) < 0) throw new Error('Выберите оформление дивизиона.');
+        if (!divisions.some(function (entry) {return entry[0] === division;})) throw new Error('Выберите оформление дивизиона.');
         options.details = 'templates-v1';
         submit.disabled = true;
         status.textContent = 'Загружаем результаты…';

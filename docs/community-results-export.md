@@ -12,11 +12,20 @@ The new route uses the existing community staff roles, plus a fail-closed statio
 
 ## Approved branded layouts
 
-The supplied local `Шаблоны рейтинг.fig` replaces all previous templates and custom backgrounds with one composition in three divisions: Старт (D), Рокот (D+/C), Смэш (C/C+). Its archive hash, frame IDs, dimensions and extracted asset hashes are recorded in `assets/community-results-templates/provenance.json`. The original 720×900 geometry scales uniformly to 1080×1350. Fixed header artwork uses the supplied reference renders to retain Figma image colour adjustments; the sample subtitle is removed over the exact Figma gradient. Crown/star vectors and layout geometry come from the supplied Figma file; dynamic player text uses existing PadlHub RF Dewi / Inter Display / Source Code Pro fonts.
+The league templates use the supplied local `Шаблоны рейтинг.fig` composition. The original 720×900 geometry scales uniformly to 1080×1350. The presentation catalog contains:
 
-The build emits version `vnd-results-figma-v2` in `dist/client-sdk/community-results-assets.json`, embedding the three HTML layouts and their local fonts/SVGs. Fixed-name `/api/client-script/community-results-templates.js` and `/api/client-script/community-results-assets.json` serve presentation assets only. Assets load on demand without passing credentials. The browser rasterizes a self-contained SVG/HTML image and saves PNG locally. Missing graphics/fonts and rasterization failures keep download disabled. The UI, renderer and asset pack must be released together; mixed old/new versions fail closed.
+| Template ID | Division |
+| --- | --- |
+| `ultranovice` | Ультрановичок · D |
+| `start` | Старт · D/D+ |
+| `rokot` | Рокот · D+/C |
+| `smash` | Смеш · C/C+ |
 
-The dialog requires an explicit division. This changes the visual label, grade and palette without filtering players or changing the selected community. The subtitle identifies the actual community and selected period. Long community names ellipsize while retaining the period. The source-generation timestamp and the definition of tournament wins remain in the dialog, outside the supplied composition.
+Ультрановичок uses the original green D artwork with its own badge. Старт uses a locally drawn D/D+ vector on the original green header. Рокот keeps its blue artwork. Смеш keeps the gold C/C+ artwork with the updated badge spelling. The original frames, input hashes and derived assets are recorded in [provenance.json](../assets/community-results-templates/provenance.json). Dynamic player text uses the existing PadlHub RF Dewi, Inter Display and Source Code Pro fonts.
+
+The build emits `dist/client-sdk/community-results-assets.json` with the four HTML layouts and their local fonts and vectors. The panel, renderer and `vnd-results-figma-v3` asset pack are shipped together. Mixed versions block export. The fixed-name `/api/client-script/community-results-templates.js` and `/api/client-script/community-results-assets.json` continue to serve presentation assets. The browser loads them on demand without credentials, rasterizes a self-contained SVG/HTML image and saves the PNG locally. Missing graphics, missing fonts and rasterization failures keep download disabled.
+
+The dialog requires an explicit layout. Every layout uses the selected community's results for the requested period. Station selection remains in the community list, and station access is checked when the selected community's results are read. The subtitle identifies the actual community and period. Long names ellipsize while retaining the period. The source-generation timestamp and definition of tournament wins appear in the dialog.
 
 Each PNG contains up to ten canonical rows; up to fifty places produce up to five pages. The first-place crown and lavender highlight depend on canonical rank 1, including tied ranks; subsequent pages never promote their first row to first place. Unused rows are absent. Names ellipsize, numeric scores reduce in size without losing digits, and unknown statistics remain blank in their original columns. The exact RF Dewi Black font binary for first-place scores was not supplied; these use the existing RF Dewi Ultrabold font. The current read contract has no nickname, so the reference's nickname line is left empty rather than populated with sample text or private identifiers.
 
@@ -34,6 +43,21 @@ All reads stay in the database containing the selected community. Read the versi
 
 Week/custom calculation is on demand and is never persisted or added to the worker's snapshot matrix. Select events first, then normalize/rank over the full canonical member population, and only then apply top N. Calendar periods use the tournament's scheduled date (`eventStartedAtTs`, falling back to occurrence); games and visits use occurrence. Only facts finalized by the published generation are used. Current member/level data and net source-ledger deltas follow canonical LK1 semantics: a custom range is **not** a historical membership/level reconstruction. The dialog displays the source generation timestamp rather than implying freshly read provider results.
 
+## Фильтрация по фактическому дивизиону турнира
+
+В текущем экспорте запрос содержит `communityId`, период, лимит мест и опциональную статистику. Дивизион выбирается только для рендера. К моменту выдачи `{rank,name,score}` факты уже сведены в рейтинг, поэтому в браузере отфильтровать вклад конкретных турниров нельзя.
+
+В каноническом факте о турнире есть `eventId` и необязательная связь `sourcePostId`. [Зафиксированный производитель LK1](https://github.com/Z6v6e6r/lk/blob/c7aa9d379c973d3bdd8c3c43ecc5b3177c891f27/src/services/community-rating/facts.ts#L1335) берёт `eventId` из `tournamentId` или `id`, с резервом на ссылку из публикации. В ЦУП у турнирной записи есть собственный `id`, `exerciseId`, `sourceTournamentId` и идентификатор исходного снимка, которые уже используются для поиска результатов в XLSX-экспорте. Поля факта не содержат дивизиона. `LEAGUE.typeSettings.divisions` описывает диапазоны уровней игроков, а фильтр `direction` в XLSX предпочитает название исходного шаблона. Два турнира разных уровней могут иметь одинаковое направление. Допуск игрока и текст названия не дают достоверной принадлежности турнира.
+
+Предлагаемый режим чтения без миграции и записей:
+
+1. Оставить существующий экспорт по умолчанию. Для отдельного режима после согласования добавить явный выбор фактического дивизиона и использовать те же права доступа к сообществу и станции.
+2. После проверки полного поколения рейтинга и отбора по периоду одним ограниченным чтением сопоставить `eventId` с существующими идентификаторами турниров в том же контуре. Проверить однозначность соответствия, принадлежность к лиге и станционную область. Определять дивизион по подтверждённому существующему коду турнира либо по утверждённому владельцем соответствию стабильного `exerciseTypeId` дивизиону, если тип однозначен в данной лиге и на данной станции. Если тип общий, допустим только подтверждённый ключ конкретного турнира. `sourcePostId` использовать для диагностики неоднозначных случаев.
+3. Передать факты подтверждённых турниров выбранного дивизиона в текущий канонический агрегатор с теми же правилами нормализации, расчёта мест и побед. Игры и визиты не входят в этот турнирный режим. Применить лимит мест после агрегации. При неизвестных или конфликтующих связях сообщить, что полный результат периода недоступен. Полностью сопоставленный период без турниров выбранного дивизиона возвращает пустой результат.
+4. Перед реализацией провести разрешённую сверку покрытия по станции и периоду. Проверить на синтетических данных игрока в двух дивизионах, одинаковое название при разных ключах, чужую станцию, отсутствующую и неоднозначную связь, пустой период и прежний ответ без фильтра.
+
+По исходникам возможность сопоставления подтверждена условно. Полнота идентификаторов и наличие пригодных кодов дивизионов в сохранённых турнирах остаются непроверенными. В этой поставке режим фильтрации не реализован.
+
 ## Checks and recovery
 
 - `npm run test:community-results-export`
@@ -45,6 +69,6 @@ Week/custom calculation is on demand and is never persisted or added to the work
 
 Browser rehearsal covers all four periods, a real Figma PNG, loading/error/empty/mismatched/stale responses, 390px layout, Escape, focus restoration and unmount. No production access is implied.
 
-`PHAB_TEST_SCRATCH=/absolute/owned/scratch node test/community-results-templates.browser.mjs` additionally produces three real 1080×1350 PNGs and an overview, checks canonical pagination at 1/2/3/10/11/23/50 rows, removes sample/unsupported metadata, verifies literal/injection-like player text, numeric fit, all supplied fonts/logos, and absence of external requests. Chromium is exercised; other browser engines are not certified by this rehearsal.
+`PHAB_TEST_SCRATCH=/absolute/owned/scratch node test/community-results-templates.browser.mjs` additionally produces four real 1080×1350 PNGs and an overview, checks canonical pagination at 1/2/3/10/11/23/50 rows and first-place highlighting, removes sample/unsupported metadata, verifies literal/injection-like player text, numeric fit, all supplied fonts/logos, and absence of external requests. Chromium is exercised; other browser engines are not certified by this rehearsal.
 
 Stop signal: source/version mismatch, partial generation, permission denial or missing canonical data. Stop method: refuse export and keep download disabled; retry after the existing rating worker publishes a complete generation. No recalculation, index creation, migration, backfill, Node-RED import, database repair or deployment is part of this feature. Reverting this focused source change removes the feature without data rollback. Merge/deploy require separate authority.
