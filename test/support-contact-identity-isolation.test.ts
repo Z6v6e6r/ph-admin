@@ -1,4 +1,7 @@
 import * as assert from 'node:assert/strict';
+import { ValidationPipe } from '@nestjs/common';
+import { ConfirmMaxStationContactDto } from '../src/support/dto/confirm-max-station-contact.dto';
+import { SupportController } from '../src/support/support.controller';
 import { SupportConnectorRegistry } from '../src/support/connectors/support-connector.registry';
 import { SupportClientLookupQuery, SupportPersistedState, SupportPersistenceService } from '../src/support/support-persistence.service';
 import { SupportService } from '../src/support/support.service';
@@ -58,7 +61,78 @@ function service(persistence: Persistence) {
   return new SupportService(persistence as unknown as SupportPersistenceService, registry, replies as never);
 }
 
+async function checkStationContact() {
+  const persistence = new Persistence();
+  const current = service(persistence);
+  const controller = new SupportController(current);
+  const phone = '70000000006';
+  const ingressToken = 'fixture-legacy-ingress-credential';
+  const contactToken = 'fixture-station-contact-credential';
+  const previous = process.env.SUPPORT_MAX_STATION_CONTACT_TOKEN;
+  const previousIngressToken = process.env.SUPPORT_INTEGRATION_TOKEN;
+  const raw = {
+    externalUserId: '123',
+    externalChatId: '456',
+    externalMessageId: 'max-contact-' + 'a'.repeat(64),
+    phone
+  };
+  const validation = new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true });
+  const request = (body: object) => validation.transform(body, { type: 'body', metatype: ConfirmMaxStationContactDto });
+  const status = (expected: number) => (error: unknown) =>
+    (error as { getStatus(): number }).getStatus() === expected;
+  try {
+    process.env.SUPPORT_INTEGRATION_TOKEN = ingressToken;
+    delete process.env.SUPPORT_MAX_STATION_CONTACT_TOKEN;
+    await assert.rejects(controller.confirmMaxStationContact(contactToken, raw), status(503));
+    process.env.SUPPORT_MAX_STATION_CONTACT_TOKEN = contactToken;
+    await assert.rejects(controller.confirmMaxStationContact(ingressToken, raw), status(403));
+    await assert.rejects(request({ ...raw, selectedStationId: 'foreign' }), status(400));
+    await assert.rejects(request({ ...raw, phone: '+123' }), status(400));
+    assert.equal(persistence.state.clients.length, 0);
+
+    const pending = await current.ingestEvent({ connector: SupportConnectorRoute.MAX_BOT,
+      externalUserId: raw.externalUserId, externalChatId: raw.externalChatId, text: 'Fixture support request' });
+    assert.equal(pending.client.authStatus, SupportClientAuthStatus.UNVERIFIED);
+    const dto = await request(raw);
+    const confirmed = await controller.confirmMaxStationContact(contactToken, dto);
+    assert.equal(confirmed.clientId, pending.client.id);
+    assert.equal(confirmed.dialogId, pending.dialog.id);
+    assert.ok(confirmed.messageId);
+    const client = persistence.state.clients.find(row => row.id === confirmed.clientId);
+    assert.equal(client?.authStatus, SupportClientAuthStatus.VERIFIED);
+    assert.equal(client?.primaryPhone, phone);
+    assert.equal(client?.currentStationId, undefined);
+    assert.equal(persistence.state.dialogs.find(row => row.id === confirmed.dialogId)?.authStatus,
+      SupportClientAuthStatus.VERIFIED);
+    assert.deepEqual(await controller.confirmMaxStationContact(contactToken, dto), confirmed);
+    assert.equal(persistence.state.messages.filter(row => row.externalMessageId === raw.externalMessageId).length, 1);
+
+    const snapshot = structuredClone(persistence.state);
+    await assert.rejects(controller.confirmMaxStationContact(contactToken, {
+      ...raw, externalUserId: '987', externalChatId: '654', externalMessageId: 'max-contact-' + 'b'.repeat(64)
+    }), status(409));
+    await assert.rejects(controller.confirmMaxStationContact(contactToken, {
+      ...raw, phone: '70000000007', externalMessageId: 'max-contact-' + 'c'.repeat(64)
+    }), status(409));
+    assert.deepEqual(persistence.state, snapshot);
+
+    const firstContact = await controller.confirmMaxStationContact(contactToken, {
+      externalUserId: '555', externalChatId: '666', phone: '70000000008',
+      externalMessageId: 'max-contact-' + 'd'.repeat(64)
+    });
+    assert.notEqual(firstContact.clientId, confirmed.clientId);
+    assert.equal(persistence.state.clients.length, 2);
+  } finally {
+    if (previous === undefined) delete process.env.SUPPORT_MAX_STATION_CONTACT_TOKEN;
+    else process.env.SUPPORT_MAX_STATION_CONTACT_TOKEN = previous;
+    if (previousIngressToken === undefined) delete process.env.SUPPORT_INTEGRATION_TOKEN;
+    else process.env.SUPPORT_INTEGRATION_TOKEN = previousIngressToken;
+    current.onModuleDestroy();
+  }
+}
+
 async function main() {
+  await checkStationContact();
   const persistence = new Persistence();
   const current = service(persistence);
   const aPhone = '70000000001';
