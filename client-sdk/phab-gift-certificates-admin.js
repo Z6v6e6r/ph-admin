@@ -11,6 +11,9 @@
   ];
   var REQUIRED_STEPS = ['DESIGN', 'DENOMINATION', 'REVIEW'];
   var mounted = false;
+  var previewBridge = global.__PHAB_GIFT_PREVIEW_EDITOR__ === true;
+  var previewAdminRoot = '/api/ui/gift-preview-admin';
+  var previewMediaBase = '/giftcard-preview';
 
   function escapeHtml(value) {
     return String(value === null || value === undefined ? '' : value)
@@ -105,7 +108,7 @@
     var baseUrl = String(config.notificationApiBaseUrl || '').replace(/\/+$/, '');
     var tenantKey = encodeURIComponent(String(config.notificationTenantKey || 'local-padel'));
     var userRoot = baseUrl + '/user/api/v1/' + tenantKey;
-    var adminRoot = baseUrl + '/admin/api/v1/' + tenantKey;
+    var adminRoot = previewBridge ? previewAdminRoot : baseUrl + '/admin/api/v1/' + tenantKey;
     var accessToken = '';
 
     function headers(extra) {
@@ -139,6 +142,7 @@
     }
 
     async function refresh() {
+      if (previewBridge) return request(adminRoot + '/session', { headers: headers() });
       var session = await request(userRoot + '/auth/session/refresh', {
         method: 'POST',
         headers: headers({
@@ -161,7 +165,7 @@
           body: body === undefined ? undefined : JSON.stringify(body)
         });
       } catch (error) {
-        if (error && error.status === 401 && allowRefresh !== false) {
+        if (!previewBridge && error && error.status === 401 && allowRefresh !== false) {
           await refresh();
           return adminRequest(path, method, body, false);
         }
@@ -174,7 +178,7 @@
         try {
           return await refresh();
         } catch (error) {
-          if (error && (error.status === 401 || error.status === 403)) return null;
+          if (!previewBridge && error && (error.status === 401 || error.status === 403)) return null;
           throw error;
         }
       },
@@ -229,7 +233,7 @@
             body: file
           });
         } catch (error) {
-          if (error && error.status === 401) {
+          if (!previewBridge && error && error.status === 401) {
             await refresh();
             return this.uploadMedia(file);
           }
@@ -283,12 +287,14 @@
       global.setTimeout(mount, 50);
       return;
     }
-    if (!config.notificationApiBaseUrl) return;
+    if (!previewBridge && !config.notificationApiBaseUrl) return;
     mounted = true;
     ensureStyles();
 
     var api = createApi(config);
-    var mediaBaseUrl = String(config.notificationApiBaseUrl || '').replace(/\/+$/, '');
+    var mediaBaseUrl = previewBridge
+      ? previewMediaBase
+      : String(config.notificationApiBaseUrl || '').replace(/\/+$/, '');
     var state = {
       session: null,
       challengeId: '',
@@ -406,6 +412,14 @@
     }
 
     function renderAuth() {
+      if (previewBridge) {
+        section.innerHTML =
+          '<div class="phab-gift-shell"><section class="phab-gift-card phab-gift-auth">' +
+          '<h3>Тестовая витрина на 147</h3>' +
+          '<p role="status">' + escapeHtml(state.error || 'Для управления каталогом войдите в ЦУП с правом администратора.') + '</p>' +
+          '<a href="/api/ui/admin">Открыть ЦУП</a></section></div>';
+        return;
+      }
       section.innerHTML =
         '<div class="phab-gift-shell"><section class="phab-gift-card phab-gift-auth">' +
         '<h3>Подключение PadlHub Admin API</h3>' +
@@ -536,7 +550,9 @@
           '</div></section></div>';
       }
       section.innerHTML =
-        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2>Подарочные сертификаты</h2><p>Управляйте дизайнами, номиналами и правилами витрины.</p></div><div class="phab-gift-toolbar">' +
+        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2>Подарочные сертификаты</h2><p>' + (previewBridge
+          ? 'Изменения публикуются в тестовую витрину на 147.'
+          : 'Управляйте дизайнами, номиналами и правилами витрины.') + '</p></div><div class="phab-gift-toolbar">' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-preview>◉ Предпросмотр</button>' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-view="settings">⚙ Настройки</button>' + action + '</div></header>' +
         '<section class="phab-gift-card phab-gift-status"><span class="phab-gift-status-icon">✓</span><div class="phab-gift-status-copy"><strong>' +
