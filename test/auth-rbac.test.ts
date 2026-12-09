@@ -1,4 +1,7 @@
 import * as assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
+import { AuthController } from '../src/auth/auth.controller';
 import { AuthPersistenceService } from '../src/auth/auth-persistence.service';
 import { AuthService } from '../src/auth/auth.service';
 import { getStationScopeForPermission } from '../src/common/rbac/permissions';
@@ -245,6 +248,75 @@ async function main(): Promise<void> {
       { allowHeaderFallback: false }
     );
     assert.equal(resolved.source, 'anonymous', 'disabled users must lose access immediately');
+    const certificateKeys = {
+      check: 'gift-certificates:check',
+      activate: 'gift-certificates:activate',
+      configure: 'gift-certificates:configure',
+      analytics: 'gift-certificates:analytics:read'
+    };
+    const auth = new AuthController(service);
+    const adminSdk = readFileSync('client-sdk/phab-admin-panel.js', 'utf8');
+    for (const key of Object.values(certificateKeys)) {
+      assert.ok(auth.permissions().catalog.some(({ key: registered }) => registered === key));
+      assert.ok(adminSdk.includes(`['${key}',`), `Missing ${key} in the role editor`);
+    }
+    const noCertificateAccess = { check: false, activate: false, configure: false, analytics: false };
+    const certificateRole = await service.createAdminRole({
+      id: 'gift-checker', name: 'Проверка сертификатов', permissions: [certificateKeys.check]
+    }, superAdmin.user);
+    const certificateUser = await service.createAdminUser({
+      login: 'gift_checker', password: 'GiftChecker123', roleIds: [certificateRole.id]
+    }, superAdmin.user);
+    const certificateLogin = await service.login('gift_checker', 'GiftChecker123');
+    const certificateRequest = { headers: { cookie: `phab_admin_token=${certificateLogin.accessToken}` } } as never;
+    assert.deepEqual(await auth.giftCertificateAccess(certificateRequest), {
+      actorId: certificateUser.id, access: { ...noCertificateAccess, check: true }
+    });
+    const adminRequest = { headers: { cookie: `phab_admin_token=${superAdmin.accessToken}` } } as never;
+    assert.deepEqual((await auth.giftCertificateAccess(adminRequest)).access, {
+      check: true, activate: true, configure: true, analytics: true
+    });
+    await assert.rejects(() => auth.giftCertificateAccess({
+      headers: { 'x-user-role': 'SUPER_ADMIN' }
+    } as never), UnauthorizedException);
+
+    // Every request re-reads the role even under the same signed cookie.
+    for (const [grant, key] of Object.entries(certificateKeys)) {
+      await persistence.upsertRole({ ...certificateRole, permissions: [key] });
+      assert.deepEqual((await auth.giftCertificateAccess(certificateRequest)).access, {
+        ...noCertificateAccess, [grant]: true
+      });
+    }
+    await persistence.upsertRole({ ...certificateRole, permissions: [certificateKeys.activate], stationIds: ['Butovo'] });
+    assert.deepEqual((await auth.giftCertificateAccess(certificateRequest)).access, noCertificateAccess);
+    await persistence.upsertRole({ ...certificateRole, permissions: [certificateKeys.activate] });
+    await persistence.upsertUser({
+      ...(await persistence.findUserById(certificateUser.id))!, stationIds: ['Butovo']
+    });
+    assert.deepEqual((await auth.giftCertificateAccess(certificateRequest)).access, noCertificateAccess);
+    const delegationPermissions = [certificateKeys.activate, 'access:manage', 'admin-users:write'];
+    await persistence.upsertRole({ ...certificateRole, permissions: delegationPermissions });
+    const certificateRecord = (await persistence.findUserById(certificateUser.id))!;
+    await persistence.upsertUser({ ...certificateRecord, stationIds: [] });
+    const delegator = (await service.resolveUserFromRequest(certificateRequest)).user!;
+    const roleInput = { id: 'gift-activator', name: 'Активация сертификатов', permissions: [certificateKeys.activate] };
+    const activationRole = await service.createAdminRole(roleInput, delegator);
+    const stationOperator = await service.createAdminUser({
+      login: 'gift_station_operator', password: 'GiftStation123', roleIds: [activationRole.id], stationIds: ['Butovo']
+    }, delegator);
+    await persistence.upsertRole({ ...certificateRole, permissions: delegationPermissions, stationIds: ['Butovo'] });
+    await assert.rejects(() => service.createAdminRole({ ...roleInput, id: 'gift-activator-other' }, delegator), ForbiddenException);
+    await assert.rejects(() => service.updateAdminRole(activationRole.id, { stationIds: [] }, delegator), ForbiddenException);
+    await assert.rejects(() => service.createAdminUser({
+      login: 'gift_tenant_operator', password: 'GiftTenant123', roleIds: [activationRole.id]
+    }, delegator), ForbiddenException);
+    await assert.rejects(() => service.updateAdminUser(stationOperator.id, { stationIds: [] }, delegator), ForbiddenException);
+    await assert.rejects(() => service.createAdminRole({
+      ...roleInput, id: 'gift-header-activator'
+    }, { ...superAdmin.user, authSource: 'headers' }), ForbiddenException);
+
+    await persistence.deleteUser(certificateUser.id);
+    await assert.rejects(() => auth.giftCertificateAccess(certificateRequest), UnauthorizedException);
     assert.ok(persistence.audit.some((entry) => entry.action === 'ROLE_CREATED'));
     assert.ok(persistence.audit.some((entry) => entry.action === 'ADMIN_USER_UPDATED'));
     console.log('Auth RBAC persistence test passed');

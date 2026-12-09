@@ -416,7 +416,7 @@
         section.innerHTML =
           '<div class="phab-gift-shell"><section class="phab-gift-card phab-gift-auth">' +
           '<h3>Тестовая витрина на 147</h3>' +
-          '<p role="status">' + escapeHtml(state.error || 'Для управления каталогом войдите в ЦУП с правом администратора.') + '</p>' +
+          '<p role="status">' + escapeHtml(state.error || 'Для работы с сертификатами войдите в ЦУП.') + '</p>' +
           '<a href="/api/ui/admin">Открыть ЦУП</a></section></div>';
         return;
       }
@@ -770,6 +770,11 @@
       try {
         state.session = await api.restoreSession();
         if (!state.session) {
+          renderAuth();
+          return;
+        }
+        if (previewBridge && state.session.access?.configure !== true) {
+          state.error = 'У вашей роли ЦУП нет доступа к настройкам сертификатов.';
           renderAuth();
           return;
         }
