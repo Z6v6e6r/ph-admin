@@ -563,7 +563,7 @@
         '<button class="phab-gift-btn secondary" type="button" data-gift-remove-denomination="' + index + '">Удалить</button></div></article>';
     }
 
-    function renderJournal() {
+    function renderJournal(focusSelector) {
       var journal = state.journal;
       var page = journal.page;
       var history = journal.history;
@@ -576,7 +576,7 @@
           '<th scope="col">Чек</th></tr></thead><tbody>' +
           page.items.map(purchaseAttemptHtml).join('') + '</tbody></table></div>';
       section.innerHTML =
-        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2>Попытки покупки</h2>' +
+        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2 tabindex="-1" data-gift-journal-title>Попытки покупки</h2>' +
         '<p>Тестовая витрина подарочных сертификатов</p></div><div class="phab-gift-toolbar">' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-back-to-catalog>К каталогу</button>' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-journal-refresh' +
@@ -591,17 +591,27 @@
       section.querySelector('[data-gift-back-to-catalog]').addEventListener('click', function () {
         state.view = 'designs';
         renderEditor();
+        section.querySelector('[data-gift-view="journal"]').focus();
       });
       section.querySelector('[data-gift-journal-refresh]').addEventListener('click', function () {
-        void loadJournal(history);
+        void loadJournal(history, '[data-gift-journal-refresh]');
       });
       var back = section.querySelector('[data-gift-journal-back]');
       var next = section.querySelector('[data-gift-journal-next]');
-      if (back) back.addEventListener('click', function () { void loadJournal(history.slice(0, -1)); });
-      if (next) next.addEventListener('click', function () { void loadJournal(history.concat(page.nextCursor)); });
+      if (back) back.addEventListener('click', function () {
+        void loadJournal(history.slice(0, -1), '[data-gift-journal-back]');
+      });
+      if (next) next.addEventListener('click', function () {
+        void loadJournal(history.concat(page.nextCursor), '[data-gift-journal-next]');
+      });
+      if (focusSelector) {
+        var control = section.querySelector(focusSelector);
+        var target = control && !control.disabled ? control : section.querySelector('[data-gift-journal-title]');
+        target.focus({ preventScroll: true });
+      }
     }
 
-    async function loadJournal(history) {
+    async function loadJournal(history, focusSelector) {
       var journal = state.journal;
       if (journal.loading) {
         renderJournal();
@@ -619,7 +629,11 @@
         journal.error = error.message || 'Не удалось загрузить попытки покупки.';
       } finally {
         journal.loading = false;
-        if (state.view === 'journal') renderJournal();
+        if (state.view === 'journal') {
+          renderJournal(section.classList.contains('phab-gift-section')
+            ? focusSelector || '[data-gift-journal-title]'
+            : '');
+        }
       }
     }
 
