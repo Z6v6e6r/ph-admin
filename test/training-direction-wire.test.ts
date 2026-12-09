@@ -137,8 +137,10 @@ async function main(): Promise<void> {
         assert.equal(legacyResult.code, 'ELIGIBLE');
         msg.payload = legacyResult;
         assert.equal(consumer.levelGroupReadResult(ctx).status, 503);
-        for (const patch of [{ targetScope: 'TYPE' }, { targetScope: undefined }, { requestId: 'other' },
-          { tenantId: 'other' }, { typeId: 839 }, { directionId: 3137 }]) {
+        // The exact LK consumer fences the bound identity fields it reads; it does
+        // not consume the producer's targetScope echo, so do not assert that here.
+        for (const patch of [{ requestId: 'other' }, { tenantId: 'other' }, { typeId: 839 },
+          { directionId: 3137 }]) {
           msg.payload = { ...result, ...patch };
           assert.equal(consumer.levelGroupReadResult(ctx).status, 503);
         }
