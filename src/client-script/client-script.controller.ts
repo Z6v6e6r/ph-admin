@@ -50,6 +50,14 @@ export class ClientScriptController {
     response.sendFile(filePath);
   }
 
+  @Get('gift-certificate-amount.woff2')
+  streamGiftCertificateAmountFont(@Res() response: Response): void {
+    const built = this.resolveScriptFile('gift-certificate-amount.woff2');
+    const source = join(process.cwd(), 'assets', 'community-results-templates', 'fonts', 'InterDisplay-Medium.woff2');
+    response.setHeader('Content-Type', 'font/woff2');
+    response.sendFile(existsSync(built) ? built : source);
+  }
+
   @Get('referral-links-admin.js')
   streamReferralLinksAdmin(@Res() response: Response): void {
     const filePath = this.resolveScriptFile('phab-referral-links-admin.js');
