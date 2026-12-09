@@ -73,6 +73,7 @@ export class AuthService implements OnModuleInit {
   private readonly usersByLogin = new Map<string, AdminUserRecord>();
   private readonly usersById = new Map<string, AdminUserRecord>();
   private readonly rolesById = new Map<string, AdminRoleDefinition>();
+  private configuredUsersOnEmptyStore = false;
 
   constructor(private readonly persistence: AuthPersistenceService) {}
 
@@ -365,7 +366,7 @@ export class AuthService implements OnModuleInit {
 
   async resolveUserFromRequest(
     request: Request,
-    options: { allowHeaderFallback?: boolean } = {}
+    options: { allowHeaderFallback?: boolean; requireCurrentAccess?: boolean } = {}
   ): Promise<AuthResolvedUser> {
     const authorizationCredential = this.extractAuthorizationCredential(request);
     const cookieCredential = this.extractCookieCredential(request);
@@ -393,8 +394,9 @@ export class AuthService implements OnModuleInit {
     if (token) {
       const payload = this.verifyToken(token);
       if (payload) {
-        const persisted = await this.findActiveUserById(payload.sub);
+        const persisted = await this.findActiveUserById(payload.sub, options.requireCurrentAccess);
         if (persisted) {
+          if (options.requireCurrentAccess) await this.refreshRolesFromPersistence(true);
           return { user: this.toRequestUser(persisted, 'token'), source: 'token' };
         }
       }
@@ -476,6 +478,7 @@ export class AuthService implements OnModuleInit {
           await this.persistence.seedUsers(envUsers);
           this.logger.warn(`Seeded admin users to MongoDB: ${envUsers.length}`);
         } else {
+          this.configuredUsersOnEmptyStore = true;
           this.logger.log(
             `Loaded admin users from ADMIN_AUTH_USERS_JSON without production bootstrap writes: ${envUsers.length}`
           );
@@ -511,17 +514,17 @@ export class AuthService implements OnModuleInit {
     }
   }
 
-  private async refreshRolesFromPersistence(): Promise<void> {
+  private async refreshRolesFromPersistence(includeEmpty = false): Promise<void> {
     if (!this.persistence.isEnabled()) {
       return;
     }
     const roles = await this.persistence.loadRoles();
-    if (roles.length > 0) {
+    if (includeEmpty || roles.length > 0) {
       this.setRoles(roles);
     }
   }
 
-  private async findActiveUserById(id: string): Promise<AdminUserRecord | null> {
+  private async findActiveUserById(id: string, requirePersisted = false): Promise<AdminUserRecord | null> {
     const normalizedId = String(id).trim();
     if (!normalizedId) {
       return null;
@@ -529,9 +532,19 @@ export class AuthService implements OnModuleInit {
     if (this.persistence.isEnabled()) {
       const persisted = await this.persistence.findUserById(normalizedId);
       if (persisted) {
+        this.configuredUsersOnEmptyStore = false;
         const normalized = this.normalizeUserRecord(persisted);
         this.storeUser(normalized);
         return normalized.active ? normalized : null;
+      }
+      if (requirePersisted) {
+        // Production may explicitly start from configured accounts when the store is empty.
+        // A missing stored account must otherwise never fall back to a cache of old grants.
+        if (!this.configuredUsersOnEmptyStore) return null;
+        if ((await this.persistence.loadUsers()).length > 0) {
+          this.configuredUsersOnEmptyStore = false;
+          return null;
+        }
       }
     }
     const inMemory = this.usersById.get(normalizedId);

@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { createHmac, randomUUID } from 'crypto';
+import { createHash, createHmac, randomUUID } from 'crypto';
 
 /**
  * Server-side bridge to the PadlHub admin API for the two CUP blocks that used to demand a second
@@ -14,6 +14,7 @@ import { createHmac, randomUUID } from 'crypto';
  */
 
 export const PADLHUB_ADMIN_PROXY_PREFIX = '/api/ui/padlhub-admin';
+const GIFT_DELEGATION_VERSION = 'cupgiftv1';
 
 export interface ForwardRequest {
   readonly method: 'GET' | 'POST' | 'PATCH' | 'PUT';
@@ -23,6 +24,7 @@ export interface ForwardRequest {
   readonly contentType?: string;
   readonly idempotencyKey?: string;
   readonly body?: Buffer;
+  readonly giftOperatorId?: string;
 }
 
 export interface ForwardResponse {
@@ -49,6 +51,7 @@ export class PadlhubAdminProxyService {
     .trim()
     .replace(/\/+$/, '');
   private readonly token = String(process.env.PADLHUB_ADMIN_DELEGATION_TOKEN ?? '').trim();
+  private readonly giftToken = String(process.env.PADLHUB_GIFT_CATALOG_DELEGATION_TOKEN ?? '').trim();
   private readonly tenantKey = String(process.env.PADLHUB_NOTIFICATION_TENANT_KEY ?? '').trim();
   private readonly timeoutMs = this.resolveTimeout();
 
@@ -58,6 +61,11 @@ export class PadlhubAdminProxyService {
    */
   get enabled(): boolean {
     return this.baseUrl.length > 0 && this.token.length > 0 && this.tenantKey.length > 0;
+  }
+
+  get giftCatalogEnabled(): boolean {
+    return this.baseUrl.length > 0 && this.tenantKey.length > 0 &&
+      this.giftToken.length >= 32 && this.giftToken !== this.token;
   }
 
   /** The single tenant this container may act for; the delegation credential is scoped to it. */
@@ -75,12 +83,19 @@ export class PadlhubAdminProxyService {
   }
 
   async forward(input: ForwardRequest): Promise<ForwardResponse> {
-    if (!this.enabled) {
+    if (input.giftOperatorId ? !this.giftCatalogEnabled : !this.enabled) {
       throw new Error('PADLHUB_ADMIN_PROXY_NOT_CONFIGURED');
     }
     // Correlation is a server fact: a browser-supplied value would let a caller blur two operations
     // together in the LK2 audit trail.
     const correlationId = randomUUID();
+    // LK2 audits under the integration actor. Keep command deduplication scoped to the CUP user.
+    const idempotencyKey = input.giftOperatorId && input.idempotencyKey
+      ? 'cup-gift:' + createHash('sha256').update(JSON.stringify([input.giftOperatorId, input.idempotencyKey])).digest('hex')
+      : input.idempotencyKey;
+    const assertion = input.giftOperatorId
+      ? this.giftDelegationAssertion(input, correlationId, idempotencyKey)
+      : this.delegationAssertion();
     const url =
       this.baseUrl +
       '/admin/api/v1/' +
@@ -96,18 +111,23 @@ export class PadlhubAdminProxyService {
           Accept: 'application/json',
           'X-App-Platform': 'cup-admin',
           'X-Correlation-ID': correlationId,
-          Authorization: `Bearer ${this.delegationAssertion()}`,
+          Authorization: `Bearer ${assertion}`,
           ...(input.contentType ? { 'Content-Type': input.contentType } : {}),
-          ...(input.idempotencyKey ? { 'Idempotency-Key': input.idempotencyKey } : {}),
+          ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
         },
         // A Node Buffer is a valid request body at runtime; the DOM typing only accepts BodyInit.
         ...(input.body === undefined ? {} : { body: input.body as unknown as BodyInit }),
         signal: controller.signal,
+        ...(input.giftOperatorId ? { redirect: 'error' as const } : {}),
       });
+      const contentType = response.headers.get('content-type');
+      if (input.giftOperatorId && !/^application\/json(?:\s*;|$)/i.test(contentType ?? '')) {
+        throw new Error('PADLHUB_GIFT_CATALOG_EXPECTED_JSON');
+      }
       const body = Buffer.from(await response.arrayBuffer());
       return {
         status: response.status,
-        contentType: response.headers.get('content-type') ?? 'application/json',
+        contentType: contentType ?? 'application/json',
         body,
         correlationId,
       };
@@ -133,6 +153,16 @@ export class PadlhubAdminProxyService {
       .update(`cupv1\n${this.tenantKey}\n${issuedAtMs}`)
       .digest('hex');
     return `cupv1.${issuedAtMs}.${mac}`;
+  }
+
+  private giftDelegationAssertion(input: ForwardRequest, correlationId: string, idempotencyKey?: string): string {
+    const issuedAt = String(Date.now());
+    const bodyHash = createHash('sha256').update(input.body ?? '').digest('hex');
+    const mac = createHmac('sha256', this.giftToken).update(JSON.stringify([
+      GIFT_DELEGATION_VERSION, this.tenantKey, issuedAt, input.method, input.path,
+      correlationId, idempotencyKey ?? '', input.contentType ?? '', bodyHash
+    ])).digest('hex');
+    return `${GIFT_DELEGATION_VERSION}.${issuedAt}.${mac}`;
   }
 
   private resolveTimeout(): number {

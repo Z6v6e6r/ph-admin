@@ -72,9 +72,13 @@ function parseAdminConfig(html: string): Record<string, unknown> {
 
 async function main(): Promise<void> {
   let resolvedUser: any = piterAdmin;
+  let giftAccessUnavailable = false;
   const authService = {
     isEnabled: () => true,
-    resolveUserFromRequest: async () => ({ user: resolvedUser, source: 'token' as const }),
+    resolveUserFromRequest: async (_: Request, options: { requireCurrentAccess?: boolean }) => {
+      if (options.requireCurrentAccess && giftAccessUnavailable) throw new Error('test role store unavailable');
+      return { user: resolvedUser, source: 'token' as const };
+    },
     hasStaffAccess: () => true
   } as unknown as AuthService;
   const controller = new UiController(authService);
@@ -102,6 +106,36 @@ async function main(): Promise<void> {
   assert.equal(panelCapture.getHeader('cache-control'), 'private, no-store');
   assert.equal(panelCapture.getHeader('referrer-policy'), 'no-referrer');
   assert.equal(panelCapture.getHeader('vary'), 'Cookie, Authorization');
+  assert.equal(config.giftCertificateAdmin, undefined);
+
+  process.env.PADLHUB_NOTIFICATION_API_BASE_URL = 'https://catalog.test';
+  process.env.PADLHUB_NOTIFICATION_TENANT_KEY = 'local-padel';
+  process.env.PADLHUB_GIFT_CATALOG_DELEGATION_TOKEN = 'separate-gift-delegation-fixture-credential';
+  try {
+    resolvedUser = {
+      ...piterAdmin,
+      roles: [],
+      permissions: ['gift-certificates:manage'],
+      permissionStationScopes: { 'gift-certificates:manage': null }
+    };
+    const giftCapture = createResponseCapture();
+    await controller.adminPanel(createRequest(), giftCapture.response, {
+      notificationApiBaseUrl: 'https://other.test', notificationTenantKey: 'other-tenant'
+    });
+    assert.deepEqual(parseAdminConfig(giftCapture.getHtml()).giftCertificateAdmin, {
+      tenantKey: 'local-padel', mediaBaseUrl: 'https://catalog.test', read: true, manage: true, publish: false
+    });
+    assert.doesNotMatch(giftCapture.getHtml(), /separate-gift-delegation-fixture-credential/);
+    giftAccessUnavailable = true;
+    const unavailableGiftCapture = createResponseCapture();
+    await controller.adminPanel(createRequest(), unavailableGiftCapture.response, {});
+    assert.equal(unavailableGiftCapture.getRedirect(), null);
+    assert.equal(parseAdminConfig(unavailableGiftCapture.getHtml()).giftCertificateAdmin, undefined);
+  } finally {
+    delete process.env.PADLHUB_NOTIFICATION_API_BASE_URL;
+    delete process.env.PADLHUB_NOTIFICATION_TENANT_KEY;
+    delete process.env.PADLHUB_GIFT_CATALOG_DELEGATION_TOKEN;
+  }
 
   resolvedUser = {
     id: 'manager-revoked',

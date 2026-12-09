@@ -101,140 +101,45 @@
     };
   }
 
-  function createApi(config) {
-    var baseUrl = String(config.notificationApiBaseUrl || '').replace(/\/+$/, '');
-    var tenantKey = encodeURIComponent(String(config.notificationTenantKey || 'local-padel'));
-    var userRoot = baseUrl + '/user/api/v1/' + tenantKey;
-    var adminRoot = baseUrl + '/admin/api/v1/' + tenantKey;
-    var accessToken = '';
+  function createApi(tenantKey) {
+    var adminRoot = '/api/ui/padlhub-admin/' + encodeURIComponent(tenantKey);
 
-    function headers(extra) {
-      return Object.assign(
-        {
-          Accept: 'application/json',
-          'X-App-Platform': 'cup-admin',
-          'X-App-Version': 'phab-cup-gift-local-0.1.0',
-          'X-Correlation-ID': operationId()
-        },
-        extra || {}
-      );
-    }
-
-    async function request(url, options) {
-      var response = await fetch(url, Object.assign({ credentials: 'include' }, options || {}));
-      var contentType = response.headers.get('content-type') || '';
-      var payload = contentType.indexOf('application/json') >= 0
-        ? await response.json().catch(function () { return null; })
-        : null;
-      if (!response.ok) {
-        var message = payload && payload.message
-          ? String(payload.message)
-          : 'PadlHub Admin API: HTTP ' + response.status;
-        var error = new Error(message);
-        error.status = response.status;
-        error.code = payload && payload.code ? String(payload.code) : '';
-        throw error;
-      }
-      return payload;
-    }
-
-    async function refresh() {
-      var session = await request(userRoot + '/auth/session/refresh', {
-        method: 'POST',
-        headers: headers({
-          'Idempotency-Key': operationId(),
-          'X-Session-Intent': 'refresh'
-        })
+    async function request(path, method, contentType, body) {
+      var headers = { Accept: 'application/json' };
+      if (contentType) headers['Content-Type'] = contentType;
+      if (method !== 'GET') headers['Idempotency-Key'] = operationId();
+      var response = await fetch(adminRoot + path, {
+        method: method, credentials: 'same-origin', headers: headers, body: body
       });
-      accessToken = session && session.accessToken ? String(session.accessToken) : '';
-      return session;
-    }
+      var isJson = (response.headers.get('content-type') || '').indexOf('application/json') >= 0;
+      var payload = isJson ? await response.json().catch(function () { return null; }) : null;
+      if (response.ok && payload) return payload;
 
-    async function adminRequest(path, method, body, allowRefresh) {
-      var requestHeaders = headers(body === undefined ? {} : { 'Content-Type': 'application/json' });
-      if (accessToken) requestHeaders.Authorization = 'Bearer ' + accessToken;
-      if (method !== 'GET') requestHeaders['Idempotency-Key'] = operationId();
-      try {
-        return await request(adminRoot + path, {
-          method: method || 'GET',
-          headers: requestHeaders,
-          body: body === undefined ? undefined : JSON.stringify(body)
-        });
-      } catch (error) {
-        if (error && error.status === 401 && allowRefresh !== false) {
-          await refresh();
-          return adminRequest(path, method, body, false);
-        }
-        throw error;
+      var message = payload && typeof payload.message === 'string' ? payload.message : '';
+      if (response.status === 401) {
+        message = payload && payload.code === 'AUTH_TOKEN_INVALID'
+          ? 'Подключение каталога сертификатов недоступно.'
+          : 'Сессия ЦУП истекла. Обновите страницу и войдите в ЦУП.';
       }
+      var error = new Error(message || 'Каталог сертификатов недоступен. Повторите попытку.');
+      error.status = response.status;
+      throw error;
     }
 
     return {
-      restoreSession: async function () {
-        try {
-          return await refresh();
-        } catch (error) {
-          if (error && (error.status === 401 || error.status === 403)) return null;
-          throw error;
-        }
-      },
-      requestCode: function (phone) {
-        return request(userRoot + '/auth/challenges', {
-          method: 'POST',
-          headers: headers({ 'Content-Type': 'application/json', 'Idempotency-Key': operationId() }),
-          body: JSON.stringify({ method: 'phone_otp', phone: phone })
-        });
-      },
-      verifyCode: async function (challengeId, code) {
-        var session = await request(
-          userRoot + '/auth/challenges/' + encodeURIComponent(challengeId) + '/verify',
-          {
-            method: 'POST',
-            headers: headers({ 'Content-Type': 'application/json', 'Idempotency-Key': operationId() }),
-            body: JSON.stringify({ code: code })
-          }
-        );
-        accessToken = session && session.accessToken ? String(session.accessToken) : '';
-        return session;
-      },
       getCatalog: function () {
-        return adminRequest('/gift-certificate-catalog', 'GET', undefined, true);
+        return request('/gift-certificate-catalog', 'GET');
       },
       saveDraft: function (expectedRevision, catalog) {
-        return adminRequest(
-          '/gift-certificate-catalog/draft',
-          'PUT',
-          { expectedRevision: expectedRevision, catalog: catalog },
-          true
-        );
+        return request('/gift-certificate-catalog/draft', 'PUT', 'application/json',
+          JSON.stringify({ expectedRevision: expectedRevision, catalog: catalog }));
       },
       publish: function (catalogId, expectedRevision) {
-        return adminRequest(
-          '/gift-certificate-catalog/draft/publish',
-          'POST',
-          { catalogId: catalogId, expectedRevision: expectedRevision },
-          true
-        );
+        return request('/gift-certificate-catalog/draft/publish', 'POST', 'application/json',
+          JSON.stringify({ catalogId: catalogId, expectedRevision: expectedRevision }));
       },
-      uploadMedia: async function (file) {
-        var requestHeaders = headers({
-          'Content-Type': file.type,
-          'Idempotency-Key': operationId()
-        });
-        if (accessToken) requestHeaders.Authorization = 'Bearer ' + accessToken;
-        try {
-          return await request(adminRoot + '/gift-certificate-media', {
-            method: 'POST',
-            headers: requestHeaders,
-            body: file
-          });
-        } catch (error) {
-          if (error && error.status === 401) {
-            await refresh();
-            return this.uploadMedia(file);
-          }
-          throw error;
-        }
+      uploadMedia: function (file) {
+        return request('/gift-certificate-media', 'POST', file.type, file);
       }
     };
   }
@@ -266,15 +171,16 @@
       '.phab-gift-settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.phab-gift-settings .phab-gift-card{padding:18px}.phab-gift-settings .phab-gift-card:last-child{grid-column:1/-1}.phab-gift-flow{display:flex;flex-wrap:wrap;gap:8px}.phab-gift-flow label{padding:8px 10px;border:1px solid rgba(51,0,32,.15);border-radius:10px;background:#faf9f7}' +
       '.phab-gift-actionbar{position:sticky;z-index:4;bottom:0;display:flex;align-items:center;gap:14px;padding:13px 16px;margin-top:0;border:1px solid rgba(51,0,32,.13);border-radius:16px;background:rgba(255,255,255,.96);box-shadow:0 -8px 24px rgba(51,0,32,.08);backdrop-filter:blur(10px)}.phab-gift-actionbar .phab-gift-note{min-width:0;flex:1}.phab-gift-actionbar .phab-gift-actions{margin:0;flex:0 0 auto}' +
       '.phab-gift-modal{position:fixed;z-index:10000;inset:0;display:grid;place-items:center;padding:20px;background:rgba(30,0,19,.48)}.phab-gift-modal-card{width:min(520px,100%);padding:18px;border-radius:18px;background:#fff;box-shadow:0 24px 80px rgba(20,0,13,.3)}' +
-      '.phab-gift-auth{max-width:620px;margin:50px auto;padding:18px}' +
       '@media(max-width:920px){.phab-gift-manager-grid{grid-template-columns:1fr}.phab-gift-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.phab-gift-settings{grid-template-columns:1fr}.phab-gift-settings .phab-gift-card:last-child{grid-column:auto}}' +
-      '@media(max-width:640px){.phab-gift-section{padding:16px 10px 88px}.phab-gift-page-head{flex-direction:column}.phab-gift-toolbar{justify-content:flex-start}.phab-gift-grid{grid-template-columns:1fr}.phab-gift-wide{grid-column:auto}.phab-gift-list{grid-template-columns:1fr}.phab-gift-actionbar{align-items:stretch;flex-direction:column;bottom:0}.phab-gift-actionbar .phab-gift-actions{width:100%}.phab-gift-actionbar .phab-gift-btn{flex:1}}';
+      '@media(max-width:640px){.phab-gift-section{padding:16px 10px 88px}.phab-gift-page-head{flex-direction:column}.phab-gift-toolbar{justify-content:flex-start}.phab-gift-status{display:grid;grid-template-columns:44px minmax(0,1fr);align-items:start}.phab-gift-badges{grid-column:2}.phab-gift-grid{grid-template-columns:1fr}.phab-gift-wide{grid-column:auto}.phab-gift-list{grid-template-columns:1fr}.phab-gift-actionbar{align-items:stretch;flex-direction:column;bottom:0}.phab-gift-actionbar .phab-gift-actions{width:100%}.phab-gift-actionbar .phab-gift-btn{flex:1}}';
     document.head.appendChild(style);
   }
 
   function mount() {
     if (mounted) return;
     var config = global.__PHAB_ADMIN_CONFIG__ || {};
+    var access = config.giftCertificateAdmin;
+    if (!access || !access.read) return;
     var root = document.querySelector(config.mountSelector || '#phab-admin-root');
     var tabs = root && root.querySelector('.phab-admin-tabs');
     var content = root && root.querySelector('.phab-admin-content');
@@ -283,15 +189,12 @@
       global.setTimeout(mount, 50);
       return;
     }
-    if (!config.notificationApiBaseUrl) return;
     mounted = true;
     ensureStyles();
 
-    var api = createApi(config);
-    var mediaBaseUrl = String(config.notificationApiBaseUrl || '').replace(/\/+$/, '');
+    var api = createApi(access.tenantKey);
+    var mediaBaseUrl = String(access.mediaBaseUrl || '').replace(/\/+$/, '');
     var state = {
-      session: null,
-      challengeId: '',
       catalog: defaultCatalog(),
       catalogId: '',
       revision: null,
@@ -393,37 +296,16 @@
       var save = section.querySelector('[data-gift-save]');
       var publish = section.querySelector('[data-gift-publish]');
       var status = section.querySelector('[data-gift-validation]');
-      if (save) save.disabled = Boolean(state.busy) || issues.length > 0;
+      if (save) save.disabled = !access.manage || Boolean(state.busy) || issues.length > 0;
       if (publish) {
-        publish.disabled = Boolean(state.busy) || !state.catalogId || state.revision === null || state.dirty || issues.length > 0;
+        publish.disabled = !access.publish || Boolean(state.busy) || !state.catalogId || state.revision === null || state.dirty || issues.length > 0;
       }
       if (status) {
-        status.textContent = state.error || state.message || (issues.length ? issues.join('\n') : 'Настройки готовы к сохранению.');
+        status.textContent = state.error || state.message || (issues.length ? issues.join('\n') : 'Настройки каталога готовы.');
         status.className = 'phab-gift-note' + (state.error || issues.length ? ' error' : '');
       }
       var draftBadge = section.querySelector('[data-gift-draft-badge]');
       if (draftBadge) draftBadge.textContent = state.dirty ? 'Есть изменения' : 'Черновик сохранён';
-    }
-
-    function renderAuth() {
-      section.innerHTML =
-        '<div class="phab-gift-shell"><section class="phab-gift-card phab-gift-auth">' +
-        '<h3>Подключение PadlHub Admin API</h3>' +
-        '<p>Для управления сертификатами нужна отдельная операторская сессия с правами каталога.</p>' +
-        '<div class="phab-gift-grid" style="margin-top:16px">' +
-        '<label class="phab-gift-field phab-gift-wide">Номер телефона<input type="tel" placeholder="+7 999 000-00-01" data-gift-phone></label>' +
-        (state.challengeId
-          ? '<label class="phab-gift-field phab-gift-wide">Код<input type="text" inputmode="numeric" maxlength="4" placeholder="0000" data-gift-code></label>'
-          : '') +
-        '</div><div class="phab-gift-actions"><button class="phab-gift-btn" type="button" data-gift-login>' +
-        (state.challengeId ? 'Войти' : 'Получить код') +
-        '</button></div>' +
-        '<div class="phab-gift-note' + (state.error ? ' error' : '') + '" style="margin-top:14px">' +
-        escapeHtml(state.error || state.message || 'Введите телефон локального оператора.') +
-        '</div></section></div>';
-      section.querySelector('[data-gift-login]').addEventListener('click', function () {
-        void login();
-      });
     }
 
     function audienceLabel(value) {
@@ -504,7 +386,7 @@
       var previewAmount = previewDenomination ? new Intl.NumberFormat('ru-RU').format(previewDenomination.amountMinor / 100) + ' ₽' : '— ₽';
       var previewCodeStyle = previewDesign ? ' style="left:' + Number(previewDesign.codeXPercent) + '%;top:' + Number(previewDesign.codeYPercent) + '%;bottom:auto"' : '';
       var previewAmountStyle = previewDesign ? ' style="left:' + Number(previewDesign.amountXPercent) + '%;top:' + Number(previewDesign.amountYPercent) + '%;right:auto;bottom:auto"' : '';
-      var action = state.view === 'designs'
+      var action = !access.manage ? '' : state.view === 'designs'
         ? '<button class="phab-gift-btn" type="button" data-gift-add-design>＋ Добавить дизайн</button>'
         : state.view === 'denominations'
           ? '<button class="phab-gift-btn" type="button" data-gift-add-denomination>＋ Добавить номинал</button>'
@@ -536,7 +418,9 @@
           '</div></section></div>';
       }
       section.innerHTML =
-        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2>Подарочные сертификаты</h2><p>Управляйте дизайнами, номиналами и правилами витрины.</p></div><div class="phab-gift-toolbar">' +
+        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2>Подарочные сертификаты</h2><p>' +
+        (access.manage || access.publish ? 'Дизайны, номиналы и правила витрины.' : 'Доступен просмотр каталога.') +
+        '</p></div><div class="phab-gift-toolbar">' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-preview>◉ Предпросмотр</button>' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-view="settings">⚙ Настройки</button>' + action + '</div></header>' +
         '<section class="phab-gift-card phab-gift-status"><span class="phab-gift-status-icon">✓</span><div class="phab-gift-status-copy"><strong>' +
@@ -549,10 +433,17 @@
         '<button class="phab-gift-tab' + (state.view === 'designs' ? ' active' : '') + '" type="button" data-gift-view="designs">Дизайны <strong>' + catalog.designs.length + '</strong></button>' +
         '<button class="phab-gift-tab' + (state.view === 'denominations' ? ' active' : '') + '" type="button" data-gift-view="denominations">Номиналы <strong>' + catalog.denominations.length + '</strong></button>' +
         '<button class="phab-gift-tab' + (state.view === 'settings' ? ' active' : '') + '" type="button" data-gift-view="settings">Настройки</button></div>' + managerContent + '</section>' +
-        '<footer class="phab-gift-actionbar"><div class="phab-gift-note" data-gift-validation></div><div class="phab-gift-actions">' +
-        '<button class="phab-gift-btn secondary" type="button" data-gift-save>Сохранить черновик</button><button class="phab-gift-btn" type="button" data-gift-publish>Опубликовать</button></div></footer>' +
+        (access.manage || access.publish ? '<footer class="phab-gift-actionbar"><div class="phab-gift-note" role="status" data-gift-validation></div><div class="phab-gift-actions">' +
+        (access.manage ? '<button class="phab-gift-btn secondary" type="button" data-gift-save>Сохранить черновик</button>' : '') +
+        (access.publish ? '<button class="phab-gift-btn" type="button" data-gift-publish>Опубликовать</button>' : '') +
+        '</div></footer>' : '') +
         (state.previewOpen ? '<div class="phab-gift-modal" data-gift-close-preview><section class="phab-gift-modal-card" role="dialog" aria-modal="true" aria-label="Предпросмотр сертификата"><div class="phab-gift-card-head"><div><h3>Первая страница сертификата</h3><p>На готовый дизайн наносятся только код и номинал по координатам выбранного фона.</p></div><button class="phab-gift-btn secondary" type="button" data-gift-close-preview>Закрыть</button></div><div class="phab-gift-certificate"' + previewStyle + '><span class="phab-gift-certificate-code"' + previewCodeStyle + '>FM15-NI*KZ4</span><span class="phab-gift-certificate-amount"' + previewAmountStyle + '>' + escapeHtml(previewAmount) + '</span></div></section></div>' : '') +
         '</div>';
+      if (!access.manage) {
+        section.querySelectorAll('input:not([data-gift-search]), select, [data-gift-remove-design], [data-gift-remove-denomination]').forEach(function (control) {
+          control.disabled = true;
+        });
+      }
       bindEditor();
       updateActionState();
     }
@@ -696,32 +587,11 @@
       if (publishButton) publishButton.addEventListener('click', function () { void publish(); });
     }
 
-    async function login() {
-      state.error = '';
-      try {
-        if (!state.challengeId) {
-          var phone = String(section.querySelector('[data-gift-phone]').value || '').trim();
-          if (!phone) throw new Error('Введите номер телефона.');
-          var challenge = await api.requestCode(phone);
-          state.challengeId = String(challenge.challengeId || '');
-          state.message = 'Код подготовлен. Введите четыре цифры.';
-          renderAuth();
-          return;
-        }
-        var code = String(section.querySelector('[data-gift-code]').value || '').replace(/\D/g, '').slice(0, 4);
-        if (code.length !== 4) throw new Error('Введите код из четырёх цифр.');
-        state.session = await api.verifyCode(state.challengeId, code);
-        state.challengeId = '';
-        await loadCatalog();
-      } catch (error) {
-        state.error = error && error.message ? error.message : 'Не удалось войти.';
-        renderAuth();
-      }
-    }
-
-    async function loadCatalog() {
+    async function ensureLoaded() {
+      if (state.loading || state.loaded) return;
       state.loading = true;
       state.error = '';
+      section.innerHTML = '<div class="phab-gift-shell"><div class="phab-gift-note" role="status">Загружаем каталог сертификатов…</div></div>';
       try {
         var response = await api.getCatalog();
         var source = response.draft || response.published;
@@ -731,40 +601,21 @@
         state.published = response.published || null;
         state.dirty = !source;
         state.loaded = true;
-        state.message = source ? 'Каталог загружен.' : 'Создан новый локальный черновик.';
+        state.message = source ? '' : 'Каталог ещё не настроен.';
         renderEditor();
       } catch (error) {
-        if (error && (error.status === 401 || error.status === 403)) {
-          state.session = null;
-          state.error = error.message || 'Недостаточно прав для каталога сертификатов.';
-          renderAuth();
-          return;
-        }
-        state.error = error && error.message ? error.message : 'Не удалось загрузить каталог.';
-        state.loaded = true;
-        renderEditor();
+        state.loaded = false;
+        section.innerHTML = '<div class="phab-gift-shell"><div class="phab-gift-note error" role="alert">' +
+          escapeHtml(error && error.message ? error.message : 'Не удалось загрузить каталог.') +
+          '</div><div class="phab-gift-actions"><button type="button" class="phab-gift-btn secondary" data-gift-retry>Повторить</button></div></div>';
+        section.querySelector('[data-gift-retry]').addEventListener('click', function () { void ensureLoaded(); });
       } finally {
         state.loading = false;
       }
     }
 
-    async function ensureLoaded() {
-      if (state.loading || state.loaded) return;
-      section.innerHTML = '<div class="phab-gift-shell"><div class="phab-gift-note">Подключаем PadlHub Admin API…</div></div>';
-      try {
-        state.session = await api.restoreSession();
-        if (!state.session) {
-          renderAuth();
-          return;
-        }
-        await loadCatalog();
-      } catch (error) {
-        state.error = error && error.message ? error.message : 'PadlHub Admin API недоступен.';
-        renderAuth();
-      }
-    }
-
     async function upload(index, file) {
+      if (!access.manage) return;
       state.busy = 'upload';
       state.error = '';
       state.message = 'Загружаем изображение…';
@@ -785,7 +636,7 @@
     }
 
     async function save() {
-      if (validationIssues().length) return;
+      if (!access.manage || validationIssues().length) return;
       state.busy = 'save';
       state.error = '';
       state.message = 'Сохраняем черновик…';
@@ -807,7 +658,7 @@
     }
 
     async function publish() {
-      if (!state.catalogId || state.revision === null || state.dirty) return;
+      if (!access.publish || !state.catalogId || state.revision === null || state.dirty) return;
       state.busy = 'publish';
       state.error = '';
       state.message = 'Публикуем витрину…';
