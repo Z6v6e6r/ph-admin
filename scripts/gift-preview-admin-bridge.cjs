@@ -8,6 +8,7 @@ const basePath = '/api/ui/gift-preview-admin';
 const previewAPI = 'http://127.0.0.1:53007/admin/api/v1/local-padel';
 const cupIdentityURL = 'http://127.0.0.1:3000/api/auth/me';
 const permissions = {
+  'GET /gift-certificate-analytics': 'gift_certificates.analytics.read',
   'GET /gift-certificate-catalog': 'gift_certificates.catalog.read',
   'POST /gift-certificate-media': 'gift_certificates.catalog.manage',
   'PUT /gift-certificate-catalog/draft': 'gift_certificates.catalog.manage',
@@ -82,10 +83,13 @@ async function bodyWithLimit(request, maximum) {
 
 function createBridge(config, fetchRequest = fetch, audit = () => {}) {
   async function handle(request, response) {
-    const path = request.url?.slice(basePath.length);
+    const rawPath = request.url?.slice(basePath.length);
+    const queryStart = rawPath?.indexOf('?') ?? -1;
+    const path = queryStart < 0 ? rawPath : rawPath.slice(0, queryStart);
+    const isAnalytics = request.method === 'GET' && path === '/gift-certificate-analytics';
     const isSession = request.method === 'GET' && path === '/session';
     const permission = permissions[request.method + ' ' + path];
-    if (!request.url?.startsWith(basePath + '/') || (!isSession && !permission)) {
+    if (!request.url?.startsWith(basePath + '/') || (!isSession && !permission) || (queryStart >= 0 && !isAnalytics)) {
       return respond(response, 404, { code: 'GIFT_PREVIEW_ROUTE_NOT_FOUND' });
     }
     const write = request.method !== 'GET';
@@ -136,7 +140,18 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
     }
     headers.Authorization = 'Bearer ' + mintToken(config, permission);
 
-    const upstream = await fetchRequest(previewAPI + path, {
+    let query = '';
+    if (isAnalytics) {
+      const params = new URLSearchParams(queryStart < 0 ? '' : rawPath.slice(queryStart + 1));
+      const from = params.get('from');
+      const through = params.get('through');
+      const calendarDate = /^\d{4}-\d{2}-\d{2}$/;
+      if (params.size !== 2 || !calendarDate.test(from || '') || !calendarDate.test(through || '')) {
+        return respond(response, 400, { code: 'GIFT_ANALYTICS_PERIOD_INVALID', message: 'Укажите начало и конец периода.' });
+      }
+      query = '?' + new URLSearchParams({ from, through });
+    }
+    const upstream = await fetchRequest(previewAPI + path + query, {
       method: request.method,
       headers,
       body,
