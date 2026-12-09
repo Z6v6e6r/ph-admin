@@ -6,8 +6,8 @@ Codex #69 использует в точке T05 и в серверных writer
 изменение Viva или включение ENFORCE.
 
 - Репозиторий: `Z6v6e6r/ph-admin`
-- База: `30d10fc1` (serving CUP candidate + LEVEL), рабочая ветка
-  `agent/level-direction-granularity-20261207`
+- База: `e9328d73` (принятая OFF-поставка CUP + GAME bootstrap), рабочая ветка
+  `agent/level-direction-final-20261209`
 - Шкала: CUP canonical numeric `1…7`, precision 5, `padel-rating-grade-v1`.
 - Флаги: `TRAINING_LEVEL_GUARD_ENABLED`, `TRAINING_LEVEL_GUARD_SHADOW` (default OFF).
 - Секрет: `TRAINING_ELIGIBILITY_INTEGRATION_TOKEN` (≥ 32 символа, только server-to-server).
@@ -79,8 +79,10 @@ URL или клиентский конфиг.
 
 Для явного запроса `targetScope: "DIRECTION"` ЦУП возвращает wire
 `schemaVersion: 2` и `targetScope: "DIRECTION"` на всех HTTP 200.
-ЛК сверяет оба поля, а также `requestId`, `tenantId`, `typeId` и
-`directionId`. Запросы без `targetScope` сохраняют формат v1 без поля scope.
+Exact consumer LK `f677f663` проверяет `schemaVersion`, `requestId`,
+`tenantId`, `typeId` и `directionId`; `targetScope` в ответе — явный echo
+режима, consumer его не требует. Запросы без `targetScope` сохраняют формат v1
+без поля scope.
 Версия документов правил в MongoDB задаётся отдельно и не меняется.
 Решение всегда в теле. `decision=DENY` при HTTP 200 — не разрешение.
 
