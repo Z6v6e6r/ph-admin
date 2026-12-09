@@ -44,7 +44,6 @@ if (existsSync(sourceBrandingDir)) {
 // The supplied font binaries remain build inputs, not arbitrary runtime binaries.
 // Ship one self-contained, locally rendered asset pack, with no Claude/CDN calls.
 const templatesDir = join(rootDir, 'assets', 'community-results-templates');
-cpSync(join(templatesDir, 'fonts', 'InterDisplay-Medium.woff2'), join(distClientSdkDir, 'gift-certificate-amount.woff2'));
 const assets = { version: 'vnd-results-figma-v3', html: {}, resources: {} };
 const divisions = ['ultranovice', 'start', 'rokot', 'smash'];
 const templateNames = divisions.map(division => `figma_${division}.html`);
