@@ -204,6 +204,9 @@
       getCatalog: function () {
         return adminRequest('/gift-certificate-catalog', 'GET', undefined, true);
       },
+      lookupCertificates: function (code) {
+        return adminRequest('/gift-certificates/lookup', 'POST', { code: code }, true);
+      },
       saveDraft: function (expectedRevision, catalog) {
         return adminRequest(
           '/gift-certificate-catalog/draft',
@@ -271,6 +274,7 @@
       '.phab-gift-actionbar{position:sticky;z-index:4;bottom:0;display:flex;align-items:center;gap:14px;padding:13px 16px;margin-top:0;border:1px solid rgba(51,0,32,.13);border-radius:16px;background:rgba(255,255,255,.96);box-shadow:0 -8px 24px rgba(51,0,32,.08);backdrop-filter:blur(10px)}.phab-gift-actionbar .phab-gift-note{min-width:0;flex:1}.phab-gift-actionbar .phab-gift-actions{margin:0;flex:0 0 auto}' +
       '.phab-gift-modal{position:fixed;z-index:10000;inset:0;display:grid;place-items:center;padding:20px;background:rgba(30,0,19,.48)}.phab-gift-modal-card{width:min(520px,100%);padding:18px;border-radius:18px;background:#fff;box-shadow:0 24px 80px rgba(20,0,13,.3)}' +
       '.phab-gift-auth{max-width:620px;margin:50px auto;padding:18px}' +
+      '.phab-gift-lookup-form{display:grid;grid-template-columns:minmax(0,420px) auto;gap:10px;justify-content:start;align-items:end}.phab-gift-lookup-results{display:grid;gap:12px;margin-top:12px}.phab-gift-lookup-result{padding:16px;min-width:0}.phab-gift-lookup-result h3{margin-bottom:12px}.phab-gift-lookup-result dl{margin:0}.phab-gift-lookup-result dt{font-size:12px;color:#664b60}.phab-gift-lookup-result dd{margin:3px 0 0;overflow-wrap:anywhere}.phab-gift-lookup-summary{margin:12px 0 0;min-height:1.4em;font-size:13px}.phab-gift-lookup-summary.error{color:#9f1735}@media(max-width:480px){.phab-gift-lookup-form{grid-template-columns:1fr;justify-content:stretch}}' +
       '@media(max-width:920px){.phab-gift-manager-grid{grid-template-columns:1fr}.phab-gift-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.phab-gift-settings{grid-template-columns:1fr}.phab-gift-settings .phab-gift-card:last-child{grid-column:auto}}' +
       '@media(max-width:640px){.phab-gift-section{padding:16px 10px 88px}.phab-gift-page-head{flex-direction:column}.phab-gift-toolbar{justify-content:flex-start}.phab-gift-grid{grid-template-columns:1fr}.phab-gift-wide{grid-column:auto}.phab-gift-list{grid-template-columns:1fr}.phab-gift-actionbar{align-items:stretch;flex-direction:column;bottom:0}.phab-gift-actionbar .phab-gift-actions{width:100%}.phab-gift-actionbar .phab-gift-btn{flex:1}}';
     document.head.appendChild(style);
@@ -330,6 +334,9 @@
     content.appendChild(section);
 
     function setSectionVisible(visible) {
+      if (!visible && state.view === 'lookup' && !section.classList.contains('phab-admin-hidden')) {
+        renderLookup();
+      }
       section.className = visible ? 'phab-gift-section' : 'phab-admin-hidden';
       tab.classList.toggle('phab-admin-tab-active', visible);
     }
@@ -506,7 +513,109 @@
         '<button class="phab-gift-btn secondary" type="button" data-gift-remove-denomination="' + index + '">Удалить</button></div></article>';
     }
 
+    function renderTabs() {
+      return '<div class="phab-gift-tabs" role="group" aria-label="Разделы сертификатов">' +
+        [
+          ['designs', 'Дизайны', state.catalog.designs.length],
+          ['denominations', 'Номиналы', state.catalog.denominations.length],
+          ['settings', 'Настройки'],
+          ['lookup', 'Проверка сертификата']
+        ].map(function (item) {
+          var active = state.view === item[0];
+          return '<button class="phab-gift-tab' + (active ? ' active' : '') + '" type="button" aria-pressed="' + active +
+            '" data-gift-view="' + item[0] + '">' + item[1] +
+            (item.length === 3 ? ' <strong>' + item[2] + '</strong>' : '') + '</button>';
+        }).join('') + '</div>';
+    }
+
+    function lookupResultHtml(item) {
+      var labels = {
+        NOT_ACTIVATED: 'Не активирован',
+        ACTIVATED: 'Активирован',
+        EXPIRED: 'Срок истёк',
+        VOIDED: 'Аннулирован',
+        LEGACY_MARK_RECORDED: 'Есть отметка в реестре',
+        LEGACY_MARK_MISSING: 'В реестре нет отметки об активации'
+      };
+      var dateFormat = new Intl.DateTimeFormat('ru-RU', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+        timeZone: 'Europe/Moscow'
+      });
+      var validity = item.validUntil
+        ? 'До ' + dateFormat.format(new Date(item.validUntil)) + ' МСК'
+        : item.validityDays
+          ? new Intl.NumberFormat('ru-RU', { style: 'unit', unit: 'day', unitDisplay: 'long' }).format(item.validityDays) + ' с активации'
+          : 'Срок не найден в реестре';
+      var fields = [
+        ['Контакт покупателя', [item.buyerPhone, item.buyerEmail].filter(Boolean).join(' · ') || 'Не указан'],
+        ['Почта получателя', item.recipientEmail || 'Не указана'],
+        ['Срок действия', validity],
+        ['Статус активации', labels[item.status] || 'Неизвестен']
+      ];
+      if (item.activationDeadlineAt && !item.validUntil) {
+        fields.push(['Крайний срок активации', dateFormat.format(new Date(item.activationDeadlineAt)) + ' МСК']);
+      }
+      var amount = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', minimumFractionDigits: 0 }).format(item.amountMinor / 100);
+      return '<article class="phab-gift-card phab-gift-lookup-result"><h3>' + escapeHtml(amount) +
+        ' · ' + escapeHtml(item.certificateNumber || 'Сумма сделки в Bitrix') + '</h3><dl class="phab-gift-grid">' + fields.map(function (field) {
+          return '<div><dt>' + escapeHtml(field[0]) + '</dt><dd>' + escapeHtml(field[1]) + '</dd></div>';
+        }).join('') + '</dl></article>';
+    }
+
+    function renderLookup() {
+      section.innerHTML = '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2>Подарочные сертификаты</h2></div></header>' +
+        '<section class="phab-gift-card phab-gift-manager">' + renderTabs() +
+        '<form class="phab-gift-lookup-form"><label class="phab-gift-field">Код сертификата' +
+        '<input type="text" name="certificateCode" required maxlength="40" autocomplete="off" spellcheck="false" autocapitalize="characters"></label>' +
+        '<button type="submit" class="phab-gift-btn">Найти</button></form>' +
+        '<p class="phab-gift-lookup-summary" role="status"></p><div class="phab-gift-lookup-results"></div></section></div>';
+      bindViewButtons();
+      var form = section.querySelector('.phab-gift-lookup-form');
+      var input = form.elements.namedItem('certificateCode');
+      var submit = form.querySelector('button');
+      var summary = section.querySelector('.phab-gift-lookup-summary');
+      var results = section.querySelector('.phab-gift-lookup-results');
+      input.addEventListener('input', function () {
+        summary.textContent = '';
+        results.replaceChildren();
+      });
+      form.addEventListener('submit', async function (event) {
+        event.preventDefault();
+        if (submit.disabled) return;
+        var code = input.value.trim();
+        if (!code) {
+          summary.textContent = 'Введите код сертификата.';
+          input.focus();
+          return;
+        }
+        submit.disabled = true;
+        input.readOnly = true;
+        results.replaceChildren();
+        summary.classList.remove('error');
+        summary.textContent = 'Ищем сертификат…';
+        try {
+          var response = await api.lookupCertificates(code);
+          if (!form.isConnected) return;
+          var matches = response.certificates;
+          results.innerHTML = matches.map(lookupResultHtml).join('');
+          summary.textContent = matches.length ? 'Найдено: ' + matches.length : 'По этому коду сертификаты не найдены.';
+        } catch (error) {
+          if (!form.isConnected) return;
+          summary.classList.add('error');
+          summary.textContent = error && error.message ? error.message : 'Не удалось проверить сертификат.';
+        } finally {
+          submit.disabled = false;
+          input.readOnly = false;
+        }
+      });
+    }
+
     function renderEditor() {
+      if (state.view === 'lookup') {
+        renderLookup();
+        return;
+      }
       var catalog = state.catalog;
       state.selectedDesign = Math.max(0, Math.min(state.selectedDesign, Math.max(0, catalog.designs.length - 1)));
       state.selectedDenomination = Math.max(0, Math.min(state.selectedDenomination, Math.max(0, catalog.denominations.length - 1)));
@@ -561,10 +670,7 @@
         '</span></div><div class="phab-gift-badges"><span class="phab-gift-badge' + (state.published ? ' live' : '') + '">' +
         (state.published ? 'Опубликовано · v' + Number(state.published.catalogNumber) : 'Не опубликовано') + '</span><span class="phab-gift-badge" data-gift-draft-badge>' +
         (state.dirty ? 'Есть изменения' : 'Черновик сохранён') + '</span></div></section>' +
-        '<section class="phab-gift-card phab-gift-manager"><div class="phab-gift-tabs">' +
-        '<button class="phab-gift-tab' + (state.view === 'designs' ? ' active' : '') + '" type="button" data-gift-view="designs">Дизайны <strong>' + catalog.designs.length + '</strong></button>' +
-        '<button class="phab-gift-tab' + (state.view === 'denominations' ? ' active' : '') + '" type="button" data-gift-view="denominations">Номиналы <strong>' + catalog.denominations.length + '</strong></button>' +
-        '<button class="phab-gift-tab' + (state.view === 'settings' ? ' active' : '') + '" type="button" data-gift-view="settings">Настройки</button></div>' + managerContent + '</section>' +
+        '<section class="phab-gift-card phab-gift-manager">' + renderTabs() + managerContent + '</section>' +
         '<footer class="phab-gift-actionbar"><div class="phab-gift-note" data-gift-validation></div><div class="phab-gift-actions">' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-save>Сохранить черновик</button><button class="phab-gift-btn" type="button" data-gift-publish>Опубликовать</button></div></footer>' +
         (state.previewOpen ? '<div class="phab-gift-modal" data-gift-close-preview><section class="phab-gift-modal-card" role="dialog" aria-modal="true" aria-label="Предпросмотр сертификата"><div class="phab-gift-card-head"><div><h3>Первая страница сертификата</h3><p>На готовый дизайн наносятся только код и номинал по координатам выбранного фона.</p></div><button class="phab-gift-btn secondary" type="button" data-gift-close-preview>Закрыть</button></div><div class="phab-gift-certificate"' + previewStyle + '><span class="phab-gift-certificate-code"' + previewCodeStyle + '>FM15-NI*KZ4</span><span class="phab-gift-certificate-amount"' + previewAmountStyle + '>' + escapeHtml(previewAmount) + '</span></div></section></div>' : '') +
@@ -573,14 +679,20 @@
       updateActionState();
     }
 
-    function bindEditor() {
+    function bindViewButtons() {
       Array.prototype.slice.call(section.querySelectorAll('[data-gift-view]')).forEach(function (button) {
         button.addEventListener('click', function () {
           state.view = button.getAttribute('data-gift-view') || 'designs';
           state.previewOpen = false;
           renderEditor();
+          var activeTab = section.querySelector('.phab-gift-tabs [aria-pressed="true"]');
+          if (activeTab) activeTab.focus();
         });
       });
+    }
+
+    function bindEditor() {
+      bindViewButtons();
       Array.prototype.slice.call(section.querySelectorAll('[data-gift-select-design]')).forEach(function (button) {
         button.addEventListener('click', function () {
           state.selectedDesign = Number(button.getAttribute('data-gift-select-design'));
