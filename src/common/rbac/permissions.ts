@@ -12,6 +12,10 @@ export const ADMIN_PERMISSION_CATALOG = [
   { key: 'tournaments:write', label: 'Турниры: создание и изменения' },
   { key: 'settings:read', label: 'Настройки: просмотр' },
   { key: 'settings:write', label: 'Настройки: изменение' },
+  { key: 'gift-certificates:check', label: 'Сертификаты: проверка по коду' },
+  { key: 'gift-certificates:activate', label: 'Сертификаты: активация' },
+  { key: 'gift-certificates:configure', label: 'Сертификаты: настройка и публикация каталога' },
+  { key: 'gift-certificates:analytics:read', label: 'Сертификаты: просмотр аналитики' },
   { key: 'admin-users:read', label: 'Админы и управляющие: просмотр' },
   { key: 'admin-users:write', label: 'Админы и управляющие: изменение' },
   { key: 'access:manage', label: 'Роли и права доступа: изменение' },
@@ -92,3 +96,30 @@ export const getStationScopeForPermission = (
   }
   return user.stationIds.length > 0 ? user.stationIds : null;
 };
+
+export const GIFT_CERTIFICATE_PERMISSIONS = {
+  check: 'gift-certificates:check',
+  activate: 'gift-certificates:activate',
+  configure: 'gift-certificates:configure',
+  analytics: 'gift-certificates:analytics:read'
+} as const satisfies Record<string, AdminPermission>;
+
+type GiftCertificatePermission = (typeof GIFT_CERTIFICATE_PERMISSIONS)[keyof typeof GIFT_CERTIFICATE_PERMISSIONS];
+
+/** Certificate operations currently cover the entire tenant, without a station filter. */
+export function hasTenantGiftCertificatePermission(
+  user: RequestUser,
+  permission: GiftCertificatePermission
+): boolean {
+  return hasAdminPermission(user.permissions, permission) &&
+    user.permissionStationScopes?.[permission] === null;
+}
+
+export function giftCertificateAccess(user: RequestUser) {
+  return {
+    check: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.check),
+    activate: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.activate),
+    configure: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.configure),
+    analytics: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.analytics)
+  };
+}

@@ -6,13 +6,20 @@ const { createServer } = require('node:http');
 const previewOrigin = 'https://padlhub.su';
 const basePath = '/api/ui/gift-preview-admin';
 const previewAPI = 'http://127.0.0.1:53007/admin/api/v1/local-padel';
-const cupIdentityURL = 'http://127.0.0.1:3000/api/auth/me';
-const permissions = {
-  'GET /gift-certificate-catalog': 'gift_certificates.catalog.read',
-  'POST /gift-certificate-media': 'gift_certificates.catalog.manage',
-  'PUT /gift-certificate-catalog/draft': 'gift_certificates.catalog.manage',
-  'POST /gift-certificate-catalog/draft/publish': 'gift_certificates.catalog.publish'
-};
+const cupAccessURL = 'http://127.0.0.1:3000/api/auth/gift-certificate-access';
+const operations = new Map([
+  ['GET /gift-certificate-catalog', ['configure', 'gift_certificates.catalog.read']],
+  ['POST /gift-certificate-media', ['configure', 'gift_certificates.catalog.manage']],
+  ['PUT /gift-certificate-catalog/draft', ['configure', 'gift_certificates.catalog.manage']],
+  ['POST /gift-certificate-catalog/draft/publish', ['configure', 'gift_certificates.catalog.publish']],
+  ['POST /gift-certificates/lookup', ['check', 'gift_certificates.issued.read']],
+  ['POST /gift-certificates/activate', ['activate']],
+  ['GET /gift-certificate-analytics', ['analytics', 'gift_certificates.analytics.read']]
+]);
+const bodyLimits = new Map([
+  ['/gift-certificate-media', 8 * 1024 * 1024],
+  ['/gift-certificates/lookup', 1024]
+]);
 const imgTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
@@ -82,10 +89,14 @@ async function bodyWithLimit(request, maximum) {
 
 function createBridge(config, fetchRequest = fetch, audit = () => {}) {
   async function handle(request, response) {
-    const path = request.url?.slice(basePath.length);
+    const target = request.url ?? '';
+    const queryStart = target.indexOf('?');
+    const pathname = queryStart === -1 ? target : target.slice(0, queryStart);
+    const path = pathname.slice(basePath.length);
     const isSession = request.method === 'GET' && path === '/session';
-    const permission = permissions[request.method + ' ' + path];
-    if (!request.url?.startsWith(basePath + '/') || (!isSession && !permission)) {
+    const operation = operations.get(request.method + ' ' + path);
+    if (!pathname.startsWith(basePath + '/') || (!isSession && !operation) ||
+        (queryStart !== -1 && path !== '/gift-certificate-analytics')) {
       return respond(response, 404, { code: 'GIFT_PREVIEW_ROUTE_NOT_FOUND' });
     }
     const write = request.method !== 'GET';
@@ -94,7 +105,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
     }
     const cookie = cupCookie(request.headers.cookie);
     if (!cookie) return respond(response, 401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
-    const identityResponse = await fetchRequest(cupIdentityURL, {
+    const identityResponse = await fetchRequest(cupAccessURL, {
       headers: { Accept: 'application/json', Cookie: cookie },
       redirect: 'error',
       signal: AbortSignal.timeout(3000)
@@ -103,14 +114,41 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
       return respond(response, 401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
     }
     if (!identityResponse.ok) throw new Error('CUP identity unavailable');
-    const { user } = await identityResponse.json();
-    if (user?.authSource !== 'token' || typeof user.id !== 'string' || !user.id || user.id === 'anonymous') {
+    const { actorId, access } = await identityResponse.json();
+    if (typeof actorId !== 'string' || !actorId || actorId === 'anonymous') {
       return respond(response, 401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
     }
-    if (!Array.isArray(user.roles) || !user.roles.includes('SUPER_ADMIN')) {
-      return respond(response, 403, { code: 'GIFT_PREVIEW_PERMISSION_REQUIRED', message: 'У вашей роли ЦУП нет доступа к тестовому каталогу.' });
+    const granted = {
+      check: access?.check === true,
+      activate: access?.activate === true,
+      configure: access?.configure === true,
+      analytics: access?.analytics === true
+    };
+    if (isSession && Object.values(granted).some(Boolean)) return respond(response, 200, { ok: true, access: granted });
+    if (!operation || !granted[operation[0]]) {
+      return respond(response, 403, {
+        code: 'GIFT_PREVIEW_PERMISSION_REQUIRED',
+        message: 'У вашей роли ЦУП нет права на эту операцию с сертификатами.'
+      });
     }
-    if (isSession) return respond(response, 200, { ok: true });
+    const [, upstreamPermission] = operation;
+    if (!upstreamPermission) {
+      return respond(response, 503, {
+        code: 'GIFT_CERTIFICATE_ACTIVATION_UNAVAILABLE',
+        message: 'Активация сертификатов пока недоступна.'
+      });
+    }
+    let upstreamPath = path;
+    if (path === '/gift-certificate-analytics') {
+      const period = new URLSearchParams(queryStart === -1 ? '' : target.slice(queryStart + 1));
+      const from = period.get('from');
+      const through = period.get('through');
+      const isoDate = /^\d{4}-\d{2}-\d{2}$/;
+      if (period.size !== 2 || !isoDate.test(from ?? '') || !isoDate.test(through ?? '')) {
+        return respond(response, 400, { code: 'GIFT_ANALYTICS_PERIOD_INVALID', message: 'Укажите период анализа.' });
+      }
+      upstreamPath += '?' + new URLSearchParams({ from, through }).toString();
+    }
 
     const correlationId = randomUUID();
     const headers = {
@@ -134,9 +172,9 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
       headers['Content-Type'] = contentType;
       headers['Idempotency-Key'] = idempotency;
     }
-    headers.Authorization = 'Bearer ' + mintToken(config, permission);
+    headers.Authorization = 'Bearer ' + mintToken(config, upstreamPermission);
 
-    const upstream = await fetchRequest(previewAPI + path, {
+    const upstream = await fetchRequest(previewAPI + upstreamPath, {
       method: request.method,
       headers,
       body,
@@ -149,7 +187,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
     if (upstream.status >= 500) throw new Error('Gift preview unavailable');
     const result = await upstream.json();
     if (write) {
-      const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + user.id).digest('hex');
+      const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
       audit({ operation: path, actorRef, correlationId, status: upstream.status });
     }
     respond(response, upstream.status, result);

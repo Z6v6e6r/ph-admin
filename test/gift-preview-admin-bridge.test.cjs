@@ -12,7 +12,8 @@ const config = {
   actor: '22222222-2222-4222-8222-222222222222',
   session: '33333333-3333-4333-8333-333333333333'
 };
-const user = { id: 'test-operator', authSource: 'token', roles: ['SUPER_ADMIN'] };
+const allAccess = { check: true, activate: true, configure: true, analytics: true };
+const operator = { actorId: 'test-operator', access: allAccess };
 const cookie = 'phab_admin_token=synthetic.jwt';
 const origin = 'https://padlhub.su';
 const prefix = '/api/ui/gift-preview-admin';
@@ -28,14 +29,16 @@ test('only accepts isolated configuration with a complete synthetic principal', 
   }), config);
 });
 
-test('scopes every catalog request to a verified CUP session and one preview permission', async (t) => {
-  let currentUser = user;
+test('scopes every certificate request to a verified CUP session and one preview permission', async (t) => {
+  let currentOperator = operator;
   const calls = [];
   const audits = [];
   const server = createBridge(config, async (url, init) => {
     calls.push({ url, init });
-    if (url === 'http://127.0.0.1:3000/api/auth/me') {
-      return Response.json({ user: currentUser });
+    if (url === 'http://127.0.0.1:3000/api/auth/gift-certificate-access') {
+      return currentOperator
+        ? Response.json(currentOperator)
+        : Response.json({}, { status: 401 });
     }
     return Response.json({ result: 'preview' });
   }, (event) => audits.push(event));
@@ -55,19 +58,33 @@ test('scopes every catalog request to a verified CUP session and one preview per
   })).status, 403);
   assert.equal(calls.length, 0);
 
-  currentUser = { ...user, authSource: 'headers' };
+  currentOperator = null;
   assert.equal((await request('/gift-certificate-catalog', { headers: { cookie } })).status, 401);
-  currentUser = { ...user, roles: ['MANAGER'] };
+  currentOperator = { ...operator, access: { configure: 'true' } };
   assert.equal((await request('/session', { headers: { cookie } })).status, 403);
-  currentUser = user;
-  assert.equal((await request('/session', { headers: { cookie } })).status, 200);
+  currentOperator = operator;
+  const session = await request('/session', { headers: { cookie } });
+  assert.equal(session.status, 200);
+  assert.deepEqual(await session.json(), { ok: true, access: allAccess });
 
-  for (const [method, path, permission, contentType, body] of [
-    ['GET', '/gift-certificate-catalog', 'read'],
-    ['PUT', '/gift-certificate-catalog/draft', 'manage', 'application/json', '{}'],
-    ['POST', '/gift-certificate-catalog/draft/publish', 'publish', 'application/json', '{}'],
-    ['POST', '/gift-certificate-media', 'manage', 'image/png', Buffer.from('synthetic image')]
-  ]) {
+  const routes = [
+    ['GET', '/gift-certificate-catalog', 'configure', 'gift_certificates.catalog.read'],
+    ['PUT', '/gift-certificate-catalog/draft', 'configure', 'gift_certificates.catalog.manage', 'application/json', '{}'],
+    ['POST', '/gift-certificate-catalog/draft/publish', 'configure', 'gift_certificates.catalog.publish', 'application/json', '{}'],
+    ['POST', '/gift-certificate-media', 'configure', 'gift_certificates.catalog.manage', 'image/png', Buffer.from('synthetic image')],
+    ['POST', '/gift-certificates/lookup', 'check', 'gift_certificates.issued.read', 'application/json', '{}'],
+    ['GET', '/gift-certificate-analytics?from=2026-12-01&through=2026-12-09', 'analytics', 'gift_certificates.analytics.read']
+  ];
+  for (const [method, path, required, permission, contentType, body] of routes) {
+    for (const grant of Object.keys(allAccess)) {
+      if (grant === required) continue;
+      currentOperator = { ...operator, access: { [grant]: true } };
+      const before = calls.length;
+      const denied = await request(path, { method, headers: { cookie, origin } });
+      assert.equal(denied.status, 403, grant + ' must not authorize ' + path);
+      assert.equal(calls.length, before + 1, 'denied request must stop before upstream');
+    }
+    currentOperator = { ...operator, access: { [required]: true } };
     const response = await request(path, {
       method,
       headers: {
@@ -91,10 +108,30 @@ test('scopes every catalog request to a verified CUP session and one preview per
     assert.equal(claims.sid, config.session);
     assert.equal(claims.exp - claims.iat, 30);
     assert.deepEqual(claims.tenants, [config.tenant]);
-    assert.deepEqual(claims.permissions, ['gift_certificates.catalog.' + permission]);
+    assert.deepEqual(claims.permissions, [permission]);
   }
-  assert.equal(audits.length, 3);
+  assert.equal(audits.length, 4);
   assert.match(audits[0].actorRef, /^[a-f0-9]{64}$/);
+  assert.deepEqual(Object.keys(audits[3]).sort(), ['actorRef', 'correlationId', 'operation', 'status']);
+
+  currentOperator = operator;
+  const invalidPeriod = await request('/gift-certificate-analytics?from=2026-12-01&from=2026-12-09', {
+    headers: { cookie }
+  });
+  assert.equal(invalidPeriod.status, 400);
+  const inactive = await request('/gift-certificates/activate', { method: 'POST', headers: { cookie } });
+  assert.equal(inactive.status, 403);
+  const beforeActivation = calls.length;
+  for (const access of [{ check: true }, { activate: true }]) {
+    currentOperator = { ...operator, access };
+    const activation = await request('/gift-certificates/activate', {
+      method: 'POST', headers: { cookie, origin }
+    });
+    assert.equal(activation.status, access.activate ? 503 : 403);
+    if (access.activate) assert.equal((await activation.json()).code, 'GIFT_CERTIFICATE_ACTIVATION_UNAVAILABLE');
+  }
+  assert.equal(calls.length, beforeActivation + 2, 'activation must stop at CUP while LK2 has no handler');
+  currentOperator = operator;
 
   assert.equal((await request('/gift-certificate-media', {
     method: 'POST', headers: { cookie, origin, 'content-type': 'image/svg+xml', 'idempotency-key': 'gift-test-key-0001' }, body: '<svg/>'
@@ -105,5 +142,5 @@ test('scopes every catalog request to a verified CUP session and one preview per
   assert.equal((await request('/gift-certificate-catalog/draft', {
     method: 'PUT', headers: { cookie, origin, 'content-type': 'application/json' }, body: '{}'
   })).status, 400);
-  assert.equal(audits.length, 3);
+  assert.equal(audits.length, 4);
 });
