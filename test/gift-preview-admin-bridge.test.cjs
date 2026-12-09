@@ -107,3 +107,36 @@ test('scopes every catalog request to a verified CUP session and one preview per
   })).status, 400);
   assert.equal(audits.length, 3);
 });
+
+test('forwards only a permitted analytics GET with its dates and dedicated read permission', async (t) => {
+  let currentUser = { ...user, roles: ['MANAGER'] };
+  const forwarded = [];
+  const server = createBridge(config, async (url, init) => {
+    if (url === 'http://127.0.0.1:3000/api/auth/me') {
+      return Response.json({ user: currentUser });
+    }
+    forwarded.push({ url, init });
+    return Response.json({ rows: [] });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port + prefix + '/gift-certificate-analytics';
+  const query = '?from=2026-12-01&through=2026-12-09';
+  assert.equal((await fetch(url + query)).status, 401);
+  assert.equal((await fetch(url + query, { headers: { cookie } })).status, 403);
+
+  currentUser = user;
+  assert.equal((await fetch(url + query + '&tenant=other', { headers: { cookie } })).status, 400);
+  assert.equal((await fetch(url + '?from=2026-12-01&from=2026-12-09', { headers: { cookie } })).status, 400);
+  assert.equal((await fetch(url + query, { method: 'POST', headers: { cookie, origin } })).status, 404);
+  assert.equal(forwarded.length, 0);
+
+  const response = await fetch(url + query, { headers: { cookie } });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.deepEqual(await response.json(), { rows: [] });
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].url, 'http://127.0.0.1:53007/admin/api/v1/local-padel/gift-certificate-analytics' + query);
+  const claims = JSON.parse(Buffer.from(forwarded[0].init.headers.Authorization.split('.')[1], 'base64url'));
+  assert.deepEqual(claims.permissions, ['gift_certificates.analytics.read']);
+});
