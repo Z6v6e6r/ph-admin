@@ -66,7 +66,8 @@ test('scopes every catalog request to a verified CUP session and one preview per
     ['GET', '/gift-certificate-catalog', 'read'],
     ['PUT', '/gift-certificate-catalog/draft', 'manage', 'application/json', '{}'],
     ['POST', '/gift-certificate-catalog/draft/publish', 'publish', 'application/json', '{}'],
-    ['POST', '/gift-certificate-media', 'manage', 'image/png', Buffer.from('synthetic image')]
+    ['POST', '/gift-certificate-media', 'manage', 'image/png', Buffer.from('synthetic image')],
+    ['POST', '/gift-certificates/lookup', 'issued.read', 'application/json', '{"code":"PHGC-ABCD-EF01-2345-6789-ABCD-EF01"}']
   ]) {
     const response = await request(path, {
       method,
@@ -91,10 +92,14 @@ test('scopes every catalog request to a verified CUP session and one preview per
     assert.equal(claims.sid, config.session);
     assert.equal(claims.exp - claims.iat, 30);
     assert.deepEqual(claims.tenants, [config.tenant]);
-    assert.deepEqual(claims.permissions, ['gift_certificates.catalog.' + permission]);
+    assert.deepEqual(claims.permissions, [
+      path === '/gift-certificates/lookup' ? 'gift_certificates.' + permission : 'gift_certificates.catalog.' + permission
+    ]);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
   }
-  assert.equal(audits.length, 3);
+  assert.equal(audits.length, 4);
   assert.match(audits[0].actorRef, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(audits), /PHGC-ABCD/);
 
   assert.equal((await request('/gift-certificate-media', {
     method: 'POST', headers: { cookie, origin, 'content-type': 'image/svg+xml', 'idempotency-key': 'gift-test-key-0001' }, body: '<svg/>'
@@ -105,5 +110,11 @@ test('scopes every catalog request to a verified CUP session and one preview per
   assert.equal((await request('/gift-certificate-catalog/draft', {
     method: 'PUT', headers: { cookie, origin, 'content-type': 'application/json' }, body: '{}'
   })).status, 400);
-  assert.equal(audits.length, 3);
+  assert.equal((await request('/gift-certificates/lookup', {
+    method: 'POST', headers: { cookie, origin: 'https://another.example', 'content-type': 'application/json' }, body: '{}'
+  })).status, 403);
+  assert.equal((await request('/gift-certificates/lookup', {
+    method: 'POST', headers: { cookie, origin, 'content-type': 'application/json', 'idempotency-key': 'gift-test-key-0001' }, body: 'x'.repeat(1025)
+  })).status, 413);
+  assert.equal(audits.length, 4);
 });
