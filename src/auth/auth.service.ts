@@ -16,7 +16,9 @@ import {
   ADMIN_PERMISSION_CATALOG,
   ADMIN_PERMISSION_KEYS,
   DEFAULT_ROLE_PERMISSIONS,
-  hasAdminPermission
+  GIFT_CERTIFICATE_PERMISSIONS,
+  hasAdminPermission,
+  hasTenantGiftCertificatePermission
 } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
 import { Role, STAFF_ROLES } from '../common/rbac/role.enum';
@@ -72,7 +74,7 @@ export class AuthService implements OnModuleInit {
     String(process.env.ADMIN_AUTH_SECRET ?? '').trim() || 'dev-insecure-admin-auth-secret';
   private readonly usersByLogin = new Map<string, AdminUserRecord>();
   private readonly usersById = new Map<string, AdminUserRecord>();
-  private readonly rolesById = new Map<string, AdminRoleDefinition>();
+  private rolesById = new Map<string, AdminRoleDefinition>();
   private configuredUsersOnEmptyStore = false;
 
   constructor(private readonly persistence: AuthPersistenceService) {}
@@ -139,7 +141,7 @@ export class AuthService implements OnModuleInit {
     }
     const password = this.normalizeNewPassword(input.password);
     const roleIds = this.normalizeRoleIds(input.roleIds);
-    this.assertRoleAssignmentAllowed(roleIds, actor);
+    await this.assertRoleAssignmentAllowed(roleIds, actor);
     const record: AdminUserRecord = {
       id: `admin-${randomBytes(12).toString('hex')}`,
       login,
@@ -182,7 +184,7 @@ export class AuthService implements OnModuleInit {
 
     const nextRoleIds =
       input.roleIds === undefined ? current.roleIds.slice() : this.normalizeRoleIds(input.roleIds);
-    this.assertRoleAssignmentAllowed(nextRoleIds, actor);
+    await this.assertRoleAssignmentAllowed(nextRoleIds, actor);
     const nextActive = input.active === undefined ? current.active : input.active === true;
     this.assertNotLastSuperAdmin(current, nextRoleIds, nextActive);
 
@@ -245,7 +247,7 @@ export class AuthService implements OnModuleInit {
       throw new ConflictException('Роль с таким кодом уже существует');
     }
     const permissions = this.normalizePermissions(input.permissions);
-    this.assertPermissionsAssignable(permissions, actor);
+    await this.assertPermissionsAssignable(permissions, actor, 'access:manage');
     const now = new Date().toISOString();
     const role: AdminRoleDefinition = {
       id,
@@ -280,7 +282,7 @@ export class AuthService implements OnModuleInit {
       input.permissions === undefined
         ? current.permissions.slice()
         : this.normalizePermissions(input.permissions);
-    this.assertPermissionsAssignable(permissions, actor);
+    await this.assertPermissionsAssignable(permissions, actor, 'access:manage');
     if (current.id === Role.SUPER_ADMIN && !permissions.includes('*')) {
       throw new BadRequestException('Роль суперадмина должна сохранять полный доступ');
     }
@@ -396,8 +398,8 @@ export class AuthService implements OnModuleInit {
       if (payload) {
         const persisted = await this.findActiveUserById(payload.sub, options.requireCurrentAccess);
         if (persisted) {
-          if (options.requireCurrentAccess) await this.refreshRolesFromPersistence(true);
-          return { user: this.toRequestUser(persisted, 'token'), source: 'token' };
+          const roles = options.requireCurrentAccess ? await this.loadCurrentRoles() : this.rolesById;
+          return { user: this.toRequestUser(persisted, 'token', roles), source: 'token' };
         }
       }
       return { source: 'anonymous' };
@@ -591,17 +593,26 @@ export class AuthService implements OnModuleInit {
     };
   }
 
-  private setRoles(roles: AdminRoleDefinition[]): void {
-    this.rolesById.clear();
+  private async loadCurrentRoles(): Promise<ReadonlyMap<string, AdminRoleDefinition>> {
+    return this.persistence.isEnabled()
+      ? this.indexRoles(await this.persistence.loadRoles())
+      : this.rolesById;
+  }
+
+  private indexRoles(roles: AdminRoleDefinition[]): Map<string, AdminRoleDefinition> {
+    const indexed = new Map<string, AdminRoleDefinition>();
     for (const role of roles) {
       const normalized = this.normalizeRoleDefinition(role);
-      this.rolesById.set(normalized.id, normalized);
+      indexed.set(normalized.id, normalized);
     }
     for (const role of this.defaultRoles()) {
-      if (!this.rolesById.has(role.id)) {
-        this.rolesById.set(role.id, role);
-      }
+      if (!indexed.has(role.id)) indexed.set(role.id, role);
     }
+    return indexed;
+  }
+
+  private setRoles(roles: AdminRoleDefinition[]): void {
+    this.rolesById = this.indexRoles(roles);
   }
 
   private setUsers(users: AdminUserRecord[]): void {
@@ -666,11 +677,12 @@ export class AuthService implements OnModuleInit {
 
   private toRequestUser(
     user: AdminUserRecord,
-    authSource: 'token' | 'headers' | 'anonymous'
+    authSource: 'token' | 'headers' | 'anonymous',
+    roles: ReadonlyMap<string, AdminRoleDefinition> = this.rolesById
   ): RequestUser {
-    const roleIds = user.roleIds.filter((roleId) => this.rolesById.has(roleId));
+    const roleIds = user.roleIds.filter((roleId) => roles.has(roleId));
     const matchedRoles = roleIds
-      .map((roleId) => this.rolesById.get(roleId))
+      .map((roleId) => roles.get(roleId))
       .filter((role): role is AdminRoleDefinition => Boolean(role));
     const permissions = Array.from(
       new Set(matchedRoles.flatMap((role) => role.permissions.map((permission) => String(permission))))
@@ -920,7 +932,7 @@ export class AuthService implements OnModuleInit {
     );
   }
 
-  private assertRoleAssignmentAllowed(roleIds: string[], actor: RequestUser): void {
+  private async assertRoleAssignmentAllowed(roleIds: string[], actor: RequestUser): Promise<void> {
     const unknown = roleIds.filter((roleId) => !this.rolesById.has(roleId));
     if (unknown.length > 0) {
       throw new BadRequestException(`Роли не найдены: ${unknown.join(', ')}`);
@@ -930,15 +942,32 @@ export class AuthService implements OnModuleInit {
         roleIds.flatMap((roleId) => this.rolesById.get(roleId)?.permissions ?? [])
       )
     );
-    this.assertPermissionsAssignable(permissions, actor);
+    await this.assertPermissionsAssignable(permissions, actor, 'admin-users:write');
   }
 
-  private assertPermissionsAssignable(permissions: string[], actor: RequestUser): void {
-    if (hasAdminPermission(actor.permissions, '*')) {
+  private async assertPermissionsAssignable(
+    permissions: string[],
+    actor: RequestUser,
+    mutationPermission: 'access:manage' | 'admin-users:write'
+  ): Promise<void> {
+    const certificateGrants = Object.values(GIFT_CERTIFICATE_PERMISSIONS).filter(
+      (permission) => hasAdminPermission(permissions, permission)
+    );
+    let effectiveActor = actor;
+    if (certificateGrants.length > 0) {
+      const persisted = actor.authSource === 'token' ? await this.findActiveUserById(actor.id, true) : null;
+      const current = persisted ? this.toRequestUser(persisted, 'token', await this.loadCurrentRoles()) : undefined;
+      if (!current || !hasAdminPermission(current.permissions, mutationPermission) ||
+          certificateGrants.some((permission) => !hasTenantGiftCertificatePermission(current, permission))) {
+        throw new ForbiddenException('Для выдачи прав на сертификаты требуется соответствующий доступ ко всем станциям');
+      }
+      effectiveActor = current;
+    }
+    if (hasAdminPermission(effectiveActor.permissions, '*')) {
       return;
     }
     const unavailable = permissions.filter(
-      (permission) => !hasAdminPermission(actor.permissions, permission)
+      (permission) => !hasAdminPermission(effectiveActor.permissions, permission)
     );
     if (unavailable.length > 0) {
       throw new ForbiddenException('Нельзя выдать права, которых нет у вас');
