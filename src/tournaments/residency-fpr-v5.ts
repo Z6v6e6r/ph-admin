@@ -84,10 +84,10 @@ export function fprV5Dictionary(event: FprEvent, catalog: VivaExerciseTypeCatalo
     if (!categoryIds.includes(entry.typeId)) continue;
     if (categories.has(entry.typeId) || entry.deleted || entry.format !== 'GROUP' || !entry.directions
       || entry.directionCount !== entry.directions.length
-      || new Set(entry.directions.map(direction => direction.id)).size !== entry.directions.length) {
+      || new Set(entry.directions.map(direction => direction.directionId)).size !== entry.directions.length) {
       throw new ServiceUnavailableException({ code: 'FPR_CATALOG_UNVERIFIED' });
     }
-    categories.set(entry.typeId, entry.directions.filter(direction => !direction.deleted).map(direction => direction.id)
+    categories.set(entry.typeId, entry.directions.filter(direction => !direction.deleted).map(direction => direction.directionId)
       .sort((left, right) => left - right));
   }
   if (categories.size !== categoryIds.length) {
