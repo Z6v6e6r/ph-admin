@@ -144,3 +144,61 @@ test('scopes every certificate request to a verified CUP session and one preview
   })).status, 400);
   assert.equal(audits.length, 4);
 });
+
+test('serves journal data and private PDF copies with distinct operator grants', async (t) => {
+  let currentUser = user;
+  let pdfType = 'application/pdf';
+  const claimsSent = [];
+  const audits = [];
+  const orderId = '44444444-4444-4444-8444-444444444444';
+  const journal = '/gift-certificate-purchase-attempts';
+  const copy = journal + '/' + orderId + '/certificate.pdf';
+  const pdf = '%PDF-synthetic';
+  const server = createBridge(config, async (url, init) => {
+    if (url === 'http://127.0.0.1:3000/api/auth/me') {
+      return Response.json({ user: currentUser });
+    }
+    const payload = init.headers.Authorization.split('.')[1];
+    claimsSent.push(JSON.parse(Buffer.from(payload, 'base64url')));
+    assert.equal(init.redirect, 'error');
+    if (url.endsWith(copy)) {
+      return new Response(pdf, { headers: { 'Content-Type': pdfType } });
+    }
+    assert.ok(url.endsWith(journal + '?before=' + orderId));
+    return Response.json({ items: [{ orderId, certificateReady: true }], nextCursor: null });
+  }, (event) => audits.push(event));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const baseUrl = 'http://127.0.0.1:' + server.address().port + prefix;
+  const get = (path) => fetch(baseUrl + path, { headers: { cookie } });
+
+  assert.equal((await fetch(baseUrl + journal)).status, 401);
+  assert.equal((await get(journal + '?before=' + orderId + '&other=1')).status, 404);
+  assert.equal((await get(journal + '/invalid/certificate.pdf')).status, 404);
+  assert.equal((await get(copy + '?download=1')).status, 404);
+  currentUser = { ...user, roles: ['MANAGER'] };
+  assert.equal((await get(copy)).status, 403);
+  currentUser = user;
+  assert.equal(claimsSent.length, 0);
+
+  const list = await get(journal + '?before=' + orderId);
+  assert.equal(list.status, 200);
+  assert.equal(list.headers.get('cache-control'), 'private, no-store');
+  assert.deepEqual((await list.json()).items, [{ orderId, certificateReady: true }]);
+  assert.deepEqual(claimsSent[0].permissions, ['gift_certificates.sales.read']);
+
+  const response = await get(copy);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(response.headers.get('content-disposition'), 'attachment; filename="gift-certificate.pdf"');
+  assert.equal(await response.text(), pdf);
+  assert.deepEqual(claimsSent[1].permissions, ['gift_certificates.sales.copy']);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].orderId, orderId);
+  assert.match(audits[0].actorRef, /^[a-f0-9]{64}$/);
+
+  pdfType = 'text/html';
+  assert.equal((await get(copy)).status, 502);
+  assert.equal(audits.length, 1);
+});

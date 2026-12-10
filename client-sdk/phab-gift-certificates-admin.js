@@ -24,6 +24,58 @@
       .replace(/'/g, '&#39;');
   }
 
+  var journalPath = '/gift-certificate-purchase-attempts';
+  var journalDateFormat = new Intl.DateTimeFormat('ru-RU', {
+    dateStyle: 'short', timeStyle: 'short', timeZone: 'Europe/Moscow'
+  });
+  var journalAmountFormat = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB' });
+  var paymentLabels = {
+    NOT_STARTED: 'Платёж не создан', STARTING: 'Ожидает регистрации в банке',
+    PENDING: 'Ожидает оплаты', CONFIRMED: 'Оплачено', FAILED: 'Отказ', CANCELLED: 'Отменён',
+    DECLINED_OBSERVED: 'Последняя проверка: отказ банка', CANCELLATION_OBSERVED: 'Последняя проверка: отмена в банке'
+  };
+  var providerLabels = { TBANK_TEST: 'Т-Банк · тест', ALFA_TEST: 'Альфа-Банк · тест', PADLHUB_SANDBOX: 'Симулятор' };
+  var deliveryLabels = { PENDING: 'Ожидает отправки', SANDBOXED: 'Тест отправки', DELIVERED: 'Отправлен', FAILED: 'Ошибка отправки' };
+
+  function journalDate(value) {
+    var date = new Date(value);
+    return value && Number.isFinite(date.getTime()) ? journalDateFormat.format(date) : '';
+  }
+
+  function receiptHref(value) {
+    if (typeof value !== 'string' || value.length > 2048) return '';
+    try {
+      var url = new URL(value);
+      return url.protocol === 'https:' && !url.username && !url.password ? url.href : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function purchaseAttemptHtml(row) {
+    var paid = row.status === 'CONFIRMED';
+    var pdf = row.certificateReady && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(row.orderId || '')
+      ? '<a href="' + previewAdminRoot + journalPath + '/' + encodeURIComponent(row.orderId) + '/certificate.pdf">Скачать PDF</a>'
+      : 'Ожидает выпуска';
+    var delivery = (row.deliveries || []).map(function (item) {
+      var channel = item.channel === 'EMAIL' ? 'Почта' : item.channel;
+      var date = journalDate(item.deliveredAt);
+      return [channel, deliveryLabels[item.status] || 'Статус неизвестен', date].filter(Boolean).join(' · ');
+    }).join(', ');
+    var servedAt = journalDate(row.buyerPdfServedAt);
+    var receipt = paid ? receiptHref(row.receiptUrl) : '';
+    return '<tr><th scope="row">' + escapeHtml(row.orderNumber) + '<small>' + escapeHtml(journalDate(row.attemptedAt)) + '</small></th>' +
+      '<td>' + escapeHtml(row.designTitle || 'Подарочный сертификат') + '<small>' + escapeHtml(journalAmountFormat.format(row.amountMinor / 100)) + '</small></td>' +
+      '<td>' + escapeHtml(paymentLabels[row.status] || 'Статус неизвестен') + '<small>' +
+      escapeHtml([providerLabels[row.provider], journalDate(row.confirmedAt)].filter(Boolean).join(' · ')) + '</small></td>' +
+      '<td>' + escapeHtml(row.sellerLegalEntity || 'Нет данных') + '</td>' +
+      '<td>' + (paid ? pdf : '—') + '</td>' +
+      '<td>' + (paid ? escapeHtml(delivery || 'Ожидает выпуска') + '<small>' +
+        escapeHtml(servedAt ? 'PDF выдан покупателю · ' + servedAt : 'Выдача PDF не зафиксирована') + '</small>' : '—') + '</td>' +
+      '<td>' + (receipt ? '<a href="' + escapeHtml(receipt) + '" target="_blank" rel="noopener noreferrer">Открыть чек</a>'
+        : paid ? 'Чек недоступен' : '—') + '</td></tr>';
+  }
+
   function operationId() {
     if (global.crypto && typeof global.crypto.randomUUID === 'function') {
       return global.crypto.randomUUID();
@@ -130,6 +182,9 @@
     }
 
     return {
+      listPurchaseAttempts: function (before) {
+        return request(journalPath + (before ? '?before=' + encodeURIComponent(before) : ''), 'GET');
+      },
       getCatalog: function () {
         return request('/gift-certificate-catalog', 'GET');
       },
@@ -190,6 +245,7 @@
       '.phab-gift-settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.phab-gift-settings .phab-gift-card{padding:18px}.phab-gift-settings .phab-gift-card:last-child{grid-column:1/-1}.phab-gift-flow{display:flex;flex-wrap:wrap;gap:8px}.phab-gift-flow label{padding:8px 10px;border:1px solid rgba(51,0,32,.15);border-radius:10px;background:#faf9f7}' +
       '.phab-gift-actionbar{position:sticky;z-index:4;bottom:0;display:flex;align-items:center;gap:14px;padding:13px 16px;margin-top:0;border:1px solid rgba(51,0,32,.13);border-radius:16px;background:rgba(255,255,255,.96);box-shadow:0 -8px 24px rgba(51,0,32,.08);backdrop-filter:blur(10px)}.phab-gift-actionbar .phab-gift-note{min-width:0;flex:1}.phab-gift-actionbar .phab-gift-actions{margin:0;flex:0 0 auto}' +
       '.phab-gift-modal{position:fixed;z-index:10000;inset:0;display:grid;place-items:center;padding:20px;background:rgba(30,0,19,.48)}.phab-gift-modal-card{width:min(520px,100%);padding:18px;border-radius:18px;background:#fff;box-shadow:0 24px 80px rgba(20,0,13,.3)}' +
+      '.phab-gift-journal{overflow-x:auto;margin:16px 0}.phab-gift-journal table{border-collapse:collapse;width:100%;min-width:860px;text-align:left}.phab-gift-journal th,.phab-gift-journal td{padding:12px;vertical-align:top;border-bottom:1px solid rgba(127,127,127,.23)}.phab-gift-journal small{display:block;margin-top:4px;font-weight:400}.phab-gift-journal a{text-decoration:underline}' +
       '@media(max-width:920px){.phab-gift-manager-grid{grid-template-columns:1fr}.phab-gift-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.phab-gift-settings{grid-template-columns:1fr}.phab-gift-settings .phab-gift-card:last-child{grid-column:auto}}' +
       '@media(max-width:640px){.phab-gift-section{padding:16px 10px 88px}.phab-gift-page-head{flex-direction:column}.phab-gift-toolbar{justify-content:flex-start}.phab-gift-status{display:grid;grid-template-columns:44px minmax(0,1fr);align-items:start}.phab-gift-badges{grid-column:2}.phab-gift-grid{grid-template-columns:1fr}.phab-gift-wide{grid-column:auto}.phab-gift-list{grid-template-columns:1fr}.phab-gift-actionbar{align-items:stretch;flex-direction:column;bottom:0}.phab-gift-actionbar .phab-gift-actions{width:100%}.phab-gift-actionbar .phab-gift-btn{flex:1}}';
     document.head.appendChild(style);
@@ -227,7 +283,8 @@
       view: 'designs',
       selectedDesign: 0,
       selectedDenomination: 0,
-      previewOpen: false
+      previewOpen: false,
+      journal: { loading: false, page: null, history: [null], error: '' }
     };
 
     var tab = document.createElement('button');
@@ -393,6 +450,80 @@
         '<button class="phab-gift-btn secondary" type="button" data-gift-remove-denomination="' + index + '">Удалить</button></div></article>';
     }
 
+    function renderJournal(focusSelector) {
+      var journal = state.journal;
+      var page = journal.page;
+      var history = journal.history;
+      var result = journal.loading ? '<p role="status">Загружаем попытки покупки…</p>'
+        : journal.error ? '<p role="alert">' + escapeHtml(journal.error) + '</p>'
+        : !page || !page.items.length ? '<p>Попыток покупки пока нет.</p>'
+        : '<div class="phab-gift-journal" tabindex="0" role="region" aria-label="Таблица попыток покупки"><table>' +
+          '<thead><tr><th scope="col">Заказ и время (МСК)</th><th scope="col">Тип и номинал</th><th scope="col">Оплата</th>' +
+          '<th scope="col">Юрлицо</th><th scope="col">Сертификат</th><th scope="col">Отправка и скачивание</th>' +
+          '<th scope="col">Чек</th></tr></thead><tbody>' +
+          page.items.map(purchaseAttemptHtml).join('') + '</tbody></table></div>';
+      section.innerHTML =
+        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2 tabindex="-1" data-gift-journal-title>Попытки покупки</h2>' +
+        '<p>Тестовая витрина подарочных сертификатов</p></div><div class="phab-gift-toolbar">' +
+        '<button class="phab-gift-btn secondary" type="button" data-gift-back-to-catalog>К каталогу</button>' +
+        '<button class="phab-gift-btn secondary" type="button" data-gift-journal-refresh' +
+        (journal.loading ? ' disabled' : '') + '>Обновить</button></div></header>' +
+        '<section class="phab-gift-card">' + result +
+        (history.length > 1 || (page && page.nextCursor)
+          ? '<div class="phab-gift-toolbar"><button class="phab-gift-btn secondary" type="button" data-gift-journal-back' +
+            (history.length <= 1 || journal.loading ? ' disabled' : '') + '>Назад</button>' +
+            '<button class="phab-gift-btn secondary" type="button" data-gift-journal-next' +
+            (!page || !page.nextCursor || journal.error || journal.loading ? ' disabled' : '') + '>Далее</button></div>'
+          : '') + '</section></div>';
+      section.querySelector('[data-gift-back-to-catalog]').addEventListener('click', function () {
+        state.view = 'designs';
+        renderEditor();
+        section.querySelector('[data-gift-view="journal"]').focus();
+      });
+      section.querySelector('[data-gift-journal-refresh]').addEventListener('click', function () {
+        void loadJournal(history, '[data-gift-journal-refresh]');
+      });
+      var back = section.querySelector('[data-gift-journal-back]');
+      var next = section.querySelector('[data-gift-journal-next]');
+      if (back) back.addEventListener('click', function () {
+        void loadJournal(history.slice(0, -1), '[data-gift-journal-back]');
+      });
+      if (next) next.addEventListener('click', function () {
+        void loadJournal(history.concat(page.nextCursor), '[data-gift-journal-next]');
+      });
+      if (focusSelector) {
+        var control = section.querySelector(focusSelector);
+        var target = control && !control.disabled ? control : section.querySelector('[data-gift-journal-title]');
+        target.focus({ preventScroll: true });
+      }
+    }
+
+    async function loadJournal(history, focusSelector) {
+      var journal = state.journal;
+      if (journal.loading) {
+        renderJournal();
+        return;
+      }
+      journal.loading = true;
+      journal.error = '';
+      renderJournal();
+      try {
+        var page = await api.listPurchaseAttempts(history[history.length - 1]);
+        if (!page || !Array.isArray(page.items)) throw new Error('Не удалось загрузить попытки покупки.');
+        journal.page = page;
+        journal.history = history;
+      } catch (error) {
+        journal.error = error.message || 'Не удалось загрузить попытки покупки.';
+      } finally {
+        journal.loading = false;
+        if (state.view === 'journal') {
+          renderJournal(section.classList.contains('phab-gift-section')
+            ? focusSelector || '[data-gift-journal-title]'
+            : '');
+        }
+      }
+    }
+
     function renderEditor() {
       var catalog = state.catalog;
       state.selectedDesign = Math.max(0, Math.min(state.selectedDesign, Math.max(0, catalog.designs.length - 1)));
@@ -441,7 +572,8 @@
           ? 'Изменения публикуются в тестовую витрину на 147.'
           : 'Управляйте дизайнами, номиналами и правилами витрины.') + '</p></div><div class="phab-gift-toolbar">' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-preview>◉ Предпросмотр</button>' +
-        '<button class="phab-gift-btn secondary" type="button" data-gift-view="settings">⚙ Настройки</button>' + action + '</div></header>' +
+        '<button class="phab-gift-btn secondary" type="button" data-gift-view="settings">⚙ Настройки</button>' +
+        (previewBridge ? '<button class="phab-gift-btn secondary" type="button" data-gift-view="journal">Попытки покупки</button>' : '') + action + '</div></header>' +
         '<section class="phab-gift-card phab-gift-status"><span class="phab-gift-status-icon">✓</span><div class="phab-gift-status-copy"><strong>' +
         (state.published ? 'Витрина опубликована' : 'Витрина ещё не опубликована') + '</strong><span>' +
         (state.published ? 'Покупатели видят версию ' + Number(state.published.catalogNumber) + '. Сохраняйте изменения в черновик перед новой публикацией.' : 'Заполните каталог, сохраните черновик и опубликуйте первую версию.') +
@@ -472,7 +604,11 @@
         button.addEventListener('click', function () {
           state.view = button.getAttribute('data-gift-view') || 'designs';
           state.previewOpen = false;
-          renderEditor();
+          if (state.view === 'journal') {
+            void loadJournal([null]);
+          } else {
+            renderEditor();
+          }
         });
       });
       Array.prototype.slice.call(section.querySelectorAll('[data-gift-select-design]')).forEach(function (button) {

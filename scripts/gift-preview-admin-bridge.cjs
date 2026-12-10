@@ -23,6 +23,36 @@ const bodyLimits = new Map([
 const imgTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
+const journalPath = '/gift-certificate-purchase-attempts';
+const uuidSource = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const journalPages = new RegExp('^' + journalPath + '(?:\\?before=' + uuidSource + ')?$', 'i');
+const journalPdf = new RegExp('^' + journalPath + '/(' + uuidSource + ')/certificate\\.pdf$', 'i');
+const maximumPdfBytes = 8 * 1024 * 1024;
+
+async function readPdf(upstream) {
+  const size = Number(upstream.headers.get('content-length'));
+  if (!upstream.body || size > maximumPdfBytes || upstream.headers.get('content-type') !== 'application/pdf') {
+    throw new Error('Invalid certificate PDF response');
+  }
+  const reader = upstream.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maximumPdfBytes) throw new Error('Certificate PDF exceeds limit');
+      chunks.push(value);
+    }
+    const pdf = Buffer.concat(chunks, total);
+    if (pdf.subarray(0, 5).toString('ascii') !== '%PDF-') throw new Error('Invalid certificate PDF body');
+    return pdf;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+}
+
 function previewConfig(environment) {
   const {
     JWT_ACCESS_SECRET: secret,
@@ -94,9 +124,13 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
     const pathname = queryStart === -1 ? target : target.slice(0, queryStart);
     const path = pathname.slice(basePath.length);
     const isSession = request.method === 'GET' && path === '/session';
-    const operation = operations.get(request.method + ' ' + path);
+    const pdfOrder = request.method === 'GET' && queryStart === -1 ? journalPdf.exec(path)?.[1] : undefined;
+    const isJournal = request.method === 'GET' && journalPages.test(target.slice(basePath.length));
+    const operation = pdfOrder ? ['salesCopy', 'gift_certificates.sales.copy']
+      : isJournal ? ['salesRead', 'gift_certificates.sales.read']
+      : operations.get(request.method + ' ' + path);
     if (!pathname.startsWith(basePath + '/') || (!isSession && !operation) ||
-        (queryStart !== -1 && path !== '/gift-certificate-analytics')) {
+        (queryStart !== -1 && path !== '/gift-certificate-analytics' && !isJournal)) {
       return respond(response, 404, { code: 'GIFT_PREVIEW_ROUTE_NOT_FOUND' });
     }
     const write = request.method !== 'GET';
@@ -122,7 +156,9 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
       check: access?.check === true,
       activate: access?.activate === true,
       configure: access?.configure === true,
-      analytics: access?.analytics === true
+      analytics: access?.analytics === true,
+      salesRead: access?.salesRead === true,
+      salesCopy: access?.salesCopy === true
     };
     if (isSession && Object.values(granted).some(Boolean)) return respond(response, 200, { ok: true, access: granted });
     if (!operation || !granted[operation[0]]) {
@@ -138,7 +174,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
         message: 'Активация сертификатов пока недоступна.'
       });
     }
-    let upstreamPath = path;
+    let upstreamPath = isJournal ? target.slice(basePath.length) : path;
     if (path === '/gift-certificate-analytics') {
       const period = new URLSearchParams(queryStart === -1 ? '' : target.slice(queryStart + 1));
       const from = period.get('from');
@@ -152,7 +188,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
 
     const correlationId = randomUUID();
     const headers = {
-      Accept: 'application/json',
+      Accept: pdfOrder ? 'application/pdf, application/json' : 'application/json',
       'X-App-Platform': 'cup-admin',
       'X-Correlation-ID': correlationId
     };
@@ -181,6 +217,19 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
       redirect: 'error',
       signal: AbortSignal.timeout(15000)
     });
+    if (pdfOrder && upstream.status === 200) {
+      const pdf = await readPdf(upstream);
+      const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
+      audit({ operation: 'gift-certificate-pdf-copy', orderId: pdfOrder, actorRef, correlationId, status: 200 });
+      response.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': 'attachment; filename="gift-certificate.pdf"',
+        'Content-Length': pdf.length,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      return response.end(pdf);
+    }
     if (!upstream.headers.get('content-type')?.startsWith('application/json')) {
       throw new Error('Invalid gift preview response');
     }
@@ -198,7 +247,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
       if (!response.headersSent) {
         respond(response, 502, {
           code: 'GIFT_PREVIEW_ADMIN_UNAVAILABLE',
-          message: 'Тестовый каталог временно недоступен.'
+          message: 'Раздел сертификатов временно недоступен.'
         });
       }
     });
