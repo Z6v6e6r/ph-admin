@@ -22,10 +22,11 @@ export const MEDIA_RECOVERY_SOURCES = Object.freeze([
 ]);
 const modules = MEDIA_RECOVERY_SOURCES.filter(p => p.startsWith('src/')).map(p => p.slice(4, -3));
 const sdk = ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js'];
-// The media recovery deliberately retains its reviewed historical SDK. Main also
-// contains independently reviewed UI changes. The dialog CSV correction applies
-// to both SDKs. Only the exact reviewed SDKs may be paired with the recovery SDK.
-export const MEDIA_RECOVERY_SDK_SHA256 = '649fa97a3b42cee1422e25aec35bfad0ea7d0cdaf113886ec68b7a88e75e5a83';
+// The media recovery deliberately retains its reviewed historical SDK. This derivative composes
+// main's reviewed UI with the DIRECTION candidate and reproduces the serving floor's panel bundle
+// byte-for-byte (6389c79a...), so the recovery pin follows the composed floor bundle instead of
+// main's newer-only UI build. Only the exact reviewed SDKs may be paired with the recovery SDK.
+export const MEDIA_RECOVERY_SDK_SHA256 = '6389c79a0727d87d9f596695d7d4de2761dec1e615fbafdf9ad5a81dcacbce79';
 export const MEDIA_FPR_CANDIDATE_SDK_SHA256 = '3eec0814027643f0c26e15ad68d2f0e9d530eb5688b37ce2b39562eecbed9a65';
 // Source #119 adds canonical level controls. The support recovery SDK remains byte-for-byte historical.
 export const MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256 = 'a8b2ed6c78ebd1c71c53b7e1a70e9dff959d408632a05e13f4afadbd8e329542';
