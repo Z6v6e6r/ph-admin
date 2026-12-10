@@ -85,6 +85,8 @@ function guardContext(token: string): unknown {
 
 function permissionGuard(service: AuthService): RolesGuard {
   const reflector = {
+    // No @CurrentAdminSession() on this handler, so the guard reads no current-session metadata.
+    get: () => undefined,
     getAllAndOverride: (key: string) =>
       key === PERMISSIONS_KEY ? ['training-restrictions:read'] : undefined
   };

@@ -104,6 +104,12 @@ async function main(): Promise<void> {
 
     // Tokens issued during the outage: the first request after recovery is decided by stored records.
     const outageManagerToken = (await auth.login('env_manager', 'SyntheticManager123')).accessToken;
+    const currentAccess = { allowHeaderFallback: false, requireCurrentAccess: true } as const;
+    assert.equal(
+      (await auth.resolveUserFromRequest(bearer(outageManagerToken), currentAccess)).source,
+      'anonymous',
+      'current-access policy never degrades to the cached role map during an outage'
+    );
     control.restore();
     // The very first request after recovery: env-root exists only in ADMIN_AUTH_USERS_JSON, not in the store.
     const recoveredRoot = await auth.resolveUserFromRequest(bearer(rootSession.accessToken));
@@ -114,6 +120,9 @@ async function main(): Promise<void> {
     assert.deepEqual(recoveredManager.roleIds, [Role.MANAGER]);
     assert.equal(recoveredManager.permissions?.includes('player-ratings:write'), false, 'stored MANAGER role, not defaults');
     await assertUnchanged(r, recoveredManager, 'synthetic-recovered-token-manager-1', [403]);
+    const recoveredCurrentAccess = await auth.resolveUserFromRequest(bearer(outageManagerToken), currentAccess);
+    assert.equal(recoveredCurrentAccess.source, 'token', 'current access returns once the store is back');
+    assert.equal(recoveredCurrentAccess.user?.permissions?.includes('player-ratings:write'), false);
 
     // Fresh logins after recovery.
     const managerAfter = (await auth.resolveUserFromRequest(bearer((await auth.login('env_manager', 'SyntheticManager123')).accessToken))).user!;
