@@ -595,9 +595,15 @@ export class AuthService implements OnModuleInit {
   }
 
   private async loadCurrentRoles(): Promise<ReadonlyMap<string, AdminRoleDefinition>> {
-    return this.persistence.isEnabled()
-      ? this.indexRoles(await this.persistence.loadRoles())
-      : this.rolesById;
+    if (!this.persistence.isEnabled()) {
+      return this.rolesById;
+    }
+    const indexed = new Map<string, AdminRoleDefinition>();
+    for (const role of await this.persistence.loadRoles()) {
+      const current = this.normalizeRoleDefinition({ ...role, permissions: role.permissions ?? [] });
+      indexed.set(current.id, current);
+    }
+    return indexed;
   }
 
   private indexRoles(roles: AdminRoleDefinition[]): Map<string, AdminRoleDefinition> {
