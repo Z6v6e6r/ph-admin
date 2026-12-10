@@ -185,6 +185,10 @@
       listPurchaseAttempts: function (before) {
         return request(journalPath + (before ? '?before=' + encodeURIComponent(before) : ''), 'GET');
       },
+      getAnalytics: function (from, through) {
+        var query = new URLSearchParams({ from: from, through: through });
+        return request('/gift-certificate-analytics?' + query, 'GET');
+      },
       getCatalog: function () {
         return request('/gift-certificate-catalog', 'GET');
       },
@@ -225,6 +229,9 @@
       '.phab-gift-section{height:100%;overflow:auto;padding:24px 18px 96px;background:#f7f7f9;color:#330020}' +
       '.phab-gift-shell{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:16px}' +
       '.phab-gift-page-head{display:flex;justify-content:space-between;align-items:flex-start;gap:24px}.phab-gift-page-head h2{margin:0;font-size:25px}.phab-gift-page-head p{margin:7px 0 0;color:rgba(51,0,32,.6);font-size:13px}' +
+      '.phab-gift-report{padding:18px}.phab-gift-report-controls{display:flex;align-items:end;flex-wrap:wrap;gap:12px}.phab-gift-report-controls .phab-gift-field{min-width:145px}.phab-gift-report-design{margin-top:16px;max-width:320px}.phab-gift-report-design[hidden]{display:none}' +
+      '.phab-gift-report-context{margin:12px 0;color:#62535f;font-size:13px;line-height:1.55}.phab-gift-report-table{overflow-x:auto}.phab-gift-report-table:focus-visible{outline:2px solid #65003f;outline-offset:3px}.phab-gift-report table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}' +
+      '.phab-gift-report th,.phab-gift-report td{padding:11px 9px;border-bottom:1px solid #ece6eb;text-align:right;white-space:nowrap}.phab-gift-report th:first-child{text-align:left;white-space:normal;min-width:132px}.phab-gift-report thead{color:#62535f;background:#f7f4f6}.phab-gift-report tfoot{background:#f7f4f6;font-weight:700}' +
       '.phab-gift-toolbar{display:flex;gap:9px;flex-wrap:wrap;justify-content:flex-end}' +
       '.phab-gift-card{background:#fff;border:1px solid rgba(51,0,32,.12);border-radius:18px;box-shadow:0 10px 26px rgba(51,0,32,.06)}' +
       '.phab-gift-status{display:flex;align-items:center;gap:14px;padding:17px 18px}.phab-gift-status-icon{display:grid;width:44px;height:44px;place-items:center;border-radius:50%;background:#efffe7;font-size:21px}' +
@@ -269,6 +276,13 @@
 
     var api = createApi(access.tenantKey);
     var mediaBaseUrl = previewBridge ? previewMediaBase : String(access.mediaBaseUrl || '').replace(/\/+$/, '');
+    var dateFormatter = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Moscow' });
+    var analyticsPeriod = {
+      from: dateFormatter.format(new Date(Date.now() - 29 * 86400000)),
+      through: dateFormatter.format(new Date())
+    };
+    var analyticsDesignKey = '';
+    var analyticsRequest = 0;
     var state = {
       catalog: defaultCatalog(),
       catalogId: '',
@@ -524,7 +538,125 @@
       }
     }
 
+    function renderAnalytics() {
+      section.innerHTML =
+        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2 tabindex="-1" data-gift-report-heading>Аналитика сертификатов</h2>' +
+        '<p>Открытия оформления и подтверждённые покупки по дизайнам.</p></div>' +
+        '<button class="phab-gift-btn secondary" type="button" data-gift-report-back>К сертификатам</button></header>' +
+        '<section class="phab-gift-card phab-gift-report"><form class="phab-gift-report-controls" data-gift-report-form>' +
+        '<label class="phab-gift-field">С<input type="date" name="from" required value="' + escapeHtml(analyticsPeriod.from) + '"></label>' +
+        '<label class="phab-gift-field">По<input type="date" name="through" required value="' + escapeHtml(analyticsPeriod.through) + '"></label>' +
+        '<button class="phab-gift-btn" type="submit">Показать</button></form>' +
+        '<p class="phab-gift-report-context">Даты по Москве, обе даты включены.' +
+        (previewBridge ? ' В отчёте показаны тестовые продажи.' : '') +
+        ' Открытия учитываются с запуска аналитики.</p>' +
+        '<label class="phab-gift-field phab-gift-report-design" hidden>Дизайн<select data-gift-report-design></select></label>' +
+        '<p role="status" class="phab-gift-report-context" data-gift-report-status></p>' +
+        '<div data-gift-report-results></div></section></div>';
+
+      var form = section.querySelector('[data-gift-report-form]');
+      var filter = section.querySelector('[data-gift-report-design]');
+      var result = section.querySelector('[data-gift-report-results]');
+      var status = section.querySelector('[data-gift-report-status]');
+      var rows = [];
+
+      function renderRows() {
+        var visible = rows.filter(function (row) {
+          return !analyticsDesignKey || analyticsDesignKey === row.designKey;
+        });
+        if (!visible.length) {
+          result.innerHTML = '';
+          status.textContent = 'За выбранный период данных нет.';
+          return;
+        }
+
+        var totals = { openings: 0, convertedOpenings: 0, purchases: 0, revenueMinor: 0 };
+        var integer = new Intl.NumberFormat('ru-RU');
+        var percent = new Intl.NumberFormat('ru-RU', { style: 'percent', maximumFractionDigits: 1 });
+        var rubles = new Intl.NumberFormat('ru-RU', {
+          style: 'currency', currency: 'RUB', minimumFractionDigits: 0, maximumFractionDigits: 2
+        });
+
+        function cells(row, title) {
+          return '<th scope="row">' + escapeHtml(title) + '</th><td>' + integer.format(row.openings) +
+            '</td><td>' + integer.format(row.purchases) + '</td><td>' +
+            (row.openings ? percent.format(row.convertedOpenings / row.openings) : '—') +
+            '</td><td>' + rubles.format(row.revenueMinor / 100) + '</td>';
+        }
+
+        var body = visible.map(function (row) {
+          Object.keys(totals).forEach(function (key) { totals[key] += row[key]; });
+          var title = rows.some(function (other) { return other !== row && other.title === row.title; })
+            ? row.title + ' (' + row.designKey + ')'
+            : row.title;
+          return '<tr>' + cells(row, title) + '</tr>';
+        }).join('');
+        status.textContent = totals.openings || totals.purchases ? '' : 'За выбранный период открытий и покупок нет.';
+        result.innerHTML =
+          '<div class="phab-gift-report-table" role="region" aria-label="Показатели по дизайнам" tabindex="0">' +
+          '<table aria-label="Показатели по дизайнам"><thead><tr><th scope="col">Дизайн</th>' +
+          '<th scope="col">Открытия</th><th scope="col">Покупки</th><th scope="col">Конверсия</th>' +
+          '<th scope="col">Сумма продаж</th></tr></thead><tbody>' + body + '</tbody>' +
+          '<tfoot><tr>' + cells(totals, 'Итого') + '</tr></tfoot></table></div>' +
+          '<p class="phab-gift-report-context">Конверсия — доля открытий, после которых в этом же периоде подтвердили хотя бы одну покупку. Покупки и сумма продаж учитываются по дате оплаты.</p>';
+      }
+
+      async function loadAnalytics() {
+        var request = ++analyticsRequest;
+        rows = [];
+        filter.parentElement.hidden = true;
+        result.innerHTML = '';
+        status.textContent = 'Загружаем аналитику…';
+        try {
+          var report = await api.getAnalytics(analyticsPeriod.from, analyticsPeriod.through);
+          if (request !== analyticsRequest || state.view !== 'analytics' || !section.contains(form)) return;
+          if (!report || !Array.isArray(report.rows)) throw new Error('Сервис вернул неполный отчёт.');
+          rows = report.rows;
+          if (!rows.some(function (row) { return row.designKey === analyticsDesignKey; })) analyticsDesignKey = '';
+          filter.replaceChildren(new Option('Все дизайны', ''));
+          rows.forEach(function (row) { filter.add(new Option(row.title + ' · ' + row.designKey, row.designKey)); });
+          filter.value = analyticsDesignKey;
+          filter.parentElement.hidden = rows.length === 0;
+          renderRows();
+        } catch (error) {
+          if (request !== analyticsRequest || state.view !== 'analytics' || !section.contains(form)) return;
+          status.textContent = error && error.message ? error.message : 'Не удалось загрузить аналитику.';
+        }
+      }
+
+      form.addEventListener('submit', function (event) {
+        event.preventDefault();
+        var dates = new FormData(form);
+        var from = String(dates.get('from'));
+        var through = String(dates.get('through'));
+        if (from > through || Date.parse(through) - Date.parse(from) >= 366 * 86400000) {
+          analyticsRequest += 1;
+          filter.parentElement.hidden = true;
+          result.innerHTML = '';
+          status.textContent = 'Проверьте даты. Можно выбрать период до 366 дней.';
+          return;
+        }
+        analyticsPeriod = { from: from, through: through };
+        void loadAnalytics();
+      });
+      filter.addEventListener('change', function () {
+        analyticsDesignKey = filter.value;
+        renderRows();
+      });
+      section.querySelector('[data-gift-report-back]').addEventListener('click', function () {
+        state.view = 'designs';
+        renderEditor();
+        section.querySelector('[data-gift-view="analytics"]').focus();
+      });
+      section.querySelector('[data-gift-report-heading]').focus();
+      void loadAnalytics();
+    }
+
     function renderEditor() {
+      if (state.view === 'analytics') {
+        renderAnalytics();
+        return;
+      }
       var catalog = state.catalog;
       state.selectedDesign = Math.max(0, Math.min(state.selectedDesign, Math.max(0, catalog.designs.length - 1)));
       state.selectedDenomination = Math.max(0, Math.min(state.selectedDenomination, Math.max(0, catalog.denominations.length - 1)));
@@ -573,7 +705,8 @@
           : 'Управляйте дизайнами, номиналами и правилами витрины.') + '</p></div><div class="phab-gift-toolbar">' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-preview>◉ Предпросмотр</button>' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-view="settings">⚙ Настройки</button>' +
-        (previewBridge ? '<button class="phab-gift-btn secondary" type="button" data-gift-view="journal">Попытки покупки</button>' : '') + action + '</div></header>' +
+        (previewBridge ? '<button class="phab-gift-btn secondary" type="button" data-gift-view="journal">Попытки покупки</button>' : '') +
+        (previewBridge ? '<button class="phab-gift-btn secondary" type="button" data-gift-view="analytics">Аналитика</button>' : '') + action + '</div></header>' +
         '<section class="phab-gift-card phab-gift-status"><span class="phab-gift-status-icon">✓</span><div class="phab-gift-status-copy"><strong>' +
         (state.published ? 'Витрина опубликована' : 'Витрина ещё не опубликована') + '</strong><span>' +
         (state.published ? 'Покупатели видят версию ' + Number(state.published.catalogNumber) + '. Сохраняйте изменения в черновик перед новой публикацией.' : 'Заполните каталог, сохраните черновик и опубликуйте первую версию.') +
