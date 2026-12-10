@@ -1,10 +1,13 @@
 import { Controller, Get, Res } from '@nestjs/common';
 import { Response } from 'express';
 import { existsSync } from 'fs';
+import { readFile } from 'fs/promises';
 import { join } from 'path';
 
 @Controller('client-script')
 export class ClientScriptController {
+  private giftCertificateAmountFont?: Promise<Buffer>;
+
   private resolveScriptFile(fileName: string): string {
     const candidates = [
       join(process.cwd(), 'client-sdk', fileName),
@@ -48,6 +51,32 @@ export class ClientScriptController {
     response.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     response.setHeader('Cache-Control', 'no-store, max-age=0');
     response.sendFile(filePath);
+  }
+
+  @Get('gift-certificate-amount.woff2')
+  async streamGiftCertificateAmountFont(@Res() response: Response): Promise<void> {
+    const assetPack = this.resolveScriptFile('community-results-assets.json');
+    const source = join(process.cwd(), 'assets', 'community-results-templates', 'fonts', 'InterDisplay-Medium.woff2');
+
+    if (!existsSync(assetPack)) {
+      response.setHeader('Content-Type', 'font/woff2');
+      response.sendFile(source);
+      return;
+    }
+
+    this.giftCertificateAmountFont ??= readFile(assetPack, 'utf8').then(contents => {
+      const pack = JSON.parse(contents);
+      const font = pack.resources?.['fonts/InterDisplay-Medium.woff2'];
+      const prefix = 'data:font/woff2;base64,';
+      if (typeof font !== 'string' || !font.startsWith(prefix)) {
+        throw new Error('Certificate amount font missing from the asset pack');
+      }
+      return Buffer.from(font.slice(prefix.length), 'base64');
+    });
+
+    const font = await this.giftCertificateAmountFont;
+    response.setHeader('Content-Type', 'font/woff2');
+    response.send(font);
   }
 
   @Get('referral-links-admin.js')

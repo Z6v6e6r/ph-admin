@@ -1,0 +1,263 @@
+'use strict';
+
+const { createHmac, randomUUID } = require('node:crypto');
+const { createServer } = require('node:http');
+
+const previewOrigin = 'https://padlhub.su';
+const basePath = '/api/ui/gift-preview-admin';
+const previewAPI = 'http://127.0.0.1:53007/admin/api/v1/local-padel';
+const cupAccessURL = 'http://127.0.0.1:3000/api/auth/gift-certificate-access';
+const operations = new Map([
+  ['GET /gift-certificate-catalog', ['configure', 'gift_certificates.catalog.read']],
+  ['POST /gift-certificate-media', ['configure', 'gift_certificates.catalog.manage']],
+  ['PUT /gift-certificate-catalog/draft', ['configure', 'gift_certificates.catalog.manage']],
+  ['POST /gift-certificate-catalog/draft/publish', ['configure', 'gift_certificates.catalog.publish']],
+  ['POST /gift-certificates/lookup', ['check', 'gift_certificates.issued.read']],
+  ['POST /gift-certificates/activate', ['activate']],
+  ['GET /gift-certificate-analytics', ['analytics', 'gift_certificates.analytics.read']]
+]);
+const bodyLimits = new Map([
+  ['/gift-certificate-media', 8 * 1024 * 1024],
+  ['/gift-certificates/lookup', 1024]
+]);
+const imgTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+const journalPath = '/gift-certificate-purchase-attempts';
+const uuidSource = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const journalPages = new RegExp('^' + journalPath + '(?:\\?before=' + uuidSource + ')?$', 'i');
+const journalPdf = new RegExp('^' + journalPath + '/(' + uuidSource + ')/certificate\\.pdf$', 'i');
+const maximumPdfBytes = 8 * 1024 * 1024;
+
+async function readPdf(upstream) {
+  const size = Number(upstream.headers.get('content-length'));
+  if (!upstream.body || size > maximumPdfBytes || upstream.headers.get('content-type') !== 'application/pdf') {
+    throw new Error('Invalid certificate PDF response');
+  }
+  const reader = upstream.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maximumPdfBytes) throw new Error('Certificate PDF exceeds limit');
+      chunks.push(value);
+    }
+    const pdf = Buffer.concat(chunks, total);
+    if (pdf.subarray(0, 5).toString('ascii') !== '%PDF-') throw new Error('Invalid certificate PDF body');
+    return pdf;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+}
+
+function previewConfig(environment) {
+  const {
+    JWT_ACCESS_SECRET: secret,
+    JWT_ISSUER: issuer,
+    GIFT_PREVIEW_ADMIN_TENANT_ID: tenant,
+    GIFT_PREVIEW_ADMIN_ACTOR_ID: actor,
+    GIFT_PREVIEW_ADMIN_SESSION_ID: session
+  } = environment;
+  if (!secret || secret.length < 32 || issuer !== 'gift-certificates-local' ||
+      ![tenant, actor, session].every((id) => uuid.test(id || ''))) {
+    throw new Error('Invalid isolated gift preview configuration');
+  }
+  return { secret, issuer, tenant, actor, session };
+}
+
+function mintToken(config, permission) {
+  const now = Math.floor(Date.now() / 1000);
+  const claims = {
+    iss: config.issuer,
+    aud: 'phub-admin',
+    sub: config.actor,
+    tenants: [config.tenant],
+    sid: config.session,
+    roles: ['admin'],
+    permissions: [permission],
+    iat: now,
+    exp: now + 30
+  };
+  const encoded = (data) => Buffer.from(JSON.stringify(data)).toString('base64url');
+  const message = encoded({ alg: 'HS256' }) + '.' + encoded(claims);
+  return message + '.' + createHmac('sha256', config.secret).update(message).digest('base64url');
+}
+
+function cupCookie(header) {
+  const credentials = (header || '').split(';').map((part) => part.trim())
+    .filter((part) => part.startsWith('phab_admin_token='));
+  if (credentials.length !== 1 || credentials[0].length > 4096) return;
+  if (!/^phab_admin_token=[a-zA-Z0-9._%-]+$/.test(credentials[0])) return;
+  return credentials[0];
+}
+
+function respond(response, status, body) {
+  response.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff'
+  });
+  response.end(JSON.stringify(body));
+}
+
+async function bodyWithLimit(request, maximum) {
+  const declared = request.headers['content-length'];
+  if (declared !== undefined && Number(declared) > maximum) return;
+  const chunks = [];
+  let size = 0;
+  // Do not tear down the socket on a size rejection before the HTTP error is sent.
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > maximum) return;
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+function createBridge(config, fetchRequest = fetch, audit = () => {}) {
+  async function handle(request, response) {
+    const target = request.url ?? '';
+    const queryStart = target.indexOf('?');
+    const pathname = queryStart === -1 ? target : target.slice(0, queryStart);
+    const path = pathname.slice(basePath.length);
+    const isSession = request.method === 'GET' && path === '/session';
+    const pdfOrder = request.method === 'GET' && queryStart === -1 ? journalPdf.exec(path)?.[1] : undefined;
+    const isJournal = request.method === 'GET' && journalPages.test(target.slice(basePath.length));
+    const operation = pdfOrder ? ['salesCopy', 'gift_certificates.sales.copy']
+      : isJournal ? ['salesRead', 'gift_certificates.sales.read']
+      : operations.get(request.method + ' ' + path);
+    if (!pathname.startsWith(basePath + '/') || (!isSession && !operation) ||
+        (queryStart !== -1 && path !== '/gift-certificate-analytics' && !isJournal)) {
+      return respond(response, 404, { code: 'GIFT_PREVIEW_ROUTE_NOT_FOUND' });
+    }
+    const write = request.method !== 'GET';
+    if (write && request.headers.origin !== previewOrigin) {
+      return respond(response, 403, { code: 'GIFT_PREVIEW_ORIGIN_REQUIRED', message: 'Откройте редактор в ЦУП.' });
+    }
+    const cookie = cupCookie(request.headers.cookie);
+    if (!cookie) return respond(response, 401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
+    const identityResponse = await fetchRequest(cupAccessURL, {
+      headers: { Accept: 'application/json', Cookie: cookie },
+      redirect: 'error',
+      signal: AbortSignal.timeout(3000)
+    });
+    if (identityResponse.status === 401 || identityResponse.status === 403) {
+      return respond(response, 401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
+    }
+    if (!identityResponse.ok) throw new Error('CUP identity unavailable');
+    const { actorId, access } = await identityResponse.json();
+    if (typeof actorId !== 'string' || !actorId || actorId === 'anonymous') {
+      return respond(response, 401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
+    }
+    const granted = {
+      check: access?.check === true,
+      activate: access?.activate === true,
+      configure: access?.configure === true,
+      analytics: access?.analytics === true,
+      salesRead: access?.salesRead === true,
+      salesCopy: access?.salesCopy === true
+    };
+    if (isSession && Object.values(granted).some(Boolean)) return respond(response, 200, { ok: true, access: granted });
+    if (!operation || !granted[operation[0]]) {
+      return respond(response, 403, {
+        code: 'GIFT_PREVIEW_PERMISSION_REQUIRED',
+        message: 'У вашей роли ЦУП нет права на эту операцию с сертификатами.'
+      });
+    }
+    const [, upstreamPermission] = operation;
+    if (!upstreamPermission) {
+      return respond(response, 503, {
+        code: 'GIFT_CERTIFICATE_ACTIVATION_UNAVAILABLE',
+        message: 'Активация сертификатов пока недоступна.'
+      });
+    }
+    let upstreamPath = isJournal ? target.slice(basePath.length) : path;
+    if (path === '/gift-certificate-analytics') {
+      const period = new URLSearchParams(queryStart === -1 ? '' : target.slice(queryStart + 1));
+      const from = period.get('from');
+      const through = period.get('through');
+      const isoDate = /^\d{4}-\d{2}-\d{2}$/;
+      if (period.size !== 2 || !isoDate.test(from ?? '') || !isoDate.test(through ?? '')) {
+        return respond(response, 400, { code: 'GIFT_ANALYTICS_PERIOD_INVALID', message: 'Укажите период анализа.' });
+      }
+      upstreamPath += '?' + new URLSearchParams({ from, through }).toString();
+    }
+
+    const correlationId = randomUUID();
+    const headers = {
+      Accept: pdfOrder ? 'application/pdf, application/json' : 'application/json',
+      'X-App-Platform': 'cup-admin',
+      'X-Correlation-ID': correlationId
+    };
+    let body;
+    if (write) {
+      const upload = path === '/gift-certificate-media';
+      const contentType = request.headers['content-type'];
+      if (upload ? !imgTypes.has(contentType) : contentType !== 'application/json') {
+        return respond(response, 415, { code: 'GIFT_PREVIEW_MEDIA_TYPE_INVALID', message: 'Проверьте формат данных.' });
+      }
+      const idempotency = request.headers['idempotency-key'];
+      if (typeof idempotency !== 'string' || !/^[a-zA-Z0-9._-]{8,128}$/.test(idempotency)) {
+        return respond(response, 400, { code: 'IDEMPOTENCY_KEY_REQUIRED' });
+      }
+      const maximum = path === '/gift-certificates/lookup' ? 1024 : upload ? 8 * 1024 * 1024 : 256 * 1024;
+      body = await bodyWithLimit(request, maximum);
+      if (!body) return respond(response, 413, { code: 'GIFT_PREVIEW_BODY_TOO_LARGE', message: 'Файл превышает допустимый размер.' });
+      headers['Content-Type'] = contentType;
+      headers['Idempotency-Key'] = idempotency;
+    }
+    headers.Authorization = 'Bearer ' + mintToken(config, upstreamPermission);
+
+    const upstream = await fetchRequest(previewAPI + upstreamPath, {
+      method: request.method,
+      headers,
+      body,
+      redirect: 'error',
+      signal: AbortSignal.timeout(15000)
+    });
+    if (pdfOrder && upstream.status === 200) {
+      const pdf = await readPdf(upstream);
+      const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
+      audit({ operation: 'gift-certificate-pdf-copy', orderId: pdfOrder, actorRef, correlationId, status: 200 });
+      response.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': 'attachment; filename="gift-certificate.pdf"',
+        'Content-Length': pdf.length,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      return response.end(pdf);
+    }
+    if (!upstream.headers.get('content-type')?.startsWith('application/json')) {
+      throw new Error('Invalid gift preview response');
+    }
+    if (upstream.status >= 500) throw new Error('Gift preview unavailable');
+    const result = await upstream.json();
+    if (write) {
+      const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
+      audit({ operation: path, actorRef, correlationId, status: upstream.status });
+    }
+    respond(response, upstream.status, result);
+  }
+
+  return createServer((request, response) => {
+    void handle(request, response).catch(() => {
+      if (!response.headersSent) {
+        respond(response, 502, {
+          code: 'GIFT_PREVIEW_ADMIN_UNAVAILABLE',
+          message: 'Раздел сертификатов временно недоступен.'
+        });
+      }
+    });
+  });
+}
+
+if (require.main === module) {
+  const config = previewConfig(process.env);
+  createBridge(config, fetch, (entry) => console.log(JSON.stringify(entry))).listen(15575, '127.0.0.1');
+}
+
+module.exports = { createBridge, previewConfig };
