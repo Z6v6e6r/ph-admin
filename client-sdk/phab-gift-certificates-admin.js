@@ -52,9 +52,9 @@
     }
   }
 
-  function purchaseAttemptHtml(row) {
+  function purchaseAttemptHtml(row, mayCopy) {
     var paid = row.status === 'CONFIRMED';
-    var pdf = row.certificateReady && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(row.orderId || '')
+    var pdf = mayCopy && row.certificateReady && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(row.orderId || '')
       ? '<a href="' + previewAdminRoot + journalPath + '/' + encodeURIComponent(row.orderId) + '/certificate.pdf">Скачать PDF</a>'
       : 'Ожидает выпуска';
     var delivery = (row.deliveries || []).map(function (item) {
@@ -182,6 +182,9 @@
     }
 
     return {
+      getPreviewAccess: function () {
+        return request('/session', 'GET');
+      },
       listPurchaseAttempts: function (before) {
         return request(journalPath + (before ? '?before=' + encodeURIComponent(before) : ''), 'GET');
       },
@@ -482,25 +485,20 @@
           '<thead><tr><th scope="col">Заказ и время (МСК)</th><th scope="col">Тип и номинал</th><th scope="col">Оплата</th>' +
           '<th scope="col">Юрлицо</th><th scope="col">Сертификат</th><th scope="col">Отправка и скачивание</th>' +
           '<th scope="col">Чек</th></tr></thead><tbody>' +
-          page.items.map(purchaseAttemptHtml).join('') + '</tbody></table></div>';
+          page.items.map(function (row) { return purchaseAttemptHtml(row, access.salesCopy); }).join('') + '</tbody></table></div>';
       section.innerHTML =
         '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2 tabindex="-1" data-gift-journal-title>Попытки покупки</h2>' +
         '<p>Тестовая витрина подарочных сертификатов</p></div><div class="phab-gift-toolbar">' +
-        '<button class="phab-gift-btn secondary" type="button" data-gift-back-to-catalog>К каталогу</button>' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-journal-refresh' +
         (journal.loading ? ' disabled' : '') + '>Обновить</button></div></header>' +
-        '<section class="phab-gift-card">' + result +
+        '<section class="phab-gift-card phab-gift-manager">' + renderTabs() + result +
         (history.length > 1 || (page && page.nextCursor)
           ? '<div class="phab-gift-toolbar"><button class="phab-gift-btn secondary" type="button" data-gift-journal-back' +
             (history.length <= 1 || journal.loading ? ' disabled' : '') + '>Назад</button>' +
             '<button class="phab-gift-btn secondary" type="button" data-gift-journal-next' +
             (!page || !page.nextCursor || journal.error || journal.loading ? ' disabled' : '') + '>Далее</button></div>'
           : '') + '</section></div>';
-      section.querySelector('[data-gift-back-to-catalog]').addEventListener('click', function () {
-        state.view = 'designs';
-        renderEditor();
-        section.querySelector('[data-gift-view="journal"]').focus();
-      });
+      bindViewButtons();
       section.querySelector('[data-gift-journal-refresh]').addEventListener('click', function () {
         void loadJournal(history, '[data-gift-journal-refresh]');
       });
@@ -549,8 +547,8 @@
       section.innerHTML =
         '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2 tabindex="-1" data-gift-report-heading>Аналитика сертификатов</h2>' +
         '<p>Открытия оформления и подтверждённые покупки по дизайнам.</p></div>' +
-        '<button class="phab-gift-btn secondary" type="button" data-gift-report-back>К сертификатам</button></header>' +
-        '<section class="phab-gift-card phab-gift-report"><form class="phab-gift-report-controls" data-gift-report-form>' +
+        '</header>' +
+        '<section class="phab-gift-card phab-gift-report">' + renderTabs() + '<form class="phab-gift-report-controls" data-gift-report-form>' +
         '<label class="phab-gift-field">С<input type="date" name="from" required value="' + escapeHtml(analyticsPeriod.from) + '"></label>' +
         '<label class="phab-gift-field">По<input type="date" name="through" required value="' + escapeHtml(analyticsPeriod.through) + '"></label>' +
         '<button class="phab-gift-btn" type="submit">Показать</button></form>' +
@@ -650,23 +648,27 @@
         analyticsDesignKey = filter.value;
         renderRows();
       });
-      section.querySelector('[data-gift-report-back]').addEventListener('click', function () {
-        state.view = 'designs';
-        renderEditor();
-        section.querySelector('[data-gift-view="analytics"]').focus();
-      });
+      bindViewButtons();
       section.querySelector('[data-gift-report-heading]').focus();
       void loadAnalytics();
     }
 
+    function availableViews() {
+      var views = [];
+      if (access.read) views.push(
+        ['designs', 'Дизайны', state.catalog.designs.length],
+        ['denominations', 'Номиналы', state.catalog.denominations.length],
+        ['settings', 'Настройки']
+      );
+      if (previewBridge && access.check) views.push(['lookup', 'Проверка сертификата']);
+      if (previewBridge && access.salesRead) views.push(['journal', 'Попытки покупки']);
+      if (previewBridge && access.analytics) views.push(['analytics', 'Аналитика']);
+      return views;
+    }
+
     function renderTabs() {
       return '<div class="phab-gift-tabs" role="group" aria-label="Разделы сертификатов">' +
-        [
-          ['designs', 'Дизайны', state.catalog.designs.length],
-          ['denominations', 'Номиналы', state.catalog.denominations.length],
-          ['settings', 'Настройки'],
-          ['lookup', 'Проверка сертификата']
-        ].map(function (item) {
+        availableViews().map(function (item) {
           var active = state.view === item[0];
           return '<button class="phab-gift-tab' + (active ? ' active' : '') + '" type="button" aria-pressed="' + active +
             '" data-gift-view="' + item[0] + '">' + item[1] +
@@ -758,6 +760,10 @@
     }
 
     function renderEditor() {
+      if (state.view === 'journal') {
+        renderJournal();
+        return;
+      }
       if (state.view === 'analytics') {
         renderAnalytics();
         return;
@@ -813,9 +819,7 @@
           ? 'Изменения публикуются в тестовую витрину на 147.'
           : 'Управляйте дизайнами, номиналами и правилами витрины.') + '</p></div><div class="phab-gift-toolbar">' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-preview>◉ Предпросмотр</button>' +
-        '<button class="phab-gift-btn secondary" type="button" data-gift-view="settings">⚙ Настройки</button>' +
-        (previewBridge ? '<button class="phab-gift-btn secondary" type="button" data-gift-view="journal">Попытки покупки</button>' : '') +
-        (previewBridge ? '<button class="phab-gift-btn secondary" type="button" data-gift-view="analytics">Аналитика</button>' : '') + action + '</div></header>' +
+        action + '</div></header>' +
         '<section class="phab-gift-card phab-gift-status"><span class="phab-gift-status-icon">✓</span><div class="phab-gift-status-copy"><strong>' +
         (state.published ? 'Витрина опубликована' : 'Витрина ещё не опубликована') + '</strong><span>' +
         (state.published ? 'Покупатели видят версию ' + Number(state.published.catalogNumber) + '. Сохраняйте изменения в черновик перед новой публикацией.' : 'Заполните каталог, сохраните черновик и опубликуйте первую версию.') +
@@ -997,6 +1001,23 @@
       state.error = '';
       section.innerHTML = '<div class="phab-gift-shell"><div class="phab-gift-note" role="status">Загружаем каталог сертификатов…</div></div>';
       try {
+        if (previewBridge) {
+          var session = await api.getPreviewAccess();
+          access = Object.assign({}, session.access, {
+            read: session.access?.configure === true,
+            manage: session.access?.configure === true,
+            publish: session.access?.configure === true
+          });
+          if (!access.read) {
+            var view = availableViews()[0];
+            if (!view) throw new Error('Для этой роли пока нет доступных разделов сертификатов.');
+            state.view = view[0];
+            state.loaded = true;
+            if (state.view === 'journal') await loadJournal([null]);
+            else renderEditor();
+            return;
+          }
+        }
         var response = await api.getCatalog();
         var source = response.draft || response.published;
         state.catalog = source ? toInput(source) : defaultCatalog();

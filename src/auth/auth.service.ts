@@ -16,7 +16,8 @@ import {
   ADMIN_PERMISSION_CATALOG,
   ADMIN_PERMISSION_KEYS,
   DEFAULT_ROLE_PERMISSIONS,
-  GIFT_CERTIFICATE_PERMISSIONS,
+  GIFT_SALES_SCOPE,
+  GIFT_TENANT_PERMISSIONS,
   hasAdminPermission,
   hasTenantGiftCertificatePermission
 } from '../common/rbac/permissions';
@@ -697,6 +698,12 @@ export class AuthService implements OnModuleInit {
         : accountScope.length > 0
           ? accountScope
           : roleScope;
+    const permissionStationScopes = this.resolvePermissionStationScopes(matchedRoles, accountScope);
+    const superAdminRole = matchedRoles.find((role) => role.id === Role.SUPER_ADMIN);
+    if (superAdminRole?.permissions.includes('*') && accountScope.length === 0 &&
+        this.normalizeStringList(superAdminRole.stationIds).length === 0) {
+      permissionStationScopes[GIFT_SALES_SCOPE] = null;
+    }
     return {
       id: user.id,
       login: user.login,
@@ -705,10 +712,7 @@ export class AuthService implements OnModuleInit {
       roles: this.legacyRolesForRoleIds(roleIds),
       roleIds,
       permissions,
-      permissionStationScopes: this.resolvePermissionStationScopes(
-        matchedRoles,
-        accountScope
-      ),
+      permissionStationScopes,
       stationIds,
       connectorRoutes: user.connectorRoutes.slice(),
       authSource
@@ -950,7 +954,7 @@ export class AuthService implements OnModuleInit {
     actor: RequestUser,
     mutationPermission: 'access:manage' | 'admin-users:write'
   ): Promise<void> {
-    const certificateGrants = Object.values(GIFT_CERTIFICATE_PERMISSIONS).filter(
+    const certificateGrants = Object.values(GIFT_TENANT_PERMISSIONS).filter(
       (permission) => hasAdminPermission(permissions, permission)
     );
     let effectiveActor = actor;

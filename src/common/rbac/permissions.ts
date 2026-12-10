@@ -107,9 +107,8 @@ export const GIFT_CATALOG_PERMISSIONS = {
 } as const satisfies Record<string, AdminPermission>;
 
 export const giftCatalogAccess = (user: RequestUser | undefined) => {
-  const allowed = (permission: AdminPermission) =>
-    hasAdminPermission(user?.permissions, permission) &&
-    user?.permissionStationScopes?.[permission] === null;
+  const allowed = (permission: GiftCertificatePermission) =>
+    Boolean(user && hasTenantGiftCertificatePermission(user, permission));
   const manage = allowed(GIFT_CATALOG_PERMISSIONS.manage);
   const publish = allowed(GIFT_CATALOG_PERMISSIONS.publish);
   return { read: allowed(GIFT_CATALOG_PERMISSIONS.read) || manage || publish, manage, publish };
@@ -121,7 +120,12 @@ export const GIFT_CERTIFICATE_PERMISSIONS = {
   analytics: 'gift-certificates:analytics:read'
 } as const satisfies Record<string, AdminPermission>;
 
-type GiftCertificatePermission = (typeof GIFT_CERTIFICATE_PERMISSIONS)[keyof typeof GIFT_CERTIFICATE_PERMISSIONS];
+export const GIFT_TENANT_PERMISSIONS = {
+  ...GIFT_CATALOG_PERMISSIONS,
+  ...GIFT_CERTIFICATE_PERMISSIONS
+} as const;
+
+type GiftCertificatePermission = (typeof GIFT_TENANT_PERMISSIONS)[keyof typeof GIFT_TENANT_PERMISSIONS];
 
 /** Certificate operations currently cover the entire tenant, without a station filter. */
 export function hasTenantGiftCertificatePermission(
@@ -132,11 +136,17 @@ export function hasTenantGiftCertificatePermission(
     user.permissionStationScopes?.[permission] === null;
 }
 
+// Computed only from the built-in superadmin role and the persisted account cap.
+export const GIFT_SALES_SCOPE = 'gift-certificates:super-admin-sales';
+
 export function giftCertificateAccess(user: RequestUser) {
+  const sales = user.permissionStationScopes?.[GIFT_SALES_SCOPE] === null;
   return {
     check: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.check),
     activate: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.activate),
     configure: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.configure),
-    analytics: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.analytics)
+    analytics: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.analytics),
+    salesRead: sales,
+    salesCopy: sales
   };
 }

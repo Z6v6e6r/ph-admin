@@ -279,7 +279,7 @@ async function main(): Promise<void> {
       assert.ok(auth.permissions().catalog.some(({ key: registered }) => registered === key));
       assert.ok(adminSdk.includes(`['${key}',`), `Missing ${key} in the role editor`);
     }
-    const noCertificateAccess = { check: false, activate: false, configure: false, analytics: false };
+    const noCertificateAccess = { check: false, activate: false, configure: false, analytics: false, salesRead: false, salesCopy: false };
     const certificateRole = await service.createAdminRole({
       id: 'gift-checker', name: 'Проверка сертификатов', permissions: [certificateKeys.check]
     }, superAdmin.user);
@@ -293,8 +293,16 @@ async function main(): Promise<void> {
     });
     const adminRequest = { headers: { cookie: `phab_admin_token=${superAdmin.accessToken}` } } as never;
     assert.deepEqual((await auth.giftCertificateAccess(adminRequest)).access, {
-      check: true, activate: true, configure: true, analytics: true
+      check: true, activate: true, configure: true, analytics: true, salesRead: true, salesCopy: true
     });
+    const builtInRole = (await persistence.loadRoles()).find((role) => role.id === 'SUPER_ADMIN')!;
+    const unscopedAdmin = (await persistence.findUserById(superAdmin.user.id))!;
+    await persistence.upsertRole({ ...builtInRole, stationIds: ['Terekhovo'] });
+    await persistence.upsertUser({ ...unscopedAdmin, stationIds: ['Butovo'] });
+    assert.deepEqual((await auth.giftCertificateAccess(adminRequest)).access, noCertificateAccess,
+      'disjoint station caps must deny journal and PDF even for a superadmin');
+    await persistence.upsertRole(builtInRole);
+    await persistence.upsertUser(unscopedAdmin);
     await assert.rejects(() => auth.giftCertificateAccess({
       headers: { 'x-user-role': 'SUPER_ADMIN' }
     } as never), UnauthorizedException);
