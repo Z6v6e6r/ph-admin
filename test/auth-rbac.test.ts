@@ -51,13 +51,13 @@ class InMemoryAuthPersistence {
   }
 
   async loadRoles(): Promise<AdminRoleDefinition[]> {
-    return this.roles.map((role) => ({ ...role, permissions: [...role.permissions] }));
+    return this.roles.map((role) => ({ ...role, permissions: role.permissions && role.permissions.slice() }));
   }
 
   async seedRoles(roles: AdminRoleDefinition[]): Promise<void> {
     for (const role of roles) {
       if (!this.roles.some((item) => item.id === role.id)) {
-        this.roles.push({ ...role, permissions: [...role.permissions] });
+        this.roles.push({ ...role, permissions: role.permissions && role.permissions.slice() });
       }
     }
   }
@@ -65,10 +65,10 @@ class InMemoryAuthPersistence {
   async upsertRole(role: AdminRoleDefinition): Promise<void> {
     const index = this.roles.findIndex((item) => item.id === role.id);
     if (index >= 0) {
-      this.roles[index] = { ...role, permissions: [...role.permissions] };
+      this.roles[index] = { ...role, permissions: role.permissions && role.permissions.slice() };
       return;
     }
-    this.roles.push({ ...role, permissions: [...role.permissions] });
+    this.roles.push({ ...role, permissions: role.permissions && role.permissions.slice() });
   }
 
   async deleteRole(id: string): Promise<boolean> {
@@ -296,6 +296,18 @@ async function main(): Promise<void> {
       check: true, activate: true, configure: true, analytics: true, salesRead: true, salesCopy: true
     });
     const builtInRole = (await persistence.loadRoles()).find((role) => role.id === 'SUPER_ADMIN')!;
+    await persistence.deleteRole(builtInRole.id);
+    assert.deepEqual((await auth.giftCertificateAccess(adminRequest)).access, noCertificateAccess,
+      'a missing stored role must not fall back to built-in permissions');
+    assert.ok((await service.resolveUserFromRequest(adminRequest)).user?.permissions?.includes('*'),
+      'ordinary sessions still use the existing role map');
+    await persistence.upsertRole({ ...builtInRole, permissions: undefined! });
+    assert.deepEqual((await auth.giftCertificateAccess(adminRequest)).access, noCertificateAccess,
+      'an incomplete stored role must not inherit built-in permissions');
+    await assert.rejects(() => service.createAdminRole({
+      id: 'gift-missing-stored-grant', name: 'Проверка', permissions: [certificateKeys.check]
+    }, superAdmin.user), ForbiddenException);
+    await persistence.upsertRole(builtInRole);
     const unscopedAdmin = (await persistence.findUserById(superAdmin.user.id))!;
     await persistence.upsertRole({ ...builtInRole, stationIds: ['Terekhovo'] });
     await persistence.upsertUser({ ...unscopedAdmin, stationIds: ['Butovo'] });
