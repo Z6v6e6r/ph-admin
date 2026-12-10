@@ -12,6 +12,13 @@ export const ADMIN_PERMISSION_CATALOG = [
   { key: 'tournaments:write', label: 'Турниры: создание и изменения' },
   { key: 'settings:read', label: 'Настройки: просмотр' },
   { key: 'settings:write', label: 'Настройки: изменение' },
+  { key: 'gift-certificates:read', label: 'Сертификаты: просмотр каталога' },
+  { key: 'gift-certificates:manage', label: 'Сертификаты: черновики и изображения' },
+  { key: 'gift-certificates:publish', label: 'Сертификаты: публикация каталога' },
+  { key: 'gift-certificates:check', label: 'Сертификаты: проверка по коду' },
+  { key: 'gift-certificates:activate', label: 'Сертификаты: активация' },
+  { key: 'gift-certificates:configure', label: 'Сертификаты: настройка и публикация каталога' },
+  { key: 'gift-certificates:analytics:read', label: 'Сертификаты: просмотр аналитики' },
   { key: 'admin-users:read', label: 'Админы и управляющие: просмотр' },
   { key: 'admin-users:write', label: 'Админы и управляющие: изменение' },
   { key: 'access:manage', label: 'Роли и права доступа: изменение' },
@@ -92,3 +99,54 @@ export const getStationScopeForPermission = (
   }
   return user.stationIds.length > 0 ? user.stationIds : null;
 };
+
+export const GIFT_CATALOG_PERMISSIONS = {
+  read: 'gift-certificates:read',
+  manage: 'gift-certificates:manage',
+  publish: 'gift-certificates:publish'
+} as const satisfies Record<string, AdminPermission>;
+
+export const giftCatalogAccess = (user: RequestUser | undefined) => {
+  const allowed = (permission: GiftCertificatePermission) =>
+    Boolean(user && hasTenantGiftCertificatePermission(user, permission));
+  const manage = allowed(GIFT_CATALOG_PERMISSIONS.manage);
+  const publish = allowed(GIFT_CATALOG_PERMISSIONS.publish);
+  return { read: allowed(GIFT_CATALOG_PERMISSIONS.read) || manage || publish, manage, publish };
+};
+export const GIFT_CERTIFICATE_PERMISSIONS = {
+  check: 'gift-certificates:check',
+  activate: 'gift-certificates:activate',
+  configure: 'gift-certificates:configure',
+  analytics: 'gift-certificates:analytics:read'
+} as const satisfies Record<string, AdminPermission>;
+
+export const GIFT_TENANT_PERMISSIONS = {
+  ...GIFT_CATALOG_PERMISSIONS,
+  ...GIFT_CERTIFICATE_PERMISSIONS
+} as const;
+
+type GiftCertificatePermission = (typeof GIFT_TENANT_PERMISSIONS)[keyof typeof GIFT_TENANT_PERMISSIONS];
+
+/** Certificate operations currently cover the entire tenant, without a station filter. */
+export function hasTenantGiftCertificatePermission(
+  user: RequestUser,
+  permission: GiftCertificatePermission
+): boolean {
+  return hasAdminPermission(user.permissions, permission) &&
+    user.permissionStationScopes?.[permission] === null;
+}
+
+// Computed only from the built-in superadmin role and the persisted account cap.
+export const GIFT_SALES_SCOPE = 'gift-certificates:super-admin-sales';
+
+export function giftCertificateAccess(user: RequestUser) {
+  const sales = user.permissionStationScopes?.[GIFT_SALES_SCOPE] === null;
+  return {
+    check: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.check),
+    activate: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.activate),
+    configure: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.configure),
+    analytics: hasTenantGiftCertificatePermission(user, GIFT_CERTIFICATE_PERMISSIONS.analytics),
+    salesRead: sales,
+    salesCopy: sales
+  };
+}

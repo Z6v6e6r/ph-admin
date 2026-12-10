@@ -31,6 +31,7 @@ export const MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256 = '51282022b440ac642a39
 export const MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256 = '4766b09de2c2171a5554840d23911f28727b7de55babb069a63126a1168fac2f';
 export const MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256 = 'e111fd00a67e8f67590b9e4ea850526a5537f7c324cdbd3608c1637192be63ee';
 export const MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256 = 'a71ea120ded8c3013f74047ab2df4efea5f75c0d16416de87f0433651f1a3423';
+export const MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256 = 'b42e553738b9b9fefce26d17d6e420241b8a27f843d0d3f268c1ca3b46f37af8';
 const digest = body => createHash('sha256').update(body).digest('hex');
 
 export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recoverySha256) {
@@ -42,7 +43,8 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
       MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256,
       MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256,
       MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256,
-      MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256
+      MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256,
+      MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256
     ].includes(candidateSha256), 'Unreviewed candidate SDK drift');
     return;
   }

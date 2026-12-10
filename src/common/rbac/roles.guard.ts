@@ -10,7 +10,7 @@ import { RequestWithUser } from './request-user.interface';
 import { Role } from './role.enum';
 import { hasAdminPermission } from './permissions';
 import { PERMISSIONS_KEY } from './permissions.decorator';
-import { ROLES_KEY } from './roles.decorator';
+import { CURRENT_ADMIN_SESSION_KEY, ROLES_KEY } from './roles.decorator';
 
 @Injectable()
 export class RolesGuard implements CanActivate {
@@ -21,11 +21,19 @@ export class RolesGuard implements CanActivate {
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<RequestWithUser>();
-    const resolved = await this.authService.resolveUserFromRequest(request, {
-      allowHeaderFallback: true
-    });
+    const currentSession = this.reflector.get<boolean>(CURRENT_ADMIN_SESSION_KEY, context.getHandler()) === true;
+    if (currentSession && !this.authService.isEnabled()) {
+      throw new UnauthorizedException('Требуется действующая сессия ЦУП.');
+    }
+    const resolved = await this.authService.resolveUserFromRequest(request, currentSession
+      ? { allowHeaderFallback: false, requireCurrentAccess: true }
+      : { allowHeaderFallback: true });
     request.user = resolved.user;
     request.authSource = resolved.source;
+
+    if (currentSession && (resolved.source !== 'token' || !resolved.user)) {
+      throw new UnauthorizedException('Требуется действующая сессия ЦУП.');
+    }
 
     if (
       request.user &&
