@@ -12,7 +12,7 @@ const config = {
   actor: '22222222-2222-4222-8222-222222222222',
   session: '33333333-3333-4333-8333-333333333333'
 };
-const allAccess = { check: true, activate: true, configure: true, analytics: true };
+const allAccess = { check: true, activate: true, configure: true, analytics: true, salesRead: true, salesCopy: true };
 const operator = { actorId: 'test-operator', access: allAccess };
 const cookie = 'phab_admin_token=synthetic.jwt';
 const origin = 'https://padlhub.su';
@@ -121,6 +121,12 @@ test('scopes every certificate request to a verified CUP session and one preview
   assert.equal(invalidPeriod.status, 400);
   const inactive = await request('/gift-certificates/activate', { method: 'POST', headers: { cookie } });
   assert.equal(inactive.status, 403);
+  const oversizedLookup = await request('/gift-certificates/lookup', {
+    method: 'POST',
+    headers: { cookie, origin, 'content-type': 'application/json', 'idempotency-key': 'gift-test-key-0001' },
+    body: 'x'.repeat(1025)
+  });
+  assert.equal(oversizedLookup.status, 413);
   const beforeActivation = calls.length;
   for (const access of [{ check: true }, { activate: true }]) {
     currentOperator = { ...operator, access };
@@ -146,7 +152,7 @@ test('scopes every certificate request to a verified CUP session and one preview
 });
 
 test('serves journal data and private PDF copies with distinct operator grants', async (t) => {
-  let currentUser = user;
+  let access = { salesRead: true, salesCopy: true };
   let pdfType = 'application/pdf';
   const claimsSent = [];
   const audits = [];
@@ -155,8 +161,8 @@ test('serves journal data and private PDF copies with distinct operator grants',
   const copy = journal + '/' + orderId + '/certificate.pdf';
   const pdf = '%PDF-synthetic';
   const server = createBridge(config, async (url, init) => {
-    if (url === 'http://127.0.0.1:3000/api/auth/me') {
-      return Response.json({ user: currentUser });
+    if (url === 'http://127.0.0.1:3000/api/auth/gift-certificate-access') {
+      return Response.json({ ...operator, access });
     }
     const payload = init.headers.Authorization.split('.')[1];
     claimsSent.push(JSON.parse(Buffer.from(payload, 'base64url')));
@@ -176,9 +182,9 @@ test('serves journal data and private PDF copies with distinct operator grants',
   assert.equal((await get(journal + '?before=' + orderId + '&other=1')).status, 404);
   assert.equal((await get(journal + '/invalid/certificate.pdf')).status, 404);
   assert.equal((await get(copy + '?download=1')).status, 404);
-  currentUser = { ...user, roles: ['MANAGER'] };
+  access = { salesRead: true };
   assert.equal((await get(copy)).status, 403);
-  currentUser = user;
+  access = { salesRead: true, salesCopy: true };
   assert.equal(claimsSent.length, 0);
 
   const list = await get(journal + '?before=' + orderId);
@@ -204,11 +210,11 @@ test('serves journal data and private PDF copies with distinct operator grants',
 });
 
 test('forwards only a permitted analytics GET with its dates and dedicated read permission', async (t) => {
-  let currentUser = { ...user, roles: ['MANAGER'] };
+  let access = {};
   const forwarded = [];
   const server = createBridge(config, async (url, init) => {
-    if (url === 'http://127.0.0.1:3000/api/auth/me') {
-      return Response.json({ user: currentUser });
+    if (url === 'http://127.0.0.1:3000/api/auth/gift-certificate-access') {
+      return Response.json({ ...operator, access });
     }
     forwarded.push({ url, init });
     return Response.json({ rows: [] });
@@ -220,7 +226,7 @@ test('forwards only a permitted analytics GET with its dates and dedicated read 
   assert.equal((await fetch(url + query)).status, 401);
   assert.equal((await fetch(url + query, { headers: { cookie } })).status, 403);
 
-  currentUser = user;
+  access = { analytics: true };
   assert.equal((await fetch(url + query + '&tenant=other', { headers: { cookie } })).status, 400);
   assert.equal((await fetch(url + '?from=2026-12-01&from=2026-12-09', { headers: { cookie } })).status, 400);
   assert.equal((await fetch(url + query, { method: 'POST', headers: { cookie, origin } })).status, 404);

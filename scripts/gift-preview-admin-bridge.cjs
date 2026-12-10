@@ -203,7 +203,8 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
       if (typeof idempotency !== 'string' || !/^[a-zA-Z0-9._-]{8,128}$/.test(idempotency)) {
         return respond(response, 400, { code: 'IDEMPOTENCY_KEY_REQUIRED' });
       }
-      body = await bodyWithLimit(request, upload ? 8 * 1024 * 1024 : 256 * 1024);
+      const maximum = path === '/gift-certificates/lookup' ? 1024 : upload ? 8 * 1024 * 1024 : 256 * 1024;
+      body = await bodyWithLimit(request, maximum);
       if (!body) return respond(response, 413, { code: 'GIFT_PREVIEW_BODY_TOO_LARGE', message: 'Файл превышает допустимый размер.' });
       headers['Content-Type'] = contentType;
       headers['Idempotency-Key'] = idempotency;
