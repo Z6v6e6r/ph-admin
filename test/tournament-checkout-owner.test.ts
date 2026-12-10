@@ -38,6 +38,7 @@ function fixture() {
     },
     isEnabled: () => true,
     readVivaTennisCheckout: async () => null,
+    hasFprBookingAttempt: async () => false,
     findCheckoutTournamentByExerciseId: async (ref: string) => ref === exerciseId
       ? { tournament: clone(row), mappingChecks: [] } : null,
     readPublicAdmissionRule: async () => ({ gender: row.gender, accessLevels: clone(row.accessLevels),

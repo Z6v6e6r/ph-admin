@@ -8558,6 +8558,11 @@
       return plainMatch && plainMatch[1] ? plainMatch[1] : fallbackName;
     }
 
+    function fprExceptionPath(exerciseId, tournamentId) {
+      return '/tournaments/' + encodeURIComponent(exerciseId) + '/residency-fpr-exception?tournamentId='
+        + encodeURIComponent(tournamentId);
+    }
+
     async function request(path, method, body, requestOptions) {
       var options = requestOptions || {};
       var headers = buildHeaders(Object.assign(
@@ -9029,6 +9034,12 @@
       },
       getTournamentVivaStatusSyncDiagnostics: function () {
         return request('/tournaments/debug/viva-status-sync', 'GET');
+      },
+      getFprException: function (exerciseId, tournamentId) {
+        return request(fprExceptionPath(exerciseId, tournamentId), 'GET');
+      },
+      setFprException: function (exerciseId, tournamentId, value) {
+        return request(fprExceptionPath(exerciseId, tournamentId), 'PATCH', value);
       },
       getCustomTournament: function (tournamentId) {
         return request('/tournaments/custom/' + encodeURIComponent(tournamentId), 'GET');
@@ -28722,6 +28733,95 @@
       dom.tournamentEditorModal.classList.add('phab-admin-hidden');
     }
 
+    function createFprExceptionEditor(api, exerciseId, tournamentId, canWrite, isCurrent) {
+      var root = document.createElement('section');
+      root.className = 'phab-admin-community-form-field phab-admin-community-form-field-wide';
+      var title = document.createElement('h3');
+      title.textContent = 'Исключение ФПР';
+      root.appendChild(title);
+      var refresh = document.createElement('button');
+      refresh.type = 'button';
+      refresh.className = 'phab-admin-btn-secondary';
+      refresh.textContent = 'Проверить';
+      root.appendChild(refresh);
+      var status = document.createElement('p');
+      status.setAttribute('role', 'status');
+      root.appendChild(status);
+      var controls = document.createElement('div');
+      controls.hidden = true;
+      root.appendChild(controls);
+      var reasonLabel = document.createElement('label');
+      reasonLabel.textContent = 'Причина изменения';
+      var reason = document.createElement('input');
+      reason.className = 'phab-admin-input';
+      reason.maxLength = 500;
+      reasonLabel.appendChild(reason);
+      controls.appendChild(reasonLabel);
+      var save = document.createElement('button');
+      save.type = 'button';
+      save.className = 'phab-admin-btn-secondary';
+      save.disabled = true;
+      controls.appendChild(save);
+      var current = null;
+
+      function show(value) {
+        current = value;
+        controls.hidden = !canWrite;
+        reason.value = '';
+        save.disabled = true;
+        status.textContent = value && value.bindingChanged
+          ? 'Связь с Viva изменилась. Проверьте текущее событие перед перепривязкой правила.'
+          : value && value.excluded ? 'Событие исключено из скидки ФПР.' : 'Исключение не задано.';
+        save.textContent = value && value.bindingChanged ? 'Перепривязать правило'
+          : value && value.excluded ? 'Снять исключение' : 'Исключить из ФПР';
+      }
+
+      refresh.addEventListener('click', async function () {
+        if (!isCurrent() || refresh.disabled) return;
+        refresh.disabled = true;
+        controls.hidden = true;
+        status.textContent = 'Проверяем исключение…';
+        try {
+          var value = await api.getFprException(exerciseId, tournamentId);
+          if (isCurrent()) show(value);
+        } catch (_error) {
+          if (isCurrent()) status.textContent = 'Не удалось прочитать исключение. Повторите проверку.';
+        } finally {
+          if (isCurrent()) refresh.disabled = false;
+        }
+      });
+      reason.addEventListener('input', function () {
+        save.disabled = refresh.disabled || !reason.value.trim();
+      });
+      save.addEventListener('click', async function () {
+        if (!isCurrent() || !canWrite || controls.hidden || refresh.disabled || !reason.value.trim()) return;
+        refresh.disabled = true;
+        save.disabled = true;
+        reason.disabled = true;
+        var command = {
+          expectedRevision: current ? current.revision : 0,
+          excluded: current && current.bindingChanged ? current.excluded : !(current && current.excluded),
+          reason: reason.value.trim()
+        };
+        if (current && current.bindingChanged) command.previousEventDigest = current.eventDigest;
+        try {
+          var value = await api.setFprException(exerciseId, tournamentId, command);
+          if (isCurrent()) show(value);
+        } catch (_error) {
+          if (isCurrent()) {
+            controls.hidden = true;
+            status.textContent = 'Изменение не подтверждено. Проверьте состояние исключения.';
+          }
+        } finally {
+          if (isCurrent()) {
+            refresh.disabled = false;
+            reason.disabled = false;
+          }
+        }
+      });
+      return root;
+    }
+
     async function openTournamentEditor(tournament, options) {
       if (!tournament || !tournament.id || state.tournamentEditorLoggingOut) {
         return;
@@ -28942,6 +29042,13 @@
           organizerUnavailable.textContent = 'Назначение организатора недоступно: не удалось сохранить исходную операцию.';
           form.appendChild(organizerUnavailable);
         }
+      }
+
+      var fprExerciseId = String((customTournament && customTournament.exerciseId)
+        || liveSourceTournament.exerciseId || sourceSnapshot.exerciseId || '').trim();
+      if (fprExerciseId && customTournament && cfg.authToken && cfg.userId && hasPermission(cfg, 'tournaments:read')) {
+        form.appendChild(createFprExceptionEditor(api, fprExerciseId, customTournament.id, hasPermission(cfg, 'tournaments:write'),
+          isCurrentOrganizerEditor));
       }
 
       var allowedPhonesInput = document.createElement('textarea');

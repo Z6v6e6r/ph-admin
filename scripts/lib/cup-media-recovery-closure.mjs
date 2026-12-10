@@ -38,6 +38,8 @@ export const MEDIA_CUP_MECHANICS_ROSTER_CANDIDATE_SDK_SHA256 = '49c9a53ba18a0401
 const MEDIA_CUP_147_MECHANICS_ROSTER_SDK_SHA256 = '10ab675d206af455ec0e91bae1fe5c6e5326909a4e910b32f6d5ad6fc6cdc532';
 // Viva selection opens the current CUP rating in the candidate SDK.
 const MEDIA_CUP_VIVA_RATING_CARD_SDK_SHA256 = '8608e0052bbadd80b40825b1a907e57525e1e78c7298906134a3f135eadedae3';
+// Reviewed #230 combines the server-147 location settings with the FPR exception editor.
+export const MEDIA_FPR_V5_CANDIDATE_SDK_SHA256 = 'f4ce208352c4b09d1aa5861eda646436dedb675bbed126a171b6d8c678f9fe3c';
 const MEDIA_LOCATION_COURTS_147_SDK_SHA256 = 'a80b3f3af64e1cc211f0f774310575ab9be35a2acb5bcd5f691ce3fe8b492663';
 // The RBAC role editor renders the live permission catalog; the support recovery SDK stays historical.
 const MEDIA_CUP_RBAC_CATALOG_CANDIDATE_SDK_SHA256 = 'f1e4b38095d38bee2caf4ad5f09609b8797e99f7d1aaf87d12d78b06c4de93e8';
@@ -53,7 +55,8 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
       MEDIA_CUP_147_MECHANICS_ROSTER_SDK_SHA256,
       MEDIA_CUP_VIVA_RATING_CARD_SDK_SHA256,
       MEDIA_LOCATION_COURTS_147_SDK_SHA256,
-      MEDIA_CUP_RBAC_CATALOG_CANDIDATE_SDK_SHA256].includes(candidateSha256), 'Unreviewed candidate SDK drift');
+      MEDIA_CUP_RBAC_CATALOG_CANDIDATE_SDK_SHA256,
+      MEDIA_FPR_V5_CANDIDATE_SDK_SHA256].includes(candidateSha256), 'Unreviewed candidate SDK drift');
     return;
   }
   assert.equal(candidateSha256, recoverySha256, 'Candidate/media recovery compiled closure mismatch');
@@ -95,7 +98,7 @@ export function verifyMediaRecoverySources(source, derived, changed) {
   for (const name of changed) {
     const candidate = fs.readFileSync(path.join(source, name)), recovery = fs.readFileSync(path.join(derived, name));
     if (name === 'client-sdk/phab-admin-panel.js') verifyMediaRecoveryCandidateHash(name, digest(candidate), digest(recovery));
-    else assert.ok(candidate.equals(recovery), 'Media recovery source drift');
+    else assert.ok(candidate.equals(recovery), 'Media recovery source drift: ' + name);
   }
 }
 export function verifyMediaRecoveryCompilation(beforeRows, after) {

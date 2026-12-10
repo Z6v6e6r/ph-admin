@@ -61,7 +61,7 @@ export class TournamentServerBookingService {
     const viva = new VivaAdminTournamentBookingAdapter({
       createExerciseBooking: async (input) => {
         if (!vivaAdminService) return { outcome: 'REJECTED', reasonCode: 'VIVA_ADMIN_UNAVAILABLE' };
-        return vivaAdminService.createExerciseBooking(input);
+        return vivaAdminService.createExerciseBooking({ ...input, forbidRedirect: true });
       },
       listExerciseBookings: async (exerciseId) => {
         if (!vivaAdminService) throw new Error('viva admin unavailable');
@@ -69,7 +69,7 @@ export class TournamentServerBookingService {
       },
       createBookingPaymentCheckout: async (input) => {
         if (!vivaAdminService) throw new Error('viva admin unavailable');
-        return vivaAdminService.createBookingPaymentCheckout(input);
+        return vivaAdminService.createBookingPaymentCheckout({ ...input, forbidRedirect: true });
       }
     });
     this.coordinator = new TournamentServerBookingCoordinator({
@@ -77,6 +77,7 @@ export class TournamentServerBookingService {
       assertNewOperationsOpen: () => tournamentsService.assertTournamentOwnerNewOperationsOpen(),
       admission: { admit: (ref, auth) => tournamentsService.resolveServerBookingAdmission(ref, auth) },
       store: new MongoTournamentServerBookingStore(() => persistence.serverBookingAttemptsCollection()),
+      claimBooking: (doc, expectedRevision) => persistence.claimServerBookingDispatch(doc, expectedRevision),
       booking: viva,
       checkout: viva,
       log: (event, fields) => this.logger.log(JSON.stringify({ event, ...fields }))
