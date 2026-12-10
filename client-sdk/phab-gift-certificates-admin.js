@@ -243,6 +243,21 @@
     };
   }
 
+  function artworkAmount(denomination) {
+    if (!denomination) return '—';
+    var minor = denomination.amountMinor;
+    return new Intl.NumberFormat('ru-RU', {
+      minimumFractionDigits: minor % 100 === 0 ? 0 : 2,
+      maximumFractionDigits: 2
+    }).format(minor / 100) + '₽';
+  }
+
+  function artworkAmountStyle(design, amount) {
+    return 'left:' + Math.min(Number(design.amountXPercent), 84.5) + '%;top:' +
+      Math.min(Number(design.amountYPercent), 92.5) + '%;font-size:' +
+      Math.min(3.2, 20 / amount.length) + 'cqw';
+  }
+
   function ensureStyles() {
     if (document.getElementById('phab-gift-certificates-style')) return;
     var style = document.createElement('style');
@@ -266,7 +281,8 @@
       '.phab-gift-check{display:flex;gap:8px;align-items:center;font-size:12px;font-weight:700}.phab-gift-check input{margin:0}' +
       '.phab-gift-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.phab-gift-btn{border:0;border-radius:10px;padding:10px 13px;font-size:12px;font-weight:800;cursor:pointer;background:#ff5b5b;color:#fff}.phab-gift-btn.secondary{background:#fff;color:#330020;border:1px solid rgba(51,0,32,.18)}.phab-gift-btn:disabled{opacity:.45;cursor:default}' +
       '.phab-gift-note{white-space:pre-wrap;border-radius:10px;padding:10px 12px;background:#eef8f0;color:#24572c;font-size:11px}.phab-gift-note.error{background:#fff0f1;color:#9f1735}' +
-      '.phab-gift-certificate{position:relative;aspect-ratio:1990/1280;border-radius:15px;overflow:hidden;background:linear-gradient(135deg,#330020,#ff5454);color:#fff;background-size:cover;background-position:center}.phab-gift-certificate-code,.phab-gift-certificate-amount{position:absolute;color:#fff;text-shadow:0 1px 4px rgba(27,19,42,.25);white-space:nowrap}.phab-gift-certificate-code{left:5.1%;bottom:7.1%;font-size:clamp(12px,2.2vw,22px);font-weight:500;letter-spacing:.03em}.phab-gift-certificate-amount{right:4.1%;bottom:7.1%;width:17.6%;font-size:clamp(12px,2.2vw,23px);font-weight:800;text-align:center;font-style:italic}' +
+      '@font-face{font-family:CertificateAmount;src:url(/api/client-script/gift-certificate-amount.woff2) format("woff2");font-weight:500;font-display:swap}' +
+      '.phab-gift-certificate{position:relative;container-type:inline-size;aspect-ratio:1990/1280;border-radius:15px;overflow:hidden;background:linear-gradient(135deg,#330020,#ff5454);color:#fff;background-size:cover;background-position:center}.phab-gift-certificate-code,.phab-gift-certificate-amount{position:absolute;color:#fff;white-space:nowrap}.phab-gift-certificate-code{left:5.1%;bottom:7.1%;font-size:clamp(12px,2.2vw,22px);font-weight:500;letter-spacing:.03em;text-shadow:0 1px 4px rgba(27,19,42,.25)}.phab-gift-certificate-amount{display:grid;place-items:center;box-sizing:border-box;width:15.5%;height:7.5%;border:max(1px,0.2cqw) solid #fff;font-family:CertificateAmount,sans-serif;font-style:oblique 12deg;font-weight:500;font-variant-numeric:slashed-zero;letter-spacing:.025em;line-height:1}.phab-gift-certificate-amount[hidden]{display:none}' +
       '.phab-gift-settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.phab-gift-settings .phab-gift-card{padding:18px}.phab-gift-settings .phab-gift-card:last-child{grid-column:1/-1}.phab-gift-flow{display:flex;flex-wrap:wrap;gap:8px}.phab-gift-flow label{padding:8px 10px;border:1px solid rgba(51,0,32,.15);border-radius:10px;background:#faf9f7}' +
       '.phab-gift-actionbar{position:sticky;z-index:4;bottom:0;display:flex;align-items:center;gap:14px;padding:13px 16px;margin-top:0;border:1px solid rgba(51,0,32,.13);border-radius:16px;background:rgba(255,255,255,.96);box-shadow:0 -8px 24px rgba(51,0,32,.08);backdrop-filter:blur(10px)}.phab-gift-actionbar .phab-gift-note{min-width:0;flex:1}.phab-gift-actionbar .phab-gift-actions{margin:0;flex:0 0 auto}' +
       '.phab-gift-modal{position:fixed;z-index:10000;inset:0;display:grid;place-items:center;padding:20px;background:rgba(30,0,19,.48)}.phab-gift-modal-card{width:min(520px,100%);padding:18px;border-radius:18px;background:#fff;box-shadow:0 24px 80px rgba(20,0,13,.3)}' +
@@ -470,7 +486,7 @@
     function designHtml(item, index) {
       if (!item) return '<article class="phab-gift-editor phab-gift-card"><h3>Нет дизайнов</h3><p>Добавьте первый дизайн сертификата.</p></article>';
       var denomination = state.catalog.denominations.find(function (value) { return value.active; }) || state.catalog.denominations[0];
-      var amount = denomination ? new Intl.NumberFormat('ru-RU').format(denomination.amountMinor / 100) + ' ₽' : '— ₽';
+      var amount = artworkAmount(denomination);
       var artworkStyle = item.imageUrl ? ' style="background-image:url(&quot;' + escapeHtml(mediaUrl(item.imageUrl)) + '&quot;)"' : '';
       return '<article class="phab-gift-editor phab-gift-card" data-gift-design="' + index + '">' +
         '<div class="phab-gift-card-head"><div><h3>Редактор дизайна</h3><p>Изменения применятся после сохранения черновика.</p></div></div>' +
@@ -490,7 +506,7 @@
         '<label class="phab-gift-field">Код · Y, %<input type="number" min="0" max="100" step="0.1" value="' + Number(item.codeYPercent) + '" data-design-field="codeYPercent"></label>' +
         '<label class="phab-gift-field">Номинал · X, %<input type="number" min="0" max="100" step="0.1" value="' + Number(item.amountXPercent) + '" data-design-field="amountXPercent"></label>' +
         '<label class="phab-gift-field">Номинал · Y, %<input type="number" min="0" max="100" step="0.1" value="' + Number(item.amountYPercent) + '" data-design-field="amountYPercent"></label>' +
-        '</div><div style="margin-top:16px"><div class="phab-gift-card-head"><div><h3>Положение на фоне</h3><p>Координаты отсчитываются от левого верхнего угла.</p></div></div><div class="phab-gift-certificate"' + artworkStyle + '><span class="phab-gift-certificate-code" data-gift-overlay="code" style="left:' + Number(item.codeXPercent) + '%;top:' + Number(item.codeYPercent) + '%;bottom:auto">FM15-NI*KZ4</span><span class="phab-gift-certificate-amount" data-gift-overlay="amount" style="left:' + Number(item.amountXPercent) + '%;top:' + Number(item.amountYPercent) + '%;right:auto;bottom:auto">' + escapeHtml(amount) + '</span></div></div><div class="phab-gift-actions">' +
+        '</div><div style="margin-top:16px"><div class="phab-gift-card-head"><div><h3>Положение на фоне</h3><p>Координаты отсчитываются от левого верхнего угла.</p></div></div><div class="phab-gift-certificate"' + artworkStyle + '><span class="phab-gift-certificate-code" data-gift-overlay="code" style="left:' + Number(item.codeXPercent) + '%;top:' + Number(item.codeYPercent) + '%;bottom:auto">FM15-NI*KZ4</span><span class="phab-gift-certificate-amount" data-gift-overlay="amount" style="' + artworkAmountStyle(item, amount) + '">' + escapeHtml(amount) + '</span></div></div><div class="phab-gift-actions">' +
         '<label class="phab-gift-check"><input type="checkbox" data-design-field="active"' + (item.active ? ' checked' : '') + '>Активен</label>' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-remove-design="' + index + '">Удалить</button>' +
         '</div></article>';
@@ -515,9 +531,9 @@
       var previewStyle = previewDesign && previewDesign.imageUrl
         ? ' style="background-image:url(&quot;' + escapeHtml(mediaUrl(previewDesign.imageUrl)) + '&quot;)"'
         : '';
-      var previewAmount = previewDenomination ? new Intl.NumberFormat('ru-RU').format(previewDenomination.amountMinor / 100) + ' ₽' : '— ₽';
+      var previewAmount = artworkAmount(previewDenomination);
       var previewCodeStyle = previewDesign ? ' style="left:' + Number(previewDesign.codeXPercent) + '%;top:' + Number(previewDesign.codeYPercent) + '%;bottom:auto"' : '';
-      var previewAmountStyle = previewDesign ? ' style="left:' + Number(previewDesign.amountXPercent) + '%;top:' + Number(previewDesign.amountYPercent) + '%;right:auto;bottom:auto"' : '';
+      var previewAmountStyle = previewDesign ? ' style="' + artworkAmountStyle(previewDesign, previewAmount) + '"' : ' hidden';
       var action = state.view === 'designs'
         ? '<button class="phab-gift-btn" type="button" data-gift-add-design>＋ Добавить дизайн</button>'
         : state.view === 'denominations'
@@ -651,8 +667,12 @@
               ? element.checked
               : field === 'sortOrder' || /Percent$/.test(field) ? Number(element.value) : String(element.value || '');
             if (/Percent$/.test(field)) {
-              var target = card.querySelector('[data-gift-overlay="' + (field.indexOf('code') === 0 ? 'code' : 'amount') + '"]');
-              if (target) target.style[field.indexOf('XPercent') > 0 ? 'left' : 'top'] = Number(element.value) + '%';
+              var isCode = field.indexOf('code') === 0;
+              var isHorizontal = field.indexOf('XPercent') > 0;
+              var target = card.querySelector('[data-gift-overlay="' + (isCode ? 'code' : 'amount') + '"]');
+              var position = Number(element.value);
+              if (!isCode) position = Math.min(position, isHorizontal ? 84.5 : 92.5);
+              if (target) target.style[isHorizontal ? 'left' : 'top'] = position + '%';
             }
             markDirty();
           });
