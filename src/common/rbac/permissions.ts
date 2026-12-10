@@ -12,6 +12,9 @@ export const ADMIN_PERMISSION_CATALOG = [
   { key: 'tournaments:write', label: 'Турниры: создание и изменения' },
   { key: 'settings:read', label: 'Настройки: просмотр' },
   { key: 'settings:write', label: 'Настройки: изменение' },
+  { key: 'gift-certificates:read', label: 'Сертификаты: просмотр каталога' },
+  { key: 'gift-certificates:manage', label: 'Сертификаты: черновики и изображения' },
+  { key: 'gift-certificates:publish', label: 'Сертификаты: публикация каталога' },
   { key: 'admin-users:read', label: 'Админы и управляющие: просмотр' },
   { key: 'admin-users:write', label: 'Админы и управляющие: изменение' },
   { key: 'access:manage', label: 'Роли и права доступа: изменение' },
@@ -91,4 +94,19 @@ export const getStationScopeForPermission = (
     return scoped;
   }
   return user.stationIds.length > 0 ? user.stationIds : null;
+};
+
+export const GIFT_CATALOG_PERMISSIONS = {
+  read: 'gift-certificates:read',
+  manage: 'gift-certificates:manage',
+  publish: 'gift-certificates:publish'
+} as const satisfies Record<string, AdminPermission>;
+
+export const giftCatalogAccess = (user: RequestUser | undefined) => {
+  const allowed = (permission: AdminPermission) =>
+    hasAdminPermission(user?.permissions, permission) &&
+    user?.permissionStationScopes?.[permission] === null;
+  const manage = allowed(GIFT_CATALOG_PERMISSIONS.manage);
+  const publish = allowed(GIFT_CATALOG_PERMISSIONS.publish);
+  return { read: allowed(GIFT_CATALOG_PERMISSIONS.read) || manage || publish, manage, publish };
 };

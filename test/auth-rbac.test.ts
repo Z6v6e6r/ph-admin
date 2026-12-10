@@ -1,7 +1,8 @@
 import * as assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { AuthPersistenceService } from '../src/auth/auth-persistence.service';
 import { AuthService } from '../src/auth/auth.service';
-import { getStationScopeForPermission } from '../src/common/rbac/permissions';
+import { getStationScopeForPermission, giftCatalogAccess } from '../src/common/rbac/permissions';
 import {
   AdminAuditEntry,
   AdminRoleDefinition,
@@ -245,6 +246,24 @@ async function main(): Promise<void> {
       { allowHeaderFallback: false }
     );
     assert.equal(resolved.source, 'anonymous', 'disabled users must lose access immediately');
+
+    const catalogRole = await service.createAdminRole({
+      id: 'gift-catalog-operator', name: 'Каталог сертификатов', permissions: ['gift-certificates:manage']
+    }, superAdmin.user);
+    const catalogPassword = 'FixtureA!' + randomUUID();
+    const catalogOperator = await service.createAdminUser({
+      login: 'gift_catalog_operator', password: catalogPassword, roleIds: [catalogRole.id]
+    }, superAdmin.user);
+    const catalogLogin = await service.login('gift_catalog_operator', catalogPassword);
+    const catalogRequest = { headers: { cookie: `phab_admin_token=${catalogLogin.accessToken}` } } as never;
+    const currentAccess = { allowHeaderFallback: false, requireCurrentAccess: true };
+    assert.deepEqual(giftCatalogAccess(catalogLogin.user), { read: true, manage: true, publish: false });
+    // Simulate a change by another replica while the operator still has the same cookie.
+    await persistence.upsertRole({ ...catalogRole, permissions: ['gift-certificates:read'] });
+    const afterRoleChange = await service.resolveUserFromRequest(catalogRequest, currentAccess);
+    assert.deepEqual(giftCatalogAccess(afterRoleChange.user), { read: true, manage: false, publish: false });
+    await persistence.deleteUser(catalogOperator.id);
+    assert.equal((await service.resolveUserFromRequest(catalogRequest, currentAccess)).source, 'anonymous');
     assert.ok(persistence.audit.some((entry) => entry.action === 'ROLE_CREATED'));
     assert.ok(persistence.audit.some((entry) => entry.action === 'ADMIN_USER_UPDATED'));
     console.log('Auth RBAC persistence test passed');
