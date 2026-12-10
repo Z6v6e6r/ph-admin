@@ -46,16 +46,18 @@ if (existsSync(sourceBrandingDir)) {
 // The supplied font binaries remain build inputs, not arbitrary runtime binaries.
 // Ship one self-contained, locally rendered asset pack, with no Claude/CDN calls.
 const templatesDir = join(rootDir, 'assets', 'community-results-templates');
-const assets = { version: 'vnd-results-figma-v2', html: {}, resources: {} };
-for (const name of readdirSync(join(templatesDir, 'html')).sort()) {
-  if (!/^(figma)_(start|rokot|smash)\.html$/.test(name)) {
-    throw new Error('Unexpected community results template: ' + name);
-  }
-  const html = readFileSync(join(templatesDir, 'html', name), 'utf8');
+const assets = { version: 'vnd-results-figma-v3', html: {}, resources: {} };
+const divisions = ['ultranovice', 'start', 'rokot', 'smash'];
+const templateNames = divisions.map(division => `figma_${division}.html`);
+const htmlDir = join(templatesDir, 'html');
+if (readdirSync(htmlDir).some(name => !templateNames.includes(name))) {
+  throw new Error('Unexpected community results template');
+}
+for (const name of templateNames) {
+  const html = readFileSync(join(htmlDir, name), 'utf8');
   if (/<script|\son\w+=|https?:\/\//i.test(html)) throw new Error('Template must be static and local: ' + name);
   assets.html[name.replace('.html', '')] = html;
 }
-if (Object.keys(assets.html).length !== 3) throw new Error('Expected three community results templates');
 const mimeTypes = {'.ttf': 'font/ttf', '.woff': 'font/woff', '.woff2': 'font/woff2', '.svg': 'image/svg+xml'};
 for (const directory of ['fonts', 'img']) {
   for (const name of readdirSync(join(templatesDir, directory)).sort()) {

@@ -9,6 +9,7 @@ export const MEDIA_RECOVERY_TS = Object.freeze([
   ...CUSTODY_FILES.map(n => `src/support/${n}.ts`),
   ...['support-media-auth', 'support-media.controller', 'support-media-download', 'support-media.interceptor',
     'support-media.service', 'support-media-store'].map(n => `src/support/${n}.ts`),
+  'src/support/dto/confirm-max-station-contact.dto.ts',
   'src/support/support.controller.ts', 'src/support/support.module.ts',
   'src/messenger/messenger.controller.ts', 'src/messenger/messenger.service.ts',
   'src/common/messages/message-attachment.types.ts',
@@ -22,9 +23,9 @@ export const MEDIA_RECOVERY_SOURCES = Object.freeze([
 const modules = MEDIA_RECOVERY_SOURCES.filter(p => p.startsWith('src/')).map(p => p.slice(4, -3));
 const sdk = ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js'];
 // The media recovery deliberately retains its reviewed historical SDK. Main also
-// contains the independently released FPR artwork UI; neither arbitrary SDK drift
-// nor server-module differences qualify for this exact compatibility pair.
-export const MEDIA_RECOVERY_SDK_SHA256 = 'e67b6151067caffe5ee111c444ebe01d01e20274b681ee6b6ee566ff3f6609bb';
+// contains independently reviewed UI changes. The dialog CSV correction applies
+// to both SDKs. Only the exact reviewed SDKs may be paired with the recovery SDK.
+export const MEDIA_RECOVERY_SDK_SHA256 = '649fa97a3b42cee1422e25aec35bfad0ea7d0cdaf113886ec68b7a88e75e5a83';
 export const MEDIA_FPR_CANDIDATE_SDK_SHA256 = '3eec0814027643f0c26e15ad68d2f0e9d530eb5688b37ce2b39562eecbed9a65';
 // Source #119 adds canonical level controls. The support recovery SDK remains byte-for-byte historical.
 export const MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256 = 'a8b2ed6c78ebd1c71c53b7e1a70e9dff959d408632a05e13f4afadbd8e329542';

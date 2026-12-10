@@ -14,7 +14,7 @@
     "width": 1080,
     "height": 1350
   },
-  "notes": "720×900 source geometry from supplied local Figma archive. Fixed header uses supplied final reference artwork to preserve Figma image adjustments; sample subtitle removed. Crown/star paths extracted from Figma. Dynamic text uses existing PadlHub fonts. No sample player data is shipped. Dynamic first-place score uses existing RF Dewi Ultrabold; exact Black font binary was not supplied.",
+  "notes": "720×900 source geometry from supplied local Figma archive. Fixed header uses supplied final reference artwork to preserve Figma image adjustments; sample subtitle removed. Crown/star paths extracted from Figma. Dynamic text uses existing PadlHub fonts. No sample player data is shipped. Dynamic first-place score uses existing RF Dewi Ultrabold; exact Black font binary was not supplied. LEAGUE-EXPORT-04 keeps the original Figma frames as layout sources. The ultranovice template reuses the start frame and D artwork. Start adds a local D/D+ vector overlay. The start, ultranovice and smash badges are rendered as template text over the corresponding original composition.",
   "files": {
     "fonts/InterDisplay-Medium.woff2": {
       "sha256": "f1227907684853882ad00d7f97ce9f64bc17b89a2a291a7d4ec84fccfa442934",
@@ -49,20 +49,28 @@
       "bytes": 133596
     },
     "html/figma_rokot.html": {
-      "sha256": "bf1b89cc97fb08a1858ac1e57d22a8050946ab53d1c550c322ae52e6c882f0ac",
-      "bytes": 5083
+      "sha256": "d0129c296d8a76c0cb0717a5032cb1d8784aba020a8928af89c516eb2eaf2d5d",
+      "bytes": 5118
     },
     "html/figma_smash.html": {
-      "sha256": "f29317fda513df4c172208fbeb8c9d42677029ee27c752bd5a49b7935227d579",
-      "bytes": 5083
+      "sha256": "f757995752dffa26bbef827ecd35ab4b4f2d04e94a1f7b5ec3657a6ed9d5598c",
+      "bytes": 5679
     },
     "html/figma_start.html": {
-      "sha256": "0e6b219b416af6d30ecd8b1f195d8455c816eff34e3ea8707f521e3501f40b5e",
-      "bytes": 5083
+      "sha256": "9bc05433c227c9cd6d14ab9efafc2819d1a9f83ac60ec94bf54330004db392d1",
+      "bytes": 5795
+    },
+    "html/figma_ultranovice.html": {
+      "sha256": "9afe6dd6af9068e970d13d0e6252b60348fce9c2680f0da4a431ac81a2a7798f",
+      "bytes": 5727
     },
     "img/crown.svg": {
       "sha256": "5723f6b62f88c6b71506476cb9ab77132b7ba8027d02ca0621c0b9d0b7adbad0",
       "bytes": 807
+    },
+    "img/grade-start.svg": {
+      "sha256": "1b9d9d1d8cfcb19ac2bf14bdd7fd3c1cd4623f152f776a16f6007c4066f0073c",
+      "bytes": 1823
     },
     "img/header-rokot.svg": {
       "sha256": "0b65ff9ba8c140b80ee264d9c0495e359c20ee10c85e2199c559415cf9f7c328",

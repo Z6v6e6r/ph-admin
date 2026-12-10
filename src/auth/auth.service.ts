@@ -564,7 +564,7 @@ export class AuthService implements OnModuleInit {
     }
   }
 
-  private async refreshRolesFromPersistence(): Promise<void> {
+  private async refreshRolesFromPersistence(includeEmpty = false): Promise<void> {
     if (!this.persistence.isEnabled()) {
       return;
     }

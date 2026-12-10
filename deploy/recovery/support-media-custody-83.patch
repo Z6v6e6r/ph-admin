@@ -1,5 +1,5 @@
 diff --git a/client-sdk/phab-admin-panel.js b/client-sdk/phab-admin-panel.js
-index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf950c6e7259 100644
+index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba623130e1a7614 100644
 --- a/client-sdk/phab-admin-panel.js
 +++ b/client-sdk/phab-admin-panel.js
 @@ -26,0 +27 @@
@@ -1017,7 +1017,14 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +                if (fresh && fresh.url !== image.src) { attachment.url = fresh.url; link.href = fresh.url; image.src = fresh.url; }
 +              }).catch(function () { image.alt = 'Не удалось загрузить фото. Откройте переписку ещё раз.'; });
 +          });
-@@ -27287,0 +28063,24 @@
+@@ -24514 +25289,5 @@
+-            return escapeCsvCell(row[header]);
++            var value = row[header];
++            if (/^[\s\u0000-\u001f\u007f-\u009f]*[=+\-@＝＋－＠]/.test(value)) {
++              value = "'" + value;
++            }
++            return escapeCsvCell(value);
+@@ -27287,0 +28067,24 @@
 +      var searchInput = document.createElement('input');
 +      searchInput.type = 'search';
 +      searchInput.className = 'phab-admin-input';
@@ -1042,14 +1049,14 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +      }
 +
 +      var searchableCards = [];
-@@ -27292 +28091,5 @@
+@@ -27292 +28095,5 @@
 -        root.appendChild(card);
 +        list.appendChild(card);
 +        searchableCards.push({
 +          element: card,
 +          text: normalizeSearch([community.name, community.slug, communityId].join(' '))
 +        });
-@@ -27326,0 +28130,12 @@
+@@ -27326,0 +28134,12 @@
 +      searchInput.addEventListener('input', function () {
 +        var query = normalizeSearch(searchInput.value);
 +        var visibleCount = 0;
@@ -1062,14 +1069,14 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +        list.scrollLeft = 0;
 +      });
 +
-@@ -27795,0 +28611,3 @@
+@@ -27795,0 +28615,3 @@
 +      state.tournamentEditorEpoch = (state.tournamentEditorEpoch || 0) + 1;
 +      if (state.tournamentOrganizerPanel) state.tournamentOrganizerPanel.destroy();
 +      state.tournamentOrganizerPanel = null;
-@@ -27805 +28623 @@
+@@ -27805 +28627 @@
 -      if (!tournament || !tournament.id) {
 +      if (!tournament || !tournament.id || state.tournamentEditorLoggingOut) {
-@@ -27807,0 +28626,8 @@
+@@ -27807,0 +28630,8 @@
 +      var organizerEditorEpoch = state.tournamentEditorEpoch = (state.tournamentEditorEpoch || 0) + 1;
 +      var organizerEditorUser = cfg.userId, organizerEditorToken = cfg.authToken;
 +      function isCurrentOrganizerEditor() {
@@ -1078,16 +1085,16 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +      }
 +      if (state.tournamentOrganizerPanel) state.tournamentOrganizerPanel.destroy();
 +      state.tournamentOrganizerPanel = null;
-@@ -27816,0 +28643 @@
+@@ -27816,0 +28647 @@
 +      if (!isCurrentOrganizerEditor()) return;
-@@ -27828,0 +28656 @@
+@@ -27828,0 +28660 @@
 +      if (!isCurrentOrganizerEditor()) return;
-@@ -27865,0 +28694 @@
+@@ -27865,0 +28698 @@
 +      if (!isCurrentOrganizerEditor()) return;
-@@ -27866,0 +28696,2 @@
+@@ -27866,0 +28700,2 @@
 +      if (state.tournamentOrganizerPanel) state.tournamentOrganizerPanel.destroy();
 +      state.tournamentOrganizerPanel = null;
-@@ -27991,0 +28823,21 @@
+@@ -27991,0 +28827,21 @@
 +      if (isCurrentOrganizerEditor() && customTournament && hasPermission(cfg, 'tournaments:write') && cfg.userId) {
 +        try {
 +          var organizerId = String(customTournament.id);
@@ -1109,7 +1116,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +        }
 +      }
 +
-@@ -28900,0 +29753,8 @@
+@@ -28900,0 +29757,8 @@
 +    var communityEventRegistrationsDialog = null;
 +    function openCommunityEventRegistrations(community) {
 +      if (communityEventRegistrationsDialog) communityEventRegistrationsDialog.close();
@@ -1118,7 +1125,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +      });
 +    }
 +
-@@ -33984,0 +34845,9 @@
+@@ -33984,0 +34849,9 @@
 +      if (String(community.communityType || '') === 'EVENT' && hasAnyRole(cfg, ['SUPER_ADMIN', 'MANAGER'])) {
 +        dom.communityActions.appendChild(
 +          createCommunityActionButton(
@@ -1128,7 +1135,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +          )
 +        );
 +      }
-@@ -37908,0 +38778,10 @@
+@@ -37908,0 +38782,10 @@
 +      if (cfg.padlhubAdminProxyBaseUrl) {
 +        // There is no second login to offer in bridge mode: report the API answer in the workspace.
 +        showNotificationWorkspace();
@@ -1139,20 +1146,20 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +        );
 +        return;
 +      }
-@@ -37967,0 +38847,2 @@
+@@ -37967,0 +38851,2 @@
 +        // A stored token is harmless in bridge mode: the ЦУП bridge always uses its own credential and
 +        // ignores whatever Authorization the browser carries.
-@@ -38339 +39220,2 @@
+@@ -38339 +39224,2 @@
 -    function addNotificationRecipient(userId) {
 +    function addNotificationRecipient(userId, statusNode) {
 +      statusNode = statusNode || dom.notificationSubscribersStatus;
-@@ -38347 +39229 @@
+@@ -38347 +39233 @@
 -        setNotificationResult(dom.notificationSubscribersStatus, 'Этот получатель уже добавлен.', false);
 +        setNotificationResult(statusNode, 'Этот получатель уже добавлен.', false);
-@@ -38352 +39234 @@
+@@ -38352 +39238 @@
 -      setNotificationResult(dom.notificationSubscribersStatus, 'Получатель добавлен в список получателей.', false);
 +      setNotificationResult(statusNode, 'Получатель добавлен в список получателей.', false);
-@@ -38383,0 +39266,47 @@
+@@ -38383,0 +39270,47 @@
 +    async function loadNotificationNativeSubscribers(platform, append) {
 +      var view = dom.notificationNativeSubscribers[platform];
 +      if (!notificationApi || !view || view.loading || (append && !view.cursor)) return;
@@ -1200,7 +1207,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +      }
 +    }
 +
-@@ -38595 +39524,6 @@
+@@ -38595 +39528,6 @@
 -        '<label class="phab-subscriptions-field"><span>Действие</span><select class="phab-admin-input" data-benefit-action><option value="CREATE_GAME">Создание игры</option><option value="JOIN_GAME">Запись на игру</option><option value="BOOK_GROUP_TRAINING">Групповая</option><option value="BOOK_TOURNAMENT">Турнир</option><option value="PURCHASE_ADD_ON_PRODUCT">Покупка доппродукта</option></select></label>' +
 +        '<fieldset class="phab-subscriptions-field"><legend>Действия</legend>' +
 +        '<label class="phab-subscriptions-check"><input type="checkbox" data-benefit-action value="CREATE_GAME">Создание игры</label>' +
@@ -1208,7 +1215,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +        '<label class="phab-subscriptions-check"><input type="checkbox" data-benefit-action value="BOOK_GROUP_TRAINING">Групповая</label>' +
 +        '<label class="phab-subscriptions-check"><input type="checkbox" data-benefit-action value="BOOK_TOURNAMENT">Турнир</label>' +
 +        '<label class="phab-subscriptions-check"><input type="checkbox" data-benefit-action value="PURCHASE_ADD_ON_PRODUCT">Покупка доппродукта</label></fieldset>' +
-@@ -38603,3 +39537,4 @@
+@@ -38603,3 +39541,4 @@
 -        '<label class="phab-subscriptions-field"><span>Viva event type IDs</span><textarea class="phab-admin-input" data-benefit-event-types placeholder="ID через запятую"></textarea></label>' +
 -        '<label class="phab-subscriptions-field"><span>Viva product type IDs</span><textarea class="phab-admin-input" data-benefit-product-types placeholder="Для доппродуктов"></textarea></label>' +
 -        '<label class="phab-subscriptions-field"><span>Station IDs</span><textarea class="phab-admin-input" data-benefit-stations placeholder="ID через запятую"></textarea></label>' +
@@ -1216,13 +1223,13 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +        '<label class="phab-subscriptions-field"><span>Типы продуктов Viva (ID)</span><textarea class="phab-admin-input" data-benefit-product-types placeholder="Для доппродуктов"></textarea></label>' +
 +        '<label class="phab-subscriptions-check"><input type="checkbox" data-benefit-all-stations>Все станции</label>' +
 +        '<label class="phab-subscriptions-field"><span>Выбранные станции (ID)</span><textarea class="phab-admin-input" data-benefit-stations placeholder="ID через запятую"></textarea></label>' +
-@@ -38608 +39543 @@
+@@ -38608 +39547 @@
 -      var action = card.querySelector('[data-benefit-action]');
 +      var actions = card.querySelectorAll('[data-benefit-action]');
-@@ -38610 +39545 @@
+@@ -38610 +39549 @@
 -      action.value = definition.category === 'GAME' ? 'JOIN_GAME'
 +      var defaultAction = definition.category === 'GAME' ? 'JOIN_GAME'
-@@ -38613,0 +39549,28 @@
+@@ -38613,0 +39553,28 @@
 +      var savedRule = definition.rule || null;
 +      var selectedActions = savedRule ? normalizeArray(savedRule.actions) : [defaultAction];
 +      Array.prototype.forEach.call(actions, function (input) {
@@ -1251,13 +1258,13 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +        card.querySelector('[data-benefit-product-types]').value = normalizeArray(savedRule.productTypeIds).join(', ');
 +        card.querySelector('[data-benefit-stations]').value = normalizeArray(savedRule.stationIds).join(', ');
 +      }
-@@ -38621 +39584 @@
+@@ -38621 +39588 @@
 -      row.className = 'phab-subscriptions-phase';
 +      row.className = 'phab-subscriptions-phase phab-subscriptions-station-rule';
-@@ -38625 +39588 @@
+@@ -38625 +39592 @@
 -        '<label class="phab-subscriptions-field"><span>Station IDs</span><input class="phab-admin-input" data-station-rule-stations placeholder="ID через запятую"></label>' +
 +        '<label class="phab-subscriptions-field"><span>Станции (ID)</span><input class="phab-admin-input" data-station-rule-stations placeholder="Для «Выбранные», через запятую"></label>' +
-@@ -38630,0 +39594,7 @@
+@@ -38630,0 +39598,7 @@
 +      if (definition.enabled === false) row.querySelector('[data-station-rule-enabled]').checked = false;
 +      if (Array.isArray(definition.stationIds)) {
 +        row.querySelector('[data-station-rule-stations]').value = definition.stationIds.join(', ');
@@ -1265,17 +1272,17 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +      if (definition.priority !== undefined && definition.priority !== null) {
 +        row.querySelector('[data-station-rule-priority]').value = String(definition.priority);
 +      }
-@@ -38693 +39663 @@
+@@ -38693 +39667 @@
 -        row.appendChild(subscriptionField('Лимит', quantity));
 +        row.appendChild(subscriptionField('Количество', quantity));
-@@ -38843,0 +39814 @@
+@@ -38843,0 +39818 @@
 +      var selectedTypeId = dom.subscriptionPolicyTypeInput.value;
-@@ -38845 +39816,3 @@
+@@ -38845 +39820,3 @@
 -        dom.subscriptionTypesList.innerHTML = '<div class="phab-subscriptions-empty">Черновиков пока нет</div>';
 +        dom.subscriptionTypesList.innerHTML = state.subscriptions.loading && !state.subscriptions.loaded
 +          ? '<div class="phab-subscriptions-empty">Загружаем типы…</div>'
 +          : '<div class="phab-subscriptions-empty">Типов подписок пока нет. Нажмите «+ Добавить тип».</div>';
-@@ -38848,2 +39821,6 @@
+@@ -38848,2 +39825,6 @@
 -          var card = document.createElement('div');
 -          card.className = 'phab-subscriptions-item phab-subscriptions-type-row';
 +          var card = document.createElement('button');
@@ -1284,27 +1291,27 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +          card.className = 'phab-subscriptions-item phab-subscriptions-type-row' + (isSelected ? ' is-selected' : '');
 +          card.setAttribute('role', 'listitem');
 +          card.setAttribute('aria-current', isSelected ? 'true' : 'false');
-@@ -38855 +39832 @@
+@@ -38855 +39836 @@
 -          meta.textContent = item.code + ' · ' + item.state + ' · rev ' + String(item.revision || 1);
 +          meta.textContent = (SUBSCRIPTION_TYPE_STATE_LABELS[item.state] || item.state) + ' · ' + item.code;
-@@ -38862,0 +39840,3 @@
+@@ -38862,0 +39844,3 @@
 +          card.addEventListener('click', function () {
 +            selectSubscriptionType(item.subscriptionTypeId);
 +          });
-@@ -38869,0 +39850 @@
+@@ -38869,0 +39854 @@
 +      renderSubscriptionEditorHead();
-@@ -38887 +39868,2 @@
+@@ -38887 +39872,2 @@
 -          title.textContent = program.stationId + ' · ' + program.state;
 +          title.textContent = (subscriptionTypeTitleById(program.subscriptionTypeId) || 'Подписка') + ' · станция ' + program.stationId +
 +            ' · ' + (SUBSCRIPTION_PROGRAM_STATE_LABELS[program.state] || program.state);
-@@ -38889 +39871 @@
+@@ -38889 +39875 @@
 -          meta.textContent = String(program.phases.length) + ' фаз · ' + program.phases.map(function (phase) {
 +          meta.textContent = 'Партий: ' + String(program.phases.length) + ' · ' + program.phases.map(function (phase) {
-@@ -38970 +39952,2 @@
+@@ -38970 +39956,2 @@
 -        policyTitle.textContent = 'Версия ' + String(displayedPolicy.version) + ' · ' + displayedPolicy.status;
 +        policyTitle.textContent = 'Сохранённая версия ' + String(displayedPolicy.version) + ' · ' +
 +          (SUBSCRIPTION_POLICY_STATUS_LABELS[displayedPolicy.status] || displayedPolicy.status);
-@@ -38981,4 +39964,9 @@
+@@ -38981,4 +39968,9 @@
 -          ' · активация ' + String(lifecycle.activationMode || 'PURCHASE') +
 -          ' · продление ' + String(commerce.renewalMode || 'MANUAL') +
 -          ' · Viva productId ' + (providerBinding
@@ -1318,30 +1325,30 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +          ' · продление: ' + ({ MANUAL: 'ручное', AUTO: 'автоматическое', DISABLED: 'отключено' }[commerce.renewalMode || 'MANUAL'] || String(commerce.renewalMode)) +
 +          ' · Viva productId: ' + (providerBinding
 +            ? String(providerBinding.externalId) + ' (не проверен)'
-@@ -38992 +39980,2 @@
+@@ -38992 +39984,2 @@
 -    async function loadSubscriptionPolicyVersionsForType(subscriptionTypeId) {
 +    async function loadSubscriptionPolicyVersionsForType(subscriptionTypeId, options) {
 +      var applyToForm = Boolean(options && options.applyToForm);
-@@ -39023,0 +40013 @@
+@@ -39023,0 +40017 @@
 +      if (applyToForm) applySubscriptionPolicyToForm(state.subscriptions.lastPolicy);
-@@ -39032 +40022,4 @@
+@@ -39032 +40026,4 @@
 -          var action = card.querySelector('[data-benefit-action]').value;
 +          var actions = Array.prototype.slice.call(card.querySelectorAll('[data-benefit-action]:checked'))
 +            .map(function (input) { return input.value; });
 +          if (enabled && !actions.length) throw new Error('Выберите хотя бы одно действие для включённой льготы.');
 +          var allStations = card.querySelector('[data-benefit-all-stations]').checked;
-@@ -39036 +40029 @@
+@@ -39036 +40033 @@
 -            ruleId: String(category).toLowerCase() + '-' + String(action).toLowerCase() + '-' + String(index + 1),
 +            ruleId: String(category).toLowerCase() + '-' + actions.join('-').toLowerCase() + '-' + String(index + 1),
-@@ -39039 +40032 @@
+@@ -39039 +40036 @@
 -            actions: [action],
 +            actions: actions,
-@@ -39045 +40038 @@
+@@ -39045 +40042 @@
 -            stationIds: splitSubscriptionIds(card.querySelector('[data-benefit-stations]').value),
 +            stationIds: allStations ? [] : splitSubscriptionIds(card.querySelector('[data-benefit-stations]').value),
-@@ -39048,0 +40042 @@
+@@ -39048,0 +40046 @@
 +          if (allStations) rule.allStations = true;
-@@ -39266,0 +40261,1287 @@
+@@ -39266,0 +40265,1287 @@
 +    var SUBSCRIPTION_TYPE_STATE_LABELS = { DRAFT: 'Черновик', ACTIVE: 'Активен', ARCHIVED: 'В архиве' };
 +    var SUBSCRIPTION_POLICY_STATUS_LABELS = { DRAFT: 'черновик', PUBLISHED: 'опубликована', SUPERSEDED: 'заменена' };
 +    var SUBSCRIPTION_PROGRAM_STATE_LABELS = {
@@ -2629,31 +2636,31 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +      root.appendChild(card);
 +    }
 +
-@@ -39337,0 +41619,4 @@
+@@ -39337,0 +41623,4 @@
 +        if (!dom.subscriptionPolicyTypeInput.value && state.subscriptions.types.length) {
 +          selectSubscriptionType(state.subscriptions.types[0].subscriptionTypeId);
 +        }
 +        if (state.subscriptions.resident.loaded) renderResidentBenefitRules();
-@@ -39369 +41653,0 @@
+@@ -39369 +41657,0 @@
 -          dom.subscriptionPolicyTypeInput.value = created.subscriptionTypeId;
-@@ -39370,0 +41655 @@
+@@ -39370,0 +41659 @@
 +          selectSubscriptionType(created.subscriptionTypeId);
-@@ -39556 +41841 @@
+@@ -39556 +41845 @@
 -      if (!canAccessSubscriptions(cfg) && nextTab === 'subscriptions') {
 +      if (!canOpenSubscriptionsTab(cfg) && nextTab === 'subscriptions') {
-@@ -39589 +41874 @@
+@@ -39589 +41878 @@
 -      var hideSubscriptionsTab = !canAccessSubscriptions(cfg);
 +      var hideSubscriptionsTab = !canOpenSubscriptionsTab(cfg);
-@@ -39669,0 +41955,2 @@
+@@ -39669,0 +41959,2 @@
 +      state.tournamentEditorLoggingOut = true;
 +      closeTournamentEditorModal();
-@@ -39723 +42010 @@
+@@ -39723 +42014 @@
 -        await loadSubscriptions();
 +        await loadSubscriptionsTab();
-@@ -39796 +42083 @@
+@@ -39796 +42087 @@
 -          loadSubscriptions().catch(handleError);
 +          loadSubscriptionsTab().catch(handleError);
-@@ -39858,0 +42146,9 @@
+@@ -39858,0 +42150,9 @@
 +      ['ANDROID', 'IOS'].forEach(function (platform) {
 +        var view = dom.notificationNativeSubscribers[platform];
 +        view.load.addEventListener('click', function () {
@@ -2663,10 +2670,10 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +          loadNotificationNativeSubscribers(platform, true).catch(handleError);
 +        });
 +      });
-@@ -39936 +42232 @@
+@@ -39936 +42236 @@
 -        loadSubscriptions().catch(handleError);
 +        loadSubscriptionsTab().catch(handleError);
-@@ -39940,8 +42236 @@
+@@ -39940,8 +42240 @@
 -          var section = String(button.dataset.subscriptionsTab || 'settings');
 -          state.subscriptions.activeSection = section;
 -          dom.subscriptionSectionTabButtons.forEach(function (item) {
@@ -2676,7 +2683,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 -            panel.classList.toggle('phab-admin-hidden', panel.dataset.subscriptionsPanel !== section);
 -          });
 +          setSubscriptionsSection(String(button.dataset.subscriptionsTab || 'settings'));
-@@ -39949,0 +42239,11 @@
+@@ -39949,0 +42243,11 @@
 +      setSubscriptionsSection(state.subscriptions.activeSection);
 +      [
 +        dom.subscriptionDailyExceededInput,
@@ -2688,10 +2695,10 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..108c8d51f0b14db2498ce363025eaf95
 +        input.addEventListener('change', syncSubscriptionDependentFields);
 +      });
 +      syncSubscriptionDependentFields();
-@@ -39966 +42266 @@
+@@ -39966 +42270 @@
 -        loadSubscriptionPolicyVersionsForType(dom.subscriptionPolicyTypeInput.value).catch(handleError);
 +        loadSubscriptionPolicyVersionsForType(dom.subscriptionPolicyTypeInput.value, { applyToForm: true }).catch(handleError);
-@@ -41073,0 +43374 @@
+@@ -41073,0 +43378 @@
 +      if (communityEventRegistrationsDialog) communityEventRegistrationsDialog.close();
 diff --git a/package-lock.json b/package-lock.json
 index 38db4be0483935de6733daff214015e887ce3584..a56e4179655e3fe377a5321197cc60f14d68f968 100644
@@ -3875,7 +3882,7 @@ index 617d8c6ed0771f751a3a72b4a6cad3c4fcd5cd50..3675d76c0cd982dd3e1d6a43ad549a76
 +  mediaRef?: string;
 +  mediaScope?: string;
 diff --git a/src/messenger/messenger.controller.ts b/src/messenger/messenger.controller.ts
-index 08481f09bcc2ececeeddb23c179abf0cc02a695a..66c45667be7a9d1e3e4b85e74180a8c7bf6e7ce6 100644
+index 08481f09bcc2ececeeddb23c179abf0cc02a695a..52038660d25a484b7188338f9635ab442807c24a 100644
 --- a/src/messenger/messenger.controller.ts
 +++ b/src/messenger/messenger.controller.ts
 @@ -14 +14,2 @@ import {
@@ -3886,6 +3893,21 @@ index 08481f09bcc2ececeeddb23c179abf0cc02a695a..66c45667be7a9d1e3e4b85e74180a8c7
 +import { SupportMediaInterceptor } from '../support/support-media.interceptor';
 @@ -98,0 +101 @@ interface MessageUpdatesResponse {
 +@UseInterceptors(SupportMediaInterceptor)
+@@ -631 +634 @@ export class MessengerController {
+-  ): StationDialogSummary {
++  ): Promise<StationDialogSummary> {
+@@ -648 +651 @@ export class MessengerController {
+-  ): StationDialogSummary {
++  ): Promise<StationDialogSummary> {
+@@ -669 +672 @@ export class MessengerController {
+-  private setCompatibleDialogResolution(
++  private async setCompatibleDialogResolution(
+@@ -673 +676 @@ export class MessengerController {
+-  ): StationDialogSummary {
++  ): Promise<StationDialogSummary> {
+@@ -680 +683 @@ export class MessengerController {
+-      const summary = this.supportService.setDialogResolution(dialogId, resolved, user);
++      const summary = await this.supportService.setDialogResolution(dialogId, resolved, user);
 @@ -762 +765 @@ export class MessengerController {
 -      return this.messengerService.sendMessage(threadId, dto, user);
 +      return await this.messengerService.sendMessageWithMedia(threadId, dto, user);
@@ -4636,7 +4658,7 @@ index 0000000000000000000000000000000000000000..d8d5e4ab9bd530e6cd2db5b65ffa626c
 +  }
 +}
 diff --git a/src/support/support-persistence.service.ts b/src/support/support-persistence.service.ts
-index 8629aaa95d48fb82b6520e5be51948037e24790f..2d6b4360dbbb1a250579a4bbc423529a33f3cb8b 100644
+index 8629aaa95d48fb82b6520e5be51948037e24790f..30e87b4a9bc0f83deea49c4b81735bbfe27eebf0 100644
 --- a/src/support/support-persistence.service.ts
 +++ b/src/support/support-persistence.service.ts
 @@ -1,0 +2,2 @@ import { isDeepStrictEqual } from 'node:util';
@@ -4645,7 +4667,7 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..2d6b4360dbbb1a250579a4bbc423529a
 @@ -5 +7 @@ import { ConflictException } from '@nestjs/common';
 -import { MAX_OUTBOX_TIMEOUT_MS, MaxOutboxStore, MaxReceipt, isMaxConnector, missingMaxStore } from './max-outbox-store';
 +import { MAX_OUTBOX_TIMEOUT_MS, MaxOutboxStore, MaxReceipt, isMaxConnector, MAX_RECEIPT_PROTOCOL, maxOutboxEligible, missingMaxStore } from './max-outbox-store';
-@@ -42,0 +45,34 @@ export interface SupportReplyContext {
+@@ -42,0 +45,53 @@ export interface SupportReplyContext {
 +// Only fields that determine ownership or read authority. Unread counters and
 +// previews may legitimately differ while asynchronous projections catch up.
 +const HISTORY_BINDING_FIELDS = ['id', 'clientId', 'stationId', 'stationName', 'dialogScope', 'archived',
@@ -4661,12 +4683,31 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..2d6b4360dbbb1a250579a4bbc423529a
 +  }));
 +}
 +
++export type SupportDialogResolutionChange = Pick<SupportDialog, 'isResolved' | 'updatedAt'> &
++  Partial<Pick<SupportDialog, 'resolvedAt' | 'resolvedByUserId' | 'unreadCount' |
++    'hasUnreadMessages' | 'hasNewMessages' | 'pendingClientMessageIds' | 'waitingForStaffSince'>>;
++
++const RESOLUTION_SNAPSHOT_FIELDS = [...HISTORY_BINDING_FIELDS, 'status', 'isResolved', 'resolvedAt',
++  'resolvedByUserId', 'updatedAt', 'lastMessageAt', 'lastClientMessageAt', 'unreadCount',
++  'unreadClientMessages', 'hasUnreadMessages', 'hasNewMessages', 'pendingClientMessageIds',
++  'waitingForStaffSince'] as const;
++
++export function supportDialogResolutionSnapshot(dialog: SupportDialog): unknown[] {
++  const raw = dialog as unknown as Record<string, unknown>;
++  return RESOLUTION_SNAPSHOT_FIELDS.map(key => raw[key]);
++}
++
 +export interface SupportHistoryPageOptions {
 +  connectors: SupportConnectorRoute[];
 +  connectorAliases?: string[];
 +  limit: number;
 +  before?: string;
 +  includeService: boolean;
++}
++
++export interface SupportDialogsExportWindow {
++  fromInclusive: Date;
++  toExclusive: Date;
 +}
 +
 +export type SupportDialogSummaryClient = Pick<SupportClientProfile, 'id' | 'displayName' | 'primaryPhone' | 'emails'>;
@@ -4680,19 +4721,19 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..2d6b4360dbbb1a250579a4bbc423529a
 +  phone?: string;
 +}
 +
-@@ -166,0 +203 @@ export interface SupportServiceMessagesLookupOptions {
+@@ -166,0 +222 @@ export interface SupportServiceMessagesLookupOptions {
 +  deadline?: number;
-@@ -198,0 +236,3 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -198,0 +255,3 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +  private readonly legacyMaxWrites = new Set<Promise<unknown>>();
 +  private legacyMaxWriteFailures = 0;
 +  private legacyMaxClosing = false;
-@@ -203 +243 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -203 +262 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -        if (maxOutboxMode() === 'legacy' && isProductionRuntime()
 +        if ((maxOutboxMode() === 'receipt-v1' || (maxOutboxMode() === 'legacy' && isProductionRuntime()))
-@@ -205 +245 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -205 +264 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -          throw new Error('MAX_OUTBOX_LEGACY_AUTHORITY_NOT_READY');
 +          throw new Error(maxOutboxMode() === 'receipt-v1' ? 'MAX_OUTBOX_AUTHORITY_NOT_READY' : 'MAX_OUTBOX_LEGACY_AUTHORITY_NOT_READY');
-@@ -228,0 +269,7 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -228,0 +288,7 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +        if (maxOutboxMode() === 'receipt-v1' && config.key === this.resolveBackendKeyForConnector(SupportConnectorRoute.MAX_BOT)) {
 +          const indexes = await this.collection<SupportOutboxCommand>(state, 'outbox').listIndexes().toArray();
 +          if (!indexes.some(index => index.unique === true && !index.sparse && !index.partialFilterExpression
@@ -4700,22 +4741,27 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..2d6b4360dbbb1a250579a4bbc423529a
 +            throw new Error('MAX_OUTBOX_UNIQUE_ID_REQUIRED');
 +          }
 +        }
-@@ -232 +279,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -232 +298,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -            $or: [{ leaseToken: { $exists: true } }, { lastReceipt: { $exists: true } }, { terminalReason: { $exists: true } }]
 +            $or: [{ leaseToken: { $exists: true } }, { lastReceipt: { $exists: true } }, { terminalReason: { $exists: true } },
 +              { 'meta.maxOutboxProtocol': MAX_RECEIPT_PROTOCOL }]
-@@ -245 +293 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -245 +312 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -        if (maxOutboxMode() === 'legacy'
 +        if (['legacy', 'receipt-v1'].includes(maxOutboxMode())
-@@ -247,2 +295,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -247,2 +314,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -          throw new Error(error instanceof Error && error.message === 'MAX_OUTBOX_RECEIPT_STATE_REQUIRES_V1'
 -            ? error.message : 'MAX_OUTBOX_LEGACY_AUTHORITY_NOT_READY');
 +          throw new Error(error instanceof Error && ['MAX_OUTBOX_RECEIPT_STATE_REQUIRES_V1', 'MAX_OUTBOX_UNIQUE_ID_REQUIRED'].includes(error.message)
 +            ? error.message : maxOutboxMode() === 'receipt-v1' ? 'MAX_OUTBOX_AUTHORITY_NOT_READY' : 'MAX_OUTBOX_LEGACY_AUTHORITY_NOT_READY');
-@@ -262,0 +311,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -262,0 +330,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +    this.legacyMaxClosing = true;
 +    await Promise.allSettled([...this.legacyMaxWrites]);
-@@ -455,0 +506,201 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -271,0 +341,4 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
++  isConfigured(): boolean {
++    return this.backendConfigs.some(config => Boolean(config.uri));
++  }
++
+@@ -455,0 +529,336 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +  private historyBackends(): SupportPersistenceBackendState[] {
 +    const backends = this.getActiveBackends();
 +    if (!backends.length || this.backendConfigs.some(config => config.uri &&
@@ -4749,6 +4795,70 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..2d6b4360dbbb1a250579a4bbc423529a
 +    } catch {
 +      throw new ServiceUnavailableException({ code: 'SUPPORT_HISTORY_UNAVAILABLE' });
 +    }
++  }
++
++  async updateStoredDialogResolution(
++    dialogId: string,
++    change: SupportDialogResolutionChange,
++    checkAccess: (dialog: SupportDialog) => void
++  ): Promise<(SupportDialogListContext & { before: SupportDialog }) | null> {
++    const deadline = performance.now() + 5000;
++    let selected: { backend: SupportPersistenceBackendState; dialog: SupportDialog & { _id: unknown } } | undefined;
++    let backends: SupportPersistenceBackendState[];
++    try {
++      backends = this.historyBackends();
++      for (const backend of backends) {
++        // Two configurations can point to the same physical collection.
++        const config = selected?.backend.config;
++        if (config && config.uri === backend.config.uri && config.dbName === backend.config.dbName &&
++            config.collections.dialogs === backend.config.collections.dialogs) {
++          continue;
++        }
++        const copies = await this.collection<SupportDialog>(backend, 'dialogs').find({ id: dialogId },
++          { limit: 2, ...this.historyReadOptions(deadline) }).toArray();
++        if (copies.length > 1 || (copies.length > 0 && selected)) {
++          throw new Error('Ambiguous persisted dialog');
++        }
++        if (copies.length === 1) selected = { backend, dialog: copies[0] };
++      }
++    } catch {
++      throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOG_RESOLUTION_UNAVAILABLE' });
++    }
++
++    if (!selected) return null;
++    const { backend, dialog } = selected;
++    checkAccess(dialog);
++    let client: SupportDialogSummaryClient | null;
++    try {
++      const clients = await this.loadDialogSummaryClients(backends, [dialog.clientId], deadline);
++      client = clients.get(dialog.clientId)?.value ?? null;
++    } catch {
++      throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOG_RESOLUTION_UNAVAILABLE' });
++    }
++    checkAccess(dialog);
++
++    const raw = dialog as unknown as Record<string, unknown>;
++    const filter: Document = { _id: dialog._id };
++    for (const key of RESOLUTION_SNAPSHOT_FIELDS) {
++      filter[key] = raw[key] === undefined ? { $exists: false } : { $eq: raw[key], $exists: true };
++    }
++    const set: Document = {};
++    const unset: Document = {};
++    for (const [key, value] of Object.entries(change)) {
++      if (value === undefined) unset[key] = '';
++      else set[key] = value;
++    }
++    let updated: SupportDialog | null;
++    try {
++      // Update the observed document in place, including dialogs in a historical store.
++      updated = await this.collection<SupportDialog>(backend, 'dialogs').findOneAndUpdate(filter,
++        { $set: set, $unset: unset },
++        { returnDocument: 'after', projection: { _id: 0 }, ...this.historyReadOptions(deadline) });
++    } catch {
++      throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOG_RESOLUTION_UNAVAILABLE' });
++    }
++    if (!updated) throw new ConflictException({ code: 'SUPPORT_DIALOG_RESOLUTION_CONFLICT' });
++    return { dialog: updated, client, before: dialog };
 +  }
 +
 +  /** Bounded ranked prefix only; no history, hydration, reconciliation or writes. */
@@ -4830,20 +4940,91 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..2d6b4360dbbb1a250579a4bbc423529a
 +        }
 +      }
 +      const clientIds = [...new Set([...dialogs.values()].map(dialog => dialog.clientId))];
-+      const clients = new Map<string, { value: SupportDialogSummaryClient; timestamp: number }>();
-+      for (const backend of backends) {
-+        const copies = await this.collection<SupportClientProfile>(backend, 'clients').find({ id: { $in: clientIds } },
-+          { projection: { _id: 0, id: 1, displayName: 1, primaryPhone: 1, emails: 1, updatedAt: 1, createdAt: 1 }, limit: clientIds.length + 1,
-+            ...this.historyReadOptions(deadline) }).toArray();
-+        if (copies.length > clientIds.length) throw new Error('Duplicate client records');
-+        for (const copy of copies) {
-+          const client = { id: copy.id, displayName: copy.displayName, primaryPhone: copy.primaryPhone, emails: copy.emails ?? [] };
-+          const timestamp = this.resolveClientTimestamp(copy);
-+          if (!clients.has(copy.id) || timestamp >= clients.get(copy.id)!.timestamp) clients.set(copy.id, { value: client, timestamp });
-+        }
-+      }
++      const clients = await this.loadDialogSummaryClients(backends, clientIds, deadline);
 +      return [...dialogs.values()].map(dialog => ({ dialog, client: clients.get(dialog.clientId)?.value ?? null }));
 +    } catch { throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOG_LIST_UNAVAILABLE' }); }
++  }
++
++  private async loadDialogSummaryClients(
++    backends: SupportPersistenceBackendState[], clientIds: string[], deadline: number
++  ): Promise<Map<string, { value: SupportDialogSummaryClient; timestamp: number }>> {
++    const clients = new Map<string, { value: SupportDialogSummaryClient; timestamp: number }>();
++    for (const backend of backends) {
++      const copies = await this.collection<SupportClientProfile>(backend, 'clients').find({ id: { $in: clientIds } },
++        { projection: { _id: 0, id: 1, displayName: 1, primaryPhone: 1, emails: 1, updatedAt: 1, createdAt: 1 },
++          limit: clientIds.length + 1, ...this.historyReadOptions(deadline) }).toArray();
++      if (copies.length > clientIds.length) throw new Error('Duplicate client records');
++      for (const copy of copies) {
++        const client = { id: copy.id, displayName: copy.displayName, primaryPhone: copy.primaryPhone, emails: copy.emails ?? [] };
++        const timestamp = this.resolveClientTimestamp(copy);
++        if (!clients.has(copy.id) || timestamp >= clients.get(copy.id)!.timestamp) clients.set(copy.id, { value: client, timestamp });
++      }
++    }
++    return clients;
++  }
++
++  async findExportDialogIds(
++    window: SupportDialogsExportWindow, includeService: boolean, deadline: number
++  ): Promise<string[]> {
++    const ids = new Set<string>();
++    const candidateLimit = 20000; // Bound the subsequent exact-ID context lookup.
++    try {
++      const collections = this.exportMessageCollections(includeService);
++      const searches = this.historyBackends().flatMap(backend => collections.map(collection =>
++        this.collection(backend, collection).aggregate<{ _id: string }>([
++          { $match: { dialogId: { $type: 'string', $ne: '' }, deleted: { $ne: true } } },
++          ...this.exportMessageDateStages(window),
++          { $group: { _id: '$dialogId' } },
++          { $limit: candidateLimit + 1 }
++        ], this.historyReadOptions(deadline)).toArray()
++      ));
++      for (const search of await Promise.allSettled(searches)) {
++        if (search.status === 'rejected') throw search.reason;
++        search.value.forEach(row => ids.add(row._id));
++        if (ids.size > candidateLimit) {
++          throw new Error('Export candidate budget exceeded');
++        }
++      }
++      return [...ids];
++    } catch {
++      throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOGS_EXPORT_UNAVAILABLE' });
++    }
++  }
++
++  async *readExportMessages(
++    dialogIds: string[], window: SupportDialogsExportWindow, includeService: boolean, deadline: number
++  ): AsyncGenerator<SupportMessage> {
++    if (!dialogIds.length) return;
++    try {
++      for (const backend of this.historyBackends()) {
++        for (const collection of this.exportMessageCollections(includeService)) {
++          const cursor = this.collection(backend, collection).aggregate<SupportMessage>([
++            { $match: { dialogId: { $in: dialogIds }, deleted: { $ne: true } } },
++            ...this.exportMessageDateStages(window),
++            { $set: { createdAt: { $dateToString: {
++              date: '$__exportCreatedAt', format: '%Y-%m-%dT%H:%M:%S.%LZ', timezone: 'UTC'
++            } } } },
++            { $project: { _id: 0, __exportCreatedAt: 0 } }
++          ], { ...this.historyReadOptions(deadline), batchSize: 1000 });
++          for await (const message of cursor) yield message;
++        }
++      }
++    } catch {
++      throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOGS_EXPORT_UNAVAILABLE' });
++    }
++  }
++
++  private exportMessageCollections(includeService: boolean): SupportPersistenceCollectionKey[] {
++    return includeService ? ['messages', 'serviceMessages'] : ['messages'];
++  }
++
++  private exportMessageDateStages(window: SupportDialogsExportWindow): Document[] {
++    return [
++      { $set: { __exportCreatedAt: { $convert: {
++        input: { $ifNull: ['$createdAt', '$createdTs'] }, to: 'date', onError: null, onNull: null
++      } } } },
++      { $match: { __exportCreatedAt: { $gte: window.fromInclusive, $lt: window.toExclusive } } }
++    ];
 +  }
 +
 +  async findHistoryMessages(
@@ -4917,14 +5098,14 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..2d6b4360dbbb1a250579a4bbc423529a
 +    }
 +  }
 +
-@@ -846 +1097 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -846 +1255 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -    const activeBackends = this.getActiveBackends();
 +    const activeBackends = options.deadline === undefined ? this.getActiveBackends() : this.historyBackends();
-@@ -862 +1113,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -862 +1271,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -            limit
 +            limit,
 +            ...(options.deadline === undefined ? {} : this.historyReadOptions(options.deadline))
-@@ -913 +1165,67 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -913 +1323,67 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -  persistOutboxCommand(command: SupportOutboxCommand): void {
 +  legacyMaxCustodyDiagnostics() {
 +    return { pendingWrites: this.legacyMaxWrites.size, writeFailures: this.legacyMaxWriteFailures };
@@ -4993,11 +5174,11 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..2d6b4360dbbb1a250579a4bbc423529a
 +      return;
 +    }
 +    if (operation) throw new ConflictException({ code: 'LEGACY_MAX_CUSTODY_MODE_REQUIRED' });
-@@ -917,2 +1235 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -917,2 +1393 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -      const target = isMaxConnector(command.connector) && maxOutboxMode() === 'receipt-v1' ? this.maxBackend()
 -        : this.resolveTargetBackendForConnector(command.connector);
 +      const target = this.resolveTargetBackendForConnector(command.connector);
-@@ -923,14 +1239,0 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -923,14 +1397,0 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -      if (isMaxConnector(command.connector) && maxOutboxMode() === 'receipt-v1') {
 -        // Enqueue only. Stale process-local snapshots must never overwrite a lease/receipt.
 -        const inserted = await this.collection<SupportOutboxCommand>(target, 'outbox').updateOne(
@@ -5012,7 +5193,7 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..2d6b4360dbbb1a250579a4bbc423529a
 -        }
 -        return;
 -      }
-@@ -963,0 +1267,9 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -963,0 +1425,9 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +  enqueueMaxOutbox(command: SupportOutboxCommand): Promise<SupportOutboxCommand> {
 +    const snapshot = structuredClone(command);
 +    return this.trackedLegacyMax(() => this.maxOperation(() => this.maxStore().enqueue(snapshot)));
@@ -5022,33 +5203,95 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..2d6b4360dbbb1a250579a4bbc423529a
 +    return this.maxOperation(() => this.maxStore().health(connector));
 +  }
 +
-@@ -971 +1283 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -971 +1441 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -    return this.maxOperation(async () => !!await this.collection<SupportOutboxCommand>(target, 'outbox').findOne({ id,
 +    return this.maxOperation(async () => !!await this.collection<SupportOutboxCommand>(target, 'outbox').findOne({ id, ...maxOutboxEligible(),
+diff --git a/src/support/dto/confirm-max-station-contact.dto.ts b/src/support/dto/confirm-max-station-contact.dto.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b70fa2970c0e9c9e93aada39a3df71848ab90081
+--- /dev/null
++++ b/src/support/dto/confirm-max-station-contact.dto.ts
+@@ -0,0 +1,19 @@
++import { IsString, Matches } from 'class-validator';
++
++export class ConfirmMaxStationContactDto {
++  @IsString()
++  @Matches(/^[1-9]\d{0,18}$/)
++  externalUserId!: string;
++
++  @IsString()
++  @Matches(/^[1-9]\d{0,18}$/)
++  externalChatId!: string;
++
++  @IsString()
++  @Matches(/^max-contact-[a-f0-9]{64}$/)
++  externalMessageId!: string;
++
++  @IsString()
++  @Matches(/^[1-9]\d{10,14}$/)
++  phone!: string;
++}
 diff --git a/src/support/support.controller.ts b/src/support/support.controller.ts
-index ab98ee736e9d3d4bee3c549ce9f72e9175340ae7..935e951656c96b98cac3ef20376c6204ae914fad 100644
+index ab98ee736e9d3d4bee3c549ce9f72e9175340ae7..5e42389368117bb9cc15446238714dcbdd0b9c3c 100644
 --- a/src/support/support.controller.ts
 +++ b/src/support/support.controller.ts
-@@ -2 +2 @@ import { MaxReceipt, isMaxConnector } from './max-outbox-store';
+@@ -2 +2,2 @@ import { MaxReceipt, isMaxConnector } from './max-outbox-store';
 -import { maxOutboxMode } from '../common/release-capabilities';
++import { timingSafeEqual } from 'node:crypto';
 +import { containsMaxReceiptFields, maxOutboxMode } from '../common/release-capabilities';
-@@ -6,0 +7 @@ import {
+@@ -6,0 +8 @@ import {
 +  ConflictException,
-@@ -17 +18,2 @@ import {
+@@ -17 +19,2 @@ import {
 -  UnauthorizedException
 +  UnauthorizedException,
 +  UseInterceptors
-@@ -18,0 +21 @@ import {
+@@ -18,0 +22 @@ import {
 +import { SupportMediaInterceptor } from './support-media.interceptor';
-@@ -39,0 +43 @@ import {
+@@ -24,0 +29 @@ import { IngestSupportEventDto } from './dto/ingest-support-event.dto';
++import { ConfirmMaxStationContactDto } from './dto/confirm-max-station-contact.dto';
+@@ -39,0 +45 @@ import {
 +@UseInterceptors(SupportMediaInterceptor)
-@@ -67 +71,2 @@ export class SupportController {
+@@ -67 +73,2 @@ export class SupportController {
 -    @Body() dto: IngestSupportEventDto
 +    @Body() dto: IngestSupportEventDto,
 +    @Headers('x-support-media-token') mediaToken?: string
-@@ -69,0 +75 @@ export class SupportController {
+@@ -69,0 +77 @@ export class SupportController {
 +    if (dto.attachments?.length) this.supportService.authorizeMediaIngest(dto, mediaToken ?? token);
-@@ -296,0 +303,9 @@ export class SupportController {
+@@ -72,0 +81,27 @@ export class SupportController {
++  @Post('max/station-contact')
++  async confirmMaxStationContact(
++    @Headers('x-max-station-contact-token') token: string | undefined,
++    @Body() dto: ConfirmMaxStationContactDto
++  ) {
++    const expected = process.env.SUPPORT_MAX_STATION_CONTACT_TOKEN?.trim();
++    const otherCredentials = [
++      process.env.SUPPORT_INTEGRATION_TOKEN?.trim(),
++      process.env.SUPPORT_MAX_OUTBOX_INTEGRATION_TOKEN?.trim(),
++      process.env.SUPPORT_MEDIA_INTEGRATION_TOKEN?.trim()
++    ];
++    if (!expected || expected.length < 32 || otherCredentials.includes(expected)) {
++      throw new ServiceUnavailableException({ code: 'MAX_STATION_CONTACT_UNCONFIGURED' });
++    }
++    const provided = Buffer.from(typeof token === 'string' ? token : '');
++    const credential = Buffer.from(expected);
++    if (provided.length !== credential.length || !timingSafeEqual(provided, credential)) {
++      throw new ForbiddenException('Invalid MAX station contact token');
++    }
++    const result = await this.supportService.confirmMaxStationContact(dto);
++    return {
++      clientId: result.client.id,
++      dialogId: result.dialog.id,
++      messageId: result.message?.id
++    };
++  }
++
+@@ -228 +263 @@ export class SupportController {
+-  ): SupportDialogSummary {
++  ): Promise<SupportDialogSummary> {
+@@ -273 +308 @@ export class SupportController {
+-  ): SupportDialogsExportResult {
++  ): Promise<SupportDialogsExportResult> {
+@@ -296,0 +332,9 @@ export class SupportController {
 +  @Get('outbox/health')
 +  getMaxOutboxHealth(
 +    @Headers('x-integration-token') token: string | undefined,
@@ -5058,21 +5301,21 @@ index ab98ee736e9d3d4bee3c549ce9f72e9175340ae7..935e951656c96b98cac3ef20376c6204
 +    return this.supportService.getMaxOutboxHealth(connector);
 +  }
 +
-@@ -306 +321,2 @@ export class SupportController {
+@@ -306 +350,2 @@ export class SupportController {
 -    this.assertIntegrationToken(token, maxOutboxMode() === 'receipt-v1' && isMaxConnector(connector));
 +    if (maxOutboxMode() === 'receipt-v1' && isMaxConnector(connector)) this.assertMaxOutboxIntegrationToken(token);
 +    else this.assertIntegrationToken(token);
-@@ -318 +334,3 @@ export class SupportController {
+@@ -318 +363,3 @@ export class SupportController {
 -    this.assertIntegrationToken(token, maxOutboxMode() === 'receipt-v1' && body?.leaseToken !== undefined);
 +    this.assertDedicatedReceiptShape(token, body);
 +    if (maxOutboxMode() === 'receipt-v1' && containsMaxReceiptFields(body)) this.assertMaxOutboxIntegrationToken(token);
 +    else this.assertIntegrationToken(token);
-@@ -328 +346,3 @@ export class SupportController {
+@@ -328 +375,3 @@ export class SupportController {
 -    this.assertIntegrationToken(token, maxOutboxMode() === 'receipt-v1' && body?.leaseToken !== undefined);
 +    this.assertDedicatedReceiptShape(token, body);
 +    if (maxOutboxMode() === 'receipt-v1' && containsMaxReceiptFields(body)) this.assertMaxOutboxIntegrationToken(token);
 +    else this.assertIntegrationToken(token);
-@@ -343,0 +364,18 @@ export class SupportController {
+@@ -343,0 +393,18 @@ export class SupportController {
 +  private assertDedicatedReceiptShape(token: string | undefined, body: unknown): void {
 +    const dedicated = String(process.env.SUPPORT_MAX_OUTBOX_INTEGRATION_TOKEN ?? '').trim();
 +    const ingress = String(process.env.SUPPORT_INTEGRATION_TOKEN ?? '').trim();
@@ -5109,34 +5352,46 @@ index 924cbe4fce37b946aa4bba83c064b813e35b7e73..9851f7a22271811ee5b1a5bdc2f638fc
 -  exports: [SupportService]
 +  exports: [SupportService, SupportMediaService, SupportMediaInterceptor]
 diff --git a/src/support/support.service.ts b/src/support/support.service.ts
-index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6bad6eeb8f9 100644
+index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..e13ef9dfb62b02298a154a8d49615c55fdf5874a 100644
 --- a/src/support/support.service.ts
 +++ b/src/support/support.service.ts
-@@ -1 +1,3 @@
+@@ -1 +1,8 @@
 -import { supportClientReplyBinding } from './support-persistence.service';
-+import { supportClientReplyBinding, supportDialogHistoryBinding } from './support-persistence.service';
++import {
++  SupportDialogResolutionChange,
++  supportClientReplyBinding,
++  supportDialogHistoryBinding,
++  supportDialogResolutionSnapshot
++} from './support-persistence.service';
 +import { performance } from 'node:perf_hooks';
 +import { isDeepStrictEqual } from 'node:util';
-@@ -3,0 +6 @@ import { MaxReceipt, isMaxConnector } from './max-outbox-store';
+@@ -3,0 +11 @@ import { MaxReceipt, isMaxConnector } from './max-outbox-store';
 +import { legacyMaxHeld } from './legacy-max-custody';
-@@ -4,0 +8,2 @@ import { supportDiagnostics } from './support-diagnostics';
+@@ -4,0 +13,2 @@ import { supportDiagnostics } from './support-diagnostics';
 +import { SupportMediaService } from './support-media.service';
 +import { authorizeSupportMedia } from './support-media-auth';
-@@ -40,0 +46 @@ import {
+@@ -33,0 +44 @@ import { IngestSupportEventDto } from './dto/ingest-support-event.dto';
++import { ConfirmMaxStationContactDto } from './dto/confirm-max-station-contact.dto';
+@@ -40,0 +52,2 @@ import {
 +  SupportDialogSummaryClient,
-@@ -160 +166,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++  SupportDialogsExportWindow,
+@@ -147,0 +161 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++  private nextDialogsExportAt = 0;
+@@ -150,0 +165 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++  private storedResolutionWrites = 0;
+@@ -160 +175,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    private readonly quickReplies: QuickRepliesService
 +    private readonly quickReplies: QuickRepliesService,
 +    private readonly media: SupportMediaService = new SupportMediaService()
-@@ -195,0 +203 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -195,0 +212 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    const persistedClientIds = new Set(state.clients.map(client => client.id));
-@@ -225 +233,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -225 +242,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -        message as unknown as Record<string, unknown>
 +        message as unknown as Record<string, unknown>,
 +        persistedClientIds.has(normalizedMessage.clientId)
-@@ -315,0 +325 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -315,0 +334 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    legacyMaxCustody: { states: Record<string, number>; held: number; pendingWrites: number; writeFailures: number };
-@@ -327,0 +338,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -327,0 +347,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    const legacyMaxStates: Record<string, number> = { PENDING: 0, LEASED: 0, SENT: 0, FAILED: 0 };
 +    let held = 0;
 +    for (const command of this.outbox.values()) if (isMaxConnector(command.connector)) {
@@ -5144,27 +5399,56 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 +      legacyMaxStates[state] = (legacyMaxStates[state] ?? 0) + 1;
 +      if (legacyMaxHeld(command)) held++;
 +    }
-@@ -349 +366,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -349 +375,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      connectors: this.connectorRegistry.listEntries()
 +      connectors: this.connectorRegistry.listEntries(),
 +      legacyMaxCustody: { states: legacyMaxStates, held, ...this.persistence.legacyMaxCustodyDiagnostics() }
-@@ -415 +433 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -359 +386 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-    if (!this.persistence.isEnabled() || this.isPersistenceSyncInProgress) {
++    if (!this.persistence.isEnabled() || this.isPersistenceSyncInProgress || this.storedResolutionWrites > 0) {
+@@ -415 +442 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      this.sweepNoReplyQuickReplies();
 +      void this.sweepNoReplyQuickReplies().catch(() => this.logger.error('SUPPORT_QUICK_REPLY_WRITE_UNKNOWN'));
-@@ -419 +437 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -419 +446 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private sweepNoReplyQuickReplies(): void {
 +  private async sweepNoReplyQuickReplies(): Promise<void> {
-@@ -465 +483 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -465 +492 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      this.sendQuickReplyAutoResponse(
 +      await this.sendQuickReplyAutoResponse(
-@@ -526,0 +545,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -526,0 +554,25 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  authorizeMediaIngest(dto: IngestSupportEventDto, token?: string): void {
 +    if (!this.media.managedIngestEnabled) return;
 +    const connector = this.resolveIncomingConnector(dto);
 +    if (this.isMaxConnector(connector) || this.isLkConnector(connector)) authorizeSupportMedia(token);
 +  }
 +
-@@ -527,0 +552,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++  async confirmMaxStationContact(dto: ConfirmMaxStationContactDto): Promise<SupportIngestEventResult> {
++    if (!this.persistence.isEnabled()) {
++      throw new ServiceUnavailableException('Support persistence is unavailable');
++    }
++    return this.ingestEventInternal({
++      connector: SupportConnectorRoute.MAX_BOT,
++      externalUserId: dto.externalUserId,
++      externalChatId: dto.externalChatId,
++      externalMessageId: dto.externalMessageId,
++      phone: dto.phone,
++      direction: SupportMessageDirection.INBOUND,
++      senderIsBot: false,
++      deliverToClient: false,
++      kind: SupportMessageKind.CONTACT,
++      eventType: 'CONTACT_SHARED',
++      text: 'Номер MAX подтверждён для поддержки.'
++    }, true);
++  }
++
+@@ -527,0 +580,14 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    return this.ingestEventInternal(dto, false);
++  }
++
++  private async ingestEventInternal(
++    dto: IngestSupportEventDto,
++    verifiedMaxContact: boolean
++  ): Promise<SupportIngestEventResult> {
 +    // References belong to storage/read paths only. A raw ingress must never persist a forged
 +    // reference that later prevents reading the whole history page, even with media disabled.
 +    if (Array.isArray(dto.attachments) && dto.attachments.some(a => a &&
@@ -5172,26 +5456,55 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 +          Object.prototype.hasOwnProperty.call(a, 'mediaRef') || Object.prototype.hasOwnProperty.call(a, 'mediaScope')))) {
 +      throw new BadRequestException({ code: 'SUPPORT_MEDIA_INPUT_INVALID', message: 'Прикрепите фото заново с устройства.' });
 +    }
-@@ -528,0 +560,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -528,0 +595,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (dto.attachments?.length && this.media.managedIngestEnabled &&
 +        (this.isMaxConnector(normalizedDto.connector) || this.isLkConnector(normalizedDto.connector))) {
 +      normalizedDto.attachments = await this.media.prepare(dto.attachments,
 +        JSON.stringify([normalizedDto.connector, normalizedDto.externalUserId, normalizedDto.externalChatId]),
 +        this.isMaxConnector(normalizedDto.connector));
 +    }
-@@ -583 +620,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -535,0 +608,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    let phoneOwners: SupportClientProfile[] = [];
++    if (verifiedMaxContact) {
++      try {
++        phoneOwners = await this.persistence.findClients({ phone: normalizedPhone, requireAllBackends: true });
++      } catch {
++        throw new ServiceUnavailableException('Support phone ownership lookup is unavailable');
++      }
++    }
+@@ -537 +617,9 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-    if (!identityOwner) {
++    if (verifiedMaxContact && normalizedPhone) {
++      const phone = normalizedPhone;
++      if (phoneOwners.some(owner => owner.id !== identityOwner?.id) ||
++          [...this.clients.values()].some(owner => owner.id !== identityOwner?.id && owner.phones.includes(phone)) ||
++          (identityOwner?.authStatus === SupportClientAuthStatus.VERIFIED &&
++            this.normalizePhone(identityOwner.primaryPhone) !== phone)) {
++        throw new ConflictException({ code: 'MAX_STATION_CONTACT_CONFLICT' });
++      }
++    } else if (!identityOwner) {
+@@ -547 +635 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      incomingKind === SupportMessageKind.CONTACT &&
++      !verifiedMaxContact && incomingKind === SupportMessageKind.CONTACT &&
+@@ -583 +671,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      ownedContact ? identityOwner.id : undefined
 +      // A validated channel owner outranks incidental phone/email matches for
 +      // every event, including text. Never merge historical profiles on send.
-+      identityOwner?.id
-@@ -700,2 +739 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++      identityOwner?.id ?? (verifiedMaxContact ? null : undefined)
+@@ -610 +699,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      this.persistClient(client);
+@@ -611,0 +701,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    // Queue one profile snapshot after applying the station to avoid an older
++    // asynchronous write restoring the previous station.
++    this.persistClient(client);
+@@ -700,2 +792 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -          this.outbox.set(outbox.id, outbox);
 -          this.persistence.persistOutboxCommand(outbox);
 +          outbox = await this.acceptOutbox(outbox);
-@@ -711 +749 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -711 +802 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -        const autoReplyOutbox = this.trySendQuickReplyAutoResponse(
 +        const autoReplyOutbox = await this.trySendQuickReplyAutoResponse(
-@@ -834,0 +873,110 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -834,0 +926,110 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  async listDialogsWindowWithReadThrough(
 +    user: RequestUser, filters: SupportDialogFilters = {}, targetCount = 0, phone?: string
 +  ): Promise<SupportDialogSummary[]> {
@@ -5302,13 +5615,13 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 +    return this.normalizeLoadedDialog(dialog, false);
 +  }
 +
-@@ -880 +1028,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -880 +1081,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    filters: SupportDialogFilters = {}
 +    filters: SupportDialogFilters = {},
 +    targetCount = 200
-@@ -891 +1039,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -891 +1092,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    let dialogs: SupportDialog[] = [];
-@@ -893,13 +1041 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -893,13 +1094 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      try {
 -        const candidateIds = await this.persistence.findDialogIdsByPhone(normalizedPhone, {
 -          connector: filters.connector,
@@ -5323,7 +5636,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 -        this.logger.error(`Support dialog phone lookup failed: ${String(error)}`);
 -      }
 +      return this.listDialogsWindowWithReadThrough(user, filters, targetCount, normalizedPhone);
-@@ -908,5 +1044,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -908,5 +1097,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (dialogs.length === 0) {
 -      dialogs = this.listAccessibleDialogs(user, filters).filter((dialog) =>
 -        this.dialogMatchesPhone(dialog, normalizedPhone)
@@ -5332,11 +5645,11 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 +    const dialogs = this.listAccessibleDialogs(user, filters).filter(dialog =>
 +      this.dialogMatchesPhone(dialog, normalizedPhone)
 +    );
-@@ -928,0 +1063,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -928,0 +1116,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (this.persistence.isEnabled()) {
 +      return this.listPersistedDialogMessages(dialogId, user, options);
 +    }
-@@ -966,0 +1104,73 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -966,0 +1157,73 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private async listPersistedDialogMessages(
 +    dialogId: string, user: RequestUser, options: SupportMessagesListOptions
 +  ): Promise<SupportMessage[]> {
@@ -5410,17 +5723,17 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 +    return messages.length <= limit ? messages : messages.slice(-limit);
 +  }
 +
-@@ -995 +1205,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -995 +1258,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      // No await is allowed between choosing current objects and the existing synchronous send.
 +      // Photo replies perform another bounded binding read after materialization; text keeps the
 +      // existing synchronous path between choosing the cached objects and appending the reply.
-@@ -1020 +1231 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1020 +1284 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  replyToDialog(
 +  async replyToDialog(
-@@ -1024 +1235 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1024 +1288 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): { dialog: SupportDialog; message: SupportMessage; outbox?: SupportOutboxCommand } {
 +  ): Promise<{ dialog: SupportDialog; message: SupportMessage; outbox?: SupportOutboxCommand }> {
-@@ -1042 +1253,22 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1042 +1306,22 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const attachments = this.normalizeMessageAttachments(dto.attachments);
 +    const binding = supportClientReplyBinding(this.clients.get(dialog.clientId)!);
 +    const dialogBinding = supportDialogHistoryBinding(dialog);
@@ -5444,13 +5757,105 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 +    }
 +    this.resolveAllowedReplyConnector(dialog, user, connector);
 +    this.ensureReplyRecipient(this.clients.get(dialog.clientId), connector);
-@@ -1085,2 +1317 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1085,2 +1370 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      this.outbox.set(outbox.id, outbox);
 -      this.persistence.persistOutboxCommand(outbox);
 +      outbox = await this.acceptOutbox(outbox);
-@@ -1153,0 +1385 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1100 +1384 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-  setDialogResolution(
++  async setDialogResolution(
+@@ -1104 +1388,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-  ): SupportDialogSummary {
++  ): Promise<SupportDialogSummary> {
++    const cached = this.dialogs.get(dialogId);
++    if (!cached && (this.persistence.isEnabled() || this.persistence.isConfigured())) {
++      return this.setStoredDialogResolution(dialogId, resolved, user);
++    }
++
+@@ -1105,0 +1395,41 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    this.ensureDialogResolutionAccess(dialog, user);
++    Object.assign(dialog, this.dialogResolutionChange(resolved, user.id));
++    this.persistDialog(dialog);
++    return this.toDialogSummary(dialog, undefined, user);
++  }
++
++  private async setStoredDialogResolution(
++    dialogId: string,
++    resolved: boolean,
++    user: RequestUser
++  ): Promise<SupportDialogSummary> {
++    this.ensureStaff(user);
++    if (this.isPersistenceSyncInProgress) {
++      throw new ConflictException({ code: 'SUPPORT_DIALOG_RESOLUTION_CONFLICT' });
++    }
++    // A full sync must not publish a Mongo snapshot taken before this write.
++    this.storedResolutionWrites += 1;
++    try {
++      const change = this.dialogResolutionChange(resolved, user.id);
++      const updated = await this.persistence.updateStoredDialogResolution(dialogId, change, (stored) => {
++        this.ensureDialogResolutionAccess(this.normalizeLoadedDialog(stored, false), user);
++        if (this.dialogs.has(dialogId)) {
++          throw new ConflictException({ code: 'SUPPORT_DIALOG_RESOLUTION_CONFLICT' });
++        }
++      });
++      if (!updated) throw new NotFoundException(`Support dialog ${dialogId} not found`);
++      const cached = this.dialogs.get(dialogId);
++      if (cached) {
++        const before = this.normalizeLoadedDialog(updated.before, false);
++        if (isDeepStrictEqual(supportDialogResolutionSnapshot(cached), supportDialogResolutionSnapshot(before))) {
++          Object.assign(cached, change);
++        }
++      }
++      const dialog = this.normalizeDialogForList(updated.dialog);
++      return this.toDialogSummary(dialog, undefined, user, updated.client, true);
++    } finally {
++      this.storedResolutionWrites -= 1;
++    }
++  }
++
++  private ensureDialogResolutionAccess(dialog: SupportDialog, user: RequestUser): void {
+@@ -1110,0 +1441 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++  }
+@@ -1112,12 +1443,4 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-    const now = new Date().toISOString();
+-    if (resolved) {
+-      dialog.isResolved = true;
+-      dialog.resolvedAt = now;
+-      dialog.resolvedByUserId = user.id;
+-      dialog.unreadCount = 0;
+-      dialog.pendingClientMessageIds = [];
+-      dialog.waitingForStaffSince = undefined;
+-    } else {
+-      dialog.isResolved = false;
+-      dialog.resolvedAt = undefined;
+-      dialog.resolvedByUserId = undefined;
++  private dialogResolutionChange(resolved: boolean, userId: string): SupportDialogResolutionChange {
++    const updatedAt = new Date().toISOString();
++    if (!resolved) {
++      return { isResolved: false, resolvedAt: undefined, resolvedByUserId: undefined, updatedAt };
+@@ -1125,8 +1448,11 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-    dialog.updatedAt = now;
+-    this.persistDialog(dialog);
+-
+-    return this.toDialogSummary(
+-      dialog,
+-      this.resolvePreferredDialogConnector(dialog, user),
+-      user
+-    );
++    return {
++      isResolved: true,
++      resolvedAt: updatedAt,
++      resolvedByUserId: userId,
++      unreadCount: 0,
++      hasUnreadMessages: false,
++      hasNewMessages: false,
++      pendingClientMessageIds: [],
++      waitingForStaffSince: undefined,
++      updatedAt
++    };
+@@ -1153,0 +1480 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (isMaxConnector(connector)) return this.pullLegacyMax(connector, limit, leaseSec);
-@@ -1187,0 +1420,47 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1187,0 +1515,47 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private async acceptOutbox(command: SupportOutboxCommand): Promise<SupportOutboxCommand> {
 +    if (isMaxConnector(command.connector) && maxOutboxMode() === 'legacy') {
 +      const durable = await this.persistence.persistOutboxCommand(command, 'enqueue');
@@ -5498,21 +5903,21 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 +    return commands;
 +  }
 +
-@@ -1231 +1510,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1231 +1605,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (maxOutboxMode() === 'receipt-v1' && (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id))) {
 +    if (maxOutboxMode() === 'receipt-v1' && (containsMaxReceiptFields(receipt)
 +      || (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id)))) {
-@@ -1242,0 +1523,5 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1242,0 +1618,5 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (isMaxConnector(command.connector)) {
 +      const durable = await this.persistence.persistOutboxCommand(updated, 'ack', command);
 +      this.outbox.set(durable.id, durable);
 +      return durable;
 +    }
-@@ -1255 +1540,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1255 +1635,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (maxOutboxMode() === 'receipt-v1' && (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id))) {
 +    if (maxOutboxMode() === 'receipt-v1' && (containsMaxReceiptFields(receipt)
 +      || (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id)))) {
-@@ -1266,0 +1553,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1266,0 +1648,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (isMaxConnector(command.connector)) {
 +      // The legacy failure body carries no attempt token or classified provider evidence.
 +      // Even requeue=true cannot prove that the original provider send did not succeed.
@@ -5520,28 +5925,159 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 +      this.outbox.set(durable.id, durable);
 +      return durable;
 +    }
-@@ -2078 +2371 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1463 +1851 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-  getDialogsExport(
++  async getDialogsExport(
+@@ -1470 +1858 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-  ): SupportDialogsExportResult {
++  ): Promise<SupportDialogsExportResult> {
+@@ -1474,0 +1863,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    if (!this.hasDialogPermission(user, 'dialogs:read')) {
++      throw new ForbiddenException('Dialog read permission required');
++    }
+@@ -1481 +1872,19 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-    const accessibleDialogs = this.listAccessibleDialogs(user);
++    let persisted: Awaited<ReturnType<SupportService['loadPersistedDialogsExport']>> | undefined;
++    if (this.persistence.isConfigured()) {
++      const started = performance.now();
++      if (started < this.nextDialogsExportAt) {
++        throw new ServiceUnavailableException({
++          code: 'SUPPORT_DIALOGS_EXPORT_BUSY',
++          message: 'Дождитесь окончания предыдущей выгрузки и повторите запрос через несколько секунд.'
++        });
++      }
++      this.nextDialogsExportAt = Infinity;
++      try {
++        persisted = await this.loadPersistedDialogsExport(range, includeServiceMessages, user);
++      } finally {
++        const finished = performance.now();
++        // Leave a gap between expensive collection scans.
++        this.nextDialogsExportAt = finished - started >= 2000 ? finished + 5000 : finished;
++      }
++    }
++    const accessibleDialogs = persisted?.dialogs ?? this.listAccessibleDialogs(user);
+@@ -1508 +1917 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      const sourceMessages = this.messages.get(dialog.id) ?? [];
++      const sourceMessages = (persisted?.messages ?? this.messages).get(dialog.id) ?? [];
+@@ -1614 +2023,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      const client = this.clients.get(dialog.clientId);
++      const clientDisplayName = persisted
++        ? persisted.clientNames.get(dialog.id)
++        : this.clients.get(dialog.clientId)?.displayName;
+@@ -1618 +2029 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-        clientDisplayName: client?.displayName,
++        clientDisplayName,
+@@ -1711,0 +2123,85 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++  private async loadPersistedDialogsExport(
++    range: SupportDialogsExportWindow, includeService: boolean, user: RequestUser
++  ): Promise<{
++    dialogs: SupportDialog[];
++    messages: Map<string, SupportMessage[]>;
++    clientNames: Map<string, string | undefined>;
++  }> {
++    const deadline = performance.now() + 45_000;
++    const ids = await this.persistence.findExportDialogIds(range, includeService, deadline);
++    const contexts = await this.persistence.loadDialogListContexts(ids, deadline, supportDialogHistoryBinding);
++    const authorized = new Map<string, SupportDialog>();
++    for (const { dialog: raw } of contexts) {
++      const dialog = this.normalizeLoadedDialog(raw, false);
++      if (this.canAccessDialog(dialog, user)) authorized.set(dialog.id, dialog);
++    }
++
++    const messages = new Map<string, SupportMessage[]>();
++    const seen = new Map<string, { binding: string; exported?: SupportMessage }>();
++    let messageCount = 0;
++    for await (const raw of this.persistence.readExportMessages([...authorized.keys()], range, includeService, deadline)) {
++      const dialog = authorized.get(raw.dialogId);
++      if (!dialog || (raw.clientId && raw.clientId !== dialog.clientId)) continue;
++      if (!raw.id) continue;
++      const record = raw as unknown as Record<string, unknown>;
++      const connector = record.connector ?? record.channel;
++      if (connector && !this.normalizeLoadedConnector(connector)) continue;
++      const message = this.normalizeLoadedMessage(record);
++      if (!message) continue;
++      if (raw.senderRole) {
++        message.senderRole = this.normalizeLoadedSenderRole(raw.senderRole, message.direction);
++      }
++      const isSystem = this.isSystemDialogMessage(message);
++      const binding = JSON.stringify([
++        message.dialogId, message.connector, message.createdAt, isSystem
++      ]);
++      const visible = this.isConnectorAllowedForUser(user, message.connector) && (includeService || !isSystem);
++      const previous = seen.get(message.id);
++      if (previous) {
++        if (previous.binding !== binding || (visible && !isDeepStrictEqual(previous.exported, message))) {
++          throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOGS_EXPORT_CONTEXT_CHANGED' });
++        }
++        continue;
++      }
++      if (seen.size >= 100000) {
++        throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOGS_EXPORT_UNAVAILABLE' });
++      }
++      seen.set(message.id, { binding, exported: visible ? message : undefined });
++      if (!visible) continue;
++
++      this.assertDialogsExportMessagesWithinLimit(++messageCount);
++      const group = messages.get(dialog.id);
++      if (group) {
++        group.push(message);
++      } else {
++        this.assertDialogsExportDialogsWithinLimit(messages.size + 1);
++        messages.set(dialog.id, [message]);
++      }
++    }
++
++    // Station and connector ownership may change while the Mongo cursor is open.
++    const latest = await this.persistence.loadDialogListContexts(
++      [...messages.keys()], deadline, supportDialogHistoryBinding
++    );
++    const dialogs: SupportDialog[] = [];
++    const clientNames = new Map<string, string | undefined>();
++    for (const { dialog: raw, client } of latest) {
++      const dialog = this.normalizeLoadedDialog(raw, false);
++      const initial = authorized.get(dialog.id);
++      const cached = this.dialogs.get(dialog.id);
++      if (
++        !initial || supportDialogHistoryBinding(initial) !== supportDialogHistoryBinding(dialog) ||
++        !this.canAccessDialog(dialog, user) ||
++        (cached && (cached.clientId !== dialog.clientId || !this.canAccessDialog(cached, user)))
++      ) {
++        throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOGS_EXPORT_CONTEXT_CHANGED' });
++      }
++      dialogs.push(dialog);
++      clientNames.set(dialog.id, client?.displayName);
++    }
++    if (dialogs.length !== messages.size) {
++      throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOGS_EXPORT_CONTEXT_CHANGED' });
++    }
++    return { dialogs, messages, clientNames };
++  }
++
+@@ -2078 +2574 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    ownedContactClientId?: string
-+    identityOwnerClientId?: string
-@@ -2121 +2414 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    identityOwnerClientId?: string | null
+@@ -2121 +2617 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (ownedContactClientId) {
-+    if (identityOwnerClientId) {
-@@ -2123 +2416 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    if (identityOwnerClientId !== undefined) {
+@@ -2123 +2619 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      matchingIds.add(ownedContactClientId);
-+      matchingIds.add(identityOwnerClientId);
-@@ -2429 +2722 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++      if (identityOwnerClientId !== null) matchingIds.add(identityOwnerClientId);
+@@ -2186,2 +2681,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-    this.persistClient(client);
+-    this.collapseOpenDialogsForClient(client.id, dto.connector);
+@@ -2429 +2923 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private trySendQuickReplyAutoResponse(
 +  private async trySendQuickReplyAutoResponse(
-@@ -2433 +2726 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2433 +2927 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): SupportOutboxCommand | undefined {
 +  ): Promise<SupportOutboxCommand | undefined> {
-@@ -2457 +2750 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2457 +2951 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private sendQuickReplyAutoResponse(
 +  private async sendQuickReplyAutoResponse(
-@@ -2479 +2772 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2479 +2973 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): SupportOutboxCommand | undefined {
 +  ): Promise<SupportOutboxCommand | undefined> {
-@@ -2482 +2775,23 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2482 +2976,23 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const attachments = this.normalizeMessageAttachments(rule.responseAttachments);
 +    let attachments = this.normalizeMessageAttachments(rule.responseAttachments);
 +    if (attachments.length && this.isMaxConnector(connector) && this.media.managedIngestEnabled) {
@@ -5566,38 +6102,38 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 +        return undefined;
 +      }
 +    }
-@@ -2508 +2823 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2508 +3024 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const outbox = this.createOutboxCommand(dialog, serviceMessage, connector);
 +    let outbox = this.createOutboxCommand(dialog, serviceMessage, connector);
-@@ -2510,2 +2825 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2510,2 +3026 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      this.outbox.set(outbox.id, outbox);
 -      this.persistence.persistOutboxCommand(outbox);
 +      outbox = await this.acceptOutbox(outbox);
-@@ -3124 +3438,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3124 +3639,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    user?: RequestUser
 +    user?: RequestUser,
 +    responseClient?: SupportDialogSummaryClient | null,
 +    persistedPreview = false
-@@ -3127 +3443 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3127 +3644 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const client = this.clients.get(dialog.clientId);
 +    const client = responseClient === undefined ? this.clients.get(dialog.clientId) : responseClient ?? undefined;
-@@ -3140 +3456 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3140 +3657 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (lastMessageText === undefined || lastMessageSenderRole === undefined) {
 +    if (!persistedPreview && (lastMessageText === undefined || lastMessageSenderRole === undefined)) {
-@@ -3324 +3640 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3324 +3841 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private normalizeLoadedDialog(dialog: SupportDialog): SupportDialog {
 +  private normalizeLoadedDialog(dialog: SupportDialog, trackUnreadRebuild = true): SupportDialog {
-@@ -3367 +3683 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3367 +3884 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (shouldRebuildUnreadCount) {
 +    if (trackUnreadRebuild && shouldRebuildUnreadCount) {
-@@ -3369 +3685 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3369 +3886 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    } else {
 +    } else if (trackUnreadRebuild) {
-@@ -3608 +3924,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3608 +4125,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    rawMessage: Record<string, unknown>
 +    rawMessage: Record<string, unknown>,
 +    hasPersistedProfile: boolean
-@@ -3654,4 +3971,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3654,4 +4172,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      current.authStatus =
 -        current.authStatus === SupportClientAuthStatus.VERIFIED || authStatus === SupportClientAuthStatus.VERIFIED
 -          ? SupportClientAuthStatus.VERIFIED
@@ -5605,7 +6141,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 +      // Stored profiles own their current authentication and channel bindings.
 +      // Message snapshots describe history, including bindings later removed by
 +      // a repair. Hydration must not re-grant them or expand contact ownership.
-@@ -3659,11 +3975,10 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3659,11 +4176,10 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      current.primaryPhone = current.primaryPhone ?? snapshotPhone ?? message.phone;
 -      current.phones = this.mergeStrings(
 -        current.phones,
@@ -5627,42 +6163,53 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..20432e4995e8bf1f52fb6987d8a6e6ba
 +        current.phones = this.mergeStrings(current.phones, [snapshotPhone, message.phone].filter(Boolean) as string[]);
 +        current.emails = this.mergeStrings(current.emails, [snapshotEmail, message.email].filter(Boolean) as string[]);
 +        if (identity) current.identities = this.upsertIdentity(current.identities, identity);
-@@ -5161 +5476,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -4733,9 +5249 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-  private collapseOpenDialogsForClient(
+-    clientId: string,
+-    connector?: SupportConnectorRoute
+-  ): void {
+-    if (connector) {
+-      this.collapseOpenDialogs(clientId, connector);
+-      return;
+-    }
+-
++  private collapseOpenDialogsForClient(clientId: string): void {
+@@ -5161 +5669,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      size
 +      size,
 +      ...(typeof source['mediaRef'] === 'string' ? { mediaRef: source['mediaRef'] } : {}),
 +      ...(typeof source['mediaScope'] === 'string' ? { mediaScope: source['mediaScope'] } : {})
-@@ -5171,0 +5489 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5171,0 +5682 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      if (/^cup-media:v1:[A-Za-z0-9_-]+\.[a-f0-9]{64}$/.test(normalizedUrl)) return true;
-@@ -5270 +5588,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5270 +5781,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    user: RequestUser
 +    user: RequestUser,
 +    includePersistence = true
-@@ -5286 +5605 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5286 +5798 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (this.persistence.isEnabled()) {
 +    if (includePersistence && this.persistence.isEnabled()) {
-@@ -5344 +5663,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5344 +5856,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    before?: string
 +    before?: string,
 +    deadline?: number
-@@ -5351 +5671,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5351 +5864,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -          beforeTs
 +          beforeTs,
 +          deadline
-@@ -5367,0 +5689 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5367,0 +5882 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      deadline?: number;
-@@ -5374 +5696,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5374 +5889,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -          before: options.before
 +          before: options.before,
 +          deadline: options.deadline
-@@ -5384,0 +5708,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5384,0 +5901,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +        if (options.deadline !== undefined) {
 +          throw new ServiceUnavailableException({ code: 'SUPPORT_HISTORY_UNAVAILABLE' });
 +        }
-@@ -5511 +5837 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5511 +6030 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    client: SupportClientProfile | undefined,
 +    client: SupportDialogSummaryClient | undefined,
-@@ -5523 +5849 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5523 +6042 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    client: SupportClientProfile | undefined,
 +    client: SupportDialogSummaryClient | undefined,
 diff --git a/src/integrations/viva/viva-request-governor.service.ts b/src/integrations/viva/viva-request-governor.service.ts

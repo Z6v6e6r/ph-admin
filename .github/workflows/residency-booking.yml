@@ -1,7 +1,7 @@
 name: Residency booking contracts
 on:
   pull_request:
-    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'src/tournaments/tournament-checkout.service.ts', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', '.github/workflows/residency-booking.yml']
+    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'src/tournaments/tournament-checkout.service.ts', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', 'scripts/lk-test-read-broker/**', '.github/workflows/residency-booking.yml']
 permissions:
   contents: read
 jobs:
@@ -22,6 +22,7 @@ jobs:
       - name: Validate the Variant B FPR admission scope
         run: npx ts-node test/residency-fpr-booking-gate.test.ts
       - run: npx ts-node test/residency-provider-sync.test.ts
+      - run: npx ts-node test/residency-quote-context.test.ts
       - run: npx ts-node test/residency-financial-window.test.ts
       - run: npx ts-node test/residency-viva-reader.test.ts
       - run: npx ts-node test/residency-7291-viva-reader.test.ts
@@ -75,3 +76,35 @@ jobs:
       - run: npm run test:subscriptions
       - run: npx tsc -p tsconfig.build.json --noEmit --incremental false
       - run: npm run build
+  lk1-consumer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Z6v6e6r/lk
+          ref: 261eb2d252531545f54cef7f4d97f4235c841fde
+          path: lk1-consumer
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.1'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test CUP evidence with the pinned LK1 preview router
+        env:
+          LK1_QUOTE_CONTRACT_DIR: ${{ github.workspace }}/lk1-consumer
+        run: |
+          mkdir -p lk1-consumer/node_modules
+          ln -s "${PWD}/node_modules/typescript" lk1-consumer/node_modules/typescript
+          node --test --test-name-pattern='CUP read-only quote context' test/residency-quote-context-lk1.test.mjs
+      - name: Test isolated LK and CUP broker with the pinned LK1 preview router
+        env:
+          LK1_QUOTE_CONTRACT_DIR: ${{ github.workspace }}/lk1-consumer
+        run: |
+          npm run build
+          node --test --test-name-pattern='LK pilot broker reads six collections' test/residency-lk-test-read-broker.test.mjs
+          node --test test/residency-lk-test-viva-token.test.mjs

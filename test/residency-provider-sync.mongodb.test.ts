@@ -13,12 +13,16 @@ import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-pub
 import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
 import { computeSubscriptionRuntimeProjectionDigest } from '../src/subscriptions/subscription-runtime-contracts';
 import { buildSubscriptionProjectionFence } from '../src/subscriptions/subscription-projection-fence';
+import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
+import { ResidencyQuoteContextService } from '../src/subscriptions/residency-quote-context.service';
+import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
 
 async function main() {
   const uri = process.env.RESIDENCY_TEST_MONGO_URI;
   if (!uri || !/^mongodb:\/\/127\.0\.0\.1:\d+\//.test(uri)) throw Error('Explicit localhost replica-set test URI required');
   const dbName = 'residency_jit_test_' + process.pid + '_' + Date.now();
   const oldUri = process.env.SUBSCRIPTIONS_MONGODB_URI, oldDb = process.env.SUBSCRIPTIONS_MONGODB_DB;
+  const oldStudio = process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_STUDIO_ID;
   process.env.SUBSCRIPTIONS_MONGODB_URI = uri; process.env.SUBSCRIPTIONS_MONGODB_DB = dbName;
   const client = new MongoClient(uri); await client.connect(); const db = client.db(dbName);
   let cases = 0, serial = 0;
@@ -75,6 +79,31 @@ async function main() {
     assert.equal(await mappingRevision(), 2);
     const fence = await db.collection('subscription_projection_fences').findOne({});
     assert.equal(fence!.binding.mappingRevision, 2); assert.equal(fence!.bindingRevision, 2); assert.equal(fence!.lastProjectorReconciliationDigest, null); cases++;
+
+    process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_STUDIO_ID = 'studio:fixture';
+    const source = providerFixture();
+    source.subscription.purchaseDate = purchaseTime;
+    source.subscription.activationDate = purchaseTime;
+    source.subscription.expirationDate = new Date(Date.parse(purchaseTime) + 30 * 86400000).toISOString();
+    source.transaction.paymentDate = purchaseTime;
+    source.instanceObservedAt = source.productObservedAt = new Date().toISOString();
+    const catalogCollections = ['subscription_provider_mappings', 'subscription_policy_publications',
+      'subscription_projection_fences', RESIDENCY_OBSERVATION_COLLECTION];
+    const snapshot = () => Promise.all(catalogCollections.map(name => db.collection(name).find().toArray()));
+    const original = await snapshot();
+    const identity = { authorizeResidencyQuote: async () => actor } as SubscriptionRuntimeContextService;
+    const viva: Pick<VivaAdminService, 'readResidencyQuoteEvidence'> = { readResidencyQuoteEvidence: async () => source };
+    const quote = await new ResidencyQuoteContextService(identity, repo, viva as VivaAdminService).read(undefined, undefined,
+      { clientSubscriptionId: first.clientSubscriptionId });
+    assert.equal(quote.context.subscriptionInstanceId, first.subscriptionInstanceId);
+    assert.equal(quote.context.evidence.mappingRevision, 2);
+    assert.equal(quote.context.evidence.instanceRevision, 1);
+    assert.deepEqual(await snapshot(), original);
+    assert.deepEqual(await db.listCollections({ name: 'subscription_instances' }).toArray(), []);
+    assert.equal(await repo.quoteObservation({ tenantId: actor.tenantId, providerClientId: 'client:foreign',
+      clientSubscriptionId: first.clientSubscriptionId }, Date.now() + 1000), null);
+    cases++;
+
     const replay = await repo.persist(b, o); assert.deepEqual(replay, first); assert.equal(await mappingRevision(), 2); cases++;
     b = await repo.binding(actor.tenantId); const fresh = observation(b);
     const updated = await repo.persist(b, fresh); assert.equal(updated.revision, 2); assert.equal(updated.createdAt, first.createdAt); cases++;
@@ -401,6 +430,8 @@ async function main() {
     await repo.onModuleDestroy(); await db.dropDatabase(); await client.close();
     if (oldUri === undefined) delete process.env.SUBSCRIPTIONS_MONGODB_URI; else process.env.SUBSCRIPTIONS_MONGODB_URI = oldUri;
     if (oldDb === undefined) delete process.env.SUBSCRIPTIONS_MONGODB_DB; else process.env.SUBSCRIPTIONS_MONGODB_DB = oldDb;
+    if (oldStudio === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_STUDIO_ID;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_STUDIO_ID = oldStudio;
   }
 }
 if (require.main === module) main().catch(e => { console.error(e); process.exitCode = 1; });
