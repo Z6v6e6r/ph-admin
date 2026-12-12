@@ -4267,6 +4267,37 @@
         grid-template-columns:repeat(3,minmax(250px,1fr));
         gap:12px;
       }
+      .phab-admin-legal-entities .phab-admin-settings-grid{
+        align-items:start;
+      }
+      .phab-admin-legal-entities .phab-admin-settings-card{
+        min-height:0;
+        grid-template-rows:none;
+        align-content:start;
+        overflow:hidden;
+      }
+      .phab-admin-legal-entities .phab-admin-settings-head{
+        margin:0;
+      }
+      .phab-admin-legal-entities .phab-admin-settings-card p{
+        margin:8px 12px;
+        font-size:12px;
+      }
+      .phab-admin-legal-entities .phab-admin-legal-checkbox{
+        display:flex;
+        align-items:center;
+        text-transform:none;
+        font-size:12px;
+      }
+      .phab-admin-legal-entities .phab-admin-settings-list{
+        display:grid;
+        justify-items:start;
+        gap:6px;
+      }
+      .phab-admin-legal-entities [aria-pressed="true"]{
+        background:var(--cup-wine);
+        color:white;
+      }
       .phab-admin-lab-grid{
         display:grid;
         grid-template-columns:repeat(auto-fit,minmax(280px,1fr));
@@ -8576,7 +8607,8 @@
       if (options.signal) {
         fetchOptions.signal = options.signal;
       }
-      var response = await fetch(cfg.apiBaseUrl + path, fetchOptions);
+      if (options.sameOriginApi) fetchOptions.redirect = 'error';
+      var response = await fetch((options.sameOriginApi ? '/api' : cfg.apiBaseUrl) + path, fetchOptions);
 
       if (!response.ok) {
         var errorContentType = response.headers.get('content-type') || '';
@@ -8643,7 +8675,21 @@
       return response.json();
     }
 
+    function legalEntitiesRequest(path, method, body) {
+      return request('/legal-entities' + path, method, body, { sameOriginApi: true });
+    }
+
     return {
+      listLegalEntities: function () { return legalEntitiesRequest('', 'GET'); },
+      getLegalEntity: function (id) { return legalEntitiesRequest('/' + encodeURIComponent(id), 'GET'); },
+      createLegalEntity: function (data) { return legalEntitiesRequest('', 'POST', data); },
+      updateLegalEntity: function (id, data) {
+        return legalEntitiesRequest('/' + encodeURIComponent(id), 'PUT', data);
+      },
+      saveLegalEntityConnection: function (id, provider, environment, data) {
+        var path = '/' + encodeURIComponent(id) + '/connections/' + encodeURIComponent(provider) + '/' + encodeURIComponent(environment);
+        return legalEntitiesRequest(path, 'PUT', data);
+      },
       getTraffic: function (day) { return request('/traffic?day=' + encodeURIComponent(day), 'GET'); },
       updateQuarantine: function (payload) { return request('/traffic/quarantine', 'POST', payload); },
       getAllDialogs: function () {
@@ -12094,6 +12140,17 @@
     settingsSplitPromoTabBtn.textContent = 'Станции';
     settingsTabs.appendChild(settingsSplitPromoTabBtn);
 
+    var legalEntitiesTabBtn = document.createElement('button');
+    legalEntitiesTabBtn.className = 'phab-admin-community-tab';
+    legalEntitiesTabBtn.type = 'button';
+    legalEntitiesTabBtn.textContent = 'Юрлица';
+    legalEntitiesTabBtn.hidden = true;
+    settingsTabs.appendChild(legalEntitiesTabBtn);
+
+    var legalEntitiesPane = document.createElement('div');
+    legalEntitiesPane.className = 'phab-admin-settings-pane phab-admin-legal-entities phab-admin-hidden';
+    settingsSection.appendChild(legalEntitiesPane);
+
     var settingsGeneralPane = document.createElement('div');
     settingsGeneralPane.className = 'phab-admin-settings-pane';
     settingsSection.appendChild(settingsGeneralPane);
@@ -14607,6 +14664,8 @@
       settingsGeneralTabBtn: settingsGeneralTabBtn,
       settingsQuickRepliesTabBtn: settingsQuickRepliesTabBtn,
       settingsSplitPromoTabBtn: settingsSplitPromoTabBtn,
+      legalEntitiesTabBtn: legalEntitiesTabBtn,
+      legalEntitiesPane: legalEntitiesPane,
       settingsGeneralPane: settingsGeneralPane,
       settingsQuickRepliesPane: settingsQuickRepliesPane,
       settingsSplitPromoPane: settingsSplitPromoPane,
@@ -15909,6 +15968,12 @@
     var root = createRoot(cfg);
     var dom = createLayout(root, cfg);
     var api = createApi(cfg);
+    var legalEntitiesAccess = cfg.permissionsAuthoritative === true &&
+      cfg.permissionStationScopes && cfg.permissionStationScopes['legal-entities:global'] === null;
+    var legalEntities = legalEntitiesAccess && window.PHABLegalEntitiesAdmin
+      ? window.PHABLegalEntitiesAdmin.create(dom.legalEntitiesPane, api)
+      : null;
+    dom.legalEntitiesTabBtn.hidden = !legalEntities;
     var trafficPane = createTrafficPane(dom.trafficSection, api, cfg);
     var notificationApi = cfg.notificationApiBaseUrl ? createNotificationAdminApi(cfg) : null;
     var scenarioHost = document.createElement('section');
@@ -16404,12 +16469,12 @@
     }
 
     function setSettingsSubtab(nextSubtab) {
+      if (legalEntities && nextSubtab !== 'legalEntities') legalEntities.clearSecrets();
       state.settingsSubtab =
-        nextSubtab === 'quickReplies'
-          ? 'quickReplies'
-          : nextSubtab === 'stations'
-            ? 'stations'
-            : 'general';
+        ['quickReplies', 'stations'].includes(nextSubtab) ||
+        (nextSubtab === 'legalEntities' && legalEntities) ? nextSubtab : 'general';
+      dom.legalEntitiesTabBtn.classList.toggle('phab-admin-community-tab-active', state.settingsSubtab === 'legalEntities');
+      dom.legalEntitiesPane.classList.toggle('phab-admin-hidden', state.settingsSubtab !== 'legalEntities');
       dom.settingsGeneralTabBtn.className =
         'phab-admin-community-tab' +
         (state.settingsSubtab === 'general'
@@ -41843,6 +41908,7 @@
       if ((!cfg.notificationApiBaseUrl || isRestrictedStationAdmin) && nextTab === 'notifications') {
         nextTab = 'messages';
       }
+      if (legalEntities && nextTab !== 'settings') legalEntities.clearSecrets();
       state.activeTab = nextTab;
       dom.tabTraffic.className = 'phab-admin-tab' + (nextTab === 'traffic' ? ' phab-admin-tab-active' : '') + (canAccessTraffic(cfg) ? '' : ' phab-admin-hidden');
       dom.trafficSection.className = nextTab === 'traffic' ? '' : 'phab-admin-hidden';
@@ -42355,6 +42421,11 @@
       });
       dom.settingsQuickRepliesTabBtn.addEventListener('click', function () {
         setSettingsSubtab('quickReplies');
+      });
+      dom.legalEntitiesTabBtn.addEventListener('click', function () {
+        if (!legalEntities) return;
+        setSettingsSubtab('legalEntities');
+        legalEntities.load();
       });
       dom.settingsSplitPromoTabBtn.addEventListener('click', function () {
         setSettingsSubtab('stations');

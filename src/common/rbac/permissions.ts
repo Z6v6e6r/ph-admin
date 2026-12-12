@@ -137,6 +137,7 @@ export function hasTenantGiftCertificatePermission(
 }
 
 // Computed only from the built-in superadmin role and the persisted account cap.
+export const LEGAL_ENTITIES_SCOPE = 'legal-entities:global';
 export const GIFT_SALES_SCOPE = 'gift-certificates:super-admin-sales';
 
 export function giftCertificateAccess(user: RequestUser) {

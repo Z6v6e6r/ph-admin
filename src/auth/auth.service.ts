@@ -17,6 +17,7 @@ import {
   ADMIN_PERMISSION_KEYS,
   DEFAULT_ROLE_PERMISSIONS,
   GIFT_SALES_SCOPE,
+  LEGAL_ENTITIES_SCOPE,
   GIFT_TENANT_PERMISSIONS,
   hasAdminPermission,
   hasTenantGiftCertificatePermission
@@ -709,6 +710,7 @@ export class AuthService implements OnModuleInit {
     if (superAdminRole?.permissions.includes('*') && accountScope.length === 0 &&
         this.normalizeStringList(superAdminRole.stationIds).length === 0) {
       permissionStationScopes[GIFT_SALES_SCOPE] = null;
+      permissionStationScopes[LEGAL_ENTITIES_SCOPE] = null;
     }
     return {
       id: user.id,

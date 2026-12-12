@@ -20,6 +20,7 @@ const files = [
   'phab-admin-panel.js',
   'phab-community-results-templates.js',
   'phab-gift-certificates-admin.js',
+  'phab-legal-entities-admin.js',
   'phab-referral-links-admin.js',
   'phab-residency-check.js',
   'phab-residency-check.css',

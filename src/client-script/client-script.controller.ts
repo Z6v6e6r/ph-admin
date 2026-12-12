@@ -45,6 +45,13 @@ export class ClientScriptController {
     response.sendFile(this.resolveScriptFile('community-results-assets.json'));
   }
 
+  @Get('legal-entities-admin.js')
+  streamLegalEntitiesAdmin(@Res() response: Response): void {
+    response.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    response.setHeader('Cache-Control', 'no-store, max-age=0');
+    response.sendFile(this.resolveScriptFile('phab-legal-entities-admin.js'));
+  }
+
   @Get('gift-certificates-admin.js')
   streamGiftCertificatesAdmin(@Res() response: Response): void {
     const filePath = this.resolveScriptFile('phab-gift-certificates-admin.js');
