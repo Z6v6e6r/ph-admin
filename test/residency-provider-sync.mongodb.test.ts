@@ -13,9 +13,7 @@ import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-pub
 import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
 import { computeSubscriptionRuntimeProjectionDigest } from '../src/subscriptions/subscription-runtime-contracts';
 import { buildSubscriptionProjectionFence } from '../src/subscriptions/subscription-projection-fence';
-import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { ResidencyQuoteContextService } from '../src/subscriptions/residency-quote-context.service';
-import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
 
 async function main() {
   const uri = process.env.RESIDENCY_TEST_MONGO_URI;

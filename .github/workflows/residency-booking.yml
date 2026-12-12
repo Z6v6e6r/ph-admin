@@ -1,7 +1,10 @@
 name: Residency booking contracts
 on:
+  push:
+    branches: [main]
+    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'src/tournaments/**', 'test/fixtures/fprWithdrawRecoveryProcess.cjs', 'deploy/server-147/residency/**', 'package*.json', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', 'scripts/lk-test-read-broker/**', '.github/workflows/residency-booking.yml']
   pull_request:
-    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'src/tournaments/tournament-checkout.service.ts', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', 'scripts/lk-test-read-broker/**', '.github/workflows/residency-booking.yml']
+    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'src/tournaments/**', 'test/fixtures/fprWithdrawRecoveryProcess.cjs', 'deploy/server-147/residency/**', 'package*.json', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', 'scripts/lk-test-read-broker/**', '.github/workflows/residency-booking.yml']
 permissions:
   contents: read
 jobs:

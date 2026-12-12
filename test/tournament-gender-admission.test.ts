@@ -14,6 +14,10 @@ function fixture(gender = 'MALE', sex: 'MALE' | 'FEMALE' | null = 'MALE') {
   let raw: any = { gender, updatedAt: NOW, accessLevels: [] };
   const persistence: any = {
     isEnabled: () => true,
+    findCheckoutTournamentByExerciseId: async (id: string) => {
+      assert.equal(id, tournament.details.booking.vivaExerciseId);
+      return { tournament, mappingChecks: [] };
+    },
     readPublicAdmissionRule: async () => raw,
     appendPublicParticipantIfCapacity: async (_id: string, _phone: string, _participant: any, rule: any) => {
       assert.deepEqual(rule.gender, raw.gender); assert.equal(rule.updatedAt, raw.updatedAt); counters.append++; return tournament;
@@ -31,7 +35,7 @@ function fixture(gender = 'MALE', sex: 'MALE' | 'FEMALE' | null = 'MALE') {
     assert.deepEqual(identity, { clientId: 'client-1', phone: PHONE }); counters.profile++; return sex;
   } };
   const identity: any = { verifyTrustedBearer: async (header: string) => {
-    assert.equal(header, 'Bearer synthetic'); return { actor: { clientId: 'client-1', phoneNorm: PHONE, name: 'Player' } };
+    assert.equal(header, 'Bearer synthetic'); return { actor: { tenantKey: tournament.details.booking.vivaWidgetId, clientId: 'client-1', phoneNorm: PHONE, name: 'Player' } };
   } };
   const service: any = new TournamentsService({} as never, {} as never, {} as never, persistence,
     {} as never, {} as never, viva, undefined, undefined, identity,
@@ -151,9 +155,20 @@ async function main() {
     const f = fixture(); f.persistence.appendPublicWaitlistWithAdmission = async () => null;
     assert.equal((await f.service.addPublicParticipantToWaitlist('cup', f.input)).code, 'TOURNAMENT_RULE_CHANGED');
   }
+  {
+    const f = fixture('MIXED', null);
+    f.service.resolveSourceTournamentProvider = () => 'VIVA';
+    f.service.vivaAdminService = undefined;
+    assert.equal((await f.service.registerPublicParticipant('cup', f.input)).code, 'TOURNAMENT_SECURE_JOIN_REQUIRED');
+    assert.equal(f.counters.provider + f.counters.append + f.counters.reserve, 0);
+  }
   for (const provider of ['VIVA', 'UNKNOWN']) {
     const f = fixture(); f.service.resolveSourceTournamentProvider = () => provider;
-    assert.equal((await f.service.registerPublicParticipant('cup', f.input)).code, 'TOURNAMENT_SECURE_JOIN_REQUIRED');
+    f.tournament.details.booking.paymentRequired = true;
+    // Authenticated Viva re-reads the mapped tournament and refuses a free join when payment is mandatory.
+    const denied = await f.service.registerPublicParticipant('cup', f.input);
+    assert.equal(denied.ok, false);
+    assert.equal(denied.code, provider === 'VIVA' ? 'PURCHASE_REQUIRED' : 'TOURNAMENT_SECURE_JOIN_REQUIRED');
     assert.equal(f.counters.provider + f.counters.append + f.counters.reserve, 0);
     f.tournament.participants = Array.from({ length: 4 }, (_, n) => ({ phone: `7900000000${n + 2}` }));
     assert.equal((await f.service.registerPublicParticipant('cup', f.input)).code, 'WAITLISTED');
