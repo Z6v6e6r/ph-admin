@@ -1,12 +1,60 @@
 import { ForbiddenException, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import { SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
 import { SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
-import { ResidencyObservationRepository } from './residency-observation.repository';
+import { ResidencyBindingSnapshot, ResidencyObservationRepository } from './residency-observation.repository';
 import { normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
   StoredResidencyObservation } from './residency-provider-observation';
+import { subscriptionProjectionFenceBinding, subscriptionProjectionFenceBindingDigest,
+  subscriptionProjectionFenceId } from './subscription-projection-fence';
 import { resolveSubscriptionSalePeriod } from './subscription-sale-period-resolver';
+import { StoredSubscriptionPolicyPublication } from './subscriptions.types';
+
+const existingFprEventTypes = ['viva:direction:5278:type:839', 'viva:direction:5280:type:1013'] as const;
+
+function existingFprBenefit(snapshot: ResidencyBindingSnapshot, source: StoredSubscriptionPolicyPublication,
+  observation: StoredResidencyObservation, now: number) {
+  if (process.env.SUBSCRIPTIONS_RESIDENCY_EXISTING_FPR_ENABLED !== 'true'
+    || (source.policyVersion !== 1 && source.policyVersion !== 2)
+    || source.runtimeProjection.benefitRules.some(rule => rule.enabled && rule.category === 'TOURNAMENT')) return;
+
+  const { mapping, fence, publications } = snapshot;
+  const current = publications.find(publication => publication.publicationId === fence.binding.publicationId);
+  if (!current || current.state !== 'PUBLISHED' || current.policyVersion !== 3
+    || current.mappingId !== source.mappingId || current.mappingId !== mapping.mappingId
+    || current.subscriptionTypeId !== source.subscriptionTypeId || current.subscriptionTypeId !== mapping.subscriptionTypeId
+    || fence.subscriptionTypeId !== current.subscriptionTypeId
+    || fence.fenceId !== subscriptionProjectionFenceId(current.subscriptionTypeId)
+    || !residencyBookingCompatibilityMatches(current.runtimeProjection, current.runtimeCompatibility)
+    || !isDeepStrictEqual(fence.binding, subscriptionProjectionFenceBinding(mapping, current))
+    || fence.bindingDigest !== subscriptionProjectionFenceBindingDigest(fence.binding)) return;
+
+  const effectiveAt = Date.parse(current.effectiveAt);
+  if (!(Date.parse(observation.facts.purchasedAt) < effectiveAt && effectiveAt <= now
+    && Date.parse(current.publishedAt) <= now)) return;
+  const rule = current.runtimeProjection.benefitRules.find(candidate => candidate.enabled && candidate.category === 'TOURNAMENT');
+  if (!rule || rule.externalEventTypeIds.length !== existingFprEventTypes.length
+    || !existingFprEventTypes.every(eventType => rule.externalEventTypeIds.includes(eventType))) return;
+
+  return {
+    schemaVersion: 1 as const,
+    subscriptionInstanceId: observation.subscriptionInstanceId,
+    sourcePublicationId: source.publicationId,
+    sourcePolicyDigest: source.policyDigest,
+    publicationId: current.publicationId,
+    policyVersion: 3 as const,
+    policyDigest: current.policyDigest,
+    mappingId: current.mappingId,
+    dictionaryRevision: current.dictionaryRevision,
+    effectiveAt: current.effectiveAt,
+    ruleId: rule.ruleId,
+    externalEventTypeIds: [...existingFprEventTypes],
+    durationMinutes: [60, 90, 120] as const,
+    percentage: 50 as const
+  };
+}
 
 @Injectable()
 export class ResidencyProviderSyncService {
@@ -62,9 +110,12 @@ export class ResidencyProviderSyncService {
         || stored.clientRefHash !== actor.clientRefHash || stored.refreshId !== observation.refreshId) residencyFailure('STORED_OBSERVATION_MISMATCH');
       const validUntil = Math.min(earliest + 30000, earliest + ttl * 1000, Date.parse(facts.activeTo || ''));
       if (!facts.eligible) throw new ForbiddenException({ code: 'RESIDENCY_SYNC_' + facts.denialReason });
-      if (!Number.isFinite(validUntil) || validUntil <= this.now().getTime()) residencyFailure('OBSERVATION_EXPIRED');
+      const resolvedAt = this.now().getTime();
+      if (!Number.isFinite(validUntil) || validUntil <= resolvedAt) residencyFailure('OBSERVATION_EXPIRED');
+      const fprBenefit = existingFprBenefit(snapshot, publication, stored, resolvedAt);
       return { schemaVersion: 1 as const, contextKind: 'RESIDENCY_BOOKING_CONTEXT' as const,
         providerProductId: RESIDENCY_PRODUCT_ID, purchasedAt: facts.purchasedAt,
+        ...(fprBenefit ? { existingFprBenefit: fprBenefit } : {}),
         runtimeCompatibility: publication.runtimeCompatibility, observedAt: new Date(earliest).toISOString(),
         validUntil: new Date(validUntil).toISOString(), context: { schemaVersion: 1 as const,
           subscriptionInstanceId: stored.subscriptionInstanceId, clientSubscriptionId, policyDigest: publication.policyDigest,
