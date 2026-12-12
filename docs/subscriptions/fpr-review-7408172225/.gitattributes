@@ -1,0 +1,3 @@
+# A single leading space is required for blank context lines in unified diffs.
+d2-forward.patch whitespace=-blank-at-eol
+d2-inverse.patch whitespace=-blank-at-eol
