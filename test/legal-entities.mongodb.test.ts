@@ -1,10 +1,14 @@
 import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
-import { createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { createDecipheriv, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { MongoClient } from 'mongodb';
+import { lstat, writeFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 import { createApplication } from '../src/bootstrap';
 import { AuthPersistenceService } from '../src/auth/auth-persistence.service';
 import { Role } from '../src/common/rbac/role.enum';
+import { giftTestProfile } from '../src/legal-entities/gift-test-profile-export';
+import type { LegalEntity } from '../src/legal-entities/legal-entities.model';
 
 async function main() {
   const uri = process.env.LEGAL_ENTITIES_TEST_MONGODB_URI;
@@ -36,6 +40,11 @@ async function main() {
     const prefix = '/api/legal-entities';
     const inn = '9900000017';
     const entityPath = prefix + '/' + inn;
+    const snapshot = async () => {
+      const row = await mongo.db(database).collection<LegalEntity>('legal_entities').findOne({ _id: inn });
+      assert.ok(row);
+      return row;
+    };
     const fixturePassword = 'synthetic-bank-password';
     const cashboxSecret = 'synthetic-kassa-secret';
     async function login(index: number) {
@@ -67,7 +76,7 @@ async function main() {
     const invalid = await send(prefix, 'POST', root, { inn: '9900000015', legalName: 'Фикстура' });
     assert.equal(invalid.status, 400, await invalid.text());
 
-    const creates = await Promise.all([1, 2].map(() => send(prefix, 'POST', root, { inn, legalName: 'Фикстура', ofdName: 'ОФД юрлица' })));
+    const creates = await Promise.all([1, 2].map(() => send(prefix, 'POST', root, { inn, legalName: 'Фикстура', ofdName: 'ОФД юрлица', taxation: 'usn_income', vat: 'none' })));
     assert.deepEqual(creates.map(result => result.status).sort(), [201, 409]);
     const created = await creates.find(result => result.status === 201)!.json();
     assert.equal(created.revision, 1);
@@ -105,7 +114,8 @@ async function main() {
     assert.equal(open('alfa_test'), cashboxSecret);
     assert.throws(() => open('alfa_production'));
 
-    const tbank = { revision: 2, account: 'fixtureDEMO', route: 'bank', cashboxAccount: 'test-group', fiscalFormat: '1.2' };
+    const alfaDirectProfile = giftTestProfile(await snapshot(), 'alfa', 'direct', key);
+    const tbank = { revision: 2, account: 'fixtureDEMO', route: 'bank', cashboxAccount: 'test-group', fiscalFormat: '1.2', credentials: { bankPassword: fixturePassword } };
     assert.equal((await send(tbankPath, 'PUT', root, tbank)).status, 200);
     const productionPath = entityPath + '/connections/tbank/production';
     assert.equal((await send(productionPath, 'PUT', root, { revision: 3, route: 'unconfigured', ofdName: 'Отдельный ОФД' })).status, 200);
@@ -114,20 +124,41 @@ async function main() {
     const switched = await send(alfaPath, 'PUT', root, { ...alfaMetadata, revision: 4, route: 'bank', cashboxAccount: '' });
     assert.equal(switched.status, 200);
     assert.deepEqual((await switched.json()).connections.alfa_test.savedCredentials, ['bankPassword']);
+    const bankSnapshot = await snapshot();
+    const bankProfiles = [
+      giftTestProfile(bankSnapshot, 'alfa', 'bank', key),
+      giftTestProfile(bankSnapshot, 'tbank', 'bank', key)
+    ];
+    assert.throws(() => giftTestProfile(bankSnapshot, 'alfa', 'direct', key));
+    assert.throws(() => giftTestProfile(bankSnapshot, 'tbank', 'bank', Buffer.alloc(32)));
+    const signingKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({
+      format: 'pem', type: 'pkcs8'
+    }).toString();
     const direct = {
       revision: 5, account: 'fixtureDEMO', route: 'direct', cashboxAccount: 'direct-test-group',
       ofdName: 'Тестовый ОФД', fiscalFormat: '1.2',
       credentials: {
-        clientCertificate: 'synthetic-tls-certificate', clientKey: 'synthetic-tls-key', signingKey: 'synthetic-signing-key'
+        clientCertificate: 'synthetic-tls-certificate', clientKey: 'synthetic-tls-key', signingKey
       }
     };
     const directResult = await send(tbankPath, 'PUT', root, direct);
     assert.equal(directResult.status, 200);
-    assert.deepEqual((await directResult.json()).connections.tbank_test.savedCredentials, ['clientCertificate', 'clientKey', 'signingKey']);
+    assert.deepEqual((await directResult.json()).connections.tbank_test.savedCredentials, ['bankPassword', 'clientCertificate', 'clientKey', 'signingKey']);
+    const directProfiles = [alfaDirectProfile, giftTestProfile(await snapshot(), 'tbank', 'direct', key)];
+    const snapshotDirectory = process.env.LEGAL_ENTITIES_TEST_EXPORT_DIRECTORY;
+    if (snapshotDirectory) {
+      assert.ok(isAbsolute(snapshotDirectory));
+      const directory = await lstat(snapshotDirectory);
+      assert.ok(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0);
+      for (const [mode, profiles] of [['bank', bankProfiles], ['direct', directProfiles]] as const) {
+        await writeFile(join(snapshotDirectory, mode + '.json'), JSON.stringify({ version: 1, profiles }),
+          { mode: 0o600, flag: 'wx' });
+      }
+    }
     const { credentials: _directSecrets, ...directMetadata } = direct;
     const cleared = await send(tbankPath, 'PUT', root, { ...directMetadata, revision: 6, clearCredentials: ['signingKey'] });
     assert.equal(cleared.status, 200);
-    assert.deepEqual((await cleared.json()).connections.tbank_test.savedCredentials, ['clientCertificate', 'clientKey']);
+    assert.deepEqual((await cleared.json()).connections.tbank_test.savedCredentials, ['bankPassword', 'clientCertificate', 'clientKey']);
 
     const detail = await send(entityPath, 'GET', root);
     assert.equal(detail.status, 200);
