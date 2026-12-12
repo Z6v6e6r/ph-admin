@@ -1166,28 +1166,34 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }
 
   async readResidencySubscriptionEvidence(input: ResidencyEvidenceReadInput) {
-    const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
-    if (!['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED ?? '').toLowerCase())) return fail();
-    return this.readResidencyEvidence(input);
+    return this.readResidencyEvidence(input, 'sync');
   }
 
   async readResidencyQuoteEvidence(input: ResidencyEvidenceReadInput) {
-    if (!['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED ?? '').trim().toLowerCase())) {
-      throw new ServiceUnavailableException({ code: 'RESIDENCY_QUOTE_CONTEXT_DISABLED' });
+    return this.readResidencyEvidence(input, 'quote');
+  }
+
+  private assertResidencyReadEnabled(purpose: 'sync' | 'quote'): void {
+    if (purpose === 'quote') {
+      if (!['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED ?? '').trim().toLowerCase())) {
+        throw new ServiceUnavailableException({ code: 'RESIDENCY_QUOTE_CONTEXT_DISABLED' });
+      }
+    } else if (!['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED ?? '').toLowerCase())) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' });
     }
-    return this.readResidencyEvidence(input);
   }
 
   /** GET-only, exact owned-client coverage. Never exports an admin token or unrelated subscriptions. */
-  private async readResidencyEvidence(input: ResidencyEvidenceReadInput): Promise<{
+  private async readResidencyEvidence(input: ResidencyEvidenceReadInput, purpose: 'sync' | 'quote'): Promise<{
     subscription: Record<string, unknown>; transaction: Record<string, unknown>;
     instanceObservedAt: string; productObservedAt: string; productEvidenceRef: string;
   }> {
+    this.assertResidencyReadEnabled(purpose);
     const id = (v: string) => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(v);
     const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
     if (![input.clientId, input.clientSubscriptionId, input.studioId].every(id)) return fail();
     const deadline = Math.min(Date.now() + 8000, input.deadline ?? Infinity);
-    const read = await this.residencyAdminReader(deadline);
+    const read = await this.residencyAdminReader(deadline, purpose);
     const productId = RESIDENCY_PRODUCT_ID;
     const productQuery = new URLSearchParams({ clientId: input.clientId, studioId: input.studioId });
     const productStartedAt = new Date().toISOString();
@@ -1310,9 +1316,9 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return residencyFailure('PAGINATION_LIMIT');
   }
 
-  private async residencyAdminReader(deadline: number): Promise<ResidencyAdminReader> {
+  private async residencyAdminReader(deadline: number, purpose: 'sync' | 'quote' = 'sync'): Promise<ResidencyAdminReader> {
     const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
-    if (!['true', '1', 'yes'].includes(String(process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED ?? '').toLowerCase())) return fail();
+    this.assertResidencyReadEnabled(purpose);
     const bounded = async <T>(work: () => Promise<T>): Promise<T> => {
       const remaining = Math.floor(deadline - Date.now());
       if (!Number.isFinite(remaining) || remaining <= 0) return fail();
