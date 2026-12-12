@@ -444,7 +444,10 @@ export class SubscriptionTrustedShadowController {
     @Headers('x-subscriptions-integration-token') integrationToken: string | undefined,
     @Body() dto: SubscriptionRuntimeContextDto
   ) {
-    return this.runtimeContext.resolveResidency(authorization, integrationToken, dto);
+    const residencySync = this.residencySync;
+    return this.runtimeContext.resolveResidency(authorization, integrationToken, dto,
+      residencySync ? (actor, projectionExists) =>
+        residencySync.readPilotObservation(actor, dto.clientSubscriptionId, projectionExists) : undefined);
   }
 
   @Post('residency-booking-refresh')

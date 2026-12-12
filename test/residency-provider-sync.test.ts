@@ -1,6 +1,9 @@
 import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
-import { normalizeResidencyProviderFacts, providerInstant, withinResidencyDeadline } from '../src/subscriptions/residency-provider-observation';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { normalizeResidencyProviderFacts, providerInstant, residencyInstanceId, StoredResidencyObservation, withinResidencyDeadline } from '../src/subscriptions/residency-provider-observation';
 import { RESIDENCY_PRODUCT_ID, buildResidencyPolicyCandidate, RESIDENCY_BOOKING_COMPATIBILITY, RESIDENCY_TOURNAMENT_COMPATIBILITY } from '../src/subscriptions/residency-booking-policy';
 import { compileSubscriptionRuntimeProjection } from '../src/subscriptions/subscription-runtime-projection';
 import { SubscriptionsService } from '../src/subscriptions/subscriptions.service';
@@ -46,6 +49,133 @@ export function bindingFixture(tournaments=false, groupTrainingEventTypeIds = ['
     evidenceRef: 'evidence:original', verifiedAt: dto.effectiveAt, verifiedBy: 'admin:test', revision: 1,
     createdAt: dto.effectiveAt, createdBy: 'admin:test', updatedAt: dto.effectiveAt, updatedBy: 'admin:test', idempotency: publication.idempotency };
   return { mapping, publications: [publication], fence: buildSubscriptionProjectionFence({ mapping, publication, previous: null }) };
+}
+
+async function testObservationPreview() {
+  const subscriptionId = 'subscription:residency-test';
+  const directory = await mkdtemp(join(tmpdir(), 'residency-preview-'));
+  const control = join(directory, 'mode');
+  const modeName = 'SUBSCRIPTIONS_RESIDENCY_PILOT_CONTROL_FILE';
+  const idName = 'SUBSCRIPTIONS_RESIDENCY_PILOT_OBSERVATION_ID';
+  const original = [process.env[modeName], process.env[idName]];
+  let clock = new Date('2026-11-10T12:58:00.000Z');
+  let stored: StoredResidencyObservation | null = null;
+  let sourceReads = 0, writes = 0;
+  let currentFixture = providerFixture();
+  let snapshot = bindingFixture();
+  let afterProvider: (() => Promise<void>) | undefined;
+  const repository = {
+    read: async (tenantId: string, instance: string) => {
+      assert.equal(tenantId, actor.tenantId);
+      assert.equal(instance, subscriptionId);
+      return structuredClone(stored);
+    },
+    binding: async () => snapshot,
+    persist: async (_: unknown, observation: StoredResidencyObservation) => {
+      writes++;
+      stored = structuredClone(observation);
+      snapshot.mapping.revision = observation.evidence.mappingRevision;
+      return structuredClone(observation);
+    }
+  };
+  const viva = {
+    readResidencySubscriptionEvidence: async (input: { clientId: string; clientSubscriptionId: string }) => {
+      assert.equal(input.clientId, actor.providerClientId);
+      assert.equal(input.clientSubscriptionId, subscriptionId);
+      sourceReads++;
+      await afterProvider?.();
+      return structuredClone(currentFixture);
+    }
+  };
+  class Preview extends ResidencyProviderSyncService { protected now() { return clock; } }
+  const service = new Preview({ authorizeResidencyRefresh: async () => actor } as any, repository as any, viva as any);
+  const noProjection = async () => false;
+  const read = () => service.readPilotObservation(actor, subscriptionId, noProjection);
+  try {
+    await writeFile(control, 'preview\n', { mode: 0o600 });
+    process.env[modeName] = control;
+    delete process.env[idName];
+    assert.equal(await read(), null);
+    process.env[idName] = residencyInstanceId(actor.tenantId, subscriptionId);
+    assert.equal(await read(), null);
+    assert.equal(sourceReads, 0);
+    currentFixture.instanceObservedAt = '2026-11-10T12:57:59.000Z';
+    currentFixture.productObservedAt = '2026-11-10T12:57:59.010Z';
+    await service.refresh('Bearer synthetic', 'test-token', { clientSubscriptionId: subscriptionId });
+    assert.equal(writes, 1);
+    const originalStored = structuredClone(stored) as unknown as StoredResidencyObservation;
+    assert.ok(originalStored);
+
+    clock = new Date(NOW);
+    currentFixture = providerFixture();
+    const result = await read();
+    assert.equal(result?.context.instance.state, 'ACTIVE');
+    assert.equal(result?.context.instance.activeTo, '2026-12-10T12:00:00.000Z');
+    assert.equal(result?.context.instance.policyVersion, 2);
+    assert.equal(result?.context.evidence.instanceAsOf, currentFixture.instanceObservedAt);
+    assert.equal(result?.context.evidence.instanceRevision, originalStored.revision);
+    assert.equal(result?.validUntil, '2026-11-10T13:00:29.000Z');
+    assert.deepEqual(stored, originalStored);
+    assert.equal(writes, 1);
+
+    const successfulProviderReads = sourceReads;
+    assert.equal(await service.readPilotObservation(actor, 'subscription:other', noProjection), null);
+    assert.equal(await service.readPilotObservation({ ...actor, providerClientId: 'client:foreign' }, subscriptionId, noProjection), null);
+    stored = { ...originalStored, clientRefHash: 'e'.repeat(64) };
+    assert.equal(await read(), null);
+    stored = { ...originalStored, refreshId: 'sha256:' + 'e'.repeat(64) };
+    await assert.rejects(read());
+    stored = originalStored;
+    await writeFile(control, 'checkout\n');
+    assert.equal(await read(), null);
+    await writeFile(control, 'off\n');
+    assert.equal(await read(), null);
+    const link = join(directory, 'mode-link');
+    await symlink(control, link);
+    process.env[modeName] = link;
+    await writeFile(control, 'preview\n');
+    assert.equal(await read(), null);
+    assert.equal(sourceReads, successfulProviderReads);
+    process.env[modeName] = control;
+
+    currentFixture.subscription.status = 'HOLD';
+    await assert.rejects(read());
+    currentFixture = providerFixture();
+    currentFixture.transaction.refundSum = 1;
+    await assert.rejects(read());
+    currentFixture = providerFixture();
+    currentFixture.subscription.transactionId = 'transaction:different';
+    currentFixture.transaction.id = 'transaction:different';
+    await assert.rejects(read());
+    currentFixture = providerFixture();
+    currentFixture.instanceObservedAt = '2026-11-10T12:59:01.000Z';
+    await assert.rejects(read());
+    currentFixture = providerFixture();
+    snapshot = bindingFixture(true);
+    await assert.rejects(read());
+    snapshot = bindingFixture();
+    snapshot.mapping.revision = originalStored.evidence.mappingRevision;
+    afterProvider = async () => { stored = { ...originalStored, revision: originalStored.revision + 1 }; };
+    await assert.rejects(read());
+    stored = originalStored;
+    afterProvider = undefined;
+    assert.equal(await service.readPilotObservation(actor, subscriptionId, async () => true), null);
+    assert.equal(await service.readPilotObservation(actor, subscriptionId, async () => {
+      await writeFile(control, 'checkout\n');
+      return false;
+    }), null);
+    await writeFile(control, 'preview\n');
+    afterProvider = () => writeFile(control, 'checkout\n');
+    assert.equal(await read(), null);
+    assert.equal(writes, 1);
+    assert.deepEqual(stored, originalStored);
+  } finally {
+    for (const [index, name] of [modeName, idName].entries()) {
+      if (original[index] === undefined) delete process.env[name];
+      else process.env[name] = original[index];
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
 }
 
 async function main() {
@@ -124,6 +254,7 @@ async function main() {
     process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN = 'synthetic-integration-token-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER = 'synthetic-client-hash-pepper-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = actor.tenantId;
+    await testObservationPreview();
     let verified = 0;
     const trusted: any = { verifyTrustedBearer: async () => { verified++; return { actor: { tenantKey: actor.tenantId, clientId: actor.providerClientId } }; } };
     const authentication = new SubscriptionRuntimeContextService(trusted, {} as any);

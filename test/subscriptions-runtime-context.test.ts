@@ -5,7 +5,8 @@ import * as assert from 'node:assert/strict';
 import {
   ForbiddenException,
   NotFoundException,
-  ServiceUnavailableException
+  ServiceUnavailableException,
+  UnauthorizedException
 } from '@nestjs/common';
 import { computeSubscriptionRuntimeProjectionDigest } from '../src/subscriptions/subscription-runtime-contracts';
 import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
@@ -410,6 +411,114 @@ async function main(): Promise<void> {
   assert.equal(Date.parse(resident.validUntil)-Date.parse(NOW),30000);
   assert.equal(resident.context.instance.state,'ACTIVE');
   assert.equal(resident.purchasedAt,instance.purchasedAt);
+
+  const priorSyncFlag = process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED;
+  const projected = storedInstance;
+  let observationCalls = 0;
+  let conflict = false;
+  const observation = async (actor: { providerClientId: string; clientRefHash: string }, projectionExists: () => Promise<boolean>) => {
+    observationCalls++;
+    assert.equal(actor.providerClientId, instance.providerClientId);
+    assert.equal(actor.clientRefHash, instance.clientRefHash);
+    return await projectionExists() ? null : resident;
+  };
+  const pilotReader = new FixedClockRuntimeContext(identity as any, {
+    ...repository,
+    runtimeInstanceExistsForSubscription: async (tenantId: string, clientSubscriptionId: string) => {
+      assert.equal(tenantId, instance.tenantId);
+      assert.equal(clientSubscriptionId, instance.clientSubscriptionId);
+      return conflict;
+    }
+  } as any);
+  try {
+    process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'true';
+    assert.deepEqual(await pilotReader.resolveResidency('Bearer user', TOKEN, dto, observation), resident);
+    storedInstance = { ...projected!, clientRefHash: 'a'.repeat(64) };
+    await assert.rejects(pilotReader.resolveResidency('Bearer user', TOKEN, dto, observation), NotFoundException);
+    assert.equal(observationCalls, 0);
+    storedInstance = null;
+    await assert.rejects(pilotReader.resolve('Bearer user', TOKEN, dto), NotFoundException);
+    await assert.rejects(pilotReader.resolveResidency('Bearer user', 'wrong', dto, observation), ForbiddenException);
+    assert.equal(observationCalls, 0);
+    assert.deepEqual(await pilotReader.resolveResidency('Bearer user', TOKEN, dto, observation), resident);
+    conflict = true;
+    await assert.rejects(pilotReader.resolveResidency('Bearer user', TOKEN, dto, observation), NotFoundException);
+    process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'false';
+    await assert.rejects(pilotReader.resolveResidency('Bearer user', TOKEN, dto, observation), NotFoundException);
+    assert.equal(observationCalls, 2);
+  } finally {
+    storedInstance = projected;
+    if (priorSyncFlag === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = priorSyncFlag;
+  }
+
+  // An authenticated widget token can omit clientId. Only the Residency
+  // context may use the same bearer's profile before opening the read-only store.
+  const profileUrl = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/profile';
+  const widgetBearer = 'Bearer widget-fixture';
+  const widgetActor = { tenantKey: instance.tenantId, phoneNorm: '70000000000' };
+  let actor: typeof widgetActor & { clientId?: string } = widgetActor;
+  let profile = { id: instance.providerClientId, phone: '+7' + '0'.repeat(10) };
+  let profileReads = 0;
+  let repositoryReads = 0;
+  let verifiedReads = 0;
+  let trusted = true;
+  const originalFetch = globalThis.fetch;
+  const widget = new FixedClockRuntimeContext({
+    verifyTrustedBearer: async (authorization: string) => {
+      verifiedReads++;
+      assert.equal(authorization, widgetBearer);
+      if (!trusted) throw new UnauthorizedException();
+      return { actor };
+    }
+  } as any, {
+    ...repository,
+    connectReadOnly: async () => { repositoryReads++; },
+    runtimeInstanceByProviderIdentity: async (key: Record<string, string>) => {
+      assert.equal(key.tenantId, instance.tenantId);
+      assert.equal(key.providerClientId, instance.providerClientId);
+      return key.clientSubscriptionId === instance.clientSubscriptionId ? storedInstance : null;
+    }
+  } as any);
+  try {
+    globalThis.fetch = async (url, options) => {
+      profileReads++;
+      assert.equal(url, profileUrl);
+      assert.equal(options?.method, 'GET');
+      assert.equal(options?.redirect, 'error');
+      assert.deepEqual(options?.headers, { Authorization: widgetBearer, Accept: 'application/json' });
+      return { status: 200, url: profileUrl, json: async () => profile } as Response;
+    };
+    await assert.rejects(widget.resolveResidency(widgetBearer, 'wrong-token', dto), ForbiddenException);
+    assert.equal(verifiedReads, 0);
+    await assert.rejects(widget.resolve(widgetBearer, TOKEN, dto), UnauthorizedException);
+    actor = { ...widgetActor, clientId: 'bad id' };
+    await assert.rejects(widget.resolveResidency(widgetBearer, TOKEN, dto), UnauthorizedException);
+    actor = { ...widgetActor, tenantKey: 'foreign-tenant' };
+    await assert.rejects(widget.resolveResidency(widgetBearer, TOKEN, dto), ForbiddenException);
+    actor = widgetActor;
+    trusted = false;
+    await assert.rejects(widget.resolveResidency(widgetBearer, TOKEN, dto), UnauthorizedException);
+    trusted = true;
+    assert.deepEqual([profileReads, repositoryReads], [0, 0]);
+
+    assert.deepEqual(await widget.resolveResidency(widgetBearer, TOKEN, dto), resident);
+    assert.deepEqual([profileReads, repositoryReads], [1, 1]);
+    await assert.rejects(widget.resolveResidency(widgetBearer, TOKEN, {
+      clientSubscriptionId: 'client_subscription:foreign'
+    }), NotFoundException);
+    assert.deepEqual([profileReads, repositoryReads], [2, 2]);
+
+    profile = { ...profile, phone: '70000000001' };
+    await assert.rejects(widget.resolveResidency(widgetBearer, TOKEN, dto), UnauthorizedException);
+    assert.deepEqual([profileReads, repositoryReads], [3, 2]);
+    actor = { ...widgetActor, clientId: instance.providerClientId };
+    assert.deepEqual(await widget.resolveResidency(widgetBearer, TOKEN, dto), resident);
+    assert.deepEqual([profileReads, repositoryReads], [3, 3]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
   storedInstance={...storedInstance!,activeFrom:'2026-08-20T09:00:01.000Z'};
   await assert.rejects(service.resolveResidency('Bearer user',TOKEN,dto),ForbiddenException);
   storedInstance={...storedInstance!,activeFrom:instance.activeFrom,activeTo:'2026-08-21T09:00:00.000Z'};
