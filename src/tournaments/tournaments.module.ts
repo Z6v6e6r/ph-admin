@@ -1,3 +1,4 @@
+import { TournamentCheckoutService } from './tournament-checkout.service';
 import { TournamentChatNotificationProof } from './tournament-chat-notification.proof';
 import { TournamentChatNotificationService } from './tournament-chat-notification.service';
 import { TournamentChatNotificationController } from './tournament-chat-notification.controller';
@@ -30,11 +31,13 @@ import { TournamentsController } from './tournaments.controller';
 import { TournamentsPublicController } from './tournaments-public.controller';
 import { TournamentResultsExportService } from './tournament-results-export.service';
 import { TournamentResultsStoreService } from './tournament-results-store.service';
+import { TournamentServerBookingService } from './tournament-server-booking.service';
 import { TournamentsService } from './tournaments.service';
 import { TournamentsVivaStatusSyncService } from './tournaments-viva-status-sync.service';
+import { SubscriptionsModule } from '../subscriptions/subscriptions.module';
 
 @Module({
-  imports: [LkPadelHubModule, GamesModule, CommunitiesModule, LkIdentityModule, PlayerRatingsModule],
+  imports: [LkPadelHubModule, GamesModule, CommunitiesModule, LkIdentityModule, PlayerRatingsModule, SubscriptionsModule],
   controllers: [TournamentChatNotificationController, TournamentChatController, TournamentOrganizerController, TournamentsLocalOwnerController, TournamentsController, TournamentsPublicController, TournamentsOwnerPreparationController],
   providers: [
     TournamentChatNotificationProof, TournamentChatNotificationService,
@@ -43,6 +46,8 @@ import { TournamentsVivaStatusSyncService } from './tournaments-viva-status-sync
     AmericanoScheduleService,
     AmericanoRatingSimulationService,
     TournamentsService,
+    TournamentServerBookingService,
+    TournamentCheckoutService,
     TournamentResultsExportService,
     TournamentResultsStoreService,
     TournamentsVivaStatusSyncService,

@@ -37,6 +37,34 @@ async function main() {
     return { result, calls };
   }
   try {
+    for (const sync of [false, true]) {
+      for (const quote of [false, true]) {
+        process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = String(sync);
+        process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED = String(quote);
+        let authCalls = 0;
+        service.requireAccessToken = async () => { authCalls++; return 'synthetic-admin-token'; };
+        for (const isQuote of [false, true]) {
+          const before = authCalls;
+          const read = run(undefined, { quote: isQuote });
+          if (isQuote ? quote : sync) {
+            assert.equal((await read).calls.length, 3);
+            assert.equal(authCalls, before + 1);
+          } else {
+            const code = isQuote ? 'RESIDENCY_QUOTE_CONTEXT_DISABLED' : 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE';
+            await assert.rejects(read, error => (error as any).getResponse()?.code === code);
+            assert.equal(authCalls, before);
+          }
+          cases++;
+        }
+        if (!sync) {
+          const before = authCalls;
+          await assert.rejects(service.scanResidencyTransactions(1, input.studioId, Date.now() + 5000),
+            error => (error as any).getResponse()?.code === 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE');
+          assert.equal(authCalls, before);
+          cases++;
+        }
+      }
+    }
     let result = await run(); assert.equal(result.calls.length, 3); assert.equal(result.result.subscription.subscriptionId, input.clientSubscriptionId);
     assert.ok(result.result.productEvidenceRef.startsWith('evidence:residency-product:')); cases++;
     result = await run((p, b) => {

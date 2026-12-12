@@ -1,17 +1,44 @@
 diff --git a/client-sdk/phab-admin-panel.js b/client-sdk/phab-admin-panel.js
-index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba623130e1a7614 100644
+index d16429f3af8b3d508c73b0684e082119f3c36f5e..ab95b18c658967795e3255ebd08ea4128da24a61 100644
 --- a/client-sdk/phab-admin-panel.js
 +++ b/client-sdk/phab-admin-panel.js
 @@ -26,0 +27 @@
 +    padlhubAdminProxyBaseUrl: '',
-@@ -213 +214,5 @@
+@@ -202,0 +204,7 @@
++    ['gift-certificates:read', 'Сертификаты — просмотр каталога (все станции)'],
++    ['gift-certificates:manage', 'Сертификаты — черновики и изображения (все станции)'],
++    ['gift-certificates:publish', 'Сертификаты — публикация каталога (все станции)'],
++    ['gift-certificates:check', 'Сертификаты — проверка по коду (все станции)'],
++    ['gift-certificates:activate', 'Сертификаты — активация (все станции)'],
++    ['gift-certificates:configure', 'Сертификаты — настройка и публикация каталога (все станции)'],
++    ['gift-certificates:analytics:read', 'Сертификаты — просмотр аналитики (все станции)'],
+@@ -208,0 +217,4 @@
++    ['training-restrictions:read', 'Ограничения тренировок — просмотр'],
++    ['training-restrictions:write', 'Ограничения тренировок — изменение'],
++    ['game-restrictions:read', 'Ограничения игр — просмотр'],
++    ['game-restrictions:write', 'Ограничения игр — изменение'],
+@@ -210,0 +223,2 @@
++    ['qr:read', 'QR-коды — просмотр, статистика и выгрузка изображения'],
++    ['qr:manage', 'QR-коды — создание, изменение назначения и архивирование'],
+@@ -213 +227,11 @@
 -    ['subscriptions:release:write', 'Подписки — программы выпуска']
++    ['subscriptions:publication:write', 'Подписки — публикация правил'],
 +    ['subscriptions:release:write', 'Подписки — программы выпуска'],
++    ['subscriptions:instances:read', 'Подписки — экземпляры клиентов'],
++    ['subscriptions:instances:manage', 'Подписки — управление экземплярами'],
++    ['subscriptions:financial:write', 'Подписки — возвраты и финансовые операции'],
++    ['subscriptions:analytics:read', 'Подписки — аналитика'],
++    ['subscriptions:analytics:export', 'Подписки — экспорт аналитики и PII'],
 +    ['resident-services:read', 'Резидентские услуги — журнал и выдачи'],
 +    ['resident-services:issue', 'Резидентские услуги — проверка пропуска и выдача'],
 +    ['resident-services:return', 'Резидентские услуги — приём возврата'],
 +    ['resident-services:configure', 'Резидентские услуги — настройка преимуществ']
-@@ -225,0 +231,7 @@
+@@ -214,0 +239,4 @@
++  var ADMIN_PERMISSION_LABELS = {};
++  ADMIN_PERMISSION_OPTIONS.forEach(function (item) {
++    ADMIN_PERMISSION_LABELS[item[0]] = item[1];
++  });
+@@ -225,0 +254,7 @@
 +  // Station photos are re-encoded in the browser before they reach the ЦУП bridge. The bridge and
 +  // LK2 refuse large bodies, and a phone JPEG is often 8-20 MB, so shipping the original bytes turns
 +  // an ordinary photo into an HTTP 413 operator error.
@@ -19,16 +46,60 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +  var LOCATION_PHOTO_MAX_UPLOAD_BYTES = 6 * 1024 * 1024;
 +  var LOCATION_PHOTO_MAX_DIMENSION = 1600;
 +  var LOCATION_PHOTO_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
-@@ -410,0 +423 @@
+@@ -410,0 +446 @@
 +    cfg.padlhubAdminProxyBaseUrl = String(cfg.padlhubAdminProxyBaseUrl || '').replace(/\/+$/, '');
-@@ -2623,0 +2637,6 @@
+@@ -1791,0 +1828 @@
++        --level-thumb-size:16px;
+@@ -1802,3 +1839,3 @@
+-        left:0;
+-        right:0;
+-        top:24px;
++        left:calc(var(--level-thumb-size) / 2);
++        right:calc(var(--level-thumb-size) / 2);
++        top:23px;
+@@ -1811 +1847,0 @@
+-        gap:8px;
+@@ -1817 +1852,0 @@
+-        border-radius:999px;
+@@ -1829,0 +1865,6 @@
++      .phab-admin-tournament-levels-section:first-child{
++        border-radius:999px 0 0 999px;
++      }
++      .phab-admin-tournament-levels-section:last-child{
++        border-radius:0 999px 999px 0;
++      }
+@@ -1855,0 +1897 @@
++        height:28px;
+@@ -1859,0 +1902,6 @@
++      .phab-admin-tournament-levels-range input[type=range]:focus-visible{
++        z-index:1;
++        outline:2px solid #6f38d3;
++        outline-offset:3px;
++        border-radius:999px;
++      }
+@@ -1872,3 +1920,3 @@
+-        width:16px;
+-        height:16px;
+-        margin-top:6px;
++        width:var(--level-thumb-size);
++        height:var(--level-thumb-size);
++        margin-top:calc((28px - var(--level-thumb-size)) / 2);
+@@ -1883,2 +1931,2 @@
+-        width:16px;
+-        height:16px;
++        width:var(--level-thumb-size);
++        height:var(--level-thumb-size);
+@@ -1899 +1947 @@
+-        gap:6px;
++        margin-inline:calc(var(--level-thumb-size) / 2);
+@@ -2623,0 +2672,6 @@
 +        display:flex;
 +        flex-direction:column;
 +        gap:8px;
 +        min-width:0;
 +      }
 +      .phab-admin-tournament-community-list{
-@@ -7604,0 +7624,76 @@
+@@ -7604,0 +7659,76 @@
 +      .phab-subscriptions-hero h2{font-size:22px}
 +      .phab-subscriptions-tab[aria-pressed="true"]{box-shadow:0 4px 12px rgba(51,0,32,.18)}
 +      .phab-subscriptions-workspace{display:grid;grid-template-columns:minmax(260px,320px) minmax(0,1fr);gap:14px;align-items:start}
@@ -105,15 +176,25 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      .phab-resident-station small{flex-basis:100%;margin-left:20px;color:rgba(51,0,32,.5);font-size:9px;font-weight:600}
 +      .phab-resident-summary{margin:0;border-radius:11px;background:rgba(182,253,255,.28);padding:10px 12px;font-size:12px;line-height:1.5;color:var(--cup-wine)}
 +      .phab-resident-error{border-radius:11px;background:rgba(255,92,92,.1);border:1px solid rgba(200,40,40,.24);padding:10px 12px;font-size:12px;color:#8a1f1f;line-height:1.45}
-@@ -7609,0 +7705,3 @@
+@@ -7609,0 +7740,3 @@
 +        .phab-subscriptions-workspace{grid-template-columns:1fr}
 +        .phab-subscriptions-sidebar{position:static;max-height:none}
 +        .phab-subscriptions-group .phab-subscriptions-station-rule{grid-template-columns:repeat(2,minmax(0,1fr))}
-@@ -7665,0 +7764,3 @@
+@@ -7665,0 +7799,3 @@
 +        .phab-subscriptions-group-grid{grid-template-columns:1fr}
 +        .phab-subscriptions-savebar{flex-direction:column;align-items:stretch}
 +        .phab-resident-row-actions{justify-content:flex-start}
-@@ -7748,0 +7850,198 @@
+@@ -7723,0 +7860 @@
++    var version = 'vnd-results-figma-v3';
+@@ -7725 +7862,2 @@
+-      var ready = window.PHABCommunityResultsTemplates ? Promise.resolve() : new Promise(function (resolve, reject) {
++      var existing = window.PHABCommunityResultsTemplates;
++      var ready = existing && existing.version === version ? Promise.resolve() : new Promise(function (resolve, reject) {
+@@ -7741 +7879,2 @@
+-          if (!renderer || typeof renderer.render !== 'function' || assets.version !== 'vnd-results-templates-v1') throw new Error('Версия шаблонов недоступна.');
++          if (!renderer || typeof renderer.render !== 'function' || renderer.version !== version ||
++              assets.version !== renderer.version) throw new Error('Версия шаблонов недоступна.');
+@@ -7748,0 +7888,198 @@
 +  function formatEventRegistrationPhone(value) {
 +    var digits = String(value || '');
 +    return /^\d{11}$/.test(digits)
@@ -312,7 +393,146 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +    return { close: close };
 +  }
 +
-@@ -8124,0 +8424,126 @@
+@@ -7749,0 +8087,6 @@
++    var divisions = [
++      ['ultranovice', 'Ультрановичок · D'],
++      ['start', 'Старт · D/D+'],
++      ['rokot', 'Рокот · D+/C'],
++      ['smash', 'Смеш · C/C+']
++    ];
+@@ -7772,3 +8115,4 @@
+-      '<p data-community></p><form><label>Дизайн<select name="template"><option value="light">Светлый</option><option value="dark">Тёмный</option><option value="custom">Загрузить свой фон</option><option value="01_klassika">Классика · 1080×1350</option><option value="02_temnaya_arena">Тёмная арена · 1080×1350</option><option value="03_podium">Подиум · 1080×1350</option><option value="04_tablo">Табло · 1080×1350</option><option value="05_oblozhka">Обложка · 1080×1350</option></select></label>' +
+-      '<label data-division hidden>Оформление дивизиона<select name="division"><option value="">Выберите дивизион</option><option value="start">Старт · D</option><option value="rokot">Рокот · D+/C</option><option value="smash">Смэш · C/C+</option></select><small>Подпись и цвет макета, не фильтр игроков. Выбирайте оформление своего сообщества.</small></label>' +
+-      '<label data-upload hidden>Фон PNG, JPEG или WebP (до 10 МБ)<input name="background" type="file" accept="image/png,image/jpeg,image/webp"></label>' +
++      '<p data-community></p><form><p>Макет результатов Лиги «Время на друзей»</p>' +
++      '<label>Дивизион<select name="division" required><option value="">Выберите дивизион</option>' +
++      divisions.map(function (entry) {return '<option value="' + entry[0] + '">' + entry[1] + '</option>';}).join('') +
++      '</select><small>Дивизион задаёт оформление. В таблице — рейтинг выбранного сообщества.</small></label>' +
+@@ -7778 +8122 @@
+-      '<p>Календарные периоды — по Москве, неделя с понедельника. Обе даты диапазона включаются. Фон остаётся в браузере.</p>' +
++      '<p>Календарные периоды — по Москве, неделя с понедельника. Обе даты диапазона включаются.</p>' +
+@@ -7782 +8126 @@
+-      '<small>Брендированные макеты: до 10 мест на изображение. PNG скачивается для выбранной страницы. Победы — первые места в турнирах по каноническому рейтингу. Недоступные сведения о турах и перемещениях не показываются.</small>' +
++      '<small>Макет лиги: до 10 мест на изображение. PNG скачивается для выбранной страницы. Победы — первые места в турнирах по каноническому рейтингу. Недоступные сведения о турах и перемещениях не показываются.</small>' +
+@@ -7787 +8130,0 @@
+-    var template = form.elements.template;
+@@ -7795,3 +8137,0 @@
+-    var background = null;
+-    var pendingImage = null;
+-    var objectUrl = null;
+@@ -7801 +8140,0 @@
+-    function isPreset() {return /^(01_klassika|02_temnaya_arena|03_podium|04_tablo|05_oblozhka)$/.test(template.value);}
+@@ -7818,2 +8156,0 @@
+-      if (objectUrl) window.URL.revokeObjectURL(objectUrl);
+-      if (pendingImage) pendingImage.src = '';
+@@ -7834,3 +8170,0 @@
+-      dialog.querySelector('[data-upload]').hidden = template.value !== 'custom';
+-      dialog.querySelector('[data-division]').hidden = !isPreset();
+-      form.elements.division.required = isPreset();
+@@ -7843,34 +8176,0 @@
+-    form.elements.background.addEventListener('change', function () {
+-      background = null;
+-      if (pendingImage) pendingImage.src = '';
+-      if (objectUrl) window.URL.revokeObjectURL(objectUrl);
+-      objectUrl = null;
+-      var file = form.elements.background.files[0];
+-      if (!file) return;
+-      if (!/^image\/(png|jpeg|webp)$/.test(file.type) || file.size > 10 * 1024 * 1024) {
+-        status.textContent = 'Выберите PNG, JPEG или WebP размером до 10 МБ.';
+-        return;
+-      }
+-      var image = new Image();
+-      pendingImage = image;
+-      objectUrl = window.URL.createObjectURL(file);
+-      image.onload = function () {
+-        if (closed || pendingImage !== image) return;
+-        if (image.naturalWidth * image.naturalHeight > 16000000) {
+-          status.textContent = 'Фон слишком большой: максимум 16 мегапикселей.';
+-          return;
+-        }
+-        background = image;
+-        status.textContent = 'Фон загружен. Сформируйте изображение.';
+-      };
+-      image.onerror = function () {
+-        if (!closed && pendingImage === image) status.textContent = 'Не удалось прочитать изображение фона.';
+-      };
+-      image.src = objectUrl;
+-    });
+-    function fitText(ctx, text, x, y, maxWidth, size) {
+-      text = String(text);
+-      ctx.font = '700 ' + size + 'px sans-serif';
+-      while (ctx.measureText(text).width > maxWidth && text.length > 1) text = text.slice(0, -2) + '…';
+-      ctx.fillText(text, x, y);
+-    }
+@@ -7886,2 +8186 @@
+-        var preset = isPreset();
+-        var chosenTemplate = template.value;
++        var chosenTemplate = 'figma';
+@@ -7889,3 +8188,2 @@
+-        if (preset && ['start', 'rokot', 'smash'].indexOf(division) < 0) throw new Error('Выберите оформление дивизиона.');
+-        if (preset) options.details = 'templates-v1';
+-        if (template.value === 'custom' && !background) throw new Error('Сначала загрузите фон.');
++        if (!divisions.some(function (entry) {return entry[0] === division;})) throw new Error('Выберите оформление дивизиона.');
++        options.details = 'templates-v1';
+@@ -7898 +8196 @@
+-        if (preset) {
++        {
+@@ -7923 +8221 @@
+-          status.textContent = 'Готово. Показано мест: ' + rows.length + '. Страниц PNG: ' + chunks.length + '.';
++          status.textContent = 'Готово. Показано мест: ' + rows.length + '. Страниц PNG: ' + chunks.length + '. Данные на ' + new Date(payload.dataAsOf).toLocaleString('ru-RU', {timeZone: 'Europe/Moscow'}) + ' (Москва).';
+@@ -7926,45 +8223,0 @@
+-        canvas.width = 1080;
+-        canvas.height = Math.max(1080, 430 + rows.length * 84);
+-        var ctx = canvas.getContext('2d');
+-        if (!ctx) throw new Error('Браузер не поддерживает создание изображения.');
+-        var dark = template.value === 'dark' || template.value === 'custom';
+-        ctx.fillStyle = dark ? '#250019' : '#fff5fa';
+-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+-        if (template.value === 'custom') {
+-          var scale = Math.max(canvas.width / background.naturalWidth, canvas.height / background.naturalHeight);
+-          var width = background.naturalWidth * scale;
+-          var height = background.naturalHeight * scale;
+-          ctx.drawImage(background, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
+-          ctx.fillStyle = '#16000fc9';
+-          ctx.fillRect(0, 0, canvas.width, canvas.height);
+-        }
+-        ctx.fillStyle = dark ? '#83e5cb' : '#007f6a';
+-        fitText(ctx, 'ПАДЛХАБ · РЕЗУЛЬТАТЫ', 64, 90, 950, 26);
+-        ctx.fillStyle = dark ? '#ffffff' : '#330020';
+-        fitText(ctx, community.name || 'Сообщество', 64, 160, 950, 42);
+-        var labels = { month: 'Текущий месяц', week: 'Текущая неделя', all: 'Всё время' };
+-        var periodLabel = options.period === 'custom' ? options.from + ' — ' + options.to : labels[options.period];
+-        fitText(ctx, periodLabel + ' · Москва', 64, 215, 950, 26);
+-        ctx.font = '22px sans-serif';
+-        ctx.fillText('МЕСТО', 64, 288);
+-        ctx.fillText('ИГРОК', 186, 288);
+-        ctx.textAlign = 'right';
+-        ctx.fillText('ОЧКИ', 1016, 288);
+-        ctx.textAlign = 'left';
+-        rows.forEach(function (row, index) {
+-          var y = 310 + index * 84;
+-          ctx.fillStyle = dark ? '#ffffff18' : '#3300200b';
+-          ctx.fillRect(48, y, 984, 72);
+-          ctx.fillStyle = dark ? '#ffffff' : '#330020';
+-          fitText(ctx, row.rank, 72, y + 47, 94, 30);
+-          fitText(ctx, row.name, 186, y + 47, 620, 30);
+-          ctx.textAlign = 'right';
+-          fitText(ctx, row.score.toLocaleString('ru-RU'), 1008, y + 47, 170, 30);
+-          ctx.textAlign = 'left';
+-        });
+-        ctx.fillStyle = dark ? '#ffffffaa' : '#33002099';
+-        var dataAsOf = new Date(payload.dataAsOf).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' });
+-        fitText(ctx, 'Данные на ' + dataAsOf + ' · Москва', 64, canvas.height - 38, 950, 20);
+-        canvas.hidden = false;
+-        download.disabled = false;
+-        status.textContent = 'Готово. Показано мест: ' + rows.length + '. Данные на ' + dataAsOf + ' (Москва).';
+@@ -7979 +8232 @@
+-      var fileName = 'community-results-' + period.value + (isPreset() ? '-' + template.value + '-' + form.elements.division.value + '-p' + String(pageIndex + 1).padStart(2, '0') : '') + '.png';
++      var fileName = 'community-results-' + period.value + '-figma-' + form.elements.division.value + '-p' + String(pageIndex + 1).padStart(2, '0') + '.png';
+@@ -8002 +8255 @@
+-    template.focus();
++    form.elements.division.focus();
+@@ -8124,0 +8378,126 @@
 +  // TOURNAMENT_ORGANIZER_CUSTODY_START
 +  function createTournamentOrganizerCustody(options) {
 +    var current = null, pending = null, pendingTarget = null, preview = null, busy = false, closed = false, message = '';
@@ -439,7 +659,36 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +    void model.load(); return { root: root, destroy: model.destroy };
 +  }
 +
-@@ -8696,0 +9122,8 @@
+@@ -8199,0 +8579,5 @@
++    function fprExceptionPath(exerciseId, tournamentId) {
++      return '/tournaments/' + encodeURIComponent(exerciseId) + '/residency-fpr-exception?tournamentId='
++        + encodeURIComponent(tournamentId);
++    }
++
+@@ -8468,0 +8853,4 @@
++      searchPlayerRatingAssignmentCandidates: function (query) {
++        return request('/admin/player-ratings/assignment-candidates?q=' + encodeURIComponent(query), 'GET');
++      },
++      assignPlayerRating: function (payload) { return request('/admin/player-ratings/assignments', 'POST', payload); },
+@@ -8482,0 +8871,10 @@
++      getPlayerRatingResult: function (playerKey, eventId) {
++        return request('/admin/player-ratings/' + encodeURIComponent(playerKey) +
++          '/events/' + encodeURIComponent(eventId) + '/result', 'GET');
++      },
++      getPlayerRatingJournal: function (query, format) {
++        var params = new URLSearchParams();
++        Object.keys(query).forEach(function (key) { if (query[key]) params.set(key, query[key]); });
++        return request('/admin/player-ratings/journal' + (format ? '.' + format : '') + '?' + params, 'GET',
++          undefined, format ? { responseType: 'blob', fallbackFileName: 'player-rating-journal.' + format } : {});
++      },
+@@ -8657,0 +9056,6 @@
++      getFprException: function (exerciseId, tournamentId) {
++        return request(fprExceptionPath(exerciseId, tournamentId), 'GET');
++      },
++      setFprException: function (exerciseId, tournamentId, value) {
++        return request(fprExceptionPath(exerciseId, tournamentId), 'PATCH', value);
++      },
+@@ -8696,0 +9101,8 @@
 +      organizerRequest: function (tournamentId, action, value) {
 +        var base = '/tournaments/custom/' + encodeURIComponent(tournamentId) + '/organizer';
 +        var path = action === 'status' ? base + '/operations/' + encodeURIComponent(value) : action === 'read' ? base : base + '/' + (action === 'command' ? 'operations' : 'preview');
@@ -448,11 +697,11 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +        return request(path, action === 'read' || action === 'status' ? 'GET' : 'POST', action === 'read' || action === 'status' ? undefined : value,
 +          { headers: headers, signal: AbortSignal.timeout(10000) });
 +      },
-@@ -8804,0 +9238,3 @@
+@@ -8804,0 +9217,3 @@
 +      exportCommunityEventRegistrations: function (communityId) {
 +        return request('/communities/' + encodeURIComponent(communityId) + '/event-registrations', 'GET');
 +      },
-@@ -8868,0 +9305,30 @@
+@@ -8868,0 +9284,30 @@
 +      previewSubscriptionPolicyPublication: function (subscriptionTypeId, version, payload) {
 +        return request(
 +          '/v1/admin/subscription-types/' + encodeURIComponent(subscriptionTypeId) +
@@ -483,16 +732,20 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +          payload
 +        );
 +      },
-@@ -9012,0 +9479,3 @@
+@@ -8963,0 +9409,3 @@
++      getAdminPermissions: function () {
++        return request('/auth/permissions', 'GET');
++      },
+@@ -9012,0 +9461,3 @@
 +    // Bridge mode: the ЦУП answers these admin calls itself with its server-side delegation
 +    // credential, so the operator needs no PadlHub session and the browser never sees that credential.
 +    var proxyBaseUrl = String(cfg.padlhubAdminProxyBaseUrl || '').replace(/\/+$/, '');
-@@ -9014 +9483,3 @@
+@@ -9014 +9465,3 @@
 -    var adminRoot = apiBaseUrl + '/admin/api/v1/' + tenantKey;
 +    var adminRoot = proxyBaseUrl
 +      ? proxyBaseUrl + '/' + tenantKey
 +      : apiBaseUrl + '/admin/api/v1/' + tenantKey;
-@@ -9051,0 +9523,8 @@
+@@ -9051,0 +9505,8 @@
 +        // A proxy rejects an oversized body before ph-admin sees it and answers text/html, so there is
 +        // no JSON message to show. At least say which limit the operator hit.
 +        var fallbackMessage =
@@ -501,25 +754,65 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +              ? 'Файл слишком большой для загрузки через ЦУП. Выберите фотографию меньшего размера.'
 +              : 'Запрос слишком большой для PadlHub Admin API.'
 +            : 'PadlHub Admin API: HTTP ' + response.status;
-@@ -9055 +9534 @@
+@@ -9055 +9516 @@
 -            : 'PadlHub Admin API: HTTP ' + response.status;
 +            : fallbackMessage;
-@@ -9064,0 +9544,5 @@
+@@ -9064,0 +9526,5 @@
 +      if (proxyBaseUrl) {
 +        // The console session is the whole authorization in bridge mode: there is no second session to
 +        // refresh, only the bridge readiness probe.
 +        return request(adminRoot + '/session', { method: 'GET', signal: signal });
 +      }
-@@ -9182,0 +9667,5 @@
+@@ -9182,0 +9649,5 @@
 +      listNativePushSubscribers: function (platform, limit, cursor) {
 +        var query = '?platform=' + encodeURIComponent(platform) + '&limit=' + encodeURIComponent(String(limit));
 +        if (cursor) query += '&cursor=' + encodeURIComponent(String(cursor));
 +        return adminRequest('/notifications/native-push-subscribers' + query, 'GET', null, '', true);
 +      },
-@@ -9933 +10422 @@
+@@ -9251,0 +9723,6 @@
++  var LOCATION_COURT_TYPES = [
++    { id: 'panoramic', label: 'Панорамик' },
++    { id: 'single', label: 'Сингл' },
++    { id: 'outdoor', label: 'Открытый' }
++  ];
++
+@@ -9329,0 +9807,20 @@
++  function locationCourtTotal(counts) {
++    return counts.panoramic + counts.single + counts.outdoor;
++  }
++
++  function validLocationCourtCounts(counts) {
++    return !!counts && LOCATION_COURT_TYPES.every(function (type) {
++      return Number.isInteger(counts[type.id]) && counts[type.id] >= 0 && counts[type.id] <= 999;
++    }) && locationCourtTotal(counts) <= 999;
++  }
++
++  function locationCourtSummary(location) {
++    var counts = location.courtCounts;
++    if (!validLocationCourtCounts(counts)) return Number(location.courtCount || 0) + ' кортов';
++    return LOCATION_COURT_TYPES.filter(function (type) {
++      return counts[type.id] > 0;
++    }).map(function (type) {
++      return type.label + ': ' + counts[type.id];
++    }).join(' · ');
++  }
++
+@@ -9367,0 +9865,8 @@
++    if (validLocationCourtCounts(source.courtCounts)) {
++      profile.courtCounts = {
++        panoramic: source.courtCounts.panoramic,
++        single: source.courtCounts.single,
++        outdoor: source.courtCounts.outdoor
++      };
++      profile.courtCount = locationCourtTotal(profile.courtCounts);
++    }
+@@ -9545 +10050 @@
+-    if (normalized === 'SYNCED' || normalized === 'PENDING' || normalized === 'FAILED_RETRYABLE') {
++    if (normalized === 'NOT_REQUIRED' || normalized === 'SYNCED' || normalized === 'PENDING' || normalized === 'FAILED_RETRYABLE') {
+@@ -9933 +10438 @@
 -      'phab-admin-tab' + (canAccessSubscriptions(cfg) ? '' : ' phab-admin-hidden');
 +      'phab-admin-tab' + (canOpenSubscriptionsTab(cfg) ? '' : ' phab-admin-hidden');
-@@ -9994,0 +10484,9 @@
+@@ -9994,0 +10500,9 @@
 +      ['ANDROID', 'IOS'].map(function (platform) {
 +        var label = platform === 'ANDROID' ? 'Android' : 'iOS';
 +        return '<details class="phab-admin-notifications-token" data-notification-native-subscribers="' + platform + '"><summary>У кого подключён ' + label + ' Push</summary>' +
@@ -529,13 +822,13 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +          '<div class="phab-admin-notifications-result" aria-live="polite" data-native-subscribers-status>Список ещё не загружен.</div>' +
 +          '<div class="phab-admin-notifications-subscribers" data-native-subscribers-list></div></details>';
 +      }).join('') +
-@@ -10047,0 +10546,5 @@
+@@ -10047,0 +10562,5 @@
 +    if (cfg.padlhubAdminProxyBaseUrl) {
 +      // The console authorizes this block with its own operator session in bridge mode, so the second
 +      // PadlHub login card has nothing to authorize and stays hidden.
 +      notificationAuth.classList.add('phab-admin-hidden');
 +    }
-@@ -10058,0 +10562,11 @@
+@@ -10058,0 +10578,11 @@
 +    var notificationNativeSubscribers = {};
 +    ['ANDROID', 'IOS'].forEach(function (platform) {
 +      var block = notificationNode('[data-notification-native-subscribers="' + platform + '"]');
@@ -547,14 +840,24 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +        cursor: '', loading: false, count: 0
 +      };
 +    });
-@@ -10206,3 +10720,3 @@
+@@ -10095,0 +10626,9 @@
++    var playerRatingJournal = document.createElement('details');
++    playerRatingJournal.className = 'phab-admin-player-ratings-pane phab-admin-hidden';
++    var playerRatingJournalTitle = document.createElement('summary');
++    playerRatingJournalTitle.textContent = 'Журнал изменений уровней сотрудниками';
++    playerRatingJournal.appendChild(playerRatingJournalTitle);
++    var playerRatingJournalBody = document.createElement('div');
++    playerRatingJournal.appendChild(playerRatingJournalBody);
++    playerRatingsShell.appendChild(playerRatingJournal);
++
+@@ -10206,3 +10745,3 @@
 -      '<section class="phab-subscriptions-hero">' +
 -      '<div><h2>Управляемые подписки</h2><p>Черновики годовых правил и поэтапных выпусков.' +
 -      (cfg.subscriptionTestRuntimeEnabled ? ' Тестовый runtime проверяет резерв и fake-оплату без денег и Viva.' : ' Публикация и продажи отключены.') +
 +      '<section class="phab-subscriptions-hero"><div><h2>Подписки</h2><p>Типы подписок и их правила, выпуск в продажу и услуги для резидентов. ' +
 +      'Правила сохраняются как черновые версии и не меняют действующие продажи.' +
 +      (cfg.subscriptionTestRuntimeEnabled ? ' Тестовые покупки проходят без денег и без Viva.' : '') +
-@@ -10210,4 +10724,10 @@
+@@ -10210,4 +10749,10 @@
 -      '<span class="phab-subscriptions-badge">' + (cfg.subscriptionTestRuntimeEnabled ? 'DRAFT + TEST ONLY' : 'DRAFT ONLY') + '</span></section>' +
 -      '<nav class="phab-subscriptions-tabs" aria-label="Разделы подписок"><button class="phab-subscriptions-tab is-active" type="button" data-subscriptions-tab="settings">Настройка подписки</button><button class="phab-subscriptions-tab" type="button" data-subscriptions-tab="instances">Список подписок</button><button class="phab-subscriptions-tab" type="button" data-subscriptions-tab="analytics">Аналитика</button></nav>' +
 -      '<div class="phab-subscriptions-panel" data-subscriptions-panel="settings">' +
@@ -569,7 +872,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      '<button class="phab-subscriptions-tab" type="button" data-subscriptions-tab="analytics">Аналитика</button></nav>' +
 +      '<div class="phab-subscriptions-panel" data-subscriptions-panel="settings"><div class="phab-subscriptions-workspace">' +
 +      '<aside class="phab-subscriptions-card phab-subscriptions-sidebar" aria-label="Типы подписок"><div class="phab-subscriptions-card-head"><div><h3>Типы подписок</h3><p>Выберите тип, чтобы посмотреть и изменить его правила.</p></div><button class="phab-admin-btn-secondary" type="button" aria-expanded="false" aria-controls="phab-subscription-type-create" data-subscription-type-toggle>+ Добавить тип</button></div>' +
-@@ -10215,21 +10735,30 @@
+@@ -10215,21 +10760,30 @@
 -      '<label class="phab-subscriptions-field"><span>Код</span><input class="phab-admin-input" data-subscription-type-code placeholder="annual-kotelniki" required></label>' +
 -      '<label class="phab-subscriptions-field"><span>Название</span><input class="phab-admin-input" data-subscription-type-title placeholder="Годовая — Котельники" required></label>' +
 -      '<label class="phab-subscriptions-field is-wide"><span>Описание</span><textarea class="phab-admin-input" data-subscription-type-description></textarea></label>' +
@@ -621,51 +924,51 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      '<div class="phab-subscriptions-phases" data-subscription-station-rules></div>' +
 +      '<div class="phab-subscriptions-actions"><button class="phab-admin-btn-secondary" type="button" data-subscription-station-rule-add>+ Строка станций</button></div></fieldset>' +
 +      '<fieldset class="phab-subscriptions-group"><legend>Скидки и льготы</legend><p class="phab-subscriptions-group-hint">Скидки на тренировки, турниры и доппродукты. Скидка на игру по умолчанию отключена.</p>' +
-@@ -10237 +10766,3 @@
+@@ -10237 +10791,3 @@
 -      '<div class="phab-subscriptions-note">Скидка на игру по умолчанию отключена. Здесь сохраняются только ID-кандидаты для DRAFT; публикация должна сверить Viva event type IDs и station IDs с каноническим справочником.</div>' +
 +      '<div class="phab-subscriptions-actions"><button class="phab-admin-btn-secondary" type="button" data-subscription-benefit-add>+ Добавить льготу</button></div>' +
 +      '<div class="phab-subscriptions-note">Здесь сохраняются только ID-кандидаты для черновика; публикация сверит типы событий и станции Viva с каноническим справочником.</div></fieldset>' +
 +      '<fieldset class="phab-subscriptions-group"><legend>Привязка к Viva</legend>' +
-@@ -10239 +10770,2 @@
+@@ -10239 +10795,2 @@
 -      '<div class="phab-subscriptions-note" id="subscription-viva-binding-help">Необязательная привязка версии правил. Сохраняется только в DRAFT со статусом UNVERIFIED и не участвует в продаже или списании. Не указывайте clientSubscriptionId конкретного клиента.</div>' +
 +      '<div class="phab-subscriptions-note" id="subscription-viva-binding-help">Необязательно. Сохраняется в черновике как непроверенная и не участвует в продаже или списании. Не указывайте clientSubscriptionId конкретного клиента.</div></fieldset>' +
 +      '<fieldset class="phab-subscriptions-group"><legend>Дополнительные настройки</legend><p class="phab-subscriptions-group-hint">Редко меняются. Раскройте нужный блок.</p>' +
-@@ -10241 +10773 @@
+@@ -10241 +10798 @@
 -      '<details open><summary>Жизненный цикл и заморозка</summary><div class="phab-subscriptions-capabilities-grid">' +
 +      '<details><summary>Активация, заморозка и продление вручную</summary><div class="phab-subscriptions-capabilities-grid">' +
-@@ -10245 +10777 @@
+@@ -10245 +10802 @@
 -      '<label class="phab-subscriptions-field"><span>Grace period, дней</span><input class="phab-admin-input" type="number" min="0" value="0" data-cap="grace-period"></label>' +
 +      '<label class="phab-subscriptions-field"><span>Льготный период после окончания, дней</span><input class="phab-admin-input" type="number" min="0" value="0" data-cap="grace-period"></label>' +
-@@ -10256 +10788 @@
+@@ -10256 +10813 @@
 -      '<details><summary>Лимиты, станции и приоритет</summary><div class="phab-subscriptions-capabilities-grid">' +
 +      '<details><summary>Лимиты по неделям и месяцам, другие станции</summary><div class="phab-subscriptions-capabilities-grid">' +
-@@ -10262 +10794 @@
+@@ -10262 +10819 @@
 -      '<label class="phab-subscriptions-field"><span>Ранний доступ, часов</span><input class="phab-admin-input" type="number" min="0" value="0" data-cap="early-access"></label>' +
 +      '<label class="phab-subscriptions-field"><span>Ранний доступ к записи, часов</span><input class="phab-admin-input" type="number" min="0" value="0" data-cap="early-access"></label>' +
-@@ -10266 +10798 @@
+@@ -10266 +10823 @@
 -      '<label class="phab-subscriptions-field is-wide"><span>Blackout-даты</span><textarea class="phab-admin-input" placeholder="2026-12-31, 2027-01-01" data-cap="blackout-dates"></textarea></label>' +
 +      '<label class="phab-subscriptions-field is-wide"><span>Даты, когда подписка не действует</span><textarea class="phab-admin-input" placeholder="2026-12-31, 2027-01-01" data-cap="blackout-dates"></textarea></label>' +
-@@ -10268 +10800 @@
+@@ -10268 +10825 @@
 -      '<details><summary>Отмена, no-show и перенос</summary><div class="phab-subscriptions-capabilities-grid"><div class="phab-subscriptions-note">No-show — подтверждённая неявка клиента на занятие без своевременной отмены. Она может списать единицы подписки и временно заблокировать льготы; сам факт неявки должен прийти из проверенного статуса посещения Viva, а не определяться по отсутствию записи.</div>' +
 +      '<details><summary>Отмена, неявка и перенос</summary><div class="phab-subscriptions-capabilities-grid"><div class="phab-subscriptions-note">No-show — подтверждённая неявка клиента на занятие без своевременной отмены. Она может списать единицы подписки и временно заблокировать льготы; сам факт неявки должен прийти из проверенного статуса посещения Viva, а не определяться по отсутствию записи.</div>' +
-@@ -10273,2 +10805,2 @@
+@@ -10273,2 +10830,2 @@
 -      '<label class="phab-subscriptions-field"><span>No-show, единиц</span><input class="phab-admin-input" type="number" min="0" value="1" data-cap="no-show-units"></label>' +
 -      '<label class="phab-subscriptions-field"><span>Блокировка за no-show, дней</span><input class="phab-admin-input" type="number" min="0" value="0" data-cap="no-show-block-days"></label>' +
 +      '<label class="phab-subscriptions-field"><span>Неявка, единиц</span><input class="phab-admin-input" type="number" min="0" value="1" data-cap="no-show-units"></label>' +
 +      '<label class="phab-subscriptions-field"><span>Блокировка за неявку, дней</span><input class="phab-admin-input" type="number" min="0" value="0" data-cap="no-show-block-days"></label>' +
-@@ -10281 +10813 @@
+@@ -10281 +10838 @@
 -      '<label class="phab-subscriptions-check"><input type="checkbox" data-cap="price-lock">Сохранять цену</label>' +
 +      '<label class="phab-subscriptions-check"><input type="checkbox" data-cap="price-lock">Сохранять цену при продлении</label>' +
-@@ -10288 +10820 @@
+@@ -10288 +10845 @@
 -      '<label class="phab-subscriptions-field"><span>Upgrade / downgrade</span><select class="phab-admin-input" data-cap="upgrade-mode"><option value="DISABLED">Отключено</option><option value="MANUAL">Вручную</option><option value="PRORATED">Пропорционально</option></select></label>' +
 +      '<label class="phab-subscriptions-field"><span>Смена тарифа</span><select class="phab-admin-input" data-cap="upgrade-mode"><option value="DISABLED">Отключено</option><option value="MANUAL">Вручную</option><option value="PRORATED">Пропорционально</option></select></label>' +
-@@ -10290 +10822 @@
+@@ -10290 +10847 @@
 -      '<label class="phab-subscriptions-field"><span>Cooling-off, дней</span><input class="phab-admin-input" type="number" min="0" value="0" data-cap="cooling-off-days"></label>' +
 +      '<label class="phab-subscriptions-field"><span>Период на отказ после покупки, дней</span><input class="phab-admin-input" type="number" min="0" value="0" data-cap="cooling-off-days"></label>' +
-@@ -10310 +10842 @@
+@@ -10310 +10867 @@
 -      '<label class="phab-subscriptions-check"><input type="checkbox" checked data-cap="track-churn">Churn</label>' +
 +      '<label class="phab-subscriptions-check"><input type="checkbox" checked data-cap="track-churn">Отток (churn)</label>' +
-@@ -10314,4 +10846,5 @@
+@@ -10314,4 +10871,5 @@
 -      '</div>' +
 -      '<div class="phab-subscriptions-actions"><button class="phab-admin-btn" type="submit" data-subscription-policy-create>Сохранить версию правил</button></div>' +
 -      '</form><div class="phab-subscriptions-list" data-subscription-policy-result></div></section>' +
@@ -675,7 +978,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      '</form><div class="phab-subscriptions-list" data-subscription-policy-result></div><div data-subscription-publication></div></section></div></div>' +
 +      '<div class="phab-subscriptions-panel phab-admin-hidden" data-subscriptions-panel="release">' +
 +      '<section class="phab-subscriptions-card"><h3>Программа выпуска</h3><p>Лестница цен: следующая партия открывается вручную, по таймеру или после распродажи предыдущей. Тестовая ссылка создаётся отдельно и черновик не меняет.</p>' +
-@@ -10320,6 +10853,7 @@
+@@ -10320,6 +10878,7 @@
 -      '<label class="phab-subscriptions-field"><span>Station ID</span><input class="phab-admin-input" data-subscription-release-station required></label>' +
 -      '<label class="phab-subscriptions-field"><span>Timezone</span><input class="phab-admin-input" value="Europe/Moscow" data-subscription-release-timezone required></label>' +
 -      '<div class="phab-subscriptions-actions"><button class="phab-admin-btn-secondary" type="button" data-subscription-phase-add>+ Добавить фазу</button></div>' +
@@ -689,25 +992,119 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      '</form></section>' +
 +      '<section class="phab-subscriptions-card"><h3>Сохранённые программы</h3><div class="phab-subscriptions-note">Тестовая ссылка не списывает деньги, не вызывает Viva и не выпускает клиентскую подписку.</div><div class="phab-subscriptions-list" data-subscription-programs-list></div></section></div>' +
 +      '<div class="phab-subscriptions-panel phab-admin-hidden" data-subscriptions-panel="resident"><div data-resident-rules></div></div>' +
-@@ -10373,0 +10908,4 @@
+@@ -10373,0 +10933,4 @@
 +    var subscriptionEditorHead = subscriptionsSection.querySelector('[data-subscription-editor-head]');
 +    var subscriptionSavebarHint = subscriptionsSection.querySelector('[data-subscription-savebar-hint]');
 +    var residentRulesRoot = subscriptionsSection.querySelector('[data-resident-rules]');
 +    var subscriptionPublicationRoot = subscriptionsSection.querySelector('[data-subscription-publication]');
-@@ -13818,0 +14357 @@
+@@ -13664,0 +14228,9 @@
++    var playerRatingEditStationLabel = document.createElement('label');
++    playerRatingEditStationLabel.className = 'phab-admin-player-rating-form-label phab-admin-hidden';
++    playerRatingEditStationLabel.appendChild(document.createTextNode('Станция, от имени которой меняется уровень'));
++    playerRatingEditForm.appendChild(playerRatingEditStationLabel);
++
++    var playerRatingEditStationSelect = document.createElement('select');
++    playerRatingEditStationSelect.className = 'phab-admin-settings-input';
++    playerRatingEditStationLabel.appendChild(playerRatingEditStationSelect);
++
+@@ -13818,0 +14391 @@
 +      notificationNativeSubscribers: notificationNativeSubscribers,
-@@ -13902,0 +14442,4 @@
+@@ -13902,0 +14476,4 @@
 +      subscriptionEditorHead: subscriptionEditorHead,
 +      subscriptionSavebarHint: subscriptionSavebarHint,
 +      residentRulesRoot: residentRulesRoot,
 +      subscriptionPublicationRoot: subscriptionPublicationRoot,
-@@ -14414 +14957,4 @@
+@@ -13977,0 +14555,2 @@
++      playerRatingJournal: playerRatingJournal,
++      playerRatingJournalBody: playerRatingJournalBody,
+@@ -13984,0 +14564,2 @@
++      playerRatingEditStationLabel: playerRatingEditStationLabel,
++      playerRatingEditStationSelect: playerRatingEditStationSelect,
+@@ -14344,0 +14926,36 @@
++  function normalizePermissionCatalog(catalog) {
++    if (!Array.isArray(catalog)) {
++      return [];
++    }
++    var seen = {};
++    return catalog
++      .map(function (item) {
++        var key = item && typeof item.key === 'string' ? item.key.trim() : '';
++        var label = item && typeof item.label === 'string' ? item.label.trim() : '';
++        if (!key || !label || seen[key]) {
++          return null;
++        }
++        seen[key] = true;
++        return [key, ADMIN_PERMISSION_LABELS[key] || label];
++      })
++      .filter(Boolean);
++  }
++
++  /**
++   * The editor can only render grants present in the current catalog. Preserve
++   * existing grants that are not rendered (for example during a catalog
++   * outage) instead of silently stripping them on save.
++   */
++  function mergeRolePermissions(selectedPermissions, permissionOptions, checkedPermissions) {
++    if (selectedPermissions.indexOf('*') >= 0) {
++      return ['*'];
++    }
++    var optionKeys = permissionOptions.map(function (item) {
++      return item[0];
++    });
++    var hiddenPermissions = selectedPermissions.filter(function (permission) {
++      return permission !== '*' && optionKeys.indexOf(permission) < 0;
++    });
++    return Array.from(new Set(hiddenPermissions.concat(checkedPermissions)));
++  }
++
+@@ -14409 +15026 @@
+-      'player-ratings:write': ['SUPER_ADMIN'],
++      'player-ratings:write': ['SUPER_ADMIN', 'MANAGER', 'STATION_ADMIN'],
+@@ -14414 +15031,4 @@
 -      'subscriptions:release:write': ['SUPER_ADMIN']
 +      'subscriptions:release:write': ['SUPER_ADMIN'],
 +      'subscriptions:publication:write': ['SUPER_ADMIN'],
 +      'resident-services:read': ['SUPER_ADMIN'],
 +      'resident-services:configure': ['SUPER_ADMIN']
-@@ -14664,0 +15211,16 @@
+@@ -14442 +15062 @@
+-    var write = canAccessTraffic(cfg) && hasGlobalTrafficPermission(cfg, 'traffic:write');
++    var write = canAccessTraffic(cfg) && hasGlobalPermission(cfg, 'traffic:write');
+@@ -14568 +15188 @@
+-    return hasGlobalTrafficPermission(cfg, 'traffic:read');
++    return hasGlobalPermission(cfg, 'traffic:read');
+@@ -14571 +15191 @@
+-  function hasGlobalTrafficPermission(cfg, permission) {
++  function hasGlobalPermission(cfg, permission) {
+@@ -14644,0 +15265,16 @@
++  // Effective station scope of a rating grant: null for all stations, a list for station-scoped
++  // grants, undefined without the grant. The canonical level itself is shared by all stations.
++  function playerRatingPermissionScope(cfg, permission) {
++    if (!cfg || cfg.permissionsAuthoritative !== true || !hasPermission(cfg, permission)) return undefined;
++    var scopes = cfg.permissionStationScopes || {};
++    if (Object.prototype.hasOwnProperty.call(scopes, permission)) {
++      return scopes[permission] === null ? null : (Array.isArray(scopes[permission]) ? scopes[permission].slice() : []);
++    }
++    return (cfg.stationIds || []).length ? cfg.stationIds.slice() : null;
++  }
++
++  function hasPlayerRatingPermission(cfg, permission) {
++    var scope = playerRatingPermissionScope(cfg, permission);
++    return scope === null || (Array.isArray(scope) && scope.length > 0);
++  }
++
+@@ -14646 +15282 @@
+-    return Boolean(cfg && cfg.playerRatingAdminEnabled) && hasPermission(cfg, 'player-ratings:read');
++    return Boolean(cfg && cfg.playerRatingAdminEnabled) && hasPlayerRatingPermission(cfg, 'player-ratings:read');
+@@ -14650 +15286,7 @@
+-    return Boolean(cfg && cfg.playerRatingAdminEnabled) && hasPermission(cfg, 'player-ratings:write');
++    return Boolean(cfg && cfg.playerRatingAdminEnabled) &&
++      hasPlayerRatingPermission(cfg, 'player-ratings:write');
++  }
++
++  function playerRatingWriteStations(cfg) {
++    var scope = playerRatingPermissionScope(cfg, 'player-ratings:write');
++    return Array.isArray(scope) ? scope : [];
+@@ -14664,0 +15307,16 @@
 +  function canPublishSubscriptionPolicy(cfg) {
 +    return canAccessSubscriptions(cfg) && hasPermission(cfg, 'subscriptions:publication:write');
 +  }
@@ -724,9 +1121,11 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +    return canAccessSubscriptions(cfg) || canAccessResidentRules(cfg);
 +  }
 +
-@@ -15465,0 +16028 @@
+@@ -15465,0 +16124 @@
 +      messagesCacheAtByThreadId: Object.create(null),
-@@ -15671,0 +16235,25 @@
+@@ -15636,0 +16296 @@
++        permissionCatalog: [],
+@@ -15671,0 +16332,25 @@
 +        publication: {
 +          subscriptionTypeId: '',
 +          version: null,
@@ -752,32 +1151,71 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +          stationsRequested: false,
 +          busyRuleId: ''
 +        },
-@@ -16379 +16967 @@
+@@ -15928 +16613,16 @@
+-      current.courtCount = Math.max(0, Math.round(Number(field('courtCount').value || 0)));
++      var courtCounts = {};
++      var hasCourtCounts = !!current.courtCounts;
++      LOCATION_COURT_TYPES.forEach(function (type) {
++        var input = field(type.id + 'CourtCount');
++        var badInput = input.validity && input.validity.badInput;
++        if (input.value !== '' || badInput) hasCourtCounts = true;
++        courtCounts[type.id] = badInput ? NaN : Number(input.value);
++      });
++      if (hasCourtCounts) {
++        if (validLocationCourtCounts(courtCounts)) {
++          current.courtCounts = courtCounts;
++          current.courtCount = locationCourtTotal(courtCounts);
++        } else if (strict) {
++          throw new Error('Количество кортов должно быть целым неотрицательным числом. Всего не больше 999.');
++        }
++      }
+@@ -16019,0 +16720,4 @@
++      editor.querySelector('[data-location-court-total]').textContent =
++        !profile.courtCounts && profile.courtCount > 0
++          ? 'Ранее указано всего — ' + profile.courtCount + '. Заполните разбивку по типам.'
++          : 'Всего кортов — ' + profile.courtCount;
+@@ -16087 +16791,2 @@
+-        meta.textContent = (location.city || 'Город не указан') + ' · ' + Number(location.courtCount || 0) + ' кортов';
++        var courtSummary = locationCourtSummary(location);
++        meta.textContent = (location.city || 'Город не указан') + (courtSummary ? ' · ' + courtSummary : '');
+@@ -16377 +17082,5 @@
+-              '<label class="phab-location-field">Количество кортов<input type="number" min="0" max="999" data-location-field="courtCount"></label>' +
++              LOCATION_COURT_TYPES.map(function (type) {
++                return '<label class="phab-location-field">' + type.label +
++                  '<input type="number" min="0" max="999" step="1" data-location-field="' + type.id + 'CourtCount"></label>';
++              }).join('') +
++              '<output class="phab-location-field is-wide" aria-live="polite" data-location-court-total></output>' +
+@@ -16379 +17088 @@
 -            '<section class="phab-location-section"><div class="phab-location-panel-head"><h4>Галерея</h4><input class="phab-admin-hidden" type="file" accept="image/jpeg,image/png,image/webp" data-location-upload-input><button type="button" class="phab-admin-btn-secondary" data-location-upload>+ Загрузить фото</button><button type="button" class="phab-admin-btn-secondary" data-location-add-image>+ Ссылка</button></div><div class="phab-location-repeat-list" data-location-gallery></div></section>' +
 +            '<section class="phab-location-section"><div class="phab-location-panel-head"><h4>Галерея</h4><input class="phab-admin-hidden" type="file" accept="image/jpeg,image/png,image/webp" data-location-upload-input><button type="button" class="phab-admin-btn-secondary" data-location-upload title="JPEG, PNG или WebP до 25 МБ — фото уменьшится автоматически">+ Загрузить фото</button><button type="button" class="phab-admin-btn-secondary" data-location-add-image>+ Ссылка</button></div><div class="phab-location-repeat-list" data-location-gallery></div></section>' +
-@@ -16521 +17109,2 @@
+@@ -16421 +17130,3 @@
+-      setField('courtCount', profile.courtCount);
++      LOCATION_COURT_TYPES.forEach(function (type) {
++        setField(type.id + 'CourtCount', profile.courtCounts && profile.courtCounts[type.id]);
++      });
+@@ -16521 +17232,2 @@
 -        var asset = await notificationApi.uploadLocationMedia(file);
 +        var prepared = await prepareLocationPhotoFile(file);
 +        var asset = await notificationApi.uploadLocationMedia(prepared);
-@@ -16539 +17128 @@
+@@ -16539 +17251 @@
 -        setStatus('Фотография загружена и сохранена как WebP.', false);
 +        setStatus('Фотография загружена и сохранена.', false);
-@@ -16585,0 +17175 @@
+@@ -16585,0 +17298 @@
 +      var lastFailureMessage = '';
-@@ -16603 +17193,2 @@
+@@ -16603 +17316,2 @@
 -            asset = await notificationApi.uploadLocationMedia(batch[index]);
 +            var prepared = await prepareLocationPhotoFile(batch[index]);
 +            asset = await notificationApi.uploadLocationMedia(prepared);
-@@ -16610,0 +17202 @@
+@@ -16610,0 +17325 @@
 +            lastFailureMessage = error && error.message ? String(error.message) : '';
-@@ -16643,0 +17236 @@
+@@ -16643,0 +17359 @@
 +              (failed && lastFailureMessage ? ' (' + lastFailureMessage + ')' : '') +
-@@ -16677 +17270,3 @@
+@@ -16677 +17393,3 @@
 -        authText.textContent = locationAdminState.error || 'Подключите операторскую PadlHub-сессию для управления публичными карточками.';
 +        authText.textContent = locationAdminState.error || (cfg.padlhubAdminProxyBaseUrl
 +          ? 'Станции недоступны: ЦУП не смог авторизоваться в PadlHub Admin API.'
 +          : 'Подключите операторскую PadlHub-сессию для управления публичными карточками.');
-@@ -16679,18 +17274,20 @@
+@@ -16679,18 +17397,20 @@
 -        var retry = document.createElement('button');
 -        retry.type = 'button';
 -        retry.className = 'phab-admin-btn';
@@ -816,10 +1254,13 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +          });
 +          auth.appendChild(login);
 +        }
-@@ -17488 +18085 @@
+@@ -17470,0 +18191,2 @@
++      dom.playerRatingJournal.classList.toggle('phab-admin-hidden', hidePlayerRatingsTab ||
++        !hasPlayerRatingPermission(cfg, 'audit:read') || !hasPlayerRatingPermission(cfg, 'player-ratings:read'));
+@@ -17488 +18210 @@
 -        { value: 'subscriptions', label: 'Подписки', hidden: !canAccessSubscriptions(cfg) }
 +        { value: 'subscriptions', label: 'Подписки', hidden: !canOpenSubscriptionsTab(cfg) }
-@@ -18282 +18879,14 @@
+@@ -18282 +19004,14 @@
 -    function openImagePreviewModal(attachment) {
 +    function refreshPhotoAttachment(attachment, threadId, messageId) {
 +      var url;
@@ -835,21 +1276,21 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +    }
 +
 +    function openImagePreviewModal(attachment, context) {
-@@ -18288,0 +18899 @@
+@@ -18288,0 +19024 @@
 +      state.imagePreviewContext = context;
-@@ -18292,0 +18904 @@
+@@ -18292,0 +19029 @@
 +      dom.imagePreviewImage.referrerPolicy = 'no-referrer';
-@@ -18332,0 +18945,6 @@
+@@ -18332,0 +19070,6 @@
 +        var previewContext = state.imagePreviewContext;
 +        if (previewContext) {
 +          attachment = await refreshPhotoAttachment(attachment, previewContext.threadId, previewContext.messageId);
 +          url = attachment.url;
 +          state.imagePreviewAttachment = attachment;
 +        }
-@@ -18339 +18957 @@
+@@ -18339 +19082 @@
 -          var response = await window.fetch(url, { credentials: 'omit' });
 +          var response = await window.fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' });
-@@ -18429,0 +19048,133 @@
+@@ -18429,0 +19173,133 @@
 +    // Decode straight from the file: a 25 MB source becomes a ~33 MB base64 string through
 +    // FileReader, which is the expensive part on a phone. The data-URL path stays as a fallback.
 +    function loadImageFromFile(file) {
@@ -983,24 +1424,24 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      throw new Error('Не удалось уменьшить фотографию. Выберите другой файл.');
 +    }
 +
-@@ -21415 +22166,2 @@
+@@ -21415 +22291,2 @@
 -            String(message && message.kind || '')
 +            String(message && message.kind || ''),
 +            normalizeMessageAttachments(message && message.attachments).map(function (a) { return [a.id, a.url]; })
-@@ -21762,0 +22515 @@
+@@ -21762,0 +22640 @@
 +      state.messagesCacheAtByThreadId = Object.create(null);
-@@ -21902,0 +22656 @@
+@@ -21902,0 +22781 @@
 +      if (Date.now() - Number(state.messagesCacheAtByThreadId[cacheKey] || 0) >= 120000) return null;
-@@ -21947,0 +22702 @@
+@@ -21947,0 +22827 @@
 +          state.messagesCacheAtByThreadId[cacheKey] = Date.now();
-@@ -22389 +23144,5 @@
+@@ -22389 +23269,5 @@
 -            openImagePreviewModal(attachment);
 +            var context = { threadId: state.selectedThreadId, messageId: message.id };
 +            refreshPhotoAttachment(attachment, context.threadId, context.messageId)
 +              .then(function (fresh) {
 +                if (context.threadId === state.selectedThreadId) openImagePreviewModal(fresh, context);
 +              }).catch(function () { image.alt = 'Не удалось открыть фото. Обновите переписку.'; });
-@@ -22396,0 +23156,16 @@
+@@ -22396,0 +23281,16 @@
 +          image.referrerPolicy = 'no-referrer';
 +          image.addEventListener('error', function () {
 +            // Refresh display grants only. Never repeat a reply or enqueue a message.
@@ -1017,14 +1458,40 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +                if (fresh && fresh.url !== image.src) { attachment.url = fresh.url; link.href = fresh.url; image.src = fresh.url; }
 +              }).catch(function () { image.alt = 'Не удалось загрузить фото. Откройте переписку ещё раз.'; });
 +          });
-@@ -24514 +25289,5 @@
+@@ -24514 +25414,5 @@
 -            return escapeCsvCell(row[header]);
 +            var value = row[header];
 +            if (/^[\s\u0000-\u001f\u007f-\u009f]*[=+\-@＝＋－＠]/.test(value)) {
 +              value = "'" + value;
 +            }
 +            return escapeCsvCell(value);
-@@ -27287,0 +28067,24 @@
+@@ -25535 +26439 @@
+-            base: band.base,
++            base: resolveTournamentLevelBaseByScore(score),
+@@ -26916 +27819,0 @@
+-      var sectionCount = TOURNAMENT_BASE_LEVEL_OPTIONS.length;
+@@ -26954,0 +27858 @@
++      minInput.setAttribute('aria-label', 'Минимальный уровень участников');
+@@ -26960,0 +27865 @@
++      maxInput.setAttribute('aria-label', 'Максимальный уровень участников');
+@@ -27008,0 +27914,4 @@
++        var minLabel = formatTournamentLevelSelectionLabel(values[0]);
++        var maxLabel = formatTournamentLevelSelectionLabel(values[values.length - 1]);
++        minInput.setAttribute('aria-valuetext', minLabel);
++        maxInput.setAttribute('aria-valuetext', maxLabel);
+@@ -27012,4 +27921 @@
+-          : 'Выбрано: ' +
+-            formatTournamentLevelSelectionLabel(values[0]) +
+-            ' - ' +
+-            formatTournamentLevelSelectionLabel(values[values.length - 1]);
++          : 'Выбрано: ' + (left === right ? minLabel : minLabel + ' – ' + maxLabel);
+@@ -27022,5 +27927,0 @@
+-          if (fillTo < fillFrom) {
+-            var swap = fillFrom;
+-            fillFrom = fillTo;
+-            fillTo = swap;
+-          }
+@@ -27287,0 +28189,24 @@
 +      var searchInput = document.createElement('input');
 +      searchInput.type = 'search';
 +      searchInput.className = 'phab-admin-input';
@@ -1049,14 +1516,14 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      }
 +
 +      var searchableCards = [];
-@@ -27292 +28095,5 @@
+@@ -27292 +28217,5 @@
 -        root.appendChild(card);
 +        list.appendChild(card);
 +        searchableCards.push({
 +          element: card,
 +          text: normalizeSearch([community.name, community.slug, communityId].join(' '))
 +        });
-@@ -27326,0 +28134,12 @@
+@@ -27326,0 +28256,12 @@
 +      searchInput.addEventListener('input', function () {
 +        var query = normalizeSearch(searchInput.value);
 +        var visibleCount = 0;
@@ -1069,14 +1536,114 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +        list.scrollLeft = 0;
 +      });
 +
-@@ -27795,0 +28615,3 @@
+@@ -27641,0 +28583,3 @@
++      if (Array.isArray(tournament && tournament.mechanicsParticipants)) {
++        return tournament.mechanicsParticipants;
++      }
+@@ -27783 +28727,4 @@
+-        var paymentStatus = formatTournamentPaymentStatus(person.paymentStatus);
++        var paymentStatus = [
++          formatTournamentPaymentStatus(person.paymentStatus),
++          person.confirmationPending ? 'ЦУП проверяет подтверждение' : ''
++        ].filter(Boolean).join(' · ');
+@@ -27795,0 +28743,3 @@
 +      state.tournamentEditorEpoch = (state.tournamentEditorEpoch || 0) + 1;
 +      if (state.tournamentOrganizerPanel) state.tournamentOrganizerPanel.destroy();
 +      state.tournamentOrganizerPanel = null;
-@@ -27805 +28627 @@
+@@ -27803,0 +28754,89 @@
++    function createFprExceptionEditor(api, exerciseId, tournamentId, canWrite, isCurrent) {
++      var root = document.createElement('section');
++      root.className = 'phab-admin-community-form-field phab-admin-community-form-field-wide';
++      var title = document.createElement('h3');
++      title.textContent = 'Исключение ФПР';
++      root.appendChild(title);
++      var refresh = document.createElement('button');
++      refresh.type = 'button';
++      refresh.className = 'phab-admin-btn-secondary';
++      refresh.textContent = 'Проверить';
++      root.appendChild(refresh);
++      var status = document.createElement('p');
++      status.setAttribute('role', 'status');
++      root.appendChild(status);
++      var controls = document.createElement('div');
++      controls.hidden = true;
++      root.appendChild(controls);
++      var reasonLabel = document.createElement('label');
++      reasonLabel.textContent = 'Причина изменения';
++      var reason = document.createElement('input');
++      reason.className = 'phab-admin-input';
++      reason.maxLength = 500;
++      reasonLabel.appendChild(reason);
++      controls.appendChild(reasonLabel);
++      var save = document.createElement('button');
++      save.type = 'button';
++      save.className = 'phab-admin-btn-secondary';
++      save.disabled = true;
++      controls.appendChild(save);
++      var current = null;
++
++      function show(value) {
++        current = value;
++        controls.hidden = !canWrite;
++        reason.value = '';
++        save.disabled = true;
++        status.textContent = value && value.bindingChanged
++          ? 'Связь с Viva изменилась. Проверьте текущее событие перед перепривязкой правила.'
++          : value && value.excluded ? 'Событие исключено из скидки ФПР.' : 'Исключение не задано.';
++        save.textContent = value && value.bindingChanged ? 'Перепривязать правило'
++          : value && value.excluded ? 'Снять исключение' : 'Исключить из ФПР';
++      }
++
++      refresh.addEventListener('click', async function () {
++        if (!isCurrent() || refresh.disabled) return;
++        refresh.disabled = true;
++        controls.hidden = true;
++        status.textContent = 'Проверяем исключение…';
++        try {
++          var value = await api.getFprException(exerciseId, tournamentId);
++          if (isCurrent()) show(value);
++        } catch (_error) {
++          if (isCurrent()) status.textContent = 'Не удалось прочитать исключение. Повторите проверку.';
++        } finally {
++          if (isCurrent()) refresh.disabled = false;
++        }
++      });
++      reason.addEventListener('input', function () {
++        save.disabled = refresh.disabled || !reason.value.trim();
++      });
++      save.addEventListener('click', async function () {
++        if (!isCurrent() || !canWrite || controls.hidden || refresh.disabled || !reason.value.trim()) return;
++        refresh.disabled = true;
++        save.disabled = true;
++        reason.disabled = true;
++        var command = {
++          expectedRevision: current ? current.revision : 0,
++          excluded: current && current.bindingChanged ? current.excluded : !(current && current.excluded),
++          reason: reason.value.trim()
++        };
++        if (current && current.bindingChanged) command.previousEventDigest = current.eventDigest;
++        try {
++          var value = await api.setFprException(exerciseId, tournamentId, command);
++          if (isCurrent()) show(value);
++        } catch (_error) {
++          if (isCurrent()) {
++            controls.hidden = true;
++            status.textContent = 'Изменение не подтверждено. Проверьте состояние исключения.';
++          }
++        } finally {
++          if (isCurrent()) {
++            refresh.disabled = false;
++            reason.disabled = false;
++          }
++        }
++      });
++      return root;
++    }
++
+@@ -27805 +28844 @@
 -      if (!tournament || !tournament.id) {
 +      if (!tournament || !tournament.id || state.tournamentEditorLoggingOut) {
-@@ -27807,0 +28630,8 @@
+@@ -27807,0 +28847,8 @@
 +      var organizerEditorEpoch = state.tournamentEditorEpoch = (state.tournamentEditorEpoch || 0) + 1;
 +      var organizerEditorUser = cfg.userId, organizerEditorToken = cfg.authToken;
 +      function isCurrentOrganizerEditor() {
@@ -1085,16 +1652,16 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      }
 +      if (state.tournamentOrganizerPanel) state.tournamentOrganizerPanel.destroy();
 +      state.tournamentOrganizerPanel = null;
-@@ -27816,0 +28647 @@
+@@ -27816,0 +28864 @@
 +      if (!isCurrentOrganizerEditor()) return;
-@@ -27828,0 +28660 @@
+@@ -27828,0 +28877 @@
 +      if (!isCurrentOrganizerEditor()) return;
-@@ -27865,0 +28698 @@
+@@ -27865,0 +28915 @@
 +      if (!isCurrentOrganizerEditor()) return;
-@@ -27866,0 +28700,2 @@
+@@ -27866,0 +28917,2 @@
 +      if (state.tournamentOrganizerPanel) state.tournamentOrganizerPanel.destroy();
 +      state.tournamentOrganizerPanel = null;
-@@ -27991,0 +28827,21 @@
+@@ -27991,0 +29044,28 @@
 +      if (isCurrentOrganizerEditor() && customTournament && hasPermission(cfg, 'tournaments:write') && cfg.userId) {
 +        try {
 +          var organizerId = String(customTournament.id);
@@ -1116,7 +1683,26 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +        }
 +      }
 +
-@@ -28900,0 +29757,8 @@
++      var fprExerciseId = String((customTournament && customTournament.exerciseId)
++        || liveSourceTournament.exerciseId || sourceSnapshot.exerciseId || '').trim();
++      if (fprExerciseId && customTournament && cfg.authToken && cfg.userId && hasPermission(cfg, 'tournaments:read')) {
++        form.appendChild(createFprExceptionEditor(api, fprExerciseId, customTournament.id, hasPermission(cfg, 'tournaments:write'),
++          isCurrentOrganizerEditor));
++      }
++
+@@ -28012 +29092,10 @@
+-      appendCommunityFormField(form, 'Участники', participantsList, true);
++      var participantsLabel = Array.isArray(model && model.mechanicsParticipants)
++        ? 'Участники (' + model.mechanicsParticipants.length + ')'
++        : 'Участники';
++      appendCommunityFormField(form, participantsLabel, participantsList, true);
++      if (model && model.mechanicsRosterStale) {
++        var rosterNotice = document.createElement('div');
++        rosterNotice.className = 'phab-admin-tournament-empty';
++        rosterNotice.textContent = 'Viva временно недоступна. Показаны сохранённые данные.';
++        participantsList.prepend(rosterNotice);
++      }
+@@ -28900,0 +29990,8 @@
 +    var communityEventRegistrationsDialog = null;
 +    function openCommunityEventRegistrations(community) {
 +      if (communityEventRegistrationsDialog) communityEventRegistrationsDialog.close();
@@ -1125,7 +1711,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      });
 +    }
 +
-@@ -33984,0 +34849,9 @@
+@@ -33984,0 +35082,9 @@
 +      if (String(community.communityType || '') === 'EVENT' && hasAnyRole(cfg, ['SUPER_ADMIN', 'MANAGER'])) {
 +        dom.communityActions.appendChild(
 +          createCommunityActionButton(
@@ -1135,7 +1721,436 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +          )
 +        );
 +      }
-@@ -37908,0 +38782,10 @@
+@@ -34797 +35903,5 @@
+-      ADMIN_PERMISSION_OPTIONS.forEach(function (item) {
++      var permissionOptions =
++        Array.isArray(state.settings.permissionCatalog) && state.settings.permissionCatalog.length
++          ? state.settings.permissionCatalog
++          : ADMIN_PERMISSION_OPTIONS;
++      permissionOptions.forEach(function (item) {
+@@ -34819,3 +35929,7 @@
+-          var permissions = selectedPermissions.indexOf('*') >= 0
+-            ? ['*']
+-            : permissionChecks.filter(function (item) { return item.checked; }).map(function (item) { return item.value; });
++          var permissions = mergeRolePermissions(
++            selectedPermissions,
++            permissionOptions,
++            permissionChecks
++              .filter(function (item) { return item.checked; })
++              .map(function (item) { return item.value; })
++          );
+@@ -34894,0 +36009,12 @@
++      if (!dom.playerRatingJournal.classList.contains('phab-admin-hidden')) {
++        var levelJournal = document.createElement('button');
++        levelJournal.type = 'button';
++        levelJournal.className = 'phab-admin-btn-secondary';
++        levelJournal.textContent = 'Журнал изменений уровней';
++        levelJournal.addEventListener('click', function () {
++          switchTab('playerRatings');
++          dom.playerRatingJournal.open = true;
++          dom.playerRatingJournal.querySelector('summary').focus();
++        });
++        dom.staffAuditList.appendChild(levelJournal);
++      }
+@@ -37362,0 +38489,3 @@
++      var adminPermissionsResponse = canManageRoles(cfg)
++        ? await api.getAdminPermissions().catch(function () { return {}; })
++        : {};
+@@ -37381,0 +38511 @@
++        permissionCatalog: normalizePermissionCatalog(adminPermissionsResponse.catalog),
+@@ -37601,4 +38731 @@
+-    function playerRatingStatusLabel(value) {
+-      var status = normalizePlayerRatingProjectionStatus(value);
+-      return status === 'SYNCED' ? 'Viva: синхронизировано' : status === 'FAILED_RETRYABLE' ? 'Viva: ошибка, можно повторить' : 'Viva: ожидает синхронизации';
+-    }
++    function playerRatingStatusLabel() { return 'Уровень в ЦУП'; }
+@@ -37607,0 +38735 @@
++      if (status === 'NOT_REQUIRED') return 'phab-admin-player-rating-badge--canonical';
+@@ -37617,0 +38746,30 @@
++      if (canManagePlayerRatings(cfg) && !dom.playerRatingAssignmentEntry) {
++        var assign = document.createElement('button'); assign.type = 'button'; assign.className = 'phab-admin-btn-secondary';
++        assign.textContent = 'Найти игрока в Viva'; dom.playerRatingAssignmentEntry = assign;
++        dom.playerRatingsSearchState.parentNode.insertBefore(assign, dom.playerRatingsSearchState.nextSibling);
++        assign.addEventListener('click', async function () {
++          var query = String(dom.playerRatingsSearchInput.value || '').trim();
++          if (query.length < 3) { dom.playerRatingsSearchState.textContent = 'Введите телефон, имя или clientId игрока — не менее 3 символов.'; return; }
++          assign.disabled = true; clearNode(dom.playerRatingAssignmentCandidates || document.createElement('div'));
++          if (!dom.playerRatingAssignmentCandidates) { dom.playerRatingAssignmentCandidates = document.createElement('div'); assign.parentNode.insertBefore(dom.playerRatingAssignmentCandidates, assign.nextSibling); }
++          dom.playerRatingsSearchState.textContent = 'Ищем клиента в Viva…';
++          try {
++            var response = await api.searchPlayerRatingAssignmentCandidates(query), candidates = response && response.items || [];
++            if (!isCurrentPlayerRatingCandidateSearch(query)) return;
++            dom.playerRatingsSearchState.textContent = candidates.length ? 'Выберите клиента Viva.' : 'Клиент в Viva не найден.';
++            candidates.forEach(function (candidate) {
++              var choose = document.createElement('button'); choose.type = 'button'; choose.className = 'phab-admin-btn-secondary';
++              choose.textContent = candidate.name + ' · ' + candidate.clientId;
++              choose.addEventListener('click', function () {
++                openVivaPlayerRatingCandidate(candidate, choose, query).catch(handleError);
++              });
++              dom.playerRatingAssignmentCandidates.appendChild(choose);
++            });
++          } catch (error) {
++            if (isCurrentPlayerRatingCandidateSearch(query)) {
++              dom.playerRatingsSearchState.textContent = error && error.message || 'Не удалось найти клиента.';
++            }
++          }
++          finally { assign.disabled = false; }
++        });
++      }
+@@ -37620 +38778 @@
+-      ['Игрок', 'Уровень', 'Последнее изменение', 'Источник', 'Viva'].forEach(function (label) { var th = document.createElement('th'); th.textContent = label; header.appendChild(th); });
++      ['Игрок', 'Уровень', 'Последнее изменение', 'Источник', 'Состояние'].forEach(function (label) { var th = document.createElement('th'); th.textContent = label; header.appendChild(th); });
+@@ -37637,4 +38795,78 @@
+-      var hero = document.createElement('div'); hero.className = 'phab-admin-player-rating-hero'; [['Текущий рейтинг', formatPlayerRatingNumeric(player.ratingNumeric)], ['Grade', player.rating || '-']].forEach(function (entry) { var item = document.createElement('div'); item.className = 'phab-admin-player-rating-hero-item'; var label = document.createElement('span'); label.textContent = entry[0]; var value = document.createElement('strong'); value.textContent = entry[1]; item.appendChild(label); item.appendChild(value); hero.appendChild(item); }); dom.playerRatingDetail.appendChild(hero);
+-      var meta = document.createElement('div'); meta.className = 'phab-admin-player-rating-meta-grid'; [['Последнее изменение', formatTime(player.lastEventAt)], ['Основание', player.lastSource || player.lastEventType || '-'], ['Actor', (player.lastActor && (player.lastActor.name || player.lastActor.id)) || '-']].forEach(function (entry) { var item = document.createElement('div'); item.className = 'phab-admin-player-rating-meta-item'; var label = document.createElement('span'); label.textContent = entry[0]; var value = document.createElement('strong'); value.textContent = entry[1]; item.appendChild(label); item.appendChild(value); meta.appendChild(item); }); if (player.vivaCabinetUrl) { var viva = document.createElement('a'); viva.href = player.vivaCabinetUrl; viva.target = '_blank'; viva.rel = 'noopener noreferrer'; viva.textContent = 'Открыть в Viva'; meta.appendChild(viva); } dom.playerRatingDetail.appendChild(meta);
+-      var actions = document.createElement('div'); actions.className = 'phab-admin-player-rating-actions'; if (canManagePlayerRatings(cfg)) { var change = document.createElement('button'); change.type = 'button'; change.className = 'phab-admin-btn'; change.textContent = 'Изменить уровень'; change.addEventListener('click', function () { openPlayerRatingEdit(change); }); actions.appendChild(change); if (normalizePlayerRatingProjectionStatus(player.projectionStatus) === 'FAILED_RETRYABLE') { var retry = document.createElement('button'); retry.type = 'button'; retry.className = 'phab-admin-btn-secondary'; retry.textContent = 'Повторить синхронизацию Viva'; retry.addEventListener('click', function () { retryPlayerRatingProjection().catch(handleError); }); actions.appendChild(retry); } } dom.playerRatingDetail.appendChild(actions);
+-      var history = document.createElement('div'); history.className = 'phab-admin-player-rating-history'; var historyHead = document.createElement('div'); historyHead.className = 'phab-admin-player-rating-history-head'; var historyTitle = document.createElement('div'); historyTitle.className = 'phab-admin-player-rating-history-title'; historyTitle.textContent = 'История изменений'; historyHead.appendChild(historyTitle); var filters = document.createElement('div'); ['eventType', 'dateFrom', 'dateTo'].forEach(function (key) { var input = document.createElement(key === 'eventType' ? 'select' : 'input'); if (key === 'eventType') { [['', 'Все типы'], ['RATING_MANUALLY_CHANGED', 'Ручные'], ['RATING_INITIAL_IMPORTED', 'Импорт'], ['RATING_BOOTSTRAPPED_FROM_VIVA', 'Bootstrap']].forEach(function (option) { var node = document.createElement('option'); node.value = option[0]; node.textContent = option[1]; input.appendChild(node); }); } else input.type = 'date'; input.value = state.playerRatingEventsFilter[key] || ''; input.addEventListener('change', function () { state.playerRatingEventsFilter[key] = input.value; loadPlayerRatingEvents().catch(handleError); }); filters.appendChild(input); }); historyHead.appendChild(filters); history.appendChild(historyHead); var timeline = document.createElement('div'); timeline.className = 'phab-admin-player-rating-timeline'; if (!state.selectedPlayerRatingEvents.length) { timeline.textContent = 'История пока пуста.'; } else state.selectedPlayerRatingEvents.forEach(function (event) { var row = document.createElement('div'); row.className = 'phab-admin-player-rating-event'; var values = document.createElement('div'); values.className = 'phab-admin-player-rating-event-values'; values.textContent = (event.before == null ? '—' : formatPlayerRatingNumeric(event.before)) + ' → ' + formatPlayerRatingNumeric(event.after) + (event.delta == null ? '' : ' (Δ ' + (event.delta > 0 ? '+' : '') + formatPlayerRatingNumeric(event.delta) + ')'); row.appendChild(values); var eventMeta = document.createElement('div'); eventMeta.className = 'phab-admin-player-rating-event-meta'; eventMeta.textContent = [event.eventType, formatTime(event.occurredAt), event.actor && (event.actor.name || event.actor.id)].filter(Boolean).join(' · '); row.appendChild(eventMeta); var reason = event.source && event.source.reason; if (reason) { var reasonNode = document.createElement('div'); reasonNode.className = 'phab-admin-player-rating-event-reason'; reasonNode.textContent = reason; row.appendChild(reasonNode); } timeline.appendChild(row); }); history.appendChild(timeline); dom.playerRatingDetail.appendChild(history);
++      var hero = document.createElement('div'); hero.className = 'phab-admin-player-rating-hero'; [['Текущий рейтинг', formatPlayerRatingNumeric(player.ratingNumeric)], ['Буквенный уровень', player.rating || '-']].forEach(function (entry) { var item = document.createElement('div'); item.className = 'phab-admin-player-rating-hero-item'; var label = document.createElement('span'); label.textContent = entry[0]; var value = document.createElement('strong'); value.textContent = entry[1]; item.appendChild(label); item.appendChild(value); hero.appendChild(item); }); dom.playerRatingDetail.appendChild(hero);
++      var meta = document.createElement('div'); meta.className = 'phab-admin-player-rating-meta-grid'; [['Последнее изменение', formatTime(player.lastEventAt)], ['Основание', player.lastSource || player.lastEventType || '-'], ['Автор', (player.lastActor && (player.lastActor.name || player.lastActor.id)) || '-']].forEach(function (entry) { var item = document.createElement('div'); item.className = 'phab-admin-player-rating-meta-item'; var label = document.createElement('span'); label.textContent = entry[0]; var value = document.createElement('strong'); value.textContent = entry[1]; item.appendChild(label); item.appendChild(value); meta.appendChild(item); }); if (player.vivaCabinetUrl) { var viva = document.createElement('a'); viva.href = player.vivaCabinetUrl; viva.target = '_blank'; viva.rel = 'noopener noreferrer'; viva.textContent = 'Открыть в Viva'; meta.appendChild(viva); } dom.playerRatingDetail.appendChild(meta);
++      var actions = document.createElement('div'); actions.className = 'phab-admin-player-rating-actions'; if (canManagePlayerRatings(cfg)) { var change = document.createElement('button'); change.type = 'button'; change.className = 'phab-admin-btn'; change.textContent = 'Изменить уровень'; change.addEventListener('click', function () { openPlayerRatingEdit(change); }); actions.appendChild(change); if (false) /* Retired Viva projection has no retry action. */ { var retry = document.createElement('button'); retry.type = 'button'; retry.className = 'phab-admin-btn-secondary'; retry.textContent = 'Повторить синхронизацию Viva'; retry.addEventListener('click', function () { retryPlayerRatingProjection().catch(handleError); }); actions.appendChild(retry); } } dom.playerRatingDetail.appendChild(actions);
++      var history = document.createElement('div');
++      history.className = 'phab-admin-player-rating-history';
++      var historyTitle = document.createElement('h3');
++      historyTitle.textContent = 'История изменений';
++      history.appendChild(historyTitle);
++      var filters = document.createElement('div');
++      filters.className = 'phab-admin-player-rating-history-head';
++      [['eventType', 'Тип события'], ['dateFrom', 'С даты'], ['dateTo', 'По дату']].forEach(function (entry) {
++        var label = document.createElement('label');
++        label.textContent = entry[1] + ' ';
++        var input = document.createElement(entry[0] === 'eventType' ? 'select' : 'input');
++        if (entry[0] === 'eventType') {
++          [['', 'Все типы'], ['RATING_MANUALLY_CHANGED', 'Ручные изменения'],
++            ['RATING_INITIAL_ASSIGNED', 'Первое назначение'], ['RATING_INITIAL_IMPORTED', 'Импорт'],
++            ['RATING_BOOTSTRAPPED_FROM_VIVA', 'Историческое значение Viva']].forEach(function (item) {
++            var option = document.createElement('option');
++            option.value = item[0];
++            option.textContent = item[1];
++            input.appendChild(option);
++          });
++        } else input.type = 'date';
++        input.value = state.playerRatingEventsFilter[entry[0]] || '';
++        input.addEventListener('change', function () {
++          state.playerRatingEventsFilter = Object.assign({}, state.playerRatingEventsFilter, { [entry[0]]: input.value });
++          loadPlayerRatingEvents().catch(handleError);
++        });
++        label.appendChild(input);
++        filters.appendChild(label);
++      });
++      history.appendChild(filters);
++      var timeline = document.createElement('div');
++      timeline.className = 'phab-admin-player-rating-timeline';
++      if (!state.selectedPlayerRatingEvents.length) timeline.textContent = 'История пока пуста.';
++      state.selectedPlayerRatingEvents.forEach(function (event) {
++        var row = document.createElement('div');
++        row.className = 'phab-admin-player-rating-event';
++        var values = document.createElement('strong');
++        values.textContent = ratingAuditTransition(event);
++        row.appendChild(values);
++        var source = event.source || {};
++        var meta = document.createElement('div');
++        meta.className = 'phab-admin-player-rating-event-meta';
++        meta.textContent = [formatDateTimeFull(event.occurredAt), source.kind || source.domain || event.eventType,
++          source.eventId, event.actor && (event.actor.name || event.actor.id)].filter(Boolean).join(' · ');
++        row.appendChild(meta);
++        if (source.reason) {
++          var reason = document.createElement('div');
++          reason.className = 'phab-admin-player-rating-event-reason';
++          reason.textContent = source.reason;
++          row.appendChild(reason);
++        }
++        if (source.resultRef && hasPlayerRatingPermission(cfg, 'player-ratings:read')) {
++          var link = document.createElement('a');
++          var url = new URL(window.location.pathname, window.location.origin);
++          url.searchParams.set('ratingPlayer', player.playerKey);
++          url.searchParams.set('ratingResult', event.id);
++          link.href = url.href;
++          link.textContent = 'Результат ' + source.resultRef.id + ' · версия ' + source.resultRef.revision;
++          row.appendChild(link);
++        }
++        timeline.appendChild(row);
++      });
++      history.appendChild(timeline);
++      if (state.playerRatingEventsCursor) {
++        var more = document.createElement('button');
++        more.type = 'button';
++        more.className = 'phab-admin-btn-secondary';
++        more.textContent = 'Загрузить ещё';
++        more.addEventListener('click', function () {
++          more.disabled = true;
++          loadPlayerRatingEvents(true).catch(function (error) { more.disabled = false; handleError(error); });
++        });
++        history.appendChild(more);
++      }
++      dom.playerRatingDetail.appendChild(history);
+@@ -37653 +38885,49 @@
+-    async function selectPlayerRating(playerKey) {
++    function isCurrentPlayerRatingCandidateSearch(query) {
++      return state.activeTab === 'playerRatings' && String(dom.playerRatingsSearchInput.value || '').trim() === query;
++    }
++
++    var playerRatingCandidateCheck;
++    async function openVivaPlayerRatingCandidate(candidate, trigger, query) {
++      if (!isCurrentPlayerRatingCandidateSearch(query) ||
++        !dom.playerRatingEditModal.classList.contains('phab-admin-hidden')) return;
++      var previous = state.selectedPlayerRating;
++      var previousKey = state.selectedPlayerRatingKey;
++      var check = {};
++      playerRatingCandidateCheck = check;
++      var playerKey = 'client:' + candidate.clientId;
++      function isCurrent() {
++        return playerRatingCandidateCheck === check && trigger.isConnected && isCurrentPlayerRatingCandidateSearch(query) &&
++          dom.playerRatingEditModal.classList.contains('phab-admin-hidden') &&
++          state.selectedPlayerRating === previous && state.selectedPlayerRatingKey === previousKey;
++      }
++      trigger.disabled = true;
++      dom.playerRatingsSearchState.textContent = 'Проверяем карточку в ЦУП…';
++      try {
++        var player;
++        try {
++          player = await api.getPlayerRating(playerKey);
++          if (!player || !player.playerKey) throw new Error('ЦУП не вернул карточку игрока.');
++        } catch (error) {
++          if (!isCurrent()) return;
++          if (!error || error.status !== 404 || (error.code !== 'PLAYER_RATING_STATE_NOT_FOUND' &&
++            (!error.payload || error.payload.message !== 'Player rating state not found'))) {
++            dom.playerRatingsSearchState.textContent = 'Не удалось проверить карточку в ЦУП: ' + (error && error.message || 'ошибка');
++            return;
++          }
++          state.playerRatingAssignmentPrevious = previous;
++          state.selectedPlayerRating = { playerKey: playerKey, clientId: candidate.clientId, name: candidate.name,
++            ratingNumeric: null, rating: null, initialAssignment: true };
++          dom.playerRatingsSearchState.textContent = 'Выберите клиента Viva.';
++          openPlayerRatingEdit(trigger);
++          return;
++        }
++        if (!isCurrent()) return;
++        dom.playerRatingsSearchState.textContent = 'Открыта текущая карточка ЦУП.';
++        await selectPlayerRating(player.playerKey, player);
++      } finally {
++        trigger.disabled = false;
++        if (playerRatingCandidateCheck === check) playerRatingCandidateCheck = null;
++      }
++    }
++
++    async function selectPlayerRating(playerKey, prefetchedPlayer) {
+@@ -37655 +38935,7 @@
+-      var player = await api.getPlayerRating(playerKey); if (state.selectedPlayerRatingKey !== playerKey) return; state.selectedPlayerRating = player; state.playerRatingEventsCursor = null; renderPlayerRatingsList(); await loadPlayerRatingEvents();
++      var player = prefetchedPlayer || await api.getPlayerRating(playerKey);
++      if (state.selectedPlayerRatingKey !== playerKey) return;
++      state.selectedPlayerRating = player;
++      state.playerRatingEventsCursor = null;
++      renderPlayerRatingsList();
++      renderPlayerRatingDetail();
++      await loadPlayerRatingEvents();
+@@ -37658,2 +38944,45 @@
+-    async function loadPlayerRatingEvents() {
+-      var player = state.selectedPlayerRating; if (!player) return; var result = await api.getPlayerRatingEvents(player.playerKey, Object.assign({ limit: 50 }, state.playerRatingEventsFilter)); if (state.selectedPlayerRatingKey !== player.playerKey) return; state.selectedPlayerRatingEvents = Array.isArray(result && result.items) ? result.items : []; state.playerRatingEventsCursor = result && result.nextCursor ? result.nextCursor : null; renderPlayerRatingDetail();
++    async function loadPlayerRatingEvents(append) {
++      var player = state.selectedPlayerRating;
++      if (!player) return;
++      var filter = state.playerRatingEventsFilter;
++      var result = await api.getPlayerRatingEvents(player.playerKey, {
++        limit: 50, cursor: append ? state.playerRatingEventsCursor : undefined,
++        eventType: filter.eventType,
++        dateFrom: filter.dateFrom ? filter.dateFrom + 'T00:00:00+03:00' : undefined,
++        dateTo: filter.dateTo ? filter.dateTo + 'T23:59:59.999+03:00' : undefined
++      });
++      if (state.selectedPlayerRating !== player || state.playerRatingEventsFilter !== filter) return;
++      var items = Array.isArray(result && result.items) ? result.items : [];
++      state.selectedPlayerRatingEvents = append ? state.selectedPlayerRatingEvents.concat(items) : items;
++      state.playerRatingEventsCursor = result && result.nextCursor ? result.nextCursor : null;
++      renderPlayerRatingDetail();
++    }
++
++    function ratingAuditTransition(event) {
++      function level(numeric, grade) {
++        return numeric == null ? '—' : formatPlayerRatingNumeric(numeric) + (grade ? ' (' + grade + ')' : '');
++      }
++      return level(event.before, event.gradeBefore) + ' → ' + level(event.after, event.gradeAfter);
++    }
++
++    async function showRatingResult(playerKey, eventId) {
++      var resultBox = document.createElement('div');
++      resultBox.className = 'phab-admin-player-rating-event';
++      resultBox.setAttribute('role', 'status');
++      resultBox.textContent = 'Загружаем источник результата…';
++      dom.playerRatingDetail.prepend(resultBox);
++      try {
++        var result = await api.getPlayerRatingResult(playerKey, eventId);
++        var parts = ['Результат ' + result.kind, result.eventId,
++          result.resultRef.id, 'Версия ' + result.resultRef.revision];
++        if (result.score) parts.push('Счёт ' + result.score.teamA + ':' + result.score.teamB);
++        if (result.tournamentRating) {
++          var rating = result.tournamentRating;
++          if (rating.position != null) parts.push('Место ' + rating.position);
++          if (rating.points != null) parts.push('Очки ' + rating.points);
++          parts.push('Результат расчёта ' + ratingAuditTransition(rating));
++        }
++        resultBox.textContent = parts.join(' · ');
++      } catch (error) {
++        resultBox.textContent = error.message || 'Не удалось открыть источник результата.';
++      }
+@@ -37662,5 +38991,153 @@
+-    function closePlayerRatingEdit() { dom.playerRatingEditModal.classList.add('phab-admin-hidden'); dom.playerRatingEditError.classList.add('phab-admin-hidden'); if (state.playerRatingEditReturnFocus && state.playerRatingEditReturnFocus.focus) state.playerRatingEditReturnFocus.focus(); state.playerRatingEditReturnFocus = null; }
+-    function openPlayerRatingEdit(trigger) { var player = state.selectedPlayerRating; if (!player || !canManagePlayerRatings(cfg)) return; state.playerRatingEditReturnFocus = trigger || document.activeElement; dom.playerRatingEditCurrent.textContent = 'Сейчас: ' + formatPlayerRatingNumeric(player.ratingNumeric) + ' · ' + player.rating; dom.playerRatingEditNumericInput.value = String(player.ratingNumeric); dom.playerRatingEditReasonInput.value = ''; dom.playerRatingEditGrade.textContent = 'Grade: ' + player.rating; dom.playerRatingEditConfirm.textContent = 'Будет: ' + formatPlayerRatingNumeric(player.ratingNumeric) + ' · ' + player.rating; dom.playerRatingEditModal.classList.remove('phab-admin-hidden'); dom.playerRatingEditNumericInput.focus(); }
+-    function updatePlayerRatingEditPreview() { var player = state.selectedPlayerRating; var value = Number(dom.playerRatingEditNumericInput.value); var grade = mapPlayerRatingGradeV1(value); dom.playerRatingEditGrade.textContent = 'Grade: ' + grade; dom.playerRatingEditConfirm.textContent = player && grade !== '-' ? 'Подтвердите: ' + formatPlayerRatingNumeric(player.ratingNumeric) + ' → ' + formatPlayerRatingNumeric(value) : 'Укажите значение от 1 до 7'; }
+-    function replacePlayerRatingInList(player) { state.playerRatings = state.playerRatings.map(function (item) { return item.playerKey === player.playerKey ? Object.assign({}, item, player) : item; }); renderPlayerRatingsList(); }
+-    async function savePlayerRatingEdit() { var player = state.selectedPlayerRating; var ratingNumeric = Number(dom.playerRatingEditNumericInput.value); var reason = String(dom.playerRatingEditReasonInput.value || '').trim(); if (!player || mapPlayerRatingGradeV1(ratingNumeric) === '-' || reason.length < 10) { dom.playerRatingEditError.textContent = 'Укажите рейтинг от 1 до 7 и причину не короче 10 символов.'; dom.playerRatingEditError.classList.remove('phab-admin-hidden'); return; } state.playerRatingEditSubmitting = true; dom.playerRatingEditSaveBtn.disabled = true; try { var key = window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + '-' + Math.random(); var result = await api.changePlayerRating(player.playerKey, { ratingNumeric: ratingNumeric, reason: reason, expectedLastEventId: player.lastEventId, idempotencyKey: key }); state.selectedPlayerRating = result.state; replacePlayerRatingInList(result.state); closePlayerRatingEdit(); await loadPlayerRatingEvents(); setStatus('Уровень сохранён в ЦУП. Статус синхронизации с Viva: ' + playerRatingStatusLabel(result.projection && result.projection.status), false); } catch (error) { if (error && error.status === 409) { dom.playerRatingEditError.textContent = 'Карточка устарела. Актуальное изменение загружено — повторите корректировку.'; dom.playerRatingEditError.classList.remove('phab-admin-hidden'); await selectPlayerRating(player.playerKey); } else { dom.playerRatingEditError.textContent = error && error.message ? error.message : 'Не удалось сохранить уровень'; dom.playerRatingEditError.classList.remove('phab-admin-hidden'); } } finally { state.playerRatingEditSubmitting = false; dom.playerRatingEditSaveBtn.disabled = false; } }
++    function bindPlayerRatingJournal() {
++      var root = dom.playerRatingJournalBody;
++      var form = document.createElement('form');
++      form.className = 'phab-admin-player-ratings-search';
++      var fields = {};
++      [['actorId', 'ID сотрудника'], ['playerKey', 'ID игрока'], ['eventType', 'Действие'],
++        ['dateFrom', 'С даты (МСК)'], ['dateTo', 'По дату (МСК)']].forEach(function (entry) {
++        var label = document.createElement('label');
++        label.className = 'phab-admin-player-ratings-search-label';
++        label.textContent = entry[1];
++        var input = document.createElement(entry[0] === 'eventType' ? 'select' : 'input');
++        input.className = 'phab-admin-input';
++        if (entry[0] === 'eventType') {
++          [['', 'Все'], ['RATING_MANUALLY_CHANGED', 'Изменение'],
++            ['RATING_INITIAL_ASSIGNED', 'Первое назначение']].forEach(function (option) {
++            var item = document.createElement('option');
++            item.value = option[0];
++            item.textContent = option[1];
++            input.appendChild(item);
++          });
++        } else {
++          input.type = entry[0].indexOf('date') === 0 ? 'date' : 'text';
++          if (input.type === 'text') input.maxLength = 200;
++        }
++        fields[entry[0]] = input;
++        label.appendChild(input);
++        form.appendChild(label);
++      });
++      var submit = document.createElement('button');
++      submit.type = 'submit';
++      submit.className = 'phab-admin-btn';
++      submit.textContent = 'Применить фильтры';
++      form.appendChild(submit);
++      root.appendChild(form);
++      var status = document.createElement('div');
++      status.setAttribute('role', 'status');
++      root.appendChild(status);
++      var actions = document.createElement('div');
++      actions.className = 'phab-admin-player-rating-actions';
++      root.appendChild(actions);
++      var list = document.createElement('div');
++      list.className = 'phab-admin-player-rating-timeline';
++      root.appendChild(list);
++      var requestNumber = 0;
++      var activeQuery = {};
++      var pageStack = [];
++
++      function button(label, handler) {
++        var node = document.createElement('button');
++        node.type = 'button';
++        node.className = 'phab-admin-btn-secondary';
++        node.textContent = label;
++        node.addEventListener('click', handler);
++        actions.appendChild(node);
++      }
++
++      async function load(query) {
++        var number = ++requestNumber;
++        clearNode(list);
++        clearNode(actions);
++        status.textContent = 'Загружаем журнал…';
++        try {
++          var page = await api.getPlayerRatingJournal(query);
++          if (number !== requestNumber) return;
++          var items = normalizeArray(page.items);
++          status.textContent = items.length ? 'Страница ' + (pageStack.length + 1) + ' · Записей ' + items.length : 'Записей нет.';
++          items.forEach(function (entry) {
++            var row = document.createElement('div');
++            row.className = 'phab-admin-player-rating-event';
++            var change = document.createElement('strong');
++            change.textContent = entry.playerName + ' · ' + ratingAuditTransition(entry);
++            row.appendChild(change);
++            var meta = document.createElement('div');
++            meta.textContent = [formatDateTimeFull(entry.occurredAt), entry.actorName, entry.actorId,
++              entry.stationId ? 'Станция ' + entry.stationId : 'Все станции', entry.playerKey, entry.eventType === 'RATING_INITIAL_ASSIGNED' ? 'Первое назначение' : 'Изменение'].join(' · ');
++            row.appendChild(meta);
++            var reason = document.createElement('div');
++            reason.textContent = entry.reason;
++            row.appendChild(reason);
++            list.appendChild(row);
++          });
++          if (pageStack.length) button('Предыдущая', function () { load(pageStack.pop()); });
++          if (page.nextCursor) button('Следующая', function () {
++            pageStack.push(query);
++            load(Object.assign({}, query, { cursor: page.nextCursor }));
++          });
++          function download(format, exportQuery, label) {
++            button(label + ' ' + format.toUpperCase(), async function (event) {
++              var trigger = event.currentTarget;
++              trigger.disabled = true;
++              try {
++                var file = await api.getPlayerRatingJournal(exportQuery, format);
++                var href = window.URL.createObjectURL(file.blob);
++                var link = document.createElement('a');
++                link.href = href;
++                link.download = file.fileName;
++                document.body.appendChild(link);
++                link.click();
++                link.remove();
++                window.setTimeout(function () { window.URL.revokeObjectURL(href); }, 1000);
++              } catch (error) {
++                handleError(error);
++              } finally {
++                trigger.disabled = false;
++              }
++            });
++          }
++          if (items.length) ['csv', 'xlsx'].forEach(function (format) {
++            var pageQuery = Object.assign({}, query, { ids: items.map(function (item) { return item.id; }).join(',') });
++            var allQuery = Object.assign({}, query);
++            delete allQuery.cursor;
++            download(format, pageQuery, 'Скачать страницу');
++            download(format, allQuery, 'Скачать по фильтрам');
++          });
++        } catch (error) {
++          if (number === requestNumber) status.textContent = error.message || 'Не удалось загрузить журнал.';
++        }
++      }
++
++      form.addEventListener('submit', function (event) {
++        event.preventDefault();
++        var query = { actorId: fields.actorId.value.trim(), playerKey: fields.playerKey.value.trim(),
++          eventType: fields.eventType.value };
++        if (fields.dateFrom.value) query.dateFrom = fields.dateFrom.value + 'T00:00:00+03:00';
++        if (fields.dateTo.value) {
++          var end = new Date(fields.dateTo.value + 'T00:00:00+03:00');
++          query.dateTo = new Date(end.getTime() + 86400000).toISOString();
++        }
++        pageStack = [];
++        activeQuery = query;
++        load(query);
++      });
++      function refreshJournal() {
++        if (dom.playerRatingJournal.open) { pageStack = []; load(activeQuery); }
++      }
++      dom.playerRatingJournal.addEventListener('toggle', refreshJournal);
++      dom.playerRatingJournal.addEventListener('rating-updated', refreshJournal);
++    }
++
++    function closePlayerRatingEdit() { if (state.playerRatingEditSubmitting) return; state.playerRatingEditRequest = null; dom.playerRatingEditModal.classList.add('phab-admin-hidden'); if (state.selectedPlayerRating && state.selectedPlayerRating.initialAssignment) { state.selectedPlayerRating = state.playerRatingAssignmentPrevious || null; renderPlayerRatingDetail(); } state.playerRatingAssignmentPrevious = null; dom.playerRatingEditError.classList.add('phab-admin-hidden'); if (state.playerRatingEditReturnFocus && state.playerRatingEditReturnFocus.focus) state.playerRatingEditReturnFocus.focus(); state.playerRatingEditReturnFocus = null; }
++    function openPlayerRatingEdit(trigger) {
++      var player = state.selectedPlayerRating;
++      if (!player || !canManagePlayerRatings(cfg)) return;
++      if (playerRatingCandidateCheck) {
++        playerRatingCandidateCheck = null;
++        if (dom.playerRatingsSearchState.textContent === 'Проверяем карточку в ЦУП…') {
++          dom.playerRatingsSearchState.textContent = 'Выберите клиента Viva.';
++        }
++      }
++      state.playerRatingEditReturnFocus = trigger || document.activeElement; dom.playerRatingEditCurrent.textContent = player.initialAssignment ? player.name + ' · Уровень не определён' : 'Сейчас: ' + formatPlayerRatingNumeric(player.ratingNumeric) + ' · ' + player.rating; dom.playerRatingEditNumericInput.value = player.initialAssignment ? '' : String(player.ratingNumeric); dom.playerRatingEditReasonInput.value = ''; var writeStations = playerRatingWriteStations(cfg); clearNode(dom.playerRatingEditStationSelect); writeStations.forEach(function (stationId) { var option = document.createElement('option'); option.value = stationId; option.textContent = stationId; dom.playerRatingEditStationSelect.appendChild(option); }); dom.playerRatingEditStationSelect.required = writeStations.length > 1; dom.playerRatingEditStationLabel.classList.toggle('phab-admin-hidden', writeStations.length < 2); dom.playerRatingEditGrade.textContent = player.initialAssignment ? 'Выберите уровень от 1 до 7' : 'Уровень: ' + player.rating; dom.playerRatingEditConfirm.textContent = player.initialAssignment ? '' : 'Будет: ' + formatPlayerRatingNumeric(player.ratingNumeric) + ' · ' + player.rating; dom.playerRatingEditModal.classList.remove('phab-admin-hidden'); dom.playerRatingEditNumericInput.focus(); }
++    function updatePlayerRatingEditPreview() { var player = state.selectedPlayerRating; var value = Number(dom.playerRatingEditNumericInput.value); var grade = mapPlayerRatingGradeV1(value); dom.playerRatingEditGrade.textContent = 'Grade: ' + grade; dom.playerRatingEditConfirm.textContent = player && grade !== '-' ? (player.initialAssignment ? 'Первый уровень: ' : 'Подтвердите: ' + formatPlayerRatingNumeric(player.ratingNumeric) + ' → ') + formatPlayerRatingNumeric(value) : 'Укажите значение от 1 до 7'; }
++    function replacePlayerRatingInList(player) { if (!state.playerRatings.some(function (item) { return item.playerKey === player.playerKey; })) state.playerRatings.push(player); state.playerRatings = state.playerRatings.map(function (item) { return item.playerKey === player.playerKey ? Object.assign({}, item, player) : item; }); renderPlayerRatingsList(); }
++    async function savePlayerRatingEdit() { if (state.playerRatingEditSubmitting) return; var player = state.selectedPlayerRating; var ratingNumeric = Number(dom.playerRatingEditNumericInput.value); var reason = String(dom.playerRatingEditReasonInput.value || '').trim(); if (!player || mapPlayerRatingGradeV1(ratingNumeric) === '-' || reason.length < 10) { dom.playerRatingEditError.textContent = 'Укажите рейтинг от 1 до 7 и причину не короче 10 символов.'; dom.playerRatingEditError.classList.remove('phab-admin-hidden'); return; } state.playerRatingEditSubmitting = true; dom.playerRatingEditSaveBtn.disabled = true; try { var writeStations = playerRatingWriteStations(cfg); var stationId = writeStations.length > 1 ? String(dom.playerRatingEditStationSelect.value || '') : writeStations[0]; var signature = JSON.stringify([player.playerKey, player.clientId, player.lastEventId, ratingNumeric, reason, stationId || null]); var pending = state.playerRatingEditRequest; if (!pending || pending.signature !== signature) { pending = { signature: signature, key: window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + '-' + Math.random() }; state.playerRatingEditRequest = pending; } var key = pending.key; var result = player.initialAssignment ? await api.assignPlayerRating(Object.assign({ clientId: player.clientId, ratingNumeric: ratingNumeric, reason: reason, idempotencyKey: key }, stationId ? { stationId: stationId } : {})) : await api.changePlayerRating(player.playerKey, Object.assign({ ratingNumeric: ratingNumeric, reason: reason, expectedLastEventId: player.lastEventId, idempotencyKey: key }, stationId ? { stationId: stationId } : {})); state.selectedPlayerRatingKey = result.state.playerKey; state.selectedPlayerRating = result.state; replacePlayerRatingInList(result.state); state.playerRatingEditSubmitting = false; closePlayerRatingEdit(); dom.playerRatingJournal.dispatchEvent(new Event('rating-updated')); await loadPlayerRatingEvents(); setStatus('Уровень сохранён в ЦУП.', false); } catch (error) { if (error && error.status === 409 && !player.initialAssignment) { dom.playerRatingEditError.textContent = 'Карточка устарела. Актуальное изменение загружено — повторите корректировку.'; dom.playerRatingEditError.classList.remove('phab-admin-hidden'); await selectPlayerRating(player.playerKey); } else { dom.playerRatingEditError.textContent = error && error.message ? error.message : 'Не удалось сохранить уровень'; dom.playerRatingEditError.classList.remove('phab-admin-hidden'); } } finally { state.playerRatingEditSubmitting = false; dom.playerRatingEditSaveBtn.disabled = false; } }
+@@ -37908,0 +39386,10 @@
 +      if (cfg.padlhubAdminProxyBaseUrl) {
 +        // There is no second login to offer in bridge mode: report the API answer in the workspace.
 +        showNotificationWorkspace();
@@ -1146,20 +2161,20 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +        );
 +        return;
 +      }
-@@ -37967,0 +38851,2 @@
+@@ -37967,0 +39455,2 @@
 +        // A stored token is harmless in bridge mode: the ЦУП bridge always uses its own credential and
 +        // ignores whatever Authorization the browser carries.
-@@ -38339 +39224,2 @@
+@@ -38339 +39828,2 @@
 -    function addNotificationRecipient(userId) {
 +    function addNotificationRecipient(userId, statusNode) {
 +      statusNode = statusNode || dom.notificationSubscribersStatus;
-@@ -38347 +39233 @@
+@@ -38347 +39837 @@
 -        setNotificationResult(dom.notificationSubscribersStatus, 'Этот получатель уже добавлен.', false);
 +        setNotificationResult(statusNode, 'Этот получатель уже добавлен.', false);
-@@ -38352 +39238 @@
+@@ -38352 +39842 @@
 -      setNotificationResult(dom.notificationSubscribersStatus, 'Получатель добавлен в список получателей.', false);
 +      setNotificationResult(statusNode, 'Получатель добавлен в список получателей.', false);
-@@ -38383,0 +39270,47 @@
+@@ -38383,0 +39874,47 @@
 +    async function loadNotificationNativeSubscribers(platform, append) {
 +      var view = dom.notificationNativeSubscribers[platform];
 +      if (!notificationApi || !view || view.loading || (append && !view.cursor)) return;
@@ -1207,7 +2222,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      }
 +    }
 +
-@@ -38595 +39528,6 @@
+@@ -38595 +40132,6 @@
 -        '<label class="phab-subscriptions-field"><span>Действие</span><select class="phab-admin-input" data-benefit-action><option value="CREATE_GAME">Создание игры</option><option value="JOIN_GAME">Запись на игру</option><option value="BOOK_GROUP_TRAINING">Групповая</option><option value="BOOK_TOURNAMENT">Турнир</option><option value="PURCHASE_ADD_ON_PRODUCT">Покупка доппродукта</option></select></label>' +
 +        '<fieldset class="phab-subscriptions-field"><legend>Действия</legend>' +
 +        '<label class="phab-subscriptions-check"><input type="checkbox" data-benefit-action value="CREATE_GAME">Создание игры</label>' +
@@ -1215,7 +2230,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +        '<label class="phab-subscriptions-check"><input type="checkbox" data-benefit-action value="BOOK_GROUP_TRAINING">Групповая</label>' +
 +        '<label class="phab-subscriptions-check"><input type="checkbox" data-benefit-action value="BOOK_TOURNAMENT">Турнир</label>' +
 +        '<label class="phab-subscriptions-check"><input type="checkbox" data-benefit-action value="PURCHASE_ADD_ON_PRODUCT">Покупка доппродукта</label></fieldset>' +
-@@ -38603,3 +39541,4 @@
+@@ -38603,3 +40145,4 @@
 -        '<label class="phab-subscriptions-field"><span>Viva event type IDs</span><textarea class="phab-admin-input" data-benefit-event-types placeholder="ID через запятую"></textarea></label>' +
 -        '<label class="phab-subscriptions-field"><span>Viva product type IDs</span><textarea class="phab-admin-input" data-benefit-product-types placeholder="Для доппродуктов"></textarea></label>' +
 -        '<label class="phab-subscriptions-field"><span>Station IDs</span><textarea class="phab-admin-input" data-benefit-stations placeholder="ID через запятую"></textarea></label>' +
@@ -1223,13 +2238,13 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +        '<label class="phab-subscriptions-field"><span>Типы продуктов Viva (ID)</span><textarea class="phab-admin-input" data-benefit-product-types placeholder="Для доппродуктов"></textarea></label>' +
 +        '<label class="phab-subscriptions-check"><input type="checkbox" data-benefit-all-stations>Все станции</label>' +
 +        '<label class="phab-subscriptions-field"><span>Выбранные станции (ID)</span><textarea class="phab-admin-input" data-benefit-stations placeholder="ID через запятую"></textarea></label>' +
-@@ -38608 +39547 @@
+@@ -38608 +40151 @@
 -      var action = card.querySelector('[data-benefit-action]');
 +      var actions = card.querySelectorAll('[data-benefit-action]');
-@@ -38610 +39549 @@
+@@ -38610 +40153 @@
 -      action.value = definition.category === 'GAME' ? 'JOIN_GAME'
 +      var defaultAction = definition.category === 'GAME' ? 'JOIN_GAME'
-@@ -38613,0 +39553,28 @@
+@@ -38613,0 +40157,28 @@
 +      var savedRule = definition.rule || null;
 +      var selectedActions = savedRule ? normalizeArray(savedRule.actions) : [defaultAction];
 +      Array.prototype.forEach.call(actions, function (input) {
@@ -1258,13 +2273,13 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +        card.querySelector('[data-benefit-product-types]').value = normalizeArray(savedRule.productTypeIds).join(', ');
 +        card.querySelector('[data-benefit-stations]').value = normalizeArray(savedRule.stationIds).join(', ');
 +      }
-@@ -38621 +39588 @@
+@@ -38621 +40192 @@
 -      row.className = 'phab-subscriptions-phase';
 +      row.className = 'phab-subscriptions-phase phab-subscriptions-station-rule';
-@@ -38625 +39592 @@
+@@ -38625 +40196 @@
 -        '<label class="phab-subscriptions-field"><span>Station IDs</span><input class="phab-admin-input" data-station-rule-stations placeholder="ID через запятую"></label>' +
 +        '<label class="phab-subscriptions-field"><span>Станции (ID)</span><input class="phab-admin-input" data-station-rule-stations placeholder="Для «Выбранные», через запятую"></label>' +
-@@ -38630,0 +39598,7 @@
+@@ -38630,0 +40202,7 @@
 +      if (definition.enabled === false) row.querySelector('[data-station-rule-enabled]').checked = false;
 +      if (Array.isArray(definition.stationIds)) {
 +        row.querySelector('[data-station-rule-stations]').value = definition.stationIds.join(', ');
@@ -1272,17 +2287,17 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      if (definition.priority !== undefined && definition.priority !== null) {
 +        row.querySelector('[data-station-rule-priority]').value = String(definition.priority);
 +      }
-@@ -38693 +39667 @@
+@@ -38693 +40271 @@
 -        row.appendChild(subscriptionField('Лимит', quantity));
 +        row.appendChild(subscriptionField('Количество', quantity));
-@@ -38843,0 +39818 @@
+@@ -38843,0 +40422 @@
 +      var selectedTypeId = dom.subscriptionPolicyTypeInput.value;
-@@ -38845 +39820,3 @@
+@@ -38845 +40424,3 @@
 -        dom.subscriptionTypesList.innerHTML = '<div class="phab-subscriptions-empty">Черновиков пока нет</div>';
 +        dom.subscriptionTypesList.innerHTML = state.subscriptions.loading && !state.subscriptions.loaded
 +          ? '<div class="phab-subscriptions-empty">Загружаем типы…</div>'
 +          : '<div class="phab-subscriptions-empty">Типов подписок пока нет. Нажмите «+ Добавить тип».</div>';
-@@ -38848,2 +39825,6 @@
+@@ -38848,2 +40429,6 @@
 -          var card = document.createElement('div');
 -          card.className = 'phab-subscriptions-item phab-subscriptions-type-row';
 +          var card = document.createElement('button');
@@ -1291,27 +2306,27 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +          card.className = 'phab-subscriptions-item phab-subscriptions-type-row' + (isSelected ? ' is-selected' : '');
 +          card.setAttribute('role', 'listitem');
 +          card.setAttribute('aria-current', isSelected ? 'true' : 'false');
-@@ -38855 +39836 @@
+@@ -38855 +40440 @@
 -          meta.textContent = item.code + ' · ' + item.state + ' · rev ' + String(item.revision || 1);
 +          meta.textContent = (SUBSCRIPTION_TYPE_STATE_LABELS[item.state] || item.state) + ' · ' + item.code;
-@@ -38862,0 +39844,3 @@
+@@ -38862,0 +40448,3 @@
 +          card.addEventListener('click', function () {
 +            selectSubscriptionType(item.subscriptionTypeId);
 +          });
-@@ -38869,0 +39854 @@
+@@ -38869,0 +40458 @@
 +      renderSubscriptionEditorHead();
-@@ -38887 +39872,2 @@
+@@ -38887 +40476,2 @@
 -          title.textContent = program.stationId + ' · ' + program.state;
 +          title.textContent = (subscriptionTypeTitleById(program.subscriptionTypeId) || 'Подписка') + ' · станция ' + program.stationId +
 +            ' · ' + (SUBSCRIPTION_PROGRAM_STATE_LABELS[program.state] || program.state);
-@@ -38889 +39875 @@
+@@ -38889 +40479 @@
 -          meta.textContent = String(program.phases.length) + ' фаз · ' + program.phases.map(function (phase) {
 +          meta.textContent = 'Партий: ' + String(program.phases.length) + ' · ' + program.phases.map(function (phase) {
-@@ -38970 +39956,2 @@
+@@ -38970 +40560,2 @@
 -        policyTitle.textContent = 'Версия ' + String(displayedPolicy.version) + ' · ' + displayedPolicy.status;
 +        policyTitle.textContent = 'Сохранённая версия ' + String(displayedPolicy.version) + ' · ' +
 +          (SUBSCRIPTION_POLICY_STATUS_LABELS[displayedPolicy.status] || displayedPolicy.status);
-@@ -38981,4 +39968,9 @@
+@@ -38981,4 +40572,9 @@
 -          ' · активация ' + String(lifecycle.activationMode || 'PURCHASE') +
 -          ' · продление ' + String(commerce.renewalMode || 'MANUAL') +
 -          ' · Viva productId ' + (providerBinding
@@ -1325,30 +2340,30 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +          ' · продление: ' + ({ MANUAL: 'ручное', AUTO: 'автоматическое', DISABLED: 'отключено' }[commerce.renewalMode || 'MANUAL'] || String(commerce.renewalMode)) +
 +          ' · Viva productId: ' + (providerBinding
 +            ? String(providerBinding.externalId) + ' (не проверен)'
-@@ -38992 +39984,2 @@
+@@ -38992 +40588,2 @@
 -    async function loadSubscriptionPolicyVersionsForType(subscriptionTypeId) {
 +    async function loadSubscriptionPolicyVersionsForType(subscriptionTypeId, options) {
 +      var applyToForm = Boolean(options && options.applyToForm);
-@@ -39023,0 +40017 @@
+@@ -39023,0 +40621 @@
 +      if (applyToForm) applySubscriptionPolicyToForm(state.subscriptions.lastPolicy);
-@@ -39032 +40026,4 @@
+@@ -39032 +40630,4 @@
 -          var action = card.querySelector('[data-benefit-action]').value;
 +          var actions = Array.prototype.slice.call(card.querySelectorAll('[data-benefit-action]:checked'))
 +            .map(function (input) { return input.value; });
 +          if (enabled && !actions.length) throw new Error('Выберите хотя бы одно действие для включённой льготы.');
 +          var allStations = card.querySelector('[data-benefit-all-stations]').checked;
-@@ -39036 +40033 @@
+@@ -39036 +40637 @@
 -            ruleId: String(category).toLowerCase() + '-' + String(action).toLowerCase() + '-' + String(index + 1),
 +            ruleId: String(category).toLowerCase() + '-' + actions.join('-').toLowerCase() + '-' + String(index + 1),
-@@ -39039 +40036 @@
+@@ -39039 +40640 @@
 -            actions: [action],
 +            actions: actions,
-@@ -39045 +40042 @@
+@@ -39045 +40646 @@
 -            stationIds: splitSubscriptionIds(card.querySelector('[data-benefit-stations]').value),
 +            stationIds: allStations ? [] : splitSubscriptionIds(card.querySelector('[data-benefit-stations]').value),
-@@ -39048,0 +40046 @@
+@@ -39048,0 +40650 @@
 +          if (allStations) rule.allStations = true;
-@@ -39266,0 +40265,1287 @@
+@@ -39266,0 +40869,1287 @@
 +    var SUBSCRIPTION_TYPE_STATE_LABELS = { DRAFT: 'Черновик', ACTIVE: 'Активен', ARCHIVED: 'В архиве' };
 +    var SUBSCRIPTION_POLICY_STATUS_LABELS = { DRAFT: 'черновик', PUBLISHED: 'опубликована', SUPERSEDED: 'заменена' };
 +    var SUBSCRIPTION_PROGRAM_STATE_LABELS = {
@@ -2636,31 +3651,31 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +      root.appendChild(card);
 +    }
 +
-@@ -39337,0 +41623,4 @@
+@@ -39337,0 +42227,4 @@
 +        if (!dom.subscriptionPolicyTypeInput.value && state.subscriptions.types.length) {
 +          selectSubscriptionType(state.subscriptions.types[0].subscriptionTypeId);
 +        }
 +        if (state.subscriptions.resident.loaded) renderResidentBenefitRules();
-@@ -39369 +41657,0 @@
+@@ -39369 +42261,0 @@
 -          dom.subscriptionPolicyTypeInput.value = created.subscriptionTypeId;
-@@ -39370,0 +41659 @@
+@@ -39370,0 +42263 @@
 +          selectSubscriptionType(created.subscriptionTypeId);
-@@ -39556 +41845 @@
+@@ -39556 +42449 @@
 -      if (!canAccessSubscriptions(cfg) && nextTab === 'subscriptions') {
 +      if (!canOpenSubscriptionsTab(cfg) && nextTab === 'subscriptions') {
-@@ -39589 +41878 @@
+@@ -39589 +42482 @@
 -      var hideSubscriptionsTab = !canAccessSubscriptions(cfg);
 +      var hideSubscriptionsTab = !canOpenSubscriptionsTab(cfg);
-@@ -39669,0 +41959,2 @@
+@@ -39669,0 +42563,2 @@
 +      state.tournamentEditorLoggingOut = true;
 +      closeTournamentEditorModal();
-@@ -39723 +42014 @@
+@@ -39723 +42618 @@
 -        await loadSubscriptions();
 +        await loadSubscriptionsTab();
-@@ -39796 +42087 @@
+@@ -39796 +42691 @@
 -          loadSubscriptions().catch(handleError);
 +          loadSubscriptionsTab().catch(handleError);
-@@ -39858,0 +42150,9 @@
+@@ -39858,0 +42754,9 @@
 +      ['ANDROID', 'IOS'].forEach(function (platform) {
 +        var view = dom.notificationNativeSubscribers[platform];
 +        view.load.addEventListener('click', function () {
@@ -2670,10 +3685,12 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +          loadNotificationNativeSubscribers(platform, true).catch(handleError);
 +        });
 +      });
-@@ -39936 +42236 @@
+@@ -39886,0 +42791 @@
++      bindPlayerRatingJournal();
+@@ -39936 +42841 @@
 -        loadSubscriptions().catch(handleError);
 +        loadSubscriptionsTab().catch(handleError);
-@@ -39940,8 +42240 @@
+@@ -39940,8 +42845 @@
 -          var section = String(button.dataset.subscriptionsTab || 'settings');
 -          state.subscriptions.activeSection = section;
 -          dom.subscriptionSectionTabButtons.forEach(function (item) {
@@ -2683,7 +3700,7 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 -            panel.classList.toggle('phab-admin-hidden', panel.dataset.subscriptionsPanel !== section);
 -          });
 +          setSubscriptionsSection(String(button.dataset.subscriptionsTab || 'settings'));
-@@ -39949,0 +42243,11 @@
+@@ -39949,0 +42848,11 @@
 +      setSubscriptionsSection(state.subscriptions.activeSection);
 +      [
 +        dom.subscriptionDailyExceededInput,
@@ -2695,10 +3712,23 @@ index d16429f3af8b3d508c73b0684e082119f3c36f5e..4c3d3547bbce52163298ea881ba62313
 +        input.addEventListener('change', syncSubscriptionDependentFields);
 +      });
 +      syncSubscriptionDependentFields();
-@@ -39966 +42270 @@
+@@ -39966 +42875 @@
 -        loadSubscriptionPolicyVersionsForType(dom.subscriptionPolicyTypeInput.value).catch(handleError);
 +        loadSubscriptionPolicyVersionsForType(dom.subscriptionPolicyTypeInput.value, { applyToForm: true }).catch(handleError);
-@@ -41073,0 +43378 @@
+@@ -41047 +43956,5 @@
+-      if (initialGameId) state.activeTab = 'games';
++      var ratingParams = new URLSearchParams(window.location.search);
++      var ratingPlayer = ratingParams.get('ratingPlayer');
++      var ratingResult = ratingParams.get('ratingResult');
++      if (ratingPlayer && canAccessPlayerRatings(cfg)) state.activeTab = 'playerRatings';
++      else if (initialGameId) state.activeTab = 'games';
+@@ -41051 +43964,4 @@
+-      if (initialGameId) {
++      if (ratingPlayer && state.activeTab === 'playerRatings') {
++        await selectPlayerRating(ratingPlayer);
++        if (ratingResult) await showRatingResult(ratingPlayer, ratingResult);
++      } else if (initialGameId) {
+@@ -41073,0 +43990 @@
 +      if (communityEventRegistrationsDialog) communityEventRegistrationsDialog.close();
 diff --git a/package-lock.json b/package-lock.json
 index 38db4be0483935de6733daff214015e887ce3584..a56e4179655e3fe377a5321197cc60f14d68f968 100644
@@ -3881,6 +4911,188 @@ index 617d8c6ed0771f751a3a72b4a6cad3c4fcd5cd50..3675d76c0cd982dd3e1d6a43ad549a76
 +  /** Server-owned immutable object binding. Never accepted from a public DTO. */
 +  mediaRef?: string;
 +  mediaScope?: string;
+diff --git a/src/integrations/viva/viva-request-governor.service.ts b/src/integrations/viva/viva-request-governor.service.ts
+index 92365a6b9d65984f771e6e779bf73474556a04b8..b1c235f4d0a21610aecf1ff6ad9e3c79efccc34a 100644
+--- a/src/integrations/viva/viva-request-governor.service.ts
++++ b/src/integrations/viva/viva-request-governor.service.ts
+@@ -9 +9,2 @@ export interface VivaGovernedRequestOptions<T> {
+-  execute: () => Promise<T>;
++  timeoutMs?: number;
++  execute: (signal: AbortSignal) => Promise<T>;
+@@ -34,0 +36,7 @@ export class VivaCircuitOpenError extends Error {
++export class VivaRequestTimeoutError extends Error {
++  constructor(readonly timeoutMs: number) {
++    super(`Viva request timeout after ${timeoutMs}ms`);
++    this.name = 'VivaRequestTimeoutError';
++  }
++}
++
+@@ -39,0 +48,4 @@ export class VivaRequestGovernorService {
++  private readonly requestTimeoutMs = this.readPositiveNumberEnv(
++    'VIVA_END_USER_TIMEOUT_MS',
++    5000
++  );
+@@ -55 +67 @@ export class VivaRequestGovernorService {
+-      return options.execute();
++      return this.executeWithDeadline(options);
+@@ -65 +77 @@ export class VivaRequestGovernorService {
+-    const request = options.execute()
++    const request = this.executeWithDeadline(options)
+@@ -75 +87,3 @@ export class VivaRequestGovernorService {
+-        this.inFlight.delete(key);
++        if (this.inFlight.get(key) === request) {
++          this.inFlight.delete(key);
++        }
+@@ -81,0 +96,21 @@ export class VivaRequestGovernorService {
++  private executeWithDeadline<T>(options: VivaGovernedRequestOptions<T>): Promise<T> {
++    const configuredTimeoutMs = Number.isFinite(options.timeoutMs) && Number(options.timeoutMs) >= 1
++      ? Number(options.timeoutMs)
++      : this.requestTimeoutMs;
++    const timeoutMs = Math.max(1, Math.min(Math.floor(configuredTimeoutMs), 2_147_483_647));
++    const controller = new AbortController();
++    let timer: ReturnType<typeof setTimeout>;
++    const bounded = new Promise<T>((resolve, reject) => {
++      timer = setTimeout(() => {
++        const error = new VivaRequestTimeoutError(timeoutMs);
++        // Settle the shared operation even when execute ignores cancellation.
++        reject(error);
++        controller.abort(error);
++      }, timeoutMs);
++      // Defer execution until run() has registered the shared promise. This also
++      // turns synchronous throws into ordinary failures with the same cleanup.
++      Promise.resolve().then(() => options.execute(controller.signal)).then(resolve, reject);
++    });
++    return bounded.finally(() => clearTimeout(timer));
++  }
++
+diff --git a/src/integrations/viva/viva-tournaments.service.ts b/src/integrations/viva/viva-tournaments.service.ts
+index e4dd29561c19286848e9c6790942d078ca52feae..cb475eeb2392e9ce592997f79f0292f169b0f1b6 100644
+--- a/src/integrations/viva/viva-tournaments.service.ts
++++ b/src/integrations/viva/viva-tournaments.service.ts
+@@ -27 +27,5 @@ interface VivaExerciseTypeResolution {
+-type VivaRawRecord = Record<string, unknown>;
++const activeBookingId = Symbol("active Viva booking ID");
++type VivaRawRecord = Record<string, unknown> & { [activeBookingId]?: string };
++// The historical 83 recovery baseline predates the optional booking identity on the shared
++// participant contract, so this closure file keeps the widened shape locally. Type-only.
++type MediaRecoveryParticipant = TournamentParticipant & { vivaBookingId?: string };
+@@ -32,0 +37,6 @@ const CLOSED_EXERCISE_TYPE_ID = '840';
++const CORPORATE_EXERCISE_TYPE_ID = '2349';
++const CORPORATE_TOURNAMENT_DIRECTION_NAMES = new Set([
++  'вск турнир',
++  'предприниматели-патриоты турнир',
++  'пулково турнир'
++]);
+@@ -424,0 +435,31 @@ export class VivaTournamentsService {
++    // The reviewed historical 83 recovery baseline predates the active-booking reader on
++    // VivaAdminService. Resolve it structurally so this file stays self-contained for that
++    // exact closure; when the reader is absent the legacy display fallback below is used.
++    const readActiveBookings = (this.vivaAdminService as unknown as {
++      readActiveExerciseBookings?: (exerciseId: string) => Promise<VivaRawRecord[]>;
++    }).readActiveExerciseBookings;
++    if (typeof readActiveBookings === 'function') {
++      try {
++        const active = await readActiveBookings.call(this.vivaAdminService, id);
++        return active.filter(row => row.isCancelled !== true && row.cancelled !== true
++          && row.isCanceled !== true && row.canceled !== true && row.waitlist !== true && row.isWaitlist !== true
++          && ![row.status, row.state, row.bookingStatus].some(status =>
++            /CANCEL|REFUND|FAIL|EXPIRE|DELETE|REJECT|WAIT(?:ING)?[_ -]?LIST/i.test(String(status ?? ''))))
++          .map(row => {
++            const clientIds = [this.readNestedId(this.readRecord(row.client)),
++              this.readString(row.clientId), this.readString(row.client_id)].filter(Boolean);
++            const exerciseIds = [this.readString(row.exerciseId),
++              this.readNestedId(this.readRecord(row.exercise))].filter(Boolean);
++            const bookingIds = [this.readString(row.id), this.readString(row.bookingId)].filter(Boolean);
++            const clientId = clientIds[0], bookingId = bookingIds[0];
++            return clientId && bookingId && bookingId !== clientId
++              && clientIds.every(value => value === clientId)
++              && bookingIds.every(value => value === bookingId)
++              && exerciseIds.every(value => value === id)
++              ? { ...row, [activeBookingId]: bookingId } : row;
++          });
++      } catch {
++        // Preserve the legacy display fallback, which cannot supply active booking evidence.
++      }
++    }
++
+@@ -577,2 +618,2 @@ export class VivaTournamentsService {
+-      // Discover closed-only dates too; individual exercises are still filtered below.
+-      new Set([...this.exerciseTypeIds, CLOSED_EXERCISE_TYPE_ID])
++      // Discover closed and corporate dates too; filter individual exercises below.
++      new Set([...this.exerciseTypeIds, CLOSED_EXERCISE_TYPE_ID, CORPORATE_EXERCISE_TYPE_ID])
+@@ -611 +652 @@ export class VivaTournamentsService {
+-    const execute = async (): Promise<unknown> => {
++    const execute = async (signal?: AbortSignal): Promise<unknown> => {
+@@ -617 +658 @@ export class VivaTournamentsService {
+-        signal: this.buildAbortSignal()
++        signal: signal ?? this.buildAbortSignal()
+@@ -630,0 +672 @@ export class VivaTournamentsService {
++        timeoutMs: this.requestTimeoutMs,
+@@ -743 +785,6 @@ export class VivaTournamentsService {
+-    if (!isClosedCorporateTournament && !this.isTournamentExercise(name, exerciseType)) {
++    const corporateDirectionName = (this.readDisplayName(direction) ?? '')
++      .trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
++    const isCorporateTournament =
++      exerciseType.id === CORPORATE_EXERCISE_TYPE_ID
++      && CORPORATE_TOURNAMENT_DIRECTION_NAMES.has(corporateDirectionName);
++    if (!isClosedCorporateTournament && !isCorporateTournament && !this.isTournamentExercise(name, exerciseType)) {
+@@ -852 +899 @@ export class VivaTournamentsService {
+-      ...(isClosedCorporateTournament ? { isPublic: false } : {}),
++      ...(isClosedCorporateTournament || isCorporateTournament ? { isPublic: false } : {}),
+@@ -1074,3 +1121,2 @@ export class VivaTournamentsService {
+-  private resolveParticipants(exercise: VivaRawRecord): TournamentParticipant[] {
+-    const participants: TournamentParticipant[] = [];
+-    const seen = new Set<string>();
++  private resolveParticipants(exercise: VivaRawRecord): MediaRecoveryParticipant[] {
++    const participants = new Map<string, MediaRecoveryParticipant>();
+@@ -1115 +1161 @@ export class VivaTournamentsService {
+-        this.collectParticipantsFromValue(source[key], participants, seen);
++        this.collectParticipantsFromValue(source[key], participants);
+@@ -1119 +1165 @@ export class VivaTournamentsService {
+-    return participants;
++    return [...participants.values()];
+@@ -1124,2 +1170 @@ export class VivaTournamentsService {
+-    participants: TournamentParticipant[],
+-    seen: Set<string>
++    participants: Map<string, MediaRecoveryParticipant>
+@@ -1128 +1173 @@ export class VivaTournamentsService {
+-      value.forEach((entry) => this.pushParticipant(entry, participants, seen));
++      value.forEach((entry) => this.pushParticipant(entry, participants));
+@@ -1158 +1203 @@ export class VivaTournamentsService {
+-        this.collectParticipantsFromValue(record[key], participants, seen);
++        this.collectParticipantsFromValue(record[key], participants);
+@@ -1162 +1207 @@ export class VivaTournamentsService {
+-    this.pushParticipant(record, participants, seen);
++    this.pushParticipant(record, participants);
+@@ -1167,2 +1212 @@ export class VivaTournamentsService {
+-    participants: TournamentParticipant[],
+-    seen: Set<string>
++    participants: Map<string, MediaRecoveryParticipant>
+@@ -1176,2 +1220,6 @@ export class VivaTournamentsService {
+-    if (seen.has(key)) {
+-      return;
++    const previous = participants.get(key);
++    if (!previous) {
++      participants.set(key, participant);
++    } else if (participant.vivaBookingId && participant.id && participant.id === previous.id && !previous.vivaBookingId) {
++      previous.vivaBookingId = participant.vivaBookingId;
++      previous.paymentStatus = participant.paymentStatus;
+@@ -1179,3 +1226,0 @@ export class VivaTournamentsService {
+-
+-    seen.add(key);
+-    participants.push(participant);
+@@ -1184 +1229 @@ export class VivaTournamentsService {
+-  private toParticipant(value: unknown): TournamentParticipant | null {
++  private toParticipant(value: unknown): MediaRecoveryParticipant | null {
+@@ -1200 +1245,5 @@ export class VivaTournamentsService {
+-    const paymentStatus = this.resolveParticipantPaymentStatus(record);
++    const vivaBookingId = record[activeBookingId];
++    const settlement = this.readRecord(record.bookingSettlement);
++    const paid = vivaBookingId && record.settled === true && settlement?.status === 'PAID'
++      && settlement.outstanding === 0;
++    const paymentStatus = paid ? 'PAID' : this.resolveParticipantPaymentStatus(record);
+@@ -1201,0 +1251 @@ export class VivaTournamentsService {
++      ...(vivaBookingId ? { vivaBookingId } : {}),
 diff --git a/src/messenger/messenger.controller.ts b/src/messenger/messenger.controller.ts
 index 08481f09bcc2ececeeddb23c179abf0cc02a695a..52038660d25a484b7188338f9635ab442807c24a 100644
 --- a/src/messenger/messenger.controller.ts
@@ -3954,6 +5166,31 @@ index d2060c926df0b6da95c925acfb28dfc4a331a858..97893ab70bae10e7f34bf7a390552ae2
 +        ...(typeof source['mediaScope'] === 'string' ? { mediaScope: source['mediaScope'] } : {})
 @@ -2380,0 +2404 @@ export class MessengerService implements OnModuleInit, OnApplicationBootstrap, O
 +      /^cup-media:v1:[A-Za-z0-9_-]+\.[a-f0-9]{64}$/.test(normalizedUrl) ||
+diff --git a/src/support/dto/confirm-max-station-contact.dto.ts b/src/support/dto/confirm-max-station-contact.dto.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b70fa2970c0e9c9e93aada39a3df71848ab90081
+--- /dev/null
++++ b/src/support/dto/confirm-max-station-contact.dto.ts
+@@ -0,0 +1,19 @@
++import { IsString, Matches } from 'class-validator';
++
++export class ConfirmMaxStationContactDto {
++  @IsString()
++  @Matches(/^[1-9]\d{0,18}$/)
++  externalUserId!: string;
++
++  @IsString()
++  @Matches(/^[1-9]\d{0,18}$/)
++  externalChatId!: string;
++
++  @IsString()
++  @Matches(/^max-contact-[a-f0-9]{64}$/)
++  externalMessageId!: string;
++
++  @IsString()
++  @Matches(/^[1-9]\d{10,14}$/)
++  phone!: string;
++}
 diff --git a/src/support/legacy-max-custody.ts b/src/support/legacy-max-custody.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..181223501fbdbf085af9c0c6544639aeec05f229
@@ -5206,31 +6443,6 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..30e87b4a9bc0f83deea49c4b81735bbf
 @@ -971 +1441 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -    return this.maxOperation(async () => !!await this.collection<SupportOutboxCommand>(target, 'outbox').findOne({ id,
 +    return this.maxOperation(async () => !!await this.collection<SupportOutboxCommand>(target, 'outbox').findOne({ id, ...maxOutboxEligible(),
-diff --git a/src/support/dto/confirm-max-station-contact.dto.ts b/src/support/dto/confirm-max-station-contact.dto.ts
-new file mode 100644
-index 0000000000000000000000000000000000000000..b70fa2970c0e9c9e93aada39a3df71848ab90081
---- /dev/null
-+++ b/src/support/dto/confirm-max-station-contact.dto.ts
-@@ -0,0 +1,19 @@
-+import { IsString, Matches } from 'class-validator';
-+
-+export class ConfirmMaxStationContactDto {
-+  @IsString()
-+  @Matches(/^[1-9]\d{0,18}$/)
-+  externalUserId!: string;
-+
-+  @IsString()
-+  @Matches(/^[1-9]\d{0,18}$/)
-+  externalChatId!: string;
-+
-+  @IsString()
-+  @Matches(/^max-contact-[a-f0-9]{64}$/)
-+  externalMessageId!: string;
-+
-+  @IsString()
-+  @Matches(/^[1-9]\d{10,14}$/)
-+  phone!: string;
-+}
 diff --git a/src/support/support.controller.ts b/src/support/support.controller.ts
 index ab98ee736e9d3d4bee3c549ce9f72e9175340ae7..5e42389368117bb9cc15446238714dcbdd0b9c3c 100644
 --- a/src/support/support.controller.ts
@@ -6212,92 +7424,3 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..e13ef9dfb62b02298a154a8d49615c55
 @@ -5523 +6042 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    client: SupportClientProfile | undefined,
 +    client: SupportDialogSummaryClient | undefined,
-diff --git a/src/integrations/viva/viva-request-governor.service.ts b/src/integrations/viva/viva-request-governor.service.ts
-index 92365a6b..b1c235f4 100644
---- a/src/integrations/viva/viva-request-governor.service.ts
-+++ b/src/integrations/viva/viva-request-governor.service.ts
-@@ -9 +9,2 @@ export interface VivaGovernedRequestOptions<T> {
--  execute: () => Promise<T>;
-+  timeoutMs?: number;
-+  execute: (signal: AbortSignal) => Promise<T>;
-@@ -34,0 +36,7 @@ export class VivaCircuitOpenError extends Error {
-+export class VivaRequestTimeoutError extends Error {
-+  constructor(readonly timeoutMs: number) {
-+    super(`Viva request timeout after ${timeoutMs}ms`);
-+    this.name = 'VivaRequestTimeoutError';
-+  }
-+}
-+
-@@ -39,0 +48,4 @@ export class VivaRequestGovernorService {
-+  private readonly requestTimeoutMs = this.readPositiveNumberEnv(
-+    'VIVA_END_USER_TIMEOUT_MS',
-+    5000
-+  );
-@@ -55 +67 @@ export class VivaRequestGovernorService {
--      return options.execute();
-+      return this.executeWithDeadline(options);
-@@ -65 +77 @@ export class VivaRequestGovernorService {
--    const request = options.execute()
-+    const request = this.executeWithDeadline(options)
-@@ -75 +87,3 @@ export class VivaRequestGovernorService {
--        this.inFlight.delete(key);
-+        if (this.inFlight.get(key) === request) {
-+          this.inFlight.delete(key);
-+        }
-@@ -81,0 +96,21 @@ export class VivaRequestGovernorService {
-+  private executeWithDeadline<T>(options: VivaGovernedRequestOptions<T>): Promise<T> {
-+    const configuredTimeoutMs = Number.isFinite(options.timeoutMs) && Number(options.timeoutMs) >= 1
-+      ? Number(options.timeoutMs)
-+      : this.requestTimeoutMs;
-+    const timeoutMs = Math.max(1, Math.min(Math.floor(configuredTimeoutMs), 2_147_483_647));
-+    const controller = new AbortController();
-+    let timer: ReturnType<typeof setTimeout>;
-+    const bounded = new Promise<T>((resolve, reject) => {
-+      timer = setTimeout(() => {
-+        const error = new VivaRequestTimeoutError(timeoutMs);
-+        // Settle the shared operation even when execute ignores cancellation.
-+        reject(error);
-+        controller.abort(error);
-+      }, timeoutMs);
-+      // Defer execution until run() has registered the shared promise. This also
-+      // turns synchronous throws into ordinary failures with the same cleanup.
-+      Promise.resolve().then(() => options.execute(controller.signal)).then(resolve, reject);
-+    });
-+    return bounded.finally(() => clearTimeout(timer));
-+  }
-+
-diff --git a/src/integrations/viva/viva-tournaments.service.ts b/src/integrations/viva/viva-tournaments.service.ts
-index e4dd2956..68899c42 100644
---- a/src/integrations/viva/viva-tournaments.service.ts
-+++ b/src/integrations/viva/viva-tournaments.service.ts
-@@ -32,0 +33,6 @@ const CLOSED_EXERCISE_TYPE_ID = '840';
-+const CORPORATE_EXERCISE_TYPE_ID = '2349';
-+const CORPORATE_TOURNAMENT_DIRECTION_NAMES = new Set([
-+  'вск турнир',
-+  'предприниматели-патриоты турнир',
-+  'пулково турнир'
-+]);
-@@ -577,2 +583,2 @@ export class VivaTournamentsService {
--      // Discover closed-only dates too; individual exercises are still filtered below.
--      new Set([...this.exerciseTypeIds, CLOSED_EXERCISE_TYPE_ID])
-+      // Discover closed and corporate dates too; filter individual exercises below.
-+      new Set([...this.exerciseTypeIds, CLOSED_EXERCISE_TYPE_ID, CORPORATE_EXERCISE_TYPE_ID])
-@@ -611 +617 @@ export class VivaTournamentsService {
--    const execute = async (): Promise<unknown> => {
-+    const execute = async (signal?: AbortSignal): Promise<unknown> => {
-@@ -617 +623 @@ export class VivaTournamentsService {
--        signal: this.buildAbortSignal()
-+        signal: signal ?? this.buildAbortSignal()
-@@ -630,0 +637 @@ export class VivaTournamentsService {
-+        timeoutMs: this.requestTimeoutMs,
-@@ -743 +750,6 @@ export class VivaTournamentsService {
--    if (!isClosedCorporateTournament && !this.isTournamentExercise(name, exerciseType)) {
-+    const corporateDirectionName = (this.readDisplayName(direction) ?? '')
-+      .trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
-+    const isCorporateTournament =
-+      exerciseType.id === CORPORATE_EXERCISE_TYPE_ID
-+      && CORPORATE_TOURNAMENT_DIRECTION_NAMES.has(corporateDirectionName);
-+    if (!isClosedCorporateTournament && !isCorporateTournament && !this.isTournamentExercise(name, exerciseType)) {
-@@ -852 +864 @@ export class VivaTournamentsService {
--      ...(isClosedCorporateTournament ? { isPublic: false } : {}),
-+      ...(isClosedCorporateTournament || isCorporateTournament ? { isPublic: false } : {}),

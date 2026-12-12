@@ -1,14 +1,20 @@
+import { TournamentCheckoutService } from './tournament-checkout.service';
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
   Get,
+  ForbiddenException,
+  Header,
+  Optional,
   Param,
   Patch,
   Post,
   Query,
   Req,
-  Res
+  Res,
+  ServiceUnavailableException
 } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
@@ -33,6 +39,9 @@ import {
 import { TournamentResultsExportService } from './tournament-results-export.service';
 import { TournamentsVivaStatusSyncService } from './tournaments-viva-status-sync.service';
 import { TournamentsService } from './tournaments.service';
+import { TournamentServerBookingService } from './tournament-server-booking.service';
+import type { TournamentServerBookingView } from './tournament-server-booking';
+import type { TournamentLevelAdmissionReport, TournamentLevelDecision } from './tournament-level-admission';
 
 @Controller('tournaments')
 @Roles(
@@ -46,7 +55,9 @@ export class TournamentsController {
   constructor(
     private readonly tournamentsService: TournamentsService,
     private readonly vivaStatusSyncService: TournamentsVivaStatusSyncService,
-    private readonly tournamentResultsExportService: TournamentResultsExportService
+    private readonly tournamentResultsExportService: TournamentResultsExportService,
+    @Optional() private readonly serverBookingService?: TournamentServerBookingService,
+    @Optional() private readonly checkoutService?: TournamentCheckoutService
   ) {}
 
   @Get()
@@ -131,6 +142,29 @@ export class TournamentsController {
     return this.tournamentsService.refreshVivaTournamentSnapshotAdminDay(body?.date, user);
   }
 
+  @Get(':exerciseId/mechanics-roster')
+  @Roles()
+  @Header('Cache-Control', 'private, no-store')
+  getMechanicsRoster(@Param('exerciseId') exerciseId: string, @Req() request: Request) {
+    return this.readMechanicsRoster(exerciseId, request, false);
+  }
+
+  @Post(':exerciseId/mechanics-roster')
+  @Roles()
+  @Header('Cache-Control', 'private, no-store')
+  refreshMechanicsRoster(@Param('exerciseId') exerciseId: string, @Req() request: Request) {
+    return this.readMechanicsRoster(exerciseId, request, true);
+  }
+
+  private readMechanicsRoster(exerciseId: string, request: Request, refresh: boolean) {
+    return this.tournamentsService.getVivaMechanicsRoster({
+      exerciseId,
+      refresh,
+      authorizationHeader: this.pickString(request.headers.authorization),
+      tenantKeyHeader: this.pickString(request.headers['x-padlhub-tenant-key'])
+    });
+  }
+
   @Post('snapshot/admin-refresh-range')
   @Permissions('tournaments:write')
   @Roles()
@@ -191,6 +225,16 @@ export class TournamentsController {
     return this.tournamentsService.findCustomById(id, user);
   }
 
+  /** Read-only: v2 level decision for everyone already on the roster (incl. Viva-synced bookings). */
+  @Get('custom/:id/level-admission-report')
+  @Permissions('tournaments:read')
+  getLevelAdmissionReport(
+    @Param('id') id: string,
+    @CurrentUser() user?: RequestUser
+  ): Promise<TournamentLevelAdmissionReport> {
+    return this.tournamentsService.getLevelAdmissionReport(id, user);
+  }
+
   @Patch('custom/:id')
   @Permissions('tournaments:write')
   updateCustom(
@@ -238,15 +282,67 @@ export class TournamentsController {
     @Req() request: Request,
     @CurrentUser() user?: RequestUser
   ): Promise<{
-    status: 'NONE' | 'REGISTERED' | 'WAITLIST';
+    status: 'NONE' | 'REGISTERED' | 'WAITLIST' | 'PAYMENT_PENDING';
+    bookingId?: string;
     placeNumber?: number;
     waitlistNumber?: number;
     canRegister: boolean;
     canCancel: boolean;
     message: string;
+    levelDecision?: TournamentLevelDecision;
   }> {
     const client = await this.resolveLkClient(request, user);
-    return this.tournamentsService.getPublicRegistrationByTournamentRef(id, client.phone);
+    const registration = await this.tournamentsService.getPublicRegistrationByTournamentRef(id, client.phone, client);
+    if (registration.status !== 'NONE' || !registration.canRegister) return registration;
+    // Existing registrations are never re-evaluated; only a new registration is gated.
+    const levelDecision = await this.tournamentsService.getLevelDecisionByTournamentRef(
+      id,
+      this.pickString(request.headers.authorization),
+      client
+    );
+    if (levelDecision.enforced && !levelDecision.allowed) {
+      return { ...registration, canRegister: false, message: levelDecision.message, levelDecision };
+    }
+    return { ...registration, levelDecision };
+  }
+
+  /**
+   * Server level decision for the authenticated LK player. Consumed by LK1 before checkout and by
+   * server gateways (Node-RED subscription bookings) before a booking is created. Level, range and
+   * tolerance are never accepted from the caller.
+   */
+  @Get(':id/level-decision')
+  @Roles()
+  getMyLevelDecision(
+    @Param('id') id: string,
+    @Req() request: Request
+  ): Promise<TournamentLevelDecision & { tournamentId: string }> {
+    return this.tournamentsService.getLevelDecisionByTournamentRef(
+      id,
+      this.pickString(request.headers.authorization)
+    );
+  }
+
+  /**
+   * Server-owned booking (TOURNAMENT_SERVER_BOOKING_MODE=enabled, level mode enforce): CUP
+   * decides, books in Viva and issues the payment. Requires `Idempotency-Key`. Disabled by default.
+   */
+  @Post(':id/server-booking')
+  @Roles()
+  joinWithServerBooking(@Param('id') id: string, @Req() request: Request): Promise<TournamentServerBookingView> {
+    if (!this.serverBookingService) throw new ServiceUnavailableException({ code: 'SERVER_BOOKING_DISABLED' });
+    return this.serverBookingService.join(
+      id,
+      this.pickString(request.headers.authorization),
+      this.pickString(request.headers['idempotency-key'])
+    );
+  }
+
+  @Get(':id/server-booking')
+  @Roles()
+  getServerBookingStatus(@Param('id') id: string, @Req() request: Request): Promise<TournamentServerBookingView> {
+    if (!this.serverBookingService) throw new ServiceUnavailableException({ code: 'SERVER_BOOKING_DISABLED' });
+    return this.serverBookingService.status(id, this.pickString(request.headers.authorization));
   }
 
   @Post(':id/register')
@@ -276,6 +372,7 @@ export class TournamentsController {
 
     const outcome = await this.tournamentsService.registerPublicParticipantByTournamentRef(id, {
       trustedIdentity: client,
+      clientId: client.clientId,
       name: client.name || client.phone,
       phone: client.phone,
       levelLabel: client.levelLabel,
@@ -298,7 +395,143 @@ export class TournamentsController {
     message: string;
   }> {
     const client = await this.resolveLkClient(request, user);
-    return this.tournamentsService.cancelPublicRegistrationByTournamentRef(id, client.phone);
+    return this.tournamentsService.cancelPublicRegistrationByTournamentRef(id, client.phone, client);
+  }
+
+  @Post(':id/checkout')
+  @Roles()
+  checkout(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.checkout(id, this.pickString(request.headers.authorization), body,
+      this.pickString(request.headers['idempotency-key']));
+  }
+
+  @Post(':id/checkout/reconcile')
+  @Roles()
+  checkoutStatus(@Param('id') id: string, @Req() request: Request, @Body() body?: Record<string, unknown>) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    const auth = this.pickString(request.headers.authorization);
+    if (body && Object.prototype.hasOwnProperty.call(body, 'residency7291BookingId')) {
+      if (body.cancelledBookingId !== undefined) throw new BadRequestException();
+      return this.checkoutService.reconcileResidency7291(id, auth, body.residency7291BookingId);
+    }
+    return this.checkoutService.reconcile(id, auth, body?.cancelledBookingId);
+  }
+
+  @Post(':id/residency-7291/quote')
+  @Header('Cache-Control', 'private, no-store')
+  @Roles()
+  quoteResidency7291(@Param('id') id: string, @Body('clientSubscriptionId') clientSubscriptionId: unknown, @Req() request: Request) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.quoteResidency7291(id, clientSubscriptionId, this.pickString(request.headers.authorization));
+  }
+
+  @Post(':id/residency-7291')
+  @Roles()
+  residency7291(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.residency7291(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']), body);
+  }
+
+  @Get('residency-fpr-exceptions')
+  @Permissions('tournaments:read')
+  listFprExceptions(@Query('after') after: string | undefined, @CurrentUser() user?: RequestUser) {
+    if (user?.authSource !== 'token' || !user.id) throw new ForbiddenException();
+    return this.tournamentsService.listFprExceptions(user, after ?? '');
+  }
+
+  @Get(':exerciseId/residency-fpr-exception')
+  @Permissions('tournaments:read')
+  getFprException(@Param('exerciseId') exerciseId: string, @Query('tournamentId') tournamentId: string | undefined,
+    @CurrentUser() user?: RequestUser) {
+    if (user?.authSource !== 'token' || !user.id) throw new ForbiddenException();
+    return this.tournamentsService.readFprException(exerciseId, user, tournamentId);
+  }
+
+  @Patch(':exerciseId/residency-fpr-exception')
+  @Permissions('tournaments:write')
+  setFprException(@Param('exerciseId') exerciseId: string, @Body() body: Record<string, unknown>,
+    @Query('tournamentId') tournamentId: string | undefined, @CurrentUser() user?: RequestUser) {
+    if (user?.authSource !== 'token' || !user.id) throw new ForbiddenException();
+    return this.tournamentsService.writeFprException(exerciseId, user, body, tournamentId);
+  }
+
+  @Post(':id/residency-fpr-v5/admit')
+  @Roles()
+  admitFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.residencyFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']),
+      this.pickString(request.headers['x-fpr-compatibility-digest']), body);
+  }
+
+  @Post(':id/residency-fpr-v5/quote')
+  @Header('Cache-Control', 'no-store')
+  @Roles()
+  quoteFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.residencyFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']),
+      this.pickString(request.headers['x-fpr-compatibility-digest']), body, false, true);
+  }
+
+  @Post(':id/residency-fpr-v5/dispatch')
+  @Roles()
+  dispatchFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.dispatchFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']),
+      this.pickString(request.headers['x-fpr-compatibility-digest']), body);
+  }
+
+  @Get(':id/residency-fpr-v5/status')
+  @Header('Cache-Control', 'no-store')
+  @Roles()
+  reconcileFprV5(@Param('id') id: string, @Req() request: Request,
+    @Query('operationId') operationId: unknown, @Query('clientSubscriptionId') clientSubscriptionId: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.reconcileFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']), { operationId, clientSubscriptionId });
+  }
+
+  @Post(':id/residency-fpr-v5/withdraw')
+  @Roles()
+  withdrawFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.residencyFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']), undefined, body, true);
+  }
+
+  @Post(':id/subscription-admission/abort')
+  @Roles()
+  abortSubscriptionAdmission(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.abortSubscription(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']), body);
+  }
+
+  @Post(':id/subscription-admission/copay')
+  @Roles()
+  recordSubscriptionCopay(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.completeSubscription(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']), body, true);
+  }
+
+  @Post(':id/subscription-admission/complete')
+  @Roles()
+  completeSubscriptionAdmission(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.completeSubscription(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']), body);
+  }
+
+  @Post(':id/subscription-admission')
+  @Roles()
+  subscriptionAdmission(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.subscriptionAdmission(id, this.pickString(request.headers.authorization), body);
   }
 
   @Post(':exerciseId/custom-energy-checkout')
@@ -404,6 +637,7 @@ export class TournamentsController {
     participant?: { status?: string };
   }): {
     status: 'NONE' | 'REGISTERED' | 'WAITLIST';
+    code: string;
     canRegister: boolean;
     canCancel: boolean;
     message: string;
@@ -421,6 +655,7 @@ export class TournamentsController {
           : 'NONE';
     return {
       status,
+      code: outcome.code,
       canRegister: status === 'NONE' && outcome.ok !== false,
       canCancel: status !== 'NONE',
       message: outcome.message
@@ -431,7 +666,7 @@ export class TournamentsController {
     request: Request,
     _user?: RequestUser,
     _body?: Record<string, unknown>
-  ): Promise<{ name: string; phone: string; levelLabel?: string }> {
+  ) {
     return this.tournamentsService.resolveTrustedLkRegistrationClient(
       this.pickString(request.headers.authorization)
     );

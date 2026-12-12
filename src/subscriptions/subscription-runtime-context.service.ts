@@ -59,6 +59,21 @@ export interface SubscriptionRuntimeIdentity {
   clientRefHash: string;
 }
 
+export interface ResidencyBookingContextResult {
+  schemaVersion: 1;
+  contextKind: 'RESIDENCY_BOOKING_CONTEXT';
+  providerProductId: string;
+  purchasedAt: string;
+  runtimeCompatibility: NonNullable<StoredSubscriptionPolicyPublication['runtimeCompatibility']>;
+  context: Omit<SubscriptionRuntimeContextResult, 'instance'> & {
+    instance: Omit<SubscriptionRuntimeContextResult['instance'], 'homeStationId'> & {
+      homeStationId: string | null;
+    };
+  };
+  observedAt: string;
+  validUntil: string;
+}
+
 @Injectable()
 export class SubscriptionRuntimeContextService {
   constructor(
@@ -69,7 +84,9 @@ export class SubscriptionRuntimeContextService {
   async resolve(
     authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto
   ): Promise<SubscriptionRuntimeContextResult> {
-    return (await this.resolveValidated(authorizationHeader, integrationToken, dto)).context;
+    this.assertEnabled();
+    const actor = await this.verifiedIdentity(authorizationHeader, integrationToken);
+    return (await this.validateOwnedInstance(await this.readOwnedInstance(actor, dto), actor)).context;
   }
 
   /** Internal identity boundary for the separately named, explicitly mutating refresh route. */
@@ -96,20 +113,81 @@ export class SubscriptionRuntimeContextService {
     if (supplied.length !== configured.length || !timingSafeEqual(supplied, configured)) {
       throw new ForbiddenException({ code: 'RESIDENCY_QUOTE_CONTEXT_FORBIDDEN' });
     }
-    const actor = await this.verifiedActor(authorizationHeader, true);
+    const actor = await this.verifiedBearerIdentity(authorizationHeader, true);
     if (actor.providerClientId !== allowedOwner) {
       throw new ForbiddenException({ code: 'RESIDENCY_QUOTE_CONTEXT_FORBIDDEN' });
     }
     return actor;
   }
 
-  async resolveResidency(
-    authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto
+  async authorizeResidencyActivationReadback(
+    authorizationHeader: string | undefined, integrationToken: string | undefined, clientSubscriptionId: string
   ) {
+    this.assertEnabled();
+    if (!this.flag('SUBSCRIPTIONS_RESIDENCY_ACTIVATION_READBACK_ENABLED')) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_ACTIVATION_READBACK_DISABLED' });
+    }
+    const actor = await this.verifiedIdentity(authorizationHeader, integrationToken, true);
+    return {
+      actor,
+      projectionExists: async () => {
+        await this.repository.connectReadOnly();
+        return this.repository.runtimeInstanceExistsForSubscription(actor.tenantId, clientSubscriptionId);
+      }
+    };
+  }
+
+  authorizeResidencyWorker(workerToken: string | undefined, providerClientId: string, readback: boolean) {
+    this.assertEnabled();
+    if (!this.flag('SUBSCRIPTIONS_RESIDENCY_WORKER_ENABLED') || !this.flag('SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED')
+      || !this.flag('SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED')
+      || (readback && !this.flag('SUBSCRIPTIONS_RESIDENCY_ACTIVATION_READBACK_ENABLED'))) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_WORKER_DISABLED' });
+    }
+    const expected = Buffer.from(process.env.SUBSCRIPTIONS_RESIDENCY_WORKER_TOKEN ?? '');
+    const supplied = Buffer.from(typeof workerToken === 'string' ? workerToken : '');
+    if (expected.length < 32 || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+      throw new UnauthorizedException({ code: 'RESIDENCY_WORKER_AUTH_REQUIRED' });
+    }
+    return this.residencyBackgroundIdentity(providerClientId);
+  }
+
+  /** For the in-process Viva reader. No caller-supplied tenant or browser identity is used. */
+  residencyBackgroundIdentity(providerClientId: string): SubscriptionRuntimeIdentity {
+    this.assertEnabled();
+    if (!this.flag('SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED') || !this.flag('SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED')) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_WORKER_DISABLED' });
+    }
+    const tenantId = this.requireConfiguredId('SUBSCRIPTIONS_RUNTIME_TENANT_ID');
+    const pepper = String(process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER ?? '');
+    if (Buffer.byteLength(pepper, 'utf8') < 32 || !ID_PATTERN.test(providerClientId)) {
+      throw new ServiceUnavailableException({ code: 'RESIDENCY_WORKER_IDENTITY_INVALID' });
+    }
+    return { tenantId, providerClientId, clientRefHash: computeSubscriptionClientRefHash({ pepper, tenantId, providerClientId }) };
+  }
+
+  async residencyWorkerProjectionExists(tenantId: string, clientSubscriptionId: string) {
+    await this.repository.connectReadOnly();
+    return this.repository.runtimeInstanceExistsForSubscription(tenantId, clientSubscriptionId);
+  }
+
+  async resolveResidency(
+    authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto,
+    readPilotObservation?: (actor: SubscriptionRuntimeIdentity, projectionExists: () => Promise<boolean>) =>
+      Promise<ResidencyBookingContextResult | null>
+  ): Promise<ResidencyBookingContextResult> {
     if (!this.flag('SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED')) {
       throw new ServiceUnavailableException({code:'RESIDENCY_BOOKING_CONTEXT_DISABLED'});
     }
-    const {context, providerProductId, publication, purchasedAt} = await this.resolveValidated(authorizationHeader, integrationToken, dto);
+    this.assertEnabled();
+    const actor = await this.verifiedIdentity(authorizationHeader, integrationToken, true);
+    const instance = await this.readOwnedInstance(actor, dto);
+    if (!instance && readPilotObservation && this.flag('SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED')) {
+      const observed = await readPilotObservation(actor, () =>
+        this.repository.runtimeInstanceExistsForSubscription(actor.tenantId, dto.clientSubscriptionId));
+      if (observed) return observed;
+    }
+    const {context, providerProductId, publication, purchasedAt} = await this.validateOwnedInstance(instance, actor);
     const compatibility = publication.runtimeCompatibility;
     if (providerProductId !== RESIDENCY_PRODUCT_ID || !compatibility
       || !residencyBookingCompatibilityMatches(context.policy, compatibility)) {
@@ -134,20 +212,16 @@ export class SubscriptionRuntimeContextService {
       observedAt:new Date(now).toISOString(),validUntil:new Date(validUntil).toISOString()};
   }
 
-  private async resolveValidated(
-    authorizationHeader: string | undefined,
-    integrationToken: string | undefined,
-    dto: SubscriptionRuntimeContextDto
-  ): Promise<{ context: SubscriptionRuntimeContextResult; providerProductId: string; publication: StoredSubscriptionPolicyPublication; purchasedAt: string }> {
-    this.assertEnabled();
-    const { tenantId, providerClientId, clientRefHash } = await this.verifiedIdentity(authorizationHeader, integrationToken);
-
+  private async readOwnedInstance({ tenantId, providerClientId }: SubscriptionRuntimeIdentity, dto: SubscriptionRuntimeContextDto) {
     await this.repository.connectReadOnly();
-    const instance = await this.repository.runtimeInstanceByProviderIdentity({
+    return this.repository.runtimeInstanceByProviderIdentity({
       tenantId,
       providerClientId,
       clientSubscriptionId: dto.clientSubscriptionId
     });
+  }
+
+  private async validateOwnedInstance(instance: StoredSubscriptionInstance | null, { clientRefHash }: SubscriptionRuntimeIdentity) {
     if (!instance || instance.clientRefHash !== clientRefHash) {
       throw new NotFoundException({
         code: 'SUBSCRIPTION_RUNTIME_CONTEXT_NOT_FOUND',
@@ -161,10 +235,16 @@ export class SubscriptionRuntimeContextService {
 
   private async verifiedIdentity(authorizationHeader?: string, integrationToken?: string, allowResidencyProfile = false): Promise<SubscriptionRuntimeIdentity> {
     this.assertIntegrationToken(integrationToken);
-    return this.verifiedActor(authorizationHeader, allowResidencyProfile);
+    return this.verifiedBearerIdentity(authorizationHeader, allowResidencyProfile);
   }
 
-  private async verifiedActor(authorizationHeader?: string, allowResidencyProfile = false): Promise<SubscriptionRuntimeIdentity> {
+  /** Used with the tournament owner's independently verified target and actor. */
+  async authorizeResidencyTournamentRead(authorizationHeader?: string): Promise<SubscriptionRuntimeIdentity> {
+    this.assertEnabled();
+    return this.verifiedBearerIdentity(authorizationHeader, true);
+  }
+
+  private async verifiedBearerIdentity(authorizationHeader?: string, allowResidencyProfile = false): Promise<SubscriptionRuntimeIdentity> {
     const tenantId = this.requireConfiguredId('SUBSCRIPTIONS_RUNTIME_TENANT_ID');
     const pepper = String(process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER ?? '');
     if (Buffer.byteLength(pepper, 'utf8') < 32) {

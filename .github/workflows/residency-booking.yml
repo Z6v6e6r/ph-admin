@@ -1,7 +1,10 @@
 name: Residency booking contracts
 on:
+  push:
+    branches: [main]
+    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'src/tournaments/**', 'test/fixtures/fprWithdrawRecoveryProcess.cjs', 'deploy/server-147/residency/**', 'package*.json', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', 'scripts/lk-test-read-broker/**', '.github/workflows/residency-booking.yml']
   pull_request:
-    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', 'scripts/lk-test-read-broker/**', '.github/workflows/residency-booking.yml']
+    paths: ['client-sdk/phab-admin-panel.js', 'src/subscriptions/**', 'src/common/observability/request-metrics.interceptor.ts', 'test/request-metrics-subscriptions.test.ts', 'src/integrations/viva/**', 'src/tournaments/**', 'test/fixtures/fprWithdrawRecoveryProcess.cjs', 'deploy/server-147/residency/**', 'package*.json', 'test/*residency*', 'test/subscriptions*', 'scripts/residency-*', 'scripts/managed-subscriptions-*', 'scripts/lk-test-read-broker/**', '.github/workflows/residency-booking.yml']
 permissions:
   contents: read
 jobs:
@@ -17,10 +20,17 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node --test test/subscriptions-benefit-editor.test.mjs
       - run: npx ts-node test/residency-booking-policy.test.ts
+      - name: Validate the Variant B FPR publication and historical boundary
+        run: npx ts-node test/residency-fpr-d1.test.ts
+      - name: Validate the Variant B FPR admission scope
+        run: npx ts-node test/residency-fpr-booking-gate.test.ts
       - run: npx ts-node test/residency-provider-sync.test.ts
       - run: npx ts-node test/residency-quote-context.test.ts
       - run: npx ts-node test/residency-financial-window.test.ts
       - run: npx ts-node test/residency-viva-reader.test.ts
+      - run: npx ts-node test/residency-7291-viva-reader.test.ts
+      - run: npx ts-node test/residency-7291-pilot.test.ts
+      - run: npx ts-node test/residency-7291-booking-review.test.ts
       - run: node --test test/managed-subscriptions-backup.test.mjs test/managed-subscriptions-indexes.test.mjs
       - name: Start isolated MongoDB replica set
         run: |
@@ -35,12 +45,29 @@ jobs:
             sleep 1
           done
           exit 1
+      - name: Validate FPR v5 admission and recovery on isolated MongoDB
+        run: node -r ts-node/register --test test/residency-fpr-v5.mongodb.test.ts
+        env:
+          R3_ISOLATED_MONGO: mongodb://127.0.0.1:27017/?replicaSet=residency_test
       - run: npx ts-node test/residency-provider-sync.mongodb.test.ts
+        env:
+          RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
+      - name: Verify root-owned activation admission with isolated MongoDB
+        run: sudo --preserve-env=RESIDENCY_TEST_MONGO_URI "$(command -v node)" node_modules/ts-node/dist/bin.js test/residency-admission-stop.mongodb.test.ts
         env:
           RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
       - run: node --test test/residency-index-maintenance.test.mjs
         env:
           RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
+      - run: npx ts-node test/residency-7291-booking-custody.mongodb.test.ts
+        env:
+          BOOKING_RECOVERY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
+      - run: |
+          npx ts-node test/residency-7291-viva-evidence.test.ts
+          npx ts-node test/residency-included-entry.mongodb.test.ts
+        env:
+          TEST_MONGODB_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
+          TEST_MONGODB_REPLICA_SET: residency_test
       - name: Stop isolated MongoDB
         if: always()
         run: docker rm -f residency-test || true

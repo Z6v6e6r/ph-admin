@@ -1983,6 +1983,14 @@ export class SubscriptionsRepository {
     await this.runtimeInstances().insertOne(document);
   }
 
+  async runtimeInstanceExistsForSubscription(tenantId: string, clientSubscriptionId: string): Promise<boolean> {
+    this.assertRuntimeContractsEnabled();
+    const row = await this.runtimeInstances().findOne({ tenantId, clientSubscriptionId }, {
+      projection: { _id: 1 }, maxTimeMS: 1000, readConcern: { level: 'majority' }, readPreference: 'primary'
+    });
+    return row !== null;
+  }
+
   async runtimePendingActivationInstances(
     afterId: string | null,
     limit: number

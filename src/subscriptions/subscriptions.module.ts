@@ -18,6 +18,7 @@ import { SubscriptionTrustedShadowAdapterService } from './subscription-trusted-
 import { SubscriptionEntitlementLifecycleService } from './subscription-entitlement-lifecycle.service';
 import { SubscriptionRuntimeContextService } from './subscription-runtime-context.service';
 import { ResidencyObservationRepository } from './residency-observation.repository';
+import { ResidencyPublicPaymentWorker } from './residency-public-payment.worker';
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
 import { ResidencyQuoteContextService } from './residency-quote-context.service';
 import { SubscriptionPolicyRegistryService } from './subscription-policy-registry.service';
@@ -57,6 +58,7 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
     SubscriptionRuntimeContextService,
     ResidencyObservationRepository,
     ResidencyProviderSyncService,
+    ResidencyPublicPaymentWorker,
     ResidencyQuoteContextService,
     SubscriptionPolicyRegistryService,
     SubscriptionActivationService,
@@ -102,6 +104,6 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
       }
     }
   ],
-  exports: [SubscriptionsRepository]
+  exports: [SubscriptionsRepository, ResidencyProviderSyncService]
 })
 export class SubscriptionsModule {}

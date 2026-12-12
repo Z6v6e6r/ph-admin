@@ -1,6 +1,7 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { MongoClient, Db } from 'mongodb';
 import { isDeepStrictEqual } from 'node:util';
+import { residencyAdmissionOpen, residencyLegacyZeroReplacementAdmitted, residencyPublicPaymentAdmitted } from './residency-admission-control';
 import { RESIDENCY_PRODUCT_ID, residencyBookingPolicyBlockers } from './residency-booking-policy';
 import { validateStoredSubscriptionPolicyPublication, validateStoredSubscriptionProviderMapping,
   validateStoredSubscriptionProjectionFence } from './subscription-runtime-contracts';
@@ -10,7 +11,7 @@ import { resolveSubscriptionSalePeriod } from './subscription-sale-period-resolv
 import { SUBSCRIPTION_RUNTIME_REQUIRED_INDEXES, subscriptionIndexMatches } from './subscriptions.repository';
 import { StoredSubscriptionPolicyPublication, StoredSubscriptionProjectionFence,
   StoredSubscriptionProviderMapping } from './subscriptions.types';
-import { residencyDigest, residencyFailure, RESIDENCY_OBSERVATION_COLLECTION,
+import { PAID_RESIDENCY_ORDER_AMOUNT_MINOR, residencyDigest, residencyFailure, RESIDENCY_OBSERVATION_COLLECTION,
   RESIDENCY_OBSERVATION_INDEXES, residencyRemainingMS, withinResidencyDeadline, StoredResidencyObservation } from './residency-provider-observation';
 
 export interface ResidencyBindingSnapshot {
@@ -60,6 +61,19 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> { await this.client?.close(); this.db = undefined; this.client = undefined; }
   protected database(): Db { if (!this.db) residencyFailure('DATABASE_NOT_CONNECTED'); return this.db; }
+
+  async read(tenantId: string, clientSubscriptionId: string, deadline: number): Promise<StoredResidencyObservation | null> {
+    await this.connect(true, deadline);
+    const timeoutMS = residencyRemainingMS(deadline);
+    return withinResidencyDeadline(() => this.database().collection<StoredResidencyObservation>(
+      RESIDENCY_OBSERVATION_COLLECTION
+    ).findOne({ tenantId, clientSubscriptionId }, {
+      projection: { _id: 0 },
+      timeoutMS,
+      readConcern: { level: 'majority' },
+      readPreference: 'primary'
+    }), deadline);
+  }
 
   async binding(tenantId: string, deadline = Date.now() + 8000): Promise<ResidencyBindingSnapshot> {
     await this.connect(false, deadline);
@@ -116,7 +130,13 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
     return { mapping, publications, fence };
   }
 
-  async persist(snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation, deadline = Date.now() + 5000): Promise<StoredResidencyObservation> {
+  async persist(
+    snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
+    deadline = Date.now() + 5000, paidOrder = false,
+    paymentAdmission: false | { funding: 'card' | 'deposit' | null } | 'deposit-readback' | 'legacy-zero-replacement' = false
+  ): Promise<StoredResidencyObservation> {
+    const publicPayment = typeof paymentAdmission === 'object' ? paymentAdmission : false;
+    const zeroReplacement = paymentAdmission === 'legacy-zero-replacement';
     const times = [observation.evidence.productObservedAt, observation.evidence.instanceObservedAt, observation.updatedAt].map(Date.parse);
     if (observation.schemaVersion !== 1 || observation.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
       || times.some(t => !Number.isFinite(t) || t > Date.now()) || Date.now() - Math.min(...times) >= 30000
@@ -139,6 +159,15 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
       };
       return isDeepStrictEqual(semantic(saved), semantic(observation));
     };
+    const samePaidPurchase = (saved: StoredResidencyObservation): boolean => {
+      const before = saved.facts;
+      const after = observation.facts;
+      return (paidOrder || zeroReplacement) && before.eligible && after.eligible
+        && saved.providerClientId === observation.providerClientId && saved.clientRefHash === observation.clientRefHash
+        && before.transactionId === after.transactionId && before.purchaseAmountMinor === after.purchaseAmountMinor
+        && before.paymentDateRaw === after.paymentDateRaw && before.acquisitionInstantNs === after.acquisitionInstantNs
+        && isDeepStrictEqual(saved.binding, observation.binding);
+    };
     let committed: StoredResidencyObservation | undefined;
     try {
       await session.withTransaction(async () => {
@@ -160,6 +189,34 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           || residencyDigest([...publications].sort((a, b) => a.policyVersion - b.policyVersion))
           !== residencyDigest([...snapshot.publications].sort((a, b) => a.policyVersion - b.policyVersion))) {
           residencyFailure('BINDING_CHANGED');
+        }
+        if (publicPayment || zeroReplacement) {
+          const projectorEnabled = ['SUBSCRIPTIONS_INSTANCE_PROJECTOR_CONTRACTS_ENABLED',
+            'SUBSCRIPTIONS_INSTANCE_PROJECTOR_READINESS_ENABLED'].some(name =>
+            /^(true|1|yes)$/i.test((process.env[name] ?? '').trim()));
+          const checkpoint = await db.collection('subscription_instance_projector_checkpoints').findOne({
+            tenantId: observation.tenantId, providerProductId: RESIDENCY_PRODUCT_ID
+          }, { session, projection: { _id: 1 } });
+          if (projectorEnabled || snapshot.fence.lastProjectorReconciliationDigest !== null || checkpoint) {
+            residencyFailure('PUBLIC_PROJECTOR_STATE');
+          }
+        }
+        if (paidOrder || zeroReplacement) {
+          const anotherInstance = await observations.findOne({
+            tenantId: identity.tenantId, clientSubscriptionId: { $ne: identity.clientSubscriptionId },
+            'facts.transactionId': observation.facts.transactionId
+          }, { session, projection: { _id: 1 } });
+          if (anotherInstance) residencyFailure('ACTIVATION_TRANSACTION_ALREADY_BOUND');
+          if (existing && samePaidPurchase(existing)) {
+            committed = existing;
+            return;
+          }
+        }
+        if (zeroReplacement) {
+          const projected = await db.collection('subscription_instances').findOne({
+            tenantId: identity.tenantId, clientSubscriptionId: identity.clientSubscriptionId
+          }, { session, projection: { _id: 1 } });
+          if (existing || projected) residencyFailure('OBSERVATION_CHANGED');
         }
         const resolution = resolveSubscriptionSalePeriod({ purchasedAt: observation.facts.purchasedAt,
           publications: snapshot.publications });
@@ -192,6 +249,27 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
         validateStoredSubscriptionProviderMapping(nextMapping); validateStoredSubscriptionProjectionFence(nextFence);
         const next = { ...observation, revision: (existing?.revision ?? 0) + 1,
           createdAt: existing?.createdAt ?? observation.createdAt };
+        // Keep exact replays and existing denials/refunds usable. Check again on
+        // each MongoDB transaction attempt, immediately before its first write.
+        if (observation.facts.eligible && (publicPayment && !publicPayment.funding
+          || paymentAdmission === 'deposit-readback' && existing?.facts.eligible !== true)) {
+          residencyFailure('ADMISSION_STOPPED');
+        }
+        const depositFunded = publicPayment && publicPayment.funding === 'deposit';
+        const newPublicPayment = (!existing || depositFunded) && publicPayment && paidOrder && observation.facts.eligible
+          && observation.facts.paymentStatus === 'PAID'
+          && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
+        if ((zeroReplacement || !existing || observation.facts.eligible)
+          && !await withinResidencyDeadline(() => zeroReplacement
+            ? residencyLegacyZeroReplacementAdmitted(observation) : newPublicPayment
+            ? residencyPublicPaymentAdmitted({
+              tenantId: observation.tenantId, providerClientId: observation.providerClientId,
+              providerTransactionId: observation.facts.transactionId, clientSubscriptionId: observation.clientSubscriptionId
+            }, { phase: 'persist', activeFrom: observation.facts.activeFrom,
+              policyDigest: observation.binding.policyDigest, depositFunded })
+            : residencyAdmissionOpen(), deadline)) {
+          residencyFailure('ADMISSION_STOPPED');
+        }
         const m = await db.collection('subscription_provider_mappings').replaceOne(
           { mappingId: snapshot.mapping.mappingId, revision: snapshot.mapping.revision }, nextMapping, { session });
         const f = await db.collection('subscription_projection_fences').replaceOne(

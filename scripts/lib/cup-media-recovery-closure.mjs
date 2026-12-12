@@ -22,16 +22,37 @@ export const MEDIA_RECOVERY_SOURCES = Object.freeze([
 ]);
 const modules = MEDIA_RECOVERY_SOURCES.filter(p => p.startsWith('src/')).map(p => p.slice(4, -3));
 const sdk = ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js'];
-// The media recovery deliberately retains its reviewed historical SDK. Main also
-// contains independently reviewed UI changes. The dialog CSV correction applies
-// to both SDKs. Only the exact reviewed SDKs may be paired with the recovery SDK.
-export const MEDIA_RECOVERY_SDK_SHA256 = '649fa97a3b42cee1422e25aec35bfad0ea7d0cdaf113886ec68b7a88e75e5a83';
+// The media recovery deliberately retains its reviewed historical SDK. This derivative composes
+// main's reviewed UI with the DIRECTION candidate and reproduces the serving floor's panel bundle
+// byte-for-byte (6389c79a...), so the recovery pin follows the composed floor bundle instead of
+// main's newer-only UI build. Only the exact reviewed SDKs may be paired with the recovery SDK.
+export const MEDIA_RECOVERY_SDK_SHA256 = '6389c79a0727d87d9f596695d7d4de2761dec1e615fbafdf9ad5a81dcacbce79';
 export const MEDIA_FPR_CANDIDATE_SDK_SHA256 = '3eec0814027643f0c26e15ad68d2f0e9d530eb5688b37ce2b39562eecbed9a65';
+// Source #119 adds canonical level controls. The support recovery SDK remains byte-for-byte historical.
+export const MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256 = 'a8b2ed6c78ebd1c71c53b7e1a70e9dff959d408632a05e13f4afadbd8e329542';
+// The reviewed staff-rating journal changes the candidate SDK only. Recovery keeps the historical SDK.
+export const MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256 = '7290b3cc35883e93981aa6452290c5b8b07a7600b2f1dc97f48ab32cff2a3426';
+// Station-scoped rating edits add the acting station to the candidate SDK only.
+export const MEDIA_CUP_LEVEL_STATION_CANDIDATE_SDK_SHA256 = '8eeb4c8d6f3ddf26ddb85c8a300065ccd6520468e9aceefa20d0a3bcfa5a1257';
+// The tournament mechanics roster updates only the candidate SDK display.
+export const MEDIA_CUP_MECHANICS_ROSTER_CANDIDATE_SDK_SHA256 = '49c9a53ba18a04010f4ff9b9c16b949126dbd0a3f445eb00fca7994d1292c06e';
+// The 147 release preserves the already deployed tournament scale overlay.
+const MEDIA_CUP_147_MECHANICS_ROSTER_SDK_SHA256 = '10ab675d206af455ec0e91bae1fe5c6e5326909a4e910b32f6d5ad6fc6cdc532';
+// Viva selection opens the current CUP rating in the candidate SDK.
+const MEDIA_CUP_VIVA_RATING_CARD_SDK_SHA256 = '8608e0052bbadd80b40825b1a907e57525e1e78c7298906134a3f135eadedae3';
+// Reviewed #230 combines the server-147 location settings with the FPR exception editor.
+export const MEDIA_FPR_V5_CANDIDATE_SDK_SHA256 = 'f4ce208352c4b09d1aa5861eda646436dedb675bbed126a171b6d8c678f9fe3c';
+const MEDIA_LOCATION_COURTS_147_SDK_SHA256 = 'a80b3f3af64e1cc211f0f774310575ab9be35a2acb5bcd5f691ce3fe8b492663';
+// The RBAC role editor renders the live permission catalog; the support recovery SDK stays historical.
+const MEDIA_CUP_RBAC_CATALOG_CANDIDATE_SDK_SHA256 = 'f1e4b38095d38bee2caf4ad5f09609b8797e99f7d1aaf87d12d78b06c4de93e8';
 export const MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256 = '51282022b440ac642a397b930cda2fac9b094f3dc743516014412d90290c5df8';
 export const MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256 = '4766b09de2c2171a5554840d23911f28727b7de55babb069a63126a1168fac2f';
 export const MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256 = 'e111fd00a67e8f67590b9e4ea850526a5537f7c324cdbd3608c1637192be63ee';
 export const MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256 = 'a71ea120ded8c3013f74047ab2df4efea5f75c0d16416de87f0433651f1a3423';
 export const MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256 = 'b42e553738b9b9fefce26d17d6e420241b8a27f843d0d3f268c1ca3b46f37af8';
+// This DIRECTION candidate composes the LEVEL admin panel with the gift-certificate delta, so its
+// combined SDK is a new reviewed hash; the historical recovery SDK stays pinned separately.
+export const MEDIA_CUP_LEVEL_DIRECTION_CANDIDATE_SDK_SHA256 = 'e91a58064bfaf743321ea7ab5a270686e1d2069d16ae440ab16cf629bd8678b0';
 const digest = body => createHash('sha256').update(body).digest('hex');
 
 export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recoverySha256) {
@@ -40,11 +61,21 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
     assert.ok([
       MEDIA_RECOVERY_SDK_SHA256,
       MEDIA_FPR_CANDIDATE_SDK_SHA256,
+      MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256,
+      MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256,
+      MEDIA_CUP_LEVEL_STATION_CANDIDATE_SDK_SHA256,
+      MEDIA_CUP_MECHANICS_ROSTER_CANDIDATE_SDK_SHA256,
+      MEDIA_CUP_147_MECHANICS_ROSTER_SDK_SHA256,
+      MEDIA_CUP_VIVA_RATING_CARD_SDK_SHA256,
+      MEDIA_LOCATION_COURTS_147_SDK_SHA256,
+      MEDIA_CUP_RBAC_CATALOG_CANDIDATE_SDK_SHA256,
+      MEDIA_FPR_V5_CANDIDATE_SDK_SHA256,
       MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256,
       MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256,
       MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256,
       MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256,
-      MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256
+      MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256,
+      MEDIA_CUP_LEVEL_DIRECTION_CANDIDATE_SDK_SHA256
     ].includes(candidateSha256), 'Unreviewed candidate SDK drift');
     return;
   }
@@ -87,7 +118,7 @@ export function verifyMediaRecoverySources(source, derived, changed) {
   for (const name of changed) {
     const candidate = fs.readFileSync(path.join(source, name)), recovery = fs.readFileSync(path.join(derived, name));
     if (name === 'client-sdk/phab-admin-panel.js') verifyMediaRecoveryCandidateHash(name, digest(candidate), digest(recovery));
-    else assert.ok(candidate.equals(recovery), 'Media recovery source drift');
+    else assert.ok(candidate.equals(recovery), 'Media recovery source drift: ' + name);
   }
 }
 export function verifyMediaRecoveryCompilation(beforeRows, after) {

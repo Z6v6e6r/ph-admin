@@ -25,6 +25,10 @@ export const ADMIN_PERMISSION_CATALOG = [
   { key: 'audit:read', label: 'Журнал действий: просмотр' },
   { key: 'player-ratings:read', label: 'Уровни игроков: просмотр' },
   { key: 'player-ratings:write', label: 'Уровни игроков: изменение' },
+  { key: 'training-restrictions:read', label: 'Ограничения тренировок: просмотр' },
+  { key: 'training-restrictions:write', label: 'Ограничения тренировок: изменение' },
+  { key: 'game-restrictions:read', label: 'Ограничения игр: просмотр' },
+  { key: 'game-restrictions:write', label: 'Ограничения игр: изменение' },
   { key: 'advertising:read', label: 'Реклама: просмотр' },
   { key: 'advertising:write', label: 'Реклама: изменение' },
   { key: 'qr:read', label: 'QR-коды: просмотр, статистика и выгрузка изображения' },
@@ -56,7 +60,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<Role, string[]> = {
     'dialogs:read',
     'dialogs:write',
     'games:read',
-    'tournaments:read'
+    'tournaments:read',
+    'player-ratings:read',
+    'player-ratings:write'
   ],
   [Role.MANAGER]: [
     'dialogs:read',
@@ -70,6 +76,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<Role, string[]> = {
     'admin-users:read',
     'audit:read',
     'player-ratings:read',
+    'player-ratings:write',
+    'training-restrictions:read',
     'advertising:read',
     'advertising:write'
   ],

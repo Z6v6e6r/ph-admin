@@ -86,10 +86,40 @@ client hash, exact VERIFIED mapping, pinned sale-period publication, policy dige
 and fresh provider-instance evidence. It additionally verifies the residency
 profile, ACTIVE state, purchase interval and supported capability.
 
+If the verified Viva widget bearer omits the provider client ID, this route
+resolves it with a GET to the same bearer's Viva profile. The profile phone
+must match the phone from the verified bearer. The tenant, client hash and
+requested instance are still checked against the read-only store. A present
+but invalid client claim is refused. Other runtime-context readers still
+require the client ID claim.
+
 The read is non-mutating. It creates no entitlement or booking. Its validity ends
 at the earliest of 30 seconds, the instance expiry, mapping freshness deadline,
 and instance freshness deadline. LK must repeat the read before writing and bind
 the exact policy/publication/instance and price into its existing durable operation.
+
+### Read-only pilot observation
+
+The same route can read one previously confirmed provider observation when the
+ordinary projection is missing. This is disabled unless the CUP release
+operator pins `SUBSCRIPTIONS_RESIDENCY_PILOT_OBSERVATION_ID` to the verified
+stored observation ID and points `SUBSCRIPTIONS_RESIDENCY_PILOT_CONTROL_FILE`
+at the existing LK preview mode file. The absolute file must be regular, owned
+by the effective CUP user, and writable only by its owner. The value must be
+`preview` before and after the checks. The Node-RED pilot still restricts
+the account and blocks order creation and reconciliation in preview.
+
+Authorization and the owner hash are checked before any provider reads. The
+stored observation supplies the exact owner, instance, linked transaction
+and purchase policy. The current Viva product, instance and paid transaction
+must corroborate that purchase with fresh evidence. A conflicting ordinary
+projection, changed purchase, refund, hold, expired evidence or changed
+observation blocks the result. The proof expires within 30 seconds of the
+earliest provider read. The envelope reports the saved observation revision
+and the timestamps of the new provider reads. The existing refresh command
+remains the write path. Leave this pilot scope disabled for checkout and
+activation recovery, where the expected order transaction must be bound
+separately.
 
 ## Release and recovery boundaries
 
@@ -139,6 +169,68 @@ paid purchase: it must equal line cost minus discount. A genuine `PAID` /
 `NO_PAYMENT` issuance is eligible only with zero net amount and the full line
 discount; zero alone never establishes payment. The subscription's `cost` is not
 used to infer gross/net semantics.
+
+### Exact public 790 RUB admission on the buyer refresh
+
+`SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT` is off by default. The installed
+buyer refresh accepts any internally consistent `PAID` amount for the exact
+product; with the flag on, a refreshed eligible purchase must also match the one
+published public-residency tuple:
+
+- net paid amount exactly `79_000` minor units (790 RUB);
+- exactly one `SUBSCRIPTION` line with `count=1` for the residency product;
+- a present payment method other than `NO_PAYMENT`, and RUB when a currency is
+  reported on the transaction or the line;
+- zoned provider `createDate`/`paymentDate` instants for the 30-day window;
+- the transaction linked to exactly one owned subscription.
+
+A consistent but wrong amount is refused with
+`RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH` (409) before any observation is
+persisted, so no booking-context or entitlement is derived from it. Unpaid,
+refunded, foreign-owner and non-tuple evidence keep the existing
+`RESIDENCY_SYNC_*` denials. With the flag off, the provider request, the stored
+observation and the envelope are unchanged.
+
+The buyer refresh uses the existing observation writer. A repeat read of the
+same eligible payment returns the original purchase binding and observation
+revision, with freshness evaluated from the new provider read. Confirmed refund
+evidence follows the denial write path. This flow requires no projector
+checkpoint, backfill, or instance projection. Exact paid-order activation keeps
+its own 790 RUB check and error contract.
+
+Before enabling the exact amount flag, verify the existing paid cohort against
+the 79000 amount, payment method and provider currency contract.
+
+`SUBSCRIPTIONS_RESIDENCY_LEGACY_ZERO_BINDINGS` optionally supplies up to two
+comma-separated `sha256:` digests. Each is the canonical residency digest of
+`{ tenantId, providerClientId, clientSubscriptionId, transactionId,
+acquisitionInstantNs, activeTo, binding }` from one approved existing observation.
+Keep the digests in deployment configuration. A matching, currently eligible
+`NO_PAYMENT` purchase with the same original binding and expiry can read its
+existing right using fresh Viva evidence. Expired, reversed, or unlisted rights
+fail closed.
+
+A provider-issued replacement at 0 RUB can be imported for one verified
+instance. Confirm the superseded issuance is reversed and the replacement is
+owned by the same client, currently active, fully discounted and marked
+`PAID` / `NO_PAYMENT` by Viva. Preserve the replacement's issuance time and
+expiry. In the two-slot setting replace the reversed digest with the exact
+replacement digest. Keep any unrelated approved digest.
+
+The operator can then authorize the initial import by supplying a root-owned
+0600 file at the commercial control path with suffix `.legacy-zero-replacement`.
+Use `version: 1`, `mode: "legacy-zero-replacement"`, the current `tenantId`
+and `policyDigest`, and `purchases` containing the single replacement digest.
+Use UTC millisecond `issuedAt` and `expiresAt` at most 15 minutes apart. The
+primary control must retain `autoactivate-paid` tenant scope for the same
+policy. The replacement grant has its own expiry and leaves the paid window
+and cutoff in force.
+The owner's booking preview can then import the observation once. Confirm
+that a repeated preview returns the original term and observation revision
+and that the group quote uses the published percentage. Remove the temporary
+grant after verified import. Removing the grant or setting the primary control
+to STOP closes initial import. Subsequent reads of an imported right still
+require exact binding and fresh eligible provider evidence.
 
 The agreed PURCHASE rule grants monetary discounts immediately for 30 days from
 confirmed issuance. Its authority is the linked PAID transaction's `paymentDate`,
@@ -233,3 +325,20 @@ writer is safe only with provider sync, CUP context and Node-RED residency flags
 OFF. That writer does not protect the new immutable origin fields and must not be
 re-enabled against this read model. Retain the forward-compatible writer or ship
 a reviewed forward fix; do not remove the stored financial-origin evidence.
+
+## Resident Day booking dispatch review
+
+`SUBSCRIPTIONS_RESIDENCY_7291_BOOKING_REVIEW_ENABLED` defaults to OFF. With the
+existing checkout gates satisfied and booking review enabled, a complete Viva
+client booking read with cancelled rows precedes the majority dispatch claim.
+The claim retains a digest of the original target and pre-dispatch booking IDs.
+Viva's booking transport checks the dispatch deadline after resolving credentials
+and settings. A late acknowledgement leaves the attempt pending.
+
+The authenticated owner of a dispatched operation can collect an advisory
+observation after the dispatch lease. A majority read lease bounds concurrent
+provider reads. After an empty observation, one spaced follow-up can observe a
+delayed booking and both observations are retained. The response remains
+`PENDING_CONFIRMATION`. Candidate linkage, quota release, expiry and payment
+require separate authority and evidence. Older attempts without a dispatch
+snapshot retain their existing handling.

@@ -6,11 +6,14 @@ import { RESIDENCY_OBSERVATION_COLLECTION, RESIDENCY_OBSERVATION_INDEXES,
   normalizeResidencyProviderFacts, residencyDigest, residencyInstanceId, StoredResidencyObservation } from '../src/subscriptions/residency-provider-observation';
 import { SUBSCRIPTION_RUNTIME_REQUIRED_INDEXES } from '../src/subscriptions/subscriptions.repository';
 import { bindingFixture, providerFixture, actor } from './residency-provider-sync.test';
+import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
+import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
+import { ResidencyProviderSyncService } from '../src/subscriptions/residency-provider-sync.service';
+import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-public-payment.worker';
+import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
 import { computeSubscriptionRuntimeProjectionDigest } from '../src/subscriptions/subscription-runtime-contracts';
 import { buildSubscriptionProjectionFence } from '../src/subscriptions/subscription-projection-fence';
-import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { ResidencyQuoteContextService } from '../src/subscriptions/residency-quote-context.service';
-import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
 
 async function main() {
   const uri = process.env.RESIDENCY_TEST_MONGO_URI;
@@ -68,6 +71,10 @@ async function main() {
     let b = await seed(), o = observation(b);
     const first = await repo.persist(b, o);
     assert.equal(first.revision, 1); assert.equal(await mappingRevision(), 2);
+    assert.deepEqual(await repo.read(actor.tenantId, o.clientSubscriptionId, Date.now() + 5000), first);
+    assert.equal(await repo.read('tenant:foreign', o.clientSubscriptionId, Date.now() + 5000), null);
+    assert.equal(await repo.read(actor.tenantId, 'subscription:foreign', Date.now() + 5000), null);
+    assert.equal(await mappingRevision(), 2);
     const fence = await db.collection('subscription_projection_fences').findOne({});
     assert.equal(fence!.binding.mappingRevision, 2); assert.equal(fence!.bindingRevision, 2); assert.equal(fence!.lastProjectorReconciliationDigest, null); cases++;
 
@@ -189,6 +196,233 @@ async function main() {
     await assert.rejects(repo.persist(b, o)); assert.equal(await mappingRevision(), 1); cases++;
     o = observation(b); o.evidence.productObservedAt = new Date(Date.now() + 10000).toISOString();
     await assert.rejects(repo.persist(b, o)); assert.equal(await mappingRevision(), 1); cases++;
+    await seed();
+    const keys = {
+      SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED: 'true',
+      SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED: 'true',
+      SUBSCRIPTIONS_RUNTIME_CONTEXT_ENABLED: 'true',
+      SUBSCRIPTIONS_RESIDENCY_SYNC_STUDIO_ID: 'studio:synthetic',
+      SUBSCRIPTIONS_RUNTIME_TENANT_ID: actor.tenantId,
+      SUBSCRIPTIONS_RUNTIME_HASH_PEPPER: 'p'.repeat(64),
+      SUBSCRIPTIONS_RUNTIME_CONTEXT_MAX_STALENESS_SECONDS: '60',
+      SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE: 'activate',
+      SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT: 'true'
+    };
+    const oldSettings = Object.fromEntries(Object.keys(keys).map(key => [key, process.env[key]]));
+    Object.assign(process.env, keys);
+    const previousFetch = globalThis.fetch;
+    try {
+      const viva = new VivaAdminService();
+      Object.assign(viva, { requireAccessToken: async () => 'fixture-in-process',
+        getResolvedSettings: async () => ({ config: { baseUrl: 'https://api.vivacrm.ru' } }) });
+      const clientId = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+      const transactionId = 'bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb';
+      const clientSubscriptionId = 'cccccccc-1111-4111-8111-cccccccccccc';
+      const secondTransaction = 'dddddddd-1111-4111-8111-dddddddddddd';
+      const fixture = providerFixture();
+      const tx = { ...fixture.transaction, id: transactionId, client: { id: clientId }, paymentMethod: 'SMS',
+        deposit: 0, paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79_000 }],
+        cardPaymentInfo: { status: 'CONFIRMED' },
+        products: [{ ...fixture.transaction.products[0], type: 'SUBSCRIPTION' }],
+        createDate: new Date(Date.now() - 60 * 86400000).toISOString() };
+      const subscriptions: Record<string, unknown>[] = [];
+      const second = { ...tx, id: secondTransaction };
+      let status = 'UNPAID', includeSecond = false, partial = false;
+      const product = { id: RESIDENCY_PRODUCT_ID, productType: 'SUBSCRIPTION', validityDays: 30,
+        hasStudioLimitation: false, availableStudios: [] };
+      const page = (rows: unknown[]) => ({ content: rows, number: 0,
+        numberOfElements: rows.length, totalElements: rows.length, totalPages: rows.length ? 1 : 0, last: true });
+      globalThis.fetch = (async (url: string, init: RequestInit) => {
+        const parsed = new URL(url);
+        assert.equal(parsed.origin, 'https://api.vivacrm.ru');
+        assert.equal(init.method, 'GET');
+        const path = parsed.pathname;
+        let body: unknown;
+        if (path === '/api/v1/studios') body = page([{ id: 'studio:synthetic' }]);
+        else if (path === '/api/v1/transactions') {
+          assert.equal(parsed.searchParams.get('productIds'), RESIDENCY_PRODUCT_ID);
+          assert.equal(parsed.searchParams.has('status'), false);
+          assert.equal(parsed.searchParams.has('dateFrom'), false);
+          body = page([{ ...tx, status }, ...(includeSecond ? [second] : [])]);
+          if (partial) body = { ...(body as object), totalElements: 10 };
+        } else if (path === '/api/v1/transactions/' + transactionId) body = { ...tx, status };
+        else if (path === '/api/v1/transactions/' + secondTransaction) body = second;
+        else if (path === '/api/v1/clients/' + clientId + '/subscriptions') body = page(subscriptions);
+        else if (path === '/api/v1/products/subscriptions/' + RESIDENCY_PRODUCT_ID) body = product;
+        else assert.fail('unexpected Viva route');
+        const response = new Response(JSON.stringify(body));
+        Object.defineProperty(response, 'url', { value: url });
+        return response;
+      }) as typeof fetch;
+
+      const identity = new SubscriptionRuntimeContextService({} as never, {} as never);
+      identity.residencyWorkerProjectionExists = async () => false;
+      const newOwner = () => new ResidencyProviderSyncService(identity, repo, viva);
+      const newWorker = () => new ResidencyPublicPaymentWorker(viva, newOwner());
+      const scan = (worker = newWorker(), activate = true) => worker.runCycle({
+        studios: 1, studioId: 'studio:synthetic', graceMinutes: 5, activate
+      });
+      assert.equal((await scan()).confirmedPayments, 0);
+      assert.equal(await mappingRevision(), 1); cases++;
+
+      status = 'PAID';
+      tx.paymentDate = new Date(Date.now() - 15 * 60_000).toISOString();
+      second.paymentDate = tx.paymentDate;
+      const missing = await scan();
+      assert.equal(missing.noIssuedInstance, 1);
+      assert.equal(missing.paidWithoutRights, 1);
+      assert.equal(missing.state, 'ALERT'); cases++;
+
+      subscriptions.push({ ...fixture.subscription, subscriptionId: clientSubscriptionId, transactionId, clientId });
+      const monitor = await scan(newWorker(), false);
+      assert.equal(monitor.paidWithoutRights, 1);
+      assert.equal(await mappingRevision(), 1); cases++;
+
+      subscriptions.push({ ...subscriptions[0], subscriptionId: 'eeeeeeee-1111-4111-8111-eeeeeeeeeeee' });
+      assert.equal((await scan()).unverified, 1);
+      subscriptions.pop();
+      tx.client.id = 'another-client';
+      subscriptions[0].clientId = clientId;
+      // Discovery and owned coverage still disagree about the client.
+      assert.equal((await scan()).unverified, 1);
+      tx.client.id = clientId;
+      tx.toPay = 78000;
+      assert.equal((await scan()).unverified, 1);
+      tx.toPay = 79000;
+      const originalCreatedAt = tx.createDate;
+      tx.createDate = new Date(Date.parse(tx.paymentDate) + 1).toISOString();
+      assert.equal((await scan()).unverified, 1);
+      tx.createDate = originalCreatedAt;
+      assert.equal(await mappingRevision(), 1); cases++;
+
+      partial = true;
+      assert.equal((await scan()).state, 'INCOMPLETE_SCAN');
+      assert.equal(await mappingRevision(), 1);
+      partial = false; cases++;
+
+      await db.collection('subscription_instance_projector_checkpoints').insertOne({
+        tenantId: actor.tenantId, providerProductId: RESIDENCY_PRODUCT_ID
+      });
+      assert.equal((await scan()).unverified, 1);
+      assert.equal(await mappingRevision(), 1);
+      await db.collection('subscription_instance_projector_checkpoints').deleteMany({});
+      cases++;
+
+      const persist = repo.persist.bind(repo);
+      repo.persist = async (...args) => {
+        await persist(...args);
+        throw Error('SYNTHETIC_OWNER_RESPONSE_LOST');
+      };
+      const first = await scan();
+      repo.persist = persist;
+      assert.equal(first.activeRights, 1);
+      assert.equal(first.paidWithoutRights, 0);
+      assert.equal(await mappingRevision(), 2);
+      const saved = await repo.read(actor.tenantId, clientSubscriptionId, Date.now() + 5000);
+      assert.ok(saved);
+      assert.equal(saved.providerClientId, clientId);
+      assert.equal(saved.facts.transactionId, transactionId);
+      assert.equal(saved.facts.activeFrom, tx.paymentDate);
+      assert.equal(Date.parse(saved.facts.activeTo!), Date.parse(tx.paymentDate) + 30 * 86400000);
+      assert.equal(saved.binding.policyVersion, 2); cases++;
+
+      await repo.onModuleDestroy();
+      repo = new ResidencyObservationRepository();
+      const restarted = await scan();
+      assert.equal(restarted.activeRights, 1);
+      assert.equal(restarted.activated, 0);
+      assert.equal(await mappingRevision(), 2);
+      assert.equal(await db.collection(RESIDENCY_OBSERVATION_COLLECTION).countDocuments(), 1);
+      assert.equal(await db.collection('subscription_instances').countDocuments(), 0); cases++;
+
+      includeSecond = true;
+      const competing = await scan();
+      assert.equal(competing.activeRights, 1);
+      assert.equal(competing.paidWithoutRights, 1);
+      assert.equal(competing.competingClients, 1); cases++;
+
+      includeSecond = false;
+      for (const reversal of [{ processingStatus: 'CANCELLED' }, { transactionRefunds: [{ status: 'PENDING' }] }]) {
+        Object.assign(tx, reversal);
+        assert.equal((await scan()).confirmedPayments, 0);
+        Object.keys(reversal).forEach(key => delete tx[key]);
+      }
+      assert.equal(await mappingRevision(), 2); cases++;
+
+      await seed();
+      Reflect.deleteProperty(tx, 'paymentLegs');
+      Reflect.deleteProperty(tx, 'cardPaymentInfo');
+      identity.authorizeResidencyRefresh = async () => identity.residencyBackgroundIdentity(clientId);
+      const buyerRefresh = () => newOwner().refresh('Bearer synthetic', 'synthetic', { clientSubscriptionId });
+      const firstBuyerRefresh = await buyerRefresh();
+      const buyerObservation = await repo.read(actor.tenantId, clientSubscriptionId, Date.now() + 5000);
+      assert.ok(buyerObservation);
+      assert.equal(buyerObservation.facts.purchaseAmountMinor, 79_000);
+      assert.equal(firstBuyerRefresh.context.evidence.publicationId, buyerObservation.binding.publicationId);
+      assert.equal(await mappingRevision(), 2);
+      cases++;
+
+      const repeatedBuyerRefresh = await buyerRefresh();
+      assert.ok(Date.parse(repeatedBuyerRefresh.observedAt) > Date.parse(firstBuyerRefresh.observedAt));
+      assert.equal(repeatedBuyerRefresh.context.evidence.instanceRevision, buyerObservation.revision);
+      assert.equal(repeatedBuyerRefresh.context.evidence.publicationId, buyerObservation.binding.publicationId);
+      assert.deepEqual(await repo.read(actor.tenantId, clientSubscriptionId, Date.now() + 5000), buyerObservation);
+      assert.equal(await db.collection(RESIDENCY_OBSERVATION_COLLECTION).countDocuments(), 1);
+      assert.equal(await mappingRevision(), 2);
+      cases++;
+
+      Object.assign(tx, { refundSum: 79_000 });
+      await assert.rejects(buyerRefresh(),
+        (error: any) => error.getResponse?.().code === 'RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND');
+      const reversedBuyerObservation = await repo.read(actor.tenantId, clientSubscriptionId, Date.now() + 5000);
+      assert.ok(reversedBuyerObservation);
+      assert.equal(reversedBuyerObservation.facts.eligible, false);
+      assert.equal(reversedBuyerObservation.facts.transactionId, buyerObservation.facts.transactionId);
+      assert.equal(reversedBuyerObservation.providerClientId, buyerObservation.providerClientId);
+      assert.deepEqual(reversedBuyerObservation.binding, buyerObservation.binding);
+      assert.equal(await mappingRevision(), 3);
+      Reflect.deleteProperty(tx, 'refundSum');
+      cases++;
+
+      // A budget split resumes the confirmed cohort before starting another provider list scan.
+      const resumeViva = {
+        scans: 0,
+        reads: [] as string[],
+        async scanResidencyTransactions() {
+          this.scans += 1;
+          return [{ clientId, transactionId }, { clientId, transactionId: secondTransaction }];
+        },
+        async readResidencyPaymentCandidate(reference: { transactionId: string }) {
+          this.reads.push(reference.transactionId);
+          clock += 160_000;
+          return { paidAt: clock - 20 * 60_000, until: clock + 86400000, clientSubscriptionId: null,
+            eligible: false, reversed: false };
+        }
+      };
+      const timerWorker = new ResidencyPublicPaymentWorker(resumeViva as unknown as VivaAdminService, newOwner());
+      const now = Date.now;
+      let clock = now();
+      Date.now = () => clock;
+      try {
+        const partial = await scan(timerWorker, false);
+        assert.equal(partial.state, 'IN_PROGRESS');
+        assert.equal(partial.remainingPayments, 1);
+        const complete = await scan(timerWorker, false);
+        assert.equal(complete.state, 'ALERT');
+        assert.equal(complete.paidWithoutRights, 2);
+        assert.equal(complete.competingClients, 1);
+        assert.equal(resumeViva.scans, 1);
+        assert.deepEqual(resumeViva.reads, [transactionId, secondTransaction]); cases++;
+      } finally {
+        Date.now = now;
+      }
+    } finally {
+      globalThis.fetch = previousFetch;
+      for (const [key, value] of Object.entries(oldSettings)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
     console.log(`residency local MongoDB replica-set transaction/recovery: ${cases} cases PASS`);
   } finally {
     await repo.onModuleDestroy(); await db.dropDatabase(); await client.close();

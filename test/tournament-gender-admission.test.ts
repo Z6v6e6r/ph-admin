@@ -11,9 +11,13 @@ function fixture(gender = 'MALE', sex: 'MALE' | 'FEMALE' | null = 'MALE') {
     name: 'Synthetic', status: 'OPEN', maxPlayers: 4, accessLevels: [], participants: [], waitlist: [],
     details: { booking: { enabled: true, required: true, vivaExerciseId: 'exercise-1', vivaStudioId: 'studio-1', vivaWidgetId: 'iSkq6G' } } };
   const counters = { profile: 0, append: 0, waitlist: 0, reserve: 0, provider: 0 };
-  let raw: any = { gender, updatedAt: NOW };
+  let raw: any = { gender, updatedAt: NOW, accessLevels: [] };
   const persistence: any = {
     isEnabled: () => true,
+    findCheckoutTournamentByExerciseId: async (id: string) => {
+      assert.equal(id, tournament.details.booking.vivaExerciseId);
+      return { tournament, mappingChecks: [] };
+    },
     readPublicAdmissionRule: async () => raw,
     appendPublicParticipantIfCapacity: async (_id: string, _phone: string, _participant: any, rule: any) => {
       assert.deepEqual(rule.gender, raw.gender); assert.equal(rule.updatedAt, raw.updatedAt); counters.append++; return tournament;
@@ -31,7 +35,7 @@ function fixture(gender = 'MALE', sex: 'MALE' | 'FEMALE' | null = 'MALE') {
     assert.deepEqual(identity, { clientId: 'client-1', phone: PHONE }); counters.profile++; return sex;
   } };
   const identity: any = { verifyTrustedBearer: async (header: string) => {
-    assert.equal(header, 'Bearer synthetic'); return { actor: { clientId: 'client-1', phoneNorm: PHONE, name: 'Player' } };
+    assert.equal(header, 'Bearer synthetic'); return { actor: { tenantKey: tournament.details.booking.vivaWidgetId, clientId: 'client-1', phoneNorm: PHONE, name: 'Player' } };
   } };
   const service: any = new TournamentsService({} as never, {} as never, {} as never, persistence,
     {} as never, {} as never, viva, undefined, undefined, identity,
@@ -54,6 +58,30 @@ function fixture(gender = 'MALE', sex: 'MALE' | 'FEMALE' | null = 'MALE') {
   return { service, tournament, input, counters, persistence, viva, setRaw: (r: any) => { raw = r; } };
 }
 async function main() {
+  {
+    const f = fixture('FEMALE', null);
+    const context = { tournament: f.tournament, actor: { clientId: 'client-1', phoneNorm: PHONE } };
+    const auth = 'Bearer synthetic';
+    const rule = await f.service.checkCheckoutAdmission(context, auth, 'LK1');
+    assert.deepEqual({ ...rule, evaluatedAt: NOW }, {
+      gender: 'FEMALE', updatedAt: NOW, accessLevels: [], playerGender: null, evaluatedAt: NOW
+    });
+    assert.equal(f.counters.profile, 0, 'LK1 does not read the Viva profile');
+    await assert.rejects(f.service.checkCheckoutAdmission(context, auth),
+      (error: any) => error.getResponse?.().code === 'PLAYER_GENDER_REQUIRED');
+    assert.equal(f.counters.profile, 1, 'public admission keeps the gender rule');
+
+    f.tournament.accessLevels = ['3', '3.125', '3.25'];
+    f.setRaw({ gender: 'FEMALE', updatedAt: NOW, accessLevels: f.tournament.accessLevels });
+    f.service.playerRatingsService = { resolveCanonicalLevelByIdentity: async () => ({ ratingNumeric: 5 }) };
+    await assert.rejects(f.service.checkCheckoutAdmission(context, auth, 'LK1'),
+      (error: any) => error.getResponse?.().code === 'LEVEL_NOT_ALLOWED');
+    f.setRaw({ gender: 'MALE', updatedAt: NOW, accessLevels: f.tournament.accessLevels });
+    f.service.playerRatingsService = { resolveCanonicalLevelByIdentity: async () => ({ ratingNumeric: 3.1 }) };
+    await assert.rejects(f.service.checkCheckoutAdmission(context, auth, 'LK1'),
+      (error: any) => error.getResponse?.().code === 'TOURNAMENT_RULE_CHANGED');
+    assert.equal(f.counters.profile, 1, 'failed LK1 admission still does not read Viva profiles');
+  }
   for (const rule of ['MALE', 'FEMALE']) {
     for (const sex of [null, rule === 'MALE' ? 'FEMALE' : 'MALE'] as const) {
       for (const method of ['registerPublicParticipant', 'addPublicParticipantToWaitlist', 'createPublicJoinPurchaseTransaction']) {
@@ -79,7 +107,8 @@ async function main() {
   }
   for (const forged of [{ clientId: 'other' }, { phone: '79000000002' }, { vivaAuthorizationHeader: undefined, trustedIdentity: { clientId: 'client-1', phone: PHONE } }]) {
     const f = fixture();
-    assert.equal((await f.service.registerPublicParticipant('cup', { ...f.input, ...forged, gender: 'MALE' })).code, 'PLAYER_GENDER_REQUIRED');
+    await assert.rejects(f.service.registerPublicParticipant('cup', { ...f.input, ...forged, gender: 'MALE' }),
+      (error: any) => error.getResponse?.().code === 'TOURNAMENT_IDENTITY_MISMATCH');
     assert.equal(f.counters.profile + f.counters.provider, 0);
   }
   {
@@ -93,12 +122,53 @@ async function main() {
     assert.equal(f.counters.waitlist, 1); assert.equal(f.counters.provider, 0);
   }
   {
+    const previousMode = process.env.TOURNAMENT_OWNER_RECOVERY_ONLY;
+    process.env.TOURNAMENT_OWNER_RECOVERY_ONLY = 'true';
+    try {
+      const paused = (error: any) => error.getStatus?.() === 503
+        && error.getResponse?.().code === 'TOURNAMENT_NEW_OPERATIONS_PAUSED';
+      for (const method of ['registerPublicParticipant', 'addPublicParticipantToWaitlist']) {
+        const f = fixture('MIXED', null);
+        f.tournament.participants = Array.from({ length: 4 }, (_, n) => ({ phone: `7900000000${n + 2}` }));
+        let publications = 0;
+        f.service.publishTournamentToSelectedCommunities = async () => { publications++; };
+        await assert.rejects(f.service[method]('cup', f.input), paused, method);
+        assert.equal(f.tournament.waitlist.length, 0);
+        assert.equal(publications + f.counters.waitlist + f.counters.append + f.counters.reserve + f.counters.provider, 0);
+        f.tournament.waitlist.push({ phone: PHONE });
+        assert.equal((await f.service[method]('cup', f.input)).code, 'ALREADY_WAITLISTED');
+        f.tournament.participants.push({ phone: PHONE });
+        assert.equal((await f.service[method]('cup', f.input)).code, 'ALREADY_REGISTERED');
+        assert.equal(publications + f.counters.waitlist + f.counters.append + f.counters.reserve + f.counters.provider, 0);
+      }
+      const open = fixture('MIXED', null);
+      open.service.resolveSourceTournamentProvider = () => 'NON_VIVA';
+      await assert.rejects(open.service.registerPublicParticipant('cup', open.input), paused);
+      assert.equal(open.counters.provider + open.counters.append + open.counters.reserve, 0);
+    } finally {
+      if (previousMode === undefined) delete process.env.TOURNAMENT_OWNER_RECOVERY_ONLY;
+      else process.env.TOURNAMENT_OWNER_RECOVERY_ONLY = previousMode;
+    }
+    console.log('PASS recovery-only rejects new register/waitlist writes and preserves existing responses');
+  }
+  {
     const f = fixture(); f.persistence.appendPublicWaitlistWithAdmission = async () => null;
     assert.equal((await f.service.addPublicParticipantToWaitlist('cup', f.input)).code, 'TOURNAMENT_RULE_CHANGED');
   }
+  {
+    const f = fixture('MIXED', null);
+    f.service.resolveSourceTournamentProvider = () => 'VIVA';
+    f.service.vivaAdminService = undefined;
+    assert.equal((await f.service.registerPublicParticipant('cup', f.input)).code, 'TOURNAMENT_SECURE_JOIN_REQUIRED');
+    assert.equal(f.counters.provider + f.counters.append + f.counters.reserve, 0);
+  }
   for (const provider of ['VIVA', 'UNKNOWN']) {
     const f = fixture(); f.service.resolveSourceTournamentProvider = () => provider;
-    assert.equal((await f.service.registerPublicParticipant('cup', f.input)).code, 'TOURNAMENT_SECURE_JOIN_REQUIRED');
+    f.tournament.details.booking.paymentRequired = true;
+    // Authenticated Viva re-reads the mapped tournament and refuses a free join when payment is mandatory.
+    const denied = await f.service.registerPublicParticipant('cup', f.input);
+    assert.equal(denied.ok, false);
+    assert.equal(denied.code, provider === 'VIVA' ? 'PURCHASE_REQUIRED' : 'TOURNAMENT_SECURE_JOIN_REQUIRED');
     assert.equal(f.counters.provider + f.counters.append + f.counters.reserve, 0);
     f.tournament.participants = Array.from({ length: 4 }, (_, n) => ({ phone: `7900000000${n + 2}` }));
     assert.equal((await f.service.registerPublicParticipant('cup', f.input)).code, 'WAITLISTED');
@@ -143,9 +213,9 @@ async function main() {
   {
     const p: any = Object.create(TournamentsPersistenceService.prototype);
     p.buildIdFilter = (id: string) => ({ id });
-    let row: any = { gender: 'MALE', updatedAt: NOW }; const queries: any[] = [];
+    let row: any = { gender: 'MALE', updatedAt: NOW, accessLevels: [] }; const queries: any[] = [];
     p.collection = async (indexes?: boolean) => ({
-      findOne: async (q: any, options: any) => { assert.equal(indexes, false); assert.deepEqual(options.projection, { _id: 0, gender: 1, updatedAt: 1 }); return row; },
+      findOne: async (q: any, options: any) => { assert.equal(indexes, false); assert.deepEqual(options.projection, { _id: 0, gender: 1, updatedAt: 1, accessLevels: 1, levelTolerance: 1 }); return row; },
       findOneAndUpdate: async (q: any) => { queries.push(q); return null; }
     });
     assert.deepEqual(await p.readPublicAdmissionRule('cup'), row);

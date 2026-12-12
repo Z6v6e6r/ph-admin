@@ -24,7 +24,11 @@ interface VivaExerciseTypeResolution {
   name?: string;
 }
 
-type VivaRawRecord = Record<string, unknown>;
+const activeBookingId = Symbol("active Viva booking ID");
+type VivaRawRecord = Record<string, unknown> & { [activeBookingId]?: string };
+// The historical 83 recovery baseline predates the optional booking identity on the shared
+// participant contract, so this closure file keeps the widened shape locally. Type-only.
+type MediaRecoveryParticipant = TournamentParticipant & { vivaBookingId?: string };
 
 // This direction also belongs to the tournament category in Viva's catalog,
 // but existing exercises retain their original closed category.
@@ -426,6 +430,37 @@ export class VivaTournamentsService {
   private async fetchAdminParticipantRecords(id: string): Promise<VivaRawRecord[]> {
     if (!this.vivaAdminService) {
       return [];
+    }
+
+    // The reviewed historical 83 recovery baseline predates the active-booking reader on
+    // VivaAdminService. Resolve it structurally so this file stays self-contained for that
+    // exact closure; when the reader is absent the legacy display fallback below is used.
+    const readActiveBookings = (this.vivaAdminService as unknown as {
+      readActiveExerciseBookings?: (exerciseId: string) => Promise<VivaRawRecord[]>;
+    }).readActiveExerciseBookings;
+    if (typeof readActiveBookings === 'function') {
+      try {
+        const active = await readActiveBookings.call(this.vivaAdminService, id);
+        return active.filter(row => row.isCancelled !== true && row.cancelled !== true
+          && row.isCanceled !== true && row.canceled !== true && row.waitlist !== true && row.isWaitlist !== true
+          && ![row.status, row.state, row.bookingStatus].some(status =>
+            /CANCEL|REFUND|FAIL|EXPIRE|DELETE|REJECT|WAIT(?:ING)?[_ -]?LIST/i.test(String(status ?? ''))))
+          .map(row => {
+            const clientIds = [this.readNestedId(this.readRecord(row.client)),
+              this.readString(row.clientId), this.readString(row.client_id)].filter(Boolean);
+            const exerciseIds = [this.readString(row.exerciseId),
+              this.readNestedId(this.readRecord(row.exercise))].filter(Boolean);
+            const bookingIds = [this.readString(row.id), this.readString(row.bookingId)].filter(Boolean);
+            const clientId = clientIds[0], bookingId = bookingIds[0];
+            return clientId && bookingId && bookingId !== clientId
+              && clientIds.every(value => value === clientId)
+              && bookingIds.every(value => value === bookingId)
+              && exerciseIds.every(value => value === id)
+              ? { ...row, [activeBookingId]: bookingId } : row;
+          });
+      } catch {
+        // Preserve the legacy display fallback, which cannot supply active booking evidence.
+      }
     }
 
     try {
@@ -1083,9 +1118,8 @@ export class VivaTournamentsService {
     return undefined;
   }
 
-  private resolveParticipants(exercise: VivaRawRecord): TournamentParticipant[] {
-    const participants: TournamentParticipant[] = [];
-    const seen = new Set<string>();
+  private resolveParticipants(exercise: VivaRawRecord): MediaRecoveryParticipant[] {
+    const participants = new Map<string, MediaRecoveryParticipant>();
     const sources = [
       exercise,
       this.readRecord(exercise.booking),
@@ -1124,20 +1158,19 @@ export class VivaTournamentsService {
         return;
       }
       keys.forEach((key) => {
-        this.collectParticipantsFromValue(source[key], participants, seen);
+        this.collectParticipantsFromValue(source[key], participants);
       });
     });
 
-    return participants;
+    return [...participants.values()];
   }
 
   private collectParticipantsFromValue(
     value: unknown,
-    participants: TournamentParticipant[],
-    seen: Set<string>
+    participants: Map<string, MediaRecoveryParticipant>
   ): void {
     if (Array.isArray(value)) {
-      value.forEach((entry) => this.pushParticipant(entry, participants, seen));
+      value.forEach((entry) => this.pushParticipant(entry, participants));
       return;
     }
 
@@ -1167,17 +1200,16 @@ export class VivaTournamentsService {
     ];
     for (const key of nestedArrays) {
       if (Array.isArray(record[key])) {
-        this.collectParticipantsFromValue(record[key], participants, seen);
+        this.collectParticipantsFromValue(record[key], participants);
       }
     }
 
-    this.pushParticipant(record, participants, seen);
+    this.pushParticipant(record, participants);
   }
 
   private pushParticipant(
     value: unknown,
-    participants: TournamentParticipant[],
-    seen: Set<string>
+    participants: Map<string, MediaRecoveryParticipant>
   ): void {
     const participant = this.toParticipant(value);
     if (!participant) {
@@ -1185,15 +1217,16 @@ export class VivaTournamentsService {
     }
 
     const key = this.buildParticipantKey(participant);
-    if (seen.has(key)) {
-      return;
+    const previous = participants.get(key);
+    if (!previous) {
+      participants.set(key, participant);
+    } else if (participant.vivaBookingId && participant.id && participant.id === previous.id && !previous.vivaBookingId) {
+      previous.vivaBookingId = participant.vivaBookingId;
+      previous.paymentStatus = participant.paymentStatus;
     }
-
-    seen.add(key);
-    participants.push(participant);
   }
 
-  private toParticipant(value: unknown): TournamentParticipant | null {
+  private toParticipant(value: unknown): MediaRecoveryParticipant | null {
     const record = this.readRecord(value);
     if (!record) {
       return null;
@@ -1209,8 +1242,13 @@ export class VivaTournamentsService {
       return null;
     }
 
-    const paymentStatus = this.resolveParticipantPaymentStatus(record);
+    const vivaBookingId = record[activeBookingId];
+    const settlement = this.readRecord(record.bookingSettlement);
+    const paid = vivaBookingId && record.settled === true && settlement?.status === 'PAID'
+      && settlement.outstanding === 0;
+    const paymentStatus = paid ? 'PAID' : this.resolveParticipantPaymentStatus(record);
     return {
+      ...(vivaBookingId ? { vivaBookingId } : {}),
       id:
         this.readString(record.clientId) ??
         this.readString(record.client_id) ??

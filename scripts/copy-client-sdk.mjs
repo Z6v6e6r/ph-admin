@@ -24,6 +24,8 @@ const files = [
   'phab-residency-check.js',
   'phab-residency-check.css',
   'phab-qr-links-admin.js',
+  'phab-training-restrictions-admin.js',
+  'phab-piter-broadcast-admin.js',
   'phab-community-feed.js',
   'phab-communities-showcase.js',
   'phab-client-messenger.js',

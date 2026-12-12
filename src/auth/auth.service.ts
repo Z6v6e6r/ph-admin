@@ -61,6 +61,11 @@ interface AdminRoleInput {
   stationIds?: string[];
 }
 
+/** Grants that a persisted deployment must store in a role; they never come from built-in defaults. */
+const EXPLICIT_GRANT_PERMISSIONS = new Set(['player-ratings:write']);
+const withoutExplicitGrants = (permissions: readonly string[]): string[] =>
+  permissions.filter((permission) => !EXPLICIT_GRANT_PERMISSIONS.has(permission));
+
 @Injectable()
 export class AuthService implements OnModuleInit {
   private readonly logger = new Logger(AuthService.name);
@@ -76,11 +81,16 @@ export class AuthService implements OnModuleInit {
   private readonly usersByLogin = new Map<string, AdminUserRecord>();
   private readonly usersById = new Map<string, AdminUserRecord>();
   private rolesById = new Map<string, AdminRoleDefinition>();
+  /** True once role definitions come from MongoDB; defaults alone never authorize a persisted deployment. */
+  private rolesFromPersistence = false;
   private configuredUsersOnEmptyStore = false;
 
   constructor(private readonly persistence: AuthPersistenceService) {}
 
   async onModuleInit(): Promise<void> {
+    // Nest runs one module's init hooks concurrently. Wait for the shared, memoized MongoDB
+    // connection so stored roles, not defaults, decide authorization from the first request.
+    await this.persistence.onModuleInit?.();
     await this.initializeRoles();
     await this.initializeUsers();
   }
@@ -336,6 +346,7 @@ export class AuthService implements OnModuleInit {
       throw new UnauthorizedException('Auth is disabled');
     }
     await this.refreshUsersFromPersistence();
+    await this.ensurePersistedRoles();
     const normalizedLogin = String(login).trim().toLowerCase();
     const user = this.usersByLogin.get(normalizedLogin);
     if (!user || !user.active || !this.passwordsEqual(password, user.password)) {
@@ -397,10 +408,19 @@ export class AuthService implements OnModuleInit {
     if (token) {
       const payload = this.verifyToken(token);
       if (payload) {
+        // Reconnect and reload stored roles before reading the user, so a recovered store decides.
+        await this.ensurePersistedRoles();
+        // A "current access" check never degrades to the in-memory cache while its store is down.
+        if (options.requireCurrentAccess && this.currentAccessUnavailable()) {
+          return { source: 'anonymous' };
+        }
         const persisted = await this.findActiveUserById(payload.sub, options.requireCurrentAccess);
         if (persisted) {
           const roles = options.requireCurrentAccess ? await this.loadCurrentRoles() : this.rolesById;
-          return { user: this.toRequestUser(persisted, 'token', roles), source: 'token' };
+          return {
+            user: this.toRequestUser(persisted, 'token', roles, options.requireCurrentAccess ? true : undefined),
+            source: 'token'
+          };
         }
       }
       return { source: 'anonymous' };
@@ -457,10 +477,37 @@ export class AuthService implements OnModuleInit {
         await this.persistence.seedRoles(defaults);
       }
       const persisted = await this.persistence.loadRoles();
-      this.setRoles(persisted.length > 0 ? persisted : defaults);
+      this.setRoles(persisted, true);
+      this.rolesFromPersistence = true;
       return;
     }
     this.setRoles(defaults);
+  }
+
+  /**
+   * Loads stored roles if persistence became available after startup used the defaults, and
+   * reconnects a configured store that is unavailable. Users and roles are reloaded together
+   * once it is back.
+   */
+  private async ensurePersistedRoles(): Promise<void> {
+    if (this.persistence.isConfigured?.() && !this.persistence.isEnabled()) {
+      if (!(await this.persistence.ensureConnected())) return;
+      this.rolesFromPersistence = false;
+      await this.refreshUsersFromPersistence();
+    }
+    if (this.rolesFromPersistence || !this.persistence.isEnabled()) return;
+    await this.refreshRolesFromPersistence();
+  }
+
+  /** Stored rights are confirmed when persistence is not configured, or it is connected and its roles are loaded. */
+  private storedRightsConfirmed(): boolean {
+    if (!this.persistence.isConfigured?.()) return true;
+    return this.persistence.isEnabled() && this.rolesFromPersistence;
+  }
+
+  /** A configured auth store that is not connected cannot confirm a current-access session. */
+  private currentAccessUnavailable(): boolean {
+    return Boolean(this.persistence.isConfigured?.()) && !this.persistence.isEnabled();
   }
 
   private async initializeUsers(): Promise<void> {
@@ -522,9 +569,10 @@ export class AuthService implements OnModuleInit {
       return;
     }
     const roles = await this.persistence.loadRoles();
-    if (includeEmpty || roles.length > 0) {
-      this.setRoles(roles);
+    if (roles.length > 0 || !this.rolesFromPersistence) {
+      this.setRoles(roles, true);
     }
+    this.rolesFromPersistence = true;
   }
 
   private async findActiveUserById(id: string, requirePersisted = false): Promise<AdminUserRecord | null> {
@@ -606,20 +654,23 @@ export class AuthService implements OnModuleInit {
     return indexed;
   }
 
-  private indexRoles(roles: AdminRoleDefinition[]): Map<string, AdminRoleDefinition> {
-    const indexed = new Map<string, AdminRoleDefinition>();
+  /**
+   * With persistence, a built-in role missing from MongoDB (or stored without permissions) keeps its
+   * default permissions except grants that must be stored explicitly.
+   */
+  private setRoles(roles: AdminRoleDefinition[], fromPersistence = false): void {
+    this.rolesById.clear();
     for (const role of roles) {
-      const normalized = this.normalizeRoleDefinition(role);
-      indexed.set(normalized.id, normalized);
+      const normalized = this.normalizeRoleDefinition(role, fromPersistence);
+      this.rolesById.set(normalized.id, normalized);
     }
     for (const role of this.defaultRoles()) {
-      if (!indexed.has(role.id)) indexed.set(role.id, role);
+      if (!this.rolesById.has(role.id)) {
+        this.rolesById.set(role.id, fromPersistence
+          ? { ...role, permissions: withoutExplicitGrants(role.permissions) }
+          : role);
+      }
     }
-    return indexed;
-  }
-
-  private setRoles(roles: AdminRoleDefinition[]): void {
-    this.rolesById = this.indexRoles(roles);
   }
 
   private setUsers(users: AdminUserRecord[]): void {
@@ -685,15 +736,18 @@ export class AuthService implements OnModuleInit {
   private toRequestUser(
     user: AdminUserRecord,
     authSource: 'token' | 'headers' | 'anonymous',
-    roles: ReadonlyMap<string, AdminRoleDefinition> = this.rolesById
+    roles: ReadonlyMap<string, AdminRoleDefinition> = this.rolesById,
+    rightsConfirmed: boolean = this.storedRightsConfirmed()
   ): RequestUser {
     const roleIds = user.roleIds.filter((roleId) => roles.has(roleId));
     const matchedRoles = roleIds
       .map((roleId) => roles.get(roleId))
       .filter((role): role is AdminRoleDefinition => Boolean(role));
+    // While the configured store cannot confirm stored rights, explicit grants (e.g. player level
+    // changes) are not effective; they return as soon as the store and its roles are loaded.
     const permissions = Array.from(
       new Set(matchedRoles.flatMap((role) => role.permissions.map((permission) => String(permission))))
-    );
+    ).filter((permission) => rightsConfirmed || !EXPLICIT_GRANT_PERMISSIONS.has(permission));
     const accountScope = this.normalizeStringList(user.stationIds);
     const roleScope = Array.from(
       new Set(matchedRoles.flatMap((role) => this.normalizeStringList(role.stationIds)))
@@ -721,6 +775,7 @@ export class AuthService implements OnModuleInit {
       permissionStationScopes,
       stationIds,
       connectorRoutes: user.connectorRoutes.slice(),
+      ...(rightsConfirmed ? {} : { storedRightsConfirmed: false }),
       authSource
     };
   }
@@ -805,7 +860,7 @@ export class AuthService implements OnModuleInit {
     };
   }
 
-  private normalizeRoleDefinition(role: AdminRoleDefinition): AdminRoleDefinition {
+  private normalizeRoleDefinition(role: AdminRoleDefinition, fromPersistence = false): AdminRoleDefinition {
     const id = this.normalizeRoleId(role.id, true);
     const systemRole = (Object.values(Role) as string[]).includes(id);
     const fallbackName = systemRole ? this.defaultRoleName(id as Role) : id;
@@ -813,7 +868,14 @@ export class AuthService implements OnModuleInit {
       id,
       name: this.normalizeOptionalText(role.name, 120) || fallbackName,
       description: this.normalizeOptionalText(role.description, 500),
-      permissions: this.normalizePermissions(role.permissions, systemRole ? DEFAULT_ROLE_PERMISSIONS[id as Role] : []),
+      permissions: this.normalizePermissions(
+        role.permissions,
+        !systemRole
+          ? []
+          : fromPersistence
+            ? withoutExplicitGrants(DEFAULT_ROLE_PERMISSIONS[id as Role])
+            : DEFAULT_ROLE_PERMISSIONS[id as Role]
+      ),
       stationIds: this.normalizeStringList(role.stationIds),
       isSystem: role.isSystem === true || systemRole,
       createdAt: this.normalizeOptionalText(role.createdAt, 80) || new Date(0).toISOString(),
@@ -966,7 +1028,9 @@ export class AuthService implements OnModuleInit {
     let effectiveActor = actor;
     if (certificateGrants.length > 0) {
       const persisted = actor.authSource === 'token' ? await this.findActiveUserById(actor.id, true) : null;
-      const current = persisted ? this.toRequestUser(persisted, 'token', await this.loadCurrentRoles()) : undefined;
+      const current = persisted
+        ? this.toRequestUser(persisted, 'token', await this.loadCurrentRoles(), true)
+        : undefined;
       if (!current || !hasAdminPermission(current.permissions, mutationPermission) ||
           certificateGrants.some((permission) => !hasTenantGiftCertificatePermission(current, permission))) {
         throw new ForbiddenException('Для выдачи прав на сертификаты требуется соответствующий доступ ко всем станциям');

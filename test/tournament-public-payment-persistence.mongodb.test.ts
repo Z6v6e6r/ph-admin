@@ -224,7 +224,10 @@ async function main(): Promise<void> {
     assert.equal(finalized?.participants.length, 2);
     const storedAfterFinalize = await collection.findOne({ id: 'atomic-payment-cup' });
     assert.equal(storedAfterFinalize?.participants?.length, 2);
-    assert.equal(storedAfterFinalize?.details?.booking?.pendingJoinPayments?.length, 0);
+    assert.equal(storedAfterFinalize?.details?.booking?.pendingJoinPayments?.[0]?.transactionId, transactionId);
+    assert.equal(storedAfterFinalize?.details?.booking?.pendingJoinPayments?.[0]?.state, 'OWNER_COMPLETED');
+    assert.equal(await repository.readTournamentCheckoutOperation('atomic-payment-cup', phone), null);
+    assert.equal(await repository.readTournamentCheckoutOperation('atomic-payment-cup', phone, { transactionId }), null);
 
     const replay = await repository.finalizePublicJoinPayment(
       'atomic-payment-cup',
@@ -966,6 +969,11 @@ async function main(): Promise<void> {
           ? writer.appendPublicParticipantIfCapacity(id, participant.phone, { ...participant, status: 'REGISTERED' }, rule)
           : writer.appendPublicWaitlistWithAdmission(id, participant.phone, participant, rule);
       // Same timestamp deliberately: the raw rule must be compared, not timestamp alone.
+      await collection.updateOne({ id }, { $set: { accessLevels: ['A'] } });
+      assert.equal(await apply(observed), null, 'range change with same timestamp refuses');
+      await collection.updateOne({ id }, { $set: { accessLevels: observed.accessLevels, levelTolerance: 0.5 } });
+      assert.equal(await apply(observed), null, 'tolerance change with same timestamp refuses');
+      await collection.updateOne({ id }, { $unset: { levelTolerance: '' } });
       await collection.updateOne({ id }, { $set: { gender: 'FEMALE' } });
       assert.equal(await apply(observed), null);
       await collection.updateOne({ id }, { $set: { gender: 'MALE', updatedAt: '2026-10-31T10:00:01.000Z' } });

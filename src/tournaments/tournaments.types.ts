@@ -1,3 +1,4 @@
+import type { TournamentLevelDecision, TournamentLevelRuleView } from './tournament-level-admission';
 import {
   AmericanoGeneratorConfig,
   AmericanoHistoricalRound
@@ -15,7 +16,7 @@ export enum TournamentStatus {
 export type TournamentSource = 'LK_PADELHUB' | 'VIVA' | 'CUSTOM';
 // Internal identity capability; symbols never enter public JSON. Only service-created identities are accepted.
 export const TRUSTED_TOURNAMENT_CLIENT = Symbol('trusted-tournament-client');
-export interface TournamentAdmissionRule { gender: TournamentGender; updatedAt: string }
+export interface TournamentAdmissionRule { gender: TournamentGender; updatedAt: string; accessLevels?: string[]; levelTolerance?: number }
 export interface TournamentGenderDecision extends TournamentAdmissionRule {
   playerGender: 'MALE' | 'FEMALE' | null; evaluatedAt: string;
 }
@@ -32,10 +33,15 @@ export type TournamentAccessCheckCode =
   | 'PLAYER_GENDER_REQUIRED'
   | 'GENDER_NOT_ALLOWED'
   | 'TOURNAMENT_SECURE_JOIN_REQUIRED'
-  | 'TOURNAMENT_RULE_CHANGED';
+  | 'TOURNAMENT_RULE_CHANGED'
+  | 'PLAYER_LEVEL_UNKNOWN'
+  | 'LEVEL_CHECK_UNAVAILABLE'
+  | 'ACTIVITY_LEVEL_INVALID';
 
 export interface TournamentParticipant {
   id?: string;
+  /** Internal Viva booking identity. Omitted from public participant responses. */
+  vivaBookingId?: string;
   name: string;
   phone?: string;
   levelLabel?: string;
@@ -52,6 +58,29 @@ export interface TournamentParticipant {
   registeredAt?: string;
   paidAt?: string;
   notes?: string;
+}
+
+export interface TournamentMechanicsParticipant {
+  id: string;
+  vivaBookingId: string;
+  name: string;
+  spot?: number;
+  avatarUrl?: string | null;
+  levelLabel?: string;
+  paymentStatus?: TournamentPaymentStatus;
+  confirmationPending?: boolean;
+}
+
+export interface VivaTournamentMechanicsRoster {
+  exerciseId: string;
+  fetchedAt: string;
+  participants: TournamentMechanicsParticipant[];
+}
+
+export interface TournamentMechanicsRosterView extends Omit<VivaTournamentMechanicsRoster, 'participants'> {
+  participants: Array<Omit<TournamentMechanicsParticipant, 'vivaBookingId'> & { vivaBookingId?: string }>;
+  refreshed?: boolean;
+  retryAfterMs?: number;
 }
 
 export interface TournamentSkin {
@@ -283,9 +312,14 @@ export interface CustomTournament extends Tournament {
   isPublic?: boolean;
   tournamentType: string;
   accessLevels: string[];
+  /** Symmetric level tolerance ±; raw stored value (absent = 0, invalid fails closed). */
+  levelTolerance?: unknown;
   gender: TournamentGender;
   maxPlayers: number;
   participants: TournamentParticipant[];
+  /** Read-only display of active Viva bookings. Never submitted as a checkout roster. */
+  mechanicsParticipants?: TournamentMechanicsRosterView['participants'];
+  mechanicsRosterStale?: boolean;
   waitlist: TournamentParticipant[];
   allowedManagerPhones: string[];
   publicationCommunityIds?: string[];
@@ -305,6 +339,8 @@ export interface TournamentPublicView {
   tournamentTypeBadgeLabel?: string;
   gender: TournamentGender;
   accessLevels: string[];
+  /** Display-only projection of the level rule; admission is decided by the level-decision route. */
+  levelAdmission?: TournamentLevelRuleView;
   startsAt?: string;
   endsAt?: string;
   studioName?: string;
@@ -392,6 +428,7 @@ export interface TournamentAccessCheckResponse {
   tournamentSlug?: string;
   accessLevels: string[];
   levelLabel?: string;
+  levelDecision?: TournamentLevelDecision;
 }
 
 export interface TournamentRegistrationResponse {
@@ -410,6 +447,7 @@ export interface TournamentRegistrationResponse {
   tournamentSlug?: string;
   participant?: TournamentParticipant;
   payment?: TournamentJoinPaymentState;
+  levelDecision?: TournamentLevelDecision;
 }
 
 export interface TournamentCustomEnergyCheckoutResponse {
@@ -473,7 +511,10 @@ export type TournamentJoinFlowCode =
   | 'REGISTERED'
   | 'WAITLISTED'
   | 'ALREADY_REGISTERED'
-  | 'ALREADY_WAITLISTED';
+  | 'ALREADY_WAITLISTED'
+  | 'PLAYER_LEVEL_UNKNOWN'
+  | 'LEVEL_CHECK_UNAVAILABLE'
+  | 'ACTIVITY_LEVEL_INVALID';
 
 export interface TournamentJoinPaymentState {
   required: boolean;

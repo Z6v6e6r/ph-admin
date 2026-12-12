@@ -6,10 +6,11 @@ import { AiConnectorService } from './ai/ai-connector.service';
 import { MessengerController } from './messenger.controller';
 import { MessengerPersistenceService } from './messenger-persistence.service';
 import { MessengerService } from './messenger.service';
+import { PiterBroadcastSettingsController } from './piter-broadcast-settings.controller';
 
 @Module({
   imports: [QuickRepliesModule, SupportModule, VivaAdminModule],
-  controllers: [MessengerController],
+  controllers: [MessengerController, PiterBroadcastSettingsController],
   providers: [
     MessengerService,
     AiConnectorService,

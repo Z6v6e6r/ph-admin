@@ -82,6 +82,8 @@ async function main(): Promise<void> {
     hasStaffAccess: () => true
   } as unknown as AuthService;
   const controller = new UiController(authService);
+  process.env.TRAINING_RESTRICTIONS_ADMIN_ENABLED = 'true';
+  process.env.GAME_RESTRICTIONS_ADMIN_ENABLED = 'true';
 
   const loginCapture = createResponseCapture();
   controller.adminLogin(createRequest(), loginCapture.response, {});
@@ -97,6 +99,8 @@ async function main(): Promise<void> {
   const config = parseAdminConfig(panelCapture.getHtml());
   assert.equal(config.cookieAuthOnly, true);
   assert.equal(config.authToken, undefined);
+  assert.equal(config.trainingRestrictionsAdminEnabled, true);
+  assert.equal(config.gameRestrictionsAdminEnabled, true);
   assert.equal(config.userId, piterAdmin.id);
   assert.deepEqual(config.roles, [Role.STATION_ADMIN]);
   assert.deepEqual(config.permissions, piterAdmin.permissions);
@@ -136,6 +140,70 @@ async function main(): Promise<void> {
     delete process.env.PADLHUB_NOTIFICATION_TENANT_KEY;
     delete process.env.PADLHUB_GIFT_CATALOG_DELEGATION_TOKEN;
   }
+
+  // FINDING-001: the game flag must reach the bootstrap with the documented truthy set, while
+  // absent/false/invalid values stay OFF and the flag never changes TRAINING/player-rating gating.
+  const configWithGameFlag = async (
+    value: string | undefined
+  ): Promise<Record<string, unknown>> => {
+    if (value === undefined) {
+      delete process.env.GAME_RESTRICTIONS_ADMIN_ENABLED;
+    } else {
+      process.env.GAME_RESTRICTIONS_ADMIN_ENABLED = value;
+    }
+    const capture = createResponseCapture();
+    await controller.adminPanel(createRequest(), capture.response, {});
+    return parseAdminConfig(capture.getHtml());
+  };
+  assert.equal((await configWithGameFlag('false')).gameRestrictionsAdminEnabled, false);
+  assert.equal((await configWithGameFlag(undefined)).gameRestrictionsAdminEnabled, false);
+  assert.equal((await configWithGameFlag('off')).gameRestrictionsAdminEnabled, false);
+  assert.equal((await configWithGameFlag('maybe')).gameRestrictionsAdminEnabled, false);
+  for (const enabledValue of ['1', 'true', 'yes', 'on', ' TRUE ']) {
+    const matrixConfig = await configWithGameFlag(enabledValue);
+    assert.equal(
+      matrixConfig.gameRestrictionsAdminEnabled,
+      true,
+      `GAME_RESTRICTIONS_ADMIN_ENABLED=${enabledValue}`
+    );
+    assert.equal(matrixConfig.trainingRestrictionsAdminEnabled, true);
+    assert.equal(
+      matrixConfig.playerRatingAdminEnabled,
+      String(process.env.PLAYER_RATING_ADMIN_ENABLED ?? '').trim().toLowerCase() === 'true'
+    );
+  }
+  process.env.GAME_RESTRICTIONS_ADMIN_ENABLED = 'true';
+
+  // The flag only exposes the tab. The client SDK still gates reads/writes on RBAC, and it
+  // mounts only inside the player-ratings parent section, so visibility is not bypassed.
+  const gameRestrictionsClientSource = readFileSync(
+    resolve(process.cwd(), 'client-sdk/phab-training-restrictions-admin.js'),
+    'utf8'
+  );
+  assert.match(
+    gameRestrictionsClientSource,
+    /var gamesEnabled = Boolean\(cfg\.gameRestrictionsAdminEnabled\);/
+  );
+  assert.match(
+    gameRestrictionsClientSource,
+    /var canReadGames = gamesEnabled &&\s*\(isSuperAdmin \|\| permissions\.indexOf\('game-restrictions:read'\) >= 0\);/
+  );
+  assert.match(
+    gameRestrictionsClientSource,
+    /var canWriteGames = gamesEnabled &&\s*\(isSuperAdmin \|\| permissions\.indexOf\('game-restrictions:write'\) >= 0\);/
+  );
+  assert.match(gameRestrictionsClientSource, /if \(!canReadTraining && !canReadGames\) return;/);
+  assert.match(
+    gameRestrictionsClientSource,
+    /var shell = root && root\.querySelector\('\.phab-admin-player-ratings-section'\);/
+  );
+  assert.match(gameRestrictionsClientSource, /if \(!root \|\| !shell\) \{/);
+  const gameRestrictionsControllerSource = readFileSync(
+    resolve(process.cwd(), 'src/game-restrictions/game-restrictions.controller.ts'),
+    'utf8'
+  );
+  assert.match(gameRestrictionsControllerSource, /@Permissions\('game-restrictions:read'\)/);
+  assert.match(gameRestrictionsControllerSource, /@Permissions\('game-restrictions:write'\)/);
 
   resolvedUser = {
     id: 'manager-revoked',

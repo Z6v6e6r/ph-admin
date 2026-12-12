@@ -1,6 +1,25 @@
+import { fprEventDigest } from './residency-fpr-v5';
 import { LocalOperation, commandInput, commandIdentity, digest, object, uuid, assertLocalOnly, operations, operationView, LOCAL_OPERATION_LIMIT } from './tournament-local-operation.contract';
-import { TRUSTED_TOURNAMENT_CLIENT, TournamentGenderDecision, TournamentAdmissionRule } from './tournaments.types';
+import {
+  TRUSTED_TOURNAMENT_CLIENT, TournamentGenderDecision, TournamentAdmissionRule,
+  type VivaTournamentMechanicsRoster, type TournamentMechanicsRosterView
+} from './tournaments.types';
 import { PrepareTournamentOwnerDto } from './dto/prepare-tournament-owner.dto';
+import {
+  PlayerLevelEvidence,
+  TournamentLevelAdmissionMode,
+  TournamentLevelAdmissionReport,
+  TournamentLevelDecision,
+  TournamentLevelRuleInput,
+  describeTournamentLevelRule,
+  evaluateTournamentLevelAdmission,
+  isTournamentLevelRestricted,
+  readTournamentLevelAdmissionMode
+} from './tournament-level-admission';
+import {
+  parseTournamentServerBookingPrice,
+  type TournamentServerBookingAdmission
+} from './tournament-server-booking';
 import { TournamentOwnerPreparation, TournamentOwnerPreparationReason } from './tournaments.types';
 import {
   BadRequestException,
@@ -23,6 +42,7 @@ import { CommunityFeedItem } from '../communities/communities.types';
 import { GamesService } from '../games/games.service';
 import { LkPadelHubClientService } from '../integrations/lk-padelhub/lk-padelhub-client.service';
 import { LkIdentityService } from '../lk-identity/lk-identity.service';
+import type { LkIdentityActor } from '../lk-identity/lk-identity.types';
 import { PlayerRatingsService } from '../player-ratings/player-ratings.service';
 import {
   VivaAdminService,
@@ -112,8 +132,12 @@ interface CustomEnergyCheckoutInput {
   tenantKeyHeader?: string;
 }
 
+type TournamentActorIdentity = { clientId?: string; phone: string; tenantKey?: string };
+type ConfirmedTournamentActor = LkIdentityActor & { clientId: string };
+
 interface LkCheckoutAuthProfile {
   clientId?: string;
+  userInfoClientId?: string;
   phone: string;
   name?: string;
   tenantKey?: string;
@@ -163,6 +187,9 @@ interface PendingJoinPayment {
   /** Stable local logical attempt identity. Legacy rows use the provider transaction id here. */
   transactionId: string;
   providerTransactionId?: string;
+  ownerSubscription?: boolean;
+  residency7291?: true;
+  copayBookingId?: string;
   state?:
     | 'PROVIDER_CREATE_PENDING'
     | 'PROVIDER_RESULT_UNKNOWN'
@@ -185,6 +212,7 @@ interface PendingJoinPayment {
   levelLabel?: string;
   notes?: string;
   selectedPurchaseOptionId?: string;
+  purchaseOptionSnapshot?: TournamentPurchaseOption;
   productType?: 'SERVICE' | 'SUBSCRIPTION';
   exerciseId?: string;
   studioId?: string;
@@ -354,6 +382,8 @@ export class TournamentsService {
   );
   private readonly publicDirectoryCache = new Map<string, PublicDirectoryCacheEntry>();
   private readonly publicDirectoryInFlight = new Map<string, Promise<TournamentPublicDirectoryResponse>>();
+  private readonly vivaMechanicsRosterCache = new Map<string, VivaTournamentMechanicsRoster>();
+  private readonly vivaMechanicsRosterInFlight = new Map<string, Promise<VivaTournamentMechanicsRoster>>();
   private readonly tournamentHostingAccessCache = new Map<
     string,
     TournamentHostingAccessCacheEntry
@@ -431,12 +461,15 @@ export class TournamentsService {
         if (!this.playerRatingsService) throw new ServiceUnavailableException({ code: 'TOURNAMENT_LOCAL_ELIGIBILITY_UNAVAILABLE' });
         const level = await this.playerRatingsService.resolveCanonicalLevelByIdentity({ clientId: actor.clientId, phone: actor.phoneNorm });
         const access = this.evaluateAccess(row as CustomTournament, level?.levelLabel);
-        if (!access.ok) throw new ForbiddenException({ code: access.code });
+        const admissionRefusals = ['LEVEL_NOT_ALLOWED', 'PLAYER_LEVEL_REQUIRED', 'PLAYER_LEVEL_UNKNOWN', 'ACTIVITY_LEVEL_INVALID'];
+        if (!access.ok && !admissionRefusals.includes(access.code)) throw new ServiceUnavailableException({ code: access.code });
         const trusted = this.rememberRegistrationIdentity({ clientId: actor.clientId, phone: actor.phoneNorm });
         const gender = await this.checkGenderAdmission(row as CustomTournament, { ...trusted, trustedIdentity: trusted });
-        if (!gender.ok) throw new ForbiddenException({ code: gender.code });
-        eligibility = { gender: gender.decision.gender, playerGender: gender.decision.playerGender, levelLabel: level?.levelLabel ?? null, accessLevels: [...row.accessLevels], ruleUpdatedAt: gender.decision.updatedAt };
-        if (activeActorJoins.length > 0 || [...row.participants, ...row.waitlist].some((p: any) => p.phone === actor.phoneNorm)) {
+        if (!gender.ok && gender.code === 'TOURNAMENT_RULE_CHANGED') throw new ConflictException({ code: gender.code });
+        eligibility = { gender: row.gender, playerGender: gender.ok ? gender.decision.playerGender : null, levelLabel: level?.levelLabel ?? null, accessLevels: [...row.accessLevels], ruleUpdatedAt: row.updatedAt };
+        if (!access.ok || !gender.ok) {
+          outcome = 'REJECTED'; reason = (!access.ok ? access.code : !gender.ok ? gender.code : 'LEVEL_NOT_ALLOWED') as LocalOperation['reason'];
+        } else if (activeActorJoins.length > 0 || [...row.participants, ...row.waitlist].some((p: any) => p.phone === actor.phoneNorm)) {
           outcome = 'REJECTED'; reason = 'MEMBERSHIP_EXISTS';
         } else if (row.participants.length >= row.maxPlayers) {
           // WAITLIST creation and promotion are deliberately outside this owner subset.
@@ -669,16 +702,18 @@ export class TournamentsService {
     return { ...common, status: 'RESOLVED', owner, binding: { ...binding, mappingSha256 }, reason: null };
   }
 
-  private readonly trustedRegistrationIdentities = new WeakMap<object, { clientId?: string; phone: string }>();
+  private readonly trustedRegistrationIdentities = new WeakMap<object, TournamentActorIdentity & {
+    actor?: ConfirmedTournamentActor;
+  }>();
 
-  private rememberRegistrationIdentity<T extends { clientId?: string; phone: string }>(client: T): T {
-    this.trustedRegistrationIdentities.set(client, { clientId: client.clientId, phone: client.phone });
+  private rememberRegistrationIdentity<T extends TournamentActorIdentity>(client: T, actor?: ConfirmedTournamentActor): T {
+    this.trustedRegistrationIdentities.set(client, { clientId: client.clientId, phone: client.phone, tenantKey: client.tenantKey, actor });
     return client;
   }
 
   private async checkGenderAdmission(tournament: CustomTournament, input: {
     phone?: string; clientId?: string; trustedIdentity?: object; vivaAuthorizationHeader?: string;
-  }): Promise<{ ok: true; decision: TournamentGenderDecision } | {
+  }, checkPlayerGender = true): Promise<{ ok: true; decision: TournamentGenderDecision } | {
     ok: false; code: 'PLAYER_GENDER_REQUIRED' | 'GENDER_NOT_ALLOWED' | 'TOURNAMENT_RULE_CHANGED'; message: string;
   }> {
     const changed = { ok: false as const, code: 'TOURNAMENT_RULE_CHANGED' as const,
@@ -686,16 +721,18 @@ export class TournamentsService {
     let rule: TournamentAdmissionRule | null;
     try { rule = await this.tournamentsPersistence.readPublicAdmissionRule(tournament.id); }
     catch { return changed; }
-    if (!rule || rule.updatedAt !== tournament.updatedAt || rule.gender !== tournament.gender) return changed;
-    if (rule.gender === 'MIXED') return { ok: true, decision: { ...rule,
+    if (!rule || rule.updatedAt !== tournament.updatedAt || rule.gender !== tournament.gender
+      || (rule.accessLevels && (JSON.stringify(rule.accessLevels) !== JSON.stringify(tournament.accessLevels)
+        || (rule.levelTolerance ?? 0) !== (tournament.levelTolerance ?? 0)))) return changed;
+    if (!checkPlayerGender || rule.gender === 'MIXED') return { ok: true, decision: { ...rule,
       playerGender: null, evaluatedAt: new Date().toISOString() } };
     const unknown = { ok: false as const, code: 'PLAYER_GENDER_REQUIRED' as const,
       message: 'Не удалось подтвердить пол в профиле. Укажите его в личном кабинете и повторите запись.' };
     try {
       let identity = input.trustedIdentity && this.trustedRegistrationIdentities.get(input.trustedIdentity);
       if (!identity && input.vivaAuthorizationHeader && this.lkIdentityService) {
-        const verified = await this.lkIdentityService.verifyTrustedBearer(input.vivaAuthorizationHeader);
-        identity = { clientId: verified.actor.clientId, phone: verified.actor.phoneNorm };
+        const actor = await this.resolveTournamentActor(input.vivaAuthorizationHeader);
+        identity = { clientId: actor.clientId, phone: actor.phoneNorm, tenantKey: actor.tenantKey };
       }
       if (!identity?.clientId || this.normalizePhone(input.phone) !== identity.phone
         || (input.clientId !== undefined && input.clientId !== identity.clientId)
@@ -716,15 +753,14 @@ export class TournamentsService {
 
   async resolveTrustedLkRegistrationClient(
     authorizationHeader?: string
-  ): Promise<{ clientId?: string; name: string; phone: string; levelLabel?: string }> {
+  ): Promise<TournamentActorIdentity & { name: string; levelLabel?: string }> {
     if (!this.lkIdentityService || !this.playerRatingsService) {
       throw new ServiceUnavailableException({
         code: 'TOURNAMENT_ELIGIBILITY_NOT_CONFIGURED',
         message: 'Trusted tournament identity and rating services are unavailable'
       });
     }
-    const verification = await this.lkIdentityService.verifyTrustedBearer(authorizationHeader);
-    const actor = verification.actor;
+    const actor = await this.resolveTournamentActor(authorizationHeader);
     const canonicalLevel = await this.playerRatingsService.resolveCanonicalLevelByIdentity({
       clientId: actor.clientId,
       phone: actor.phoneNorm
@@ -733,8 +769,9 @@ export class TournamentsService {
       clientId: actor.clientId,
       name: actor.name || actor.phoneNorm,
       phone: actor.phoneNorm,
+      tenantKey: actor.tenantKey,
       ...(canonicalLevel ? { levelLabel: canonicalLevel.levelLabel } : {})
-    });
+    }, actor);
   }
 
   async resolveCanonicalLkRegistrationClientByVerifiedPhone(input: {
@@ -1117,7 +1154,168 @@ export class TournamentsService {
     }
     const hydrated = await this.enrichTournamentVivaProfiles(await this.hydrateCustomTournament(tournament));
     this.ensureTournamentVisibleForUser(hydrated, user);
-    return hydrated;
+    const exerciseId = this.resolveRosterExerciseId(tournament);
+    if (!exerciseId || this.resolveRosterExerciseId(hydrated) !== exerciseId) return hydrated;
+    try {
+      const roster = await this.loadVivaMechanicsRoster(tournament.id, exerciseId, false);
+      return { ...hydrated, mechanicsParticipants: this.toMechanicsRosterView(tournament, roster, '').participants };
+    } catch {
+      const last = await this.tournamentsPersistence.readVivaMechanicsRoster(tournament.id, exerciseId).catch(() => null);
+      return {
+        ...hydrated, mechanicsRosterStale: true,
+        ...(last ? { mechanicsParticipants: this.toMechanicsRosterView(tournament, last, '').participants } : {})
+      };
+    }
+  }
+
+  async getVivaMechanicsRoster(input: {
+    exerciseId: string;
+    refresh: boolean;
+    authorizationHeader?: string;
+    tenantKeyHeader?: string;
+  }): Promise<TournamentMechanicsRosterView> {
+    const exerciseId = input.exerciseId.toLowerCase();
+    if (!uuid(exerciseId)) throw new BadRequestException({ code: 'EXERCISE_ID_INVALID' });
+    this.assertCheckoutTenant(input.tenantKeyHeader);
+    const token = await this.requireTournamentLkAccessToken(input.authorizationHeader);
+    const profile = this.toRecord(await this.fetchVivaOwnProfile(token, this.vivaEndUserWidgetId));
+    const profileId = this.pickString(profile?.id);
+    if (!profileId) throw new ForbiddenException({ code: 'TOURNAMENT_ROSTER_FORBIDDEN' });
+    const hasHostingAccess = this.hasTournamentHostingAccess(profile);
+    if (input.refresh && !hasHostingAccess) throw new ForbiddenException({ code: 'TOURNAMENT_ROSTER_FORBIDDEN' });
+    const target = await this.tournamentsPersistence.findCheckoutTournamentByExerciseId(exerciseId);
+    if (!target) {
+      const archived = await this.tournamentsPersistence.findCheckoutTournamentByExerciseId(exerciseId, true);
+      if (archived) throw new ForbiddenException({ code: 'TOURNAMENT_ROSTER_FORBIDDEN' });
+      throw new NotFoundException({ code: 'TOURNAMENT_ROSTER_UNLINKED' });
+    }
+    const { tournament, mappingChecks, rosterAccessChecks } = target;
+    const widgetId = this.resolveBookingConfig(tournament, true).vivaWidgetId;
+    if (widgetId && widgetId !== this.vivaEndUserWidgetId) {
+      throw new ForbiddenException({ code: 'TOURNAMENT_ROSTER_FORBIDDEN' });
+    }
+    const trainerId = tournament.trainerId ?? this.pickString(this.getSourceTournamentSnapshot(tournament).trainerId);
+    const hasAllowlist = tournament.allowedManagerPhones.length > 0;
+    const phone = hasAllowlist ? this.extractLkAuthPhone(profile ?? {}) : undefined;
+    const blockedByAllowlist = hasAllowlist && (!phone || !tournament.allowedManagerPhones.includes(phone));
+    if ((!hasHostingAccess && profileId !== trainerId)
+      || blockedByAllowlist) {
+      throw new ForbiddenException({ code: 'TOURNAMENT_ROSTER_FORBIDDEN' });
+    }
+    if (this.resolveRosterExerciseId(tournament) !== exerciseId) {
+      throw new ConflictException({ code: 'TOURNAMENT_ROSTER_BINDING_CHANGED' });
+    }
+    const cooldownMs = 30_000;
+    if (input.refresh) {
+      const saved = await this.tournamentsPersistence.readVivaMechanicsRoster(tournament.id, exerciseId);
+      const retryAfterMs = saved ? cooldownMs - (Date.now() - Date.parse(saved.fetchedAt)) : 0;
+      if (saved && retryAfterMs > 0) {
+        return { ...this.toMechanicsRosterView(tournament, saved, profileId), refreshed: false, retryAfterMs };
+      }
+    }
+    const roster = await this.loadVivaMechanicsRoster(tournament.id, exerciseId, input.refresh);
+    if (input.refresh && !await this.tournamentsPersistence.saveVivaMechanicsRoster(
+      tournament.id, [...mappingChecks, ...rosterAccessChecks], roster
+    )) {
+      throw new ConflictException({ code: 'TOURNAMENT_ROSTER_BINDING_CHANGED' });
+    }
+    const result = this.toMechanicsRosterView(tournament, roster, profileId);
+    return input.refresh ? { ...result, refreshed: true, retryAfterMs: cooldownMs } : result;
+  }
+
+  private resolveRosterExerciseId(tournament: CustomTournament): string | null {
+    const snapshot = this.getSourceTournamentSnapshot(tournament);
+    const source = this.pickString(snapshot.source)?.toUpperCase();
+    if (source && source !== 'VIVA') return null;
+    const links = ['booking', 'joinFlow'].flatMap(key => {
+      const details = this.toRecord(tournament.details?.[key]);
+      return [details?.vivaExerciseId, details?.exerciseId, this.toRecord(details?.viva)?.exerciseId];
+    });
+    const explicitIds = [tournament.exerciseId, snapshot.exerciseId, ...links]
+      .map(value => this.pickString(value)?.toLowerCase()).filter(Boolean);
+    const id = explicitIds[0] ?? this.pickString(tournament.sourceTournamentId ?? snapshot.id)?.toLowerCase();
+    return uuid(id) && explicitIds.every(value => value === id) ? id : null;
+  }
+
+  private async loadVivaMechanicsRoster(
+    tournamentId: string, exerciseId: string, refresh: boolean
+  ): Promise<VivaTournamentMechanicsRoster> {
+    const now = Date.now();
+    if (!refresh) {
+      const cached = this.vivaMechanicsRosterCache.get(exerciseId);
+      const saved = await this.tournamentsPersistence.readVivaMechanicsRoster(tournamentId, exerciseId);
+      const freshest = cached && (!saved || cached.fetchedAt > saved.fetchedAt) ? cached : saved;
+      if (freshest && now - Date.parse(freshest.fetchedAt) < 60_000) return freshest;
+    }
+    const active = this.vivaMechanicsRosterInFlight.get(exerciseId);
+    if (active) return active;
+    if (!this.vivaAdminService) throw new ServiceUnavailableException({ code: 'VIVA_ROSTER_UNAVAILABLE' });
+    if (this.vivaMechanicsRosterInFlight.size >= 12) throw new ServiceUnavailableException({ code: 'VIVA_ROSTER_BUSY' });
+    const fetchedAt = new Date(now).toISOString();
+    const run = this.vivaAdminService.readMechanicsParticipants(exerciseId)
+      .then(participants => {
+        const roster = { exerciseId, fetchedAt, participants };
+        if (this.vivaMechanicsRosterCache.size >= 500) {
+          const oldest = this.vivaMechanicsRosterCache.keys().next().value;
+          if (oldest) this.vivaMechanicsRosterCache.delete(oldest);
+        }
+        this.vivaMechanicsRosterCache.set(exerciseId, roster);
+        return roster;
+      })
+      .finally(() => this.vivaMechanicsRosterInFlight.delete(exerciseId));
+    this.vivaMechanicsRosterInFlight.set(exerciseId, run);
+    return run;
+  }
+
+  private withRosterPaymentState(
+    tournament: CustomTournament, roster: VivaTournamentMechanicsRoster, holds: PendingJoinPayment[]
+  ): VivaTournamentMechanicsRoster {
+    const pending = holds.filter(payment => payment.ownerSubscription);
+    const completedCopays = this.completedCopayBookings(tournament);
+    const paidBookings = new Set(tournament.participants.flatMap(participant => {
+      const bookingId = participant.paymentStatus === 'PAID' && participant.id
+        ? completedCopays.get(participant.id) : undefined;
+      return bookingId ? [bookingId] : [];
+    }));
+    return {
+      ...roster,
+      participants: roster.participants.map(participant => ({
+        ...participant,
+        paymentStatus: participant.paymentStatus ?? (paidBookings.has(participant.vivaBookingId) ? 'PAID' : undefined),
+        confirmationPending: pending.some(payment =>
+          payment.clientId?.toLowerCase() === participant.id
+          && (!payment.exerciseId || payment.exerciseId.toLowerCase() === roster.exerciseId)
+          && (!(payment.copayBookingId ?? payment.providerBookingId)
+            || (payment.copayBookingId ?? payment.providerBookingId) === participant.vivaBookingId))
+      }))
+    };
+  }
+
+  private toMechanicsRosterView(
+    tournament: CustomTournament, roster: VivaTournamentMechanicsRoster, profileId: string
+  ): TournamentMechanicsRosterView {
+    const holds = this.getPendingJoinPayments(tournament).filter(payment =>
+      this.isCapacityHoldingPendingJoinPayment(payment));
+    const source = this.withRosterPaymentState(tournament, roster, holds);
+    const operations = this.toRecord(tournament.details?.booking)?.pendingJoinPayments;
+    return {
+      ...source,
+      participants: source.participants.map(({ vivaBookingId, ...participant }) => {
+        const ownedByCheckout = Array.isArray(operations) && operations.some(value => {
+          const operation = this.toRecord(value);
+          return operation?.providerBookingId === vivaBookingId || operation?.copayBookingId === vivaBookingId
+            || this.toRecord(operation?.ownerReceipt)?.bookingId === vivaBookingId;
+        });
+        const awaitingBookingLink = holds.some(payment =>
+          payment.clientId?.toLowerCase() === participant.id
+          && (!payment.exerciseId || payment.exerciseId.toLowerCase() === roster.exerciseId)
+          && !payment.providerBookingId && !payment.copayBookingId);
+        return participant.id === profileId.toLowerCase()
+          && !participant.confirmationPending && !ownedByCheckout && !awaitingBookingLink
+          ? { ...participant, vivaBookingId }
+          : participant;
+      })
+    };
   }
 
   async getResults(id: string, user?: RequestUser): Promise<TournamentResultsView> {
@@ -1209,7 +1407,9 @@ export class TournamentsService {
       throw new NotFoundException(`Custom tournament with id ${id} not found`);
     }
     this.ensureTournamentVisibleForUser(current, user, 'tournaments:write');
-    const updated = await this.tournamentsPersistence.updateCustomTournament(id, mutation);
+    await this.checkRosterAdditions(current, mutation, current.id);
+    const updated = await this.tournamentsPersistence.updateCustomTournament(id, mutation,
+      mutation.participants !== undefined || mutation.waitlist !== undefined || mutation.maxPlayers !== undefined ? current : undefined);
     if (!updated) {
       throw new NotFoundException(`Custom tournament with id ${id} not found`);
     }
@@ -1519,11 +1719,17 @@ export class TournamentsService {
     }
   ): Promise<TournamentJoinFlowResponse> {
     this.ensurePersistenceEnabled();
-    const tournament = await this.enrichTournamentVivaProfiles(await this.requireCustomBySlug(slug));
+    const stored = await this.requireCustomBySlug(slug);
+    this.assertTrustedRegistrationBinding(stored, client[TRUSTED_TOURNAMENT_CLIENT]);
+    const tournament = await this.enrichTournamentVivaProfiles(stored);
     const publicTournament = this.toPublicView(tournament);
     const normalizedPhone = this.normalizePhone(client.phone) ?? undefined;
     const normalizedLevel = this.normalizeLevel(client.levelLabel) ?? undefined;
-    const access = this.evaluateAccess(tournament, normalizedLevel);
+    // v2 compares the unrounded canonical value; LEGACY keeps its historical normalized input.
+    const access = this.evaluateAccess(
+      tournament,
+      this.tournamentLevelMode() === 'LEGACY' ? normalizedLevel : client.levelLabel
+    );
     const vivaSubscriptions =
       normalizedPhone && (client.authorized || client.phoneVerified)
         ? await this.fetchVivaBookingSubscriptions(tournament, normalizedPhone)
@@ -1567,7 +1773,18 @@ export class TournamentsService {
     if (!normalizedPhone) {
       missingFields.push('phone');
     }
-    if (tournament.accessLevels.length > 0 && !normalizedLevel) {
+    const recovering = normalizedPhone && this.findPendingJoinPayment(tournament, normalizedPhone);
+    if (recovering) {
+      return { ok: false, code: 'PURCHASE_REQUIRED', message: 'Продолжите начатую операцию записи.',
+        tournament: publicTournament, client: normalizedClient, access, missingFields: [],
+        waitlistAllowed: false, payment: { ...payment, required: true, code: 'PURCHASE_REQUIRED',
+          transactionId: recovering.providerTransactionId ?? recovering.transactionId,
+          checkoutUrl: recovering.checkoutUrl } };
+    }
+    const levelRestricted = this.tournamentLevelMode() === 'LEGACY'
+      ? tournament.accessLevels.length > 0
+      : this.tournamentLevelMode() === 'ENFORCE' && isTournamentLevelRestricted(tournament);
+    if (levelRestricted && !normalizedLevel) {
       missingFields.push('levelLabel');
     }
 
@@ -1617,10 +1834,11 @@ export class TournamentsService {
       if (!gender.ok) return { ok: false, code: gender.code, message: gender.message,
         tournament: publicTournament, client: normalizedClient, access,
         missingFields: [], waitlistAllowed: false, payment };
-      const occupied = tournament.participants.length + this.getPendingJoinPayments(tournament)
-        .filter(item => this.isCapacityHoldingPendingJoinPayment(item)).length;
+      const occupied = this.occupiedTournamentSeats(tournament);
+      const sourceProvider = this.resolveSourceTournamentProvider(tournament);
+      const secureFreeSupported = sourceProvider === 'VIVA' && isTournamentLevelRestricted(tournament) && !!this.vivaAdminService;
       if (gender.decision.gender !== 'MIXED' && !payment.required
-        && this.resolveSourceTournamentProvider(tournament) !== 'NON_VIVA'
+        && sourceProvider !== 'NON_VIVA' && !secureFreeSupported
         && occupied < Math.max(2, Number(tournament.maxPlayers || 0) || 8)) {
         return { ok: false, code: 'TOURNAMENT_SECURE_JOIN_REQUIRED',
           message: 'Бесплатная внешняя запись для этого турнира пока недоступна. Нужен защищённый способ участия.',
@@ -1662,12 +1880,29 @@ export class TournamentsService {
       return {
         ok: false,
         code: 'LEVEL_NOT_ALLOWED',
-        message: `Турнир для уровня ${levelRangeLabel}. Вы не можете записаться в турнир, но можете записаться в лист ожидания и отправить организатору заявку на рассмотрение вашего участия.`,
+        message: access.levelDecision
+          ? access.levelDecision.message
+          : `Турнир для уровня ${levelRangeLabel}. Ваш уровень не соответствует условиям участия.`,
         tournament: publicTournament,
         client: normalizedClient,
         access,
         missingFields: [],
-        waitlistAllowed: true,
+        waitlistAllowed: false,
+        payment
+      };
+    }
+
+    if (!access.ok && (access.code === 'PLAYER_LEVEL_UNKNOWN' || access.code === 'LEVEL_CHECK_UNAVAILABLE'
+      || access.code === 'ACTIVITY_LEVEL_INVALID' || access.code === 'PLAYER_LEVEL_REQUIRED')) {
+      return {
+        ok: false,
+        code: access.code,
+        message: access.message,
+        tournament: publicTournament,
+        client: normalizedClient,
+        access,
+        missingFields: [],
+        waitlistAllowed: false,
         payment
       };
     }
@@ -1731,7 +1966,7 @@ export class TournamentsService {
     this.ensurePersistenceEnabled();
     const tournament = await this.requireCustomBySlug(slug);
     const normalizedPhone = this.normalizePhone(input.phone);
-    const normalizedLevel = this.normalizeLevel(input.levelLabel) ?? undefined;
+    let normalizedLevel = this.normalizeLevel(input.levelLabel) ?? undefined;
     if (!normalizedPhone) {
       return {
         ok: false,
@@ -1741,13 +1976,41 @@ export class TournamentsService {
       };
     }
 
-    const access = this.evaluateAccess(tournament, input.levelLabel);
+    this.assertTrustedRegistrationBinding(tournament, input.trustedIdentity);
+    const registered = this.findParticipantByPhone(tournament.participants, normalizedPhone);
+    if (registered) return { ok: true, code: 'ALREADY_REGISTERED', message: 'Игрок уже записан в турнир.',
+      tournamentId: tournament.id, tournamentSlug: tournament.slug, participant: registered };
+    const pendingBeforeAdmission = this.findPendingJoinPayment(tournament, normalizedPhone);
+    if (pendingBeforeAdmission && input.vivaAuthorizationHeader && this.resolveSourceTournamentProvider(tournament) === 'VIVA') {
+      const original = await this.tournamentsPersistence.readTournamentCheckoutOperation(tournament.id, normalizedPhone, {
+        transactionId: pendingBeforeAdmission.transactionId
+      });
+      if (original?.ownerCommand?.kind === 'FREE_BOOKING' && original.state === 'PROVIDER_RESULT_UNKNOWN') {
+        const bookingId = this.pickString(original.ownerReceipt?.bookingId);
+        if (bookingId) {
+          const identity = await this.resolveCheckoutIdentity(String(original.exerciseId), input.vivaAuthorizationHeader, input.trustedIdentity);
+          if (identity.tournament.id === tournament.id && identity.actor.clientId === original.clientId
+              && identity.actor.phoneNorm === original.phone && identity.tenantKey === original.widgetId
+              && identity.studioId === original.studioId
+              && await this.tournamentsPersistence.completeTournamentCheckout(tournament.id, original, bookingId, false)) {
+            this.invalidatePublicDirectoryCache();
+            return { ok: true, code: 'REGISTERED', message: 'Игрок успешно записан в турнир.',
+              tournamentId: tournament.id, tournamentSlug: tournament.slug };
+          }
+        }
+        return { ok: false, code: 'BOOKING_FAILED', message: 'Подтверждение записи ожидается. Повторная запись не создана.',
+          tournamentId: tournament.id, tournamentSlug: tournament.slug };
+      }
+    }
+    const access = await this.checkFreshTournamentLevel(tournament, input);
+    normalizedLevel = access.levelLabel;
     if (!access.ok) {
       return {
         ok: false,
         code: access.code,
         message: access.message,
-        tournamentSlug: tournament.slug
+        tournamentSlug: tournament.slug,
+        ...(access.levelDecision ? { levelDecision: access.levelDecision } : {})
       };
     }
 
@@ -1819,10 +2082,20 @@ export class TournamentsService {
       };
     }
 
-    if (this.findPendingJoinPayment(tournament, normalizedPhone)) return {
-      ok: false, code: 'BOOKING_FAILED', message: 'Существующая оплата требует продолжения исходной операции.',
-      tournamentId: tournament.id, tournamentSlug: tournament.slug
-    };
+    const pendingPayment = this.findPendingJoinPayment(tournament, normalizedPhone);
+    let pendingFree: Record<string, any> | null = null;
+    if (pendingPayment) {
+      const original = await this.tournamentsPersistence.readTournamentCheckoutOperation(tournament.id, normalizedPhone, {
+        transactionId: pendingPayment.transactionId
+      });
+      if (original?.ownerCommand?.kind === 'FREE_BOOKING') pendingFree = original;
+      else return { ok: false, code: 'BOOKING_FAILED', message: 'Существующая оплата требует продолжения исходной операции.',
+        tournamentId: tournament.id, tournamentSlug: tournament.slug };
+    }
+    const finalAccess = await this.checkFreshTournamentLevel(tournament, input);
+    if (!finalAccess.ok) return { ok: false, code: finalAccess.code, message: finalAccess.message,
+      tournamentSlug: tournament.slug, levelDecision: finalAccess.levelDecision };
+    normalizedLevel = finalAccess.levelLabel;
     const gender = await this.checkGenderAdmission(tournament, input);
     if (!gender.ok) return this.genderRefusal(tournament, gender);
 
@@ -1843,10 +2116,8 @@ export class TournamentsService {
     });
 
     const maxPlayers = Math.max(2, Number(tournament.maxPlayers || 0) || 8);
-    const reservedPaymentSeats = this.getPendingJoinPayments(tournament).filter(
-      (item) => this.isCapacityHoldingPendingJoinPayment(item)
-    ).length;
-    if (tournament.participants.length + reservedPaymentSeats >= maxPlayers) {
+    if (!pendingFree && this.occupiedTournamentSeats(tournament) >= maxPlayers) {
+      this.assertTournamentOwnerNewOperationsOpen();
       const nextWaitlist: TournamentParticipant[] = [
         ...tournament.waitlist,
         {
@@ -1872,22 +2143,22 @@ export class TournamentsService {
       };
     }
 
-    if (gender.decision.gender !== 'MIXED' && this.resolveSourceTournamentProvider(tournament) !== 'NON_VIVA') {
+    const sourceProvider = this.resolveSourceTournamentProvider(tournament);
+    if (sourceProvider === 'VIVA' && this.vivaAdminService && input.vivaAuthorizationHeader) {
+      return this.registerRestrictedFreeViva(tournament, participant, gender.decision, input, pendingFree);
+    }
+    if (sourceProvider === 'VIVA' || (sourceProvider === 'UNKNOWN'
+      && (gender.decision.gender !== 'MIXED' || isTournamentLevelRestricted(tournament)))) {
       return { ok: false, code: 'TOURNAMENT_SECURE_JOIN_REQUIRED', tournamentId: tournament.id,
         tournamentSlug: tournament.slug,
         message: 'Для этого турнира нужна защищённая запись. Бесплатная внешняя запись пока недоступна; выберите защищённый способ участия, если он предложен.' };
     }
-    const vivaBookingCreated = await this.createSourceTournamentBooking(tournament, {
-      name: participant.name,
-      phone: normalizedPhone,
-      notes: participant.notes,
-      vivaAuthorizationHeader: input.vivaAuthorizationHeader
-    });
-    if (!vivaBookingCreated.ok) {
+    this.assertTournamentOwnerNewOperationsOpen();
+    if (sourceProvider === 'UNKNOWN') {
       return {
         ok: false,
         code: 'BOOKING_FAILED',
-        message: vivaBookingCreated.message,
+        message: 'Данные источника турнира временно недоступны. Запись не сохранена, чтобы не разойтись с внешней системой.',
         tournamentId: tournament.id,
         tournamentSlug: tournament.slug,
         payment
@@ -1934,11 +2205,80 @@ export class TournamentsService {
     };
   }
 
+  private async registerRestrictedFreeViva(
+    tournament: CustomTournament, participant: TournamentParticipant, rule: TournamentAdmissionRule,
+    input: RegistrationInput, original: Record<string, any> | null
+  ): Promise<TournamentRegistrationResponse> {
+    const auth = input.vivaAuthorizationHeader;
+    const response = { tournamentId: tournament.id, tournamentSlug: tournament.slug };
+    const pending: TournamentRegistrationResponse = { ...response, ok: false, code: 'BOOKING_FAILED',
+      message: 'Подтверждение записи ожидается. Повторная запись не создана.' };
+    const exerciseId = this.resolveBookingConfig(tournament, true).vivaExerciseId;
+    if (!exerciseId || !this.vivaAdminService || !auth) return pending;
+    if (!original) this.assertTournamentOwnerNewOperationsOpen();
+    const identity = await this.resolveCheckoutIdentity(exerciseId, auth, input.trustedIdentity);
+    const { clientId, phoneNorm } = identity.actor;
+    if (identity.tournament.id !== tournament.id || phoneNorm !== participant.phone
+      || (input.clientId !== undefined && input.clientId !== clientId)) {
+      throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+    }
+    const operationId = `tournament-owner:${randomUUID()}`;
+    const operation = original ?? {
+      transactionId: operationId, phone: phoneNorm, clientId,
+      exerciseId, studioId: identity.studioId, widgetId: identity.tenantKey,
+      state: 'PROVIDER_CREATE_PENDING', ownerCommand: { kind: 'FREE_BOOKING', version: 1, requestKey: operationId },
+      createdAt: new Date().toISOString()
+    };
+    if (operation.ownerCommand.kind !== 'FREE_BOOKING' || operation.state !== 'PROVIDER_CREATE_PENDING'
+        || operation.clientId !== clientId || operation.phone !== phoneNorm || operation.widgetId !== identity.tenantKey
+        || operation.exerciseId !== exerciseId || operation.studioId !== identity.studioId) return pending;
+    // A valid, complete empty catalog and both stored payment configurations must permit free booking.
+    // Read them before creating a hold so catalog outages cannot strand new reservations.
+    const details = this.toRecord(identity.tournament.details) ?? {};
+    const catalog = await this.fetchVivaJoinPurchaseOptions(identity.tournament, { throwOnError: true });
+    if (catalog.length || this.resolveBookingConfig(identity.tournament, true).required
+        || this.resolveBookingConfig({ ...identity.tournament, details: { joinFlow: details.joinFlow } }).required) {
+      if (original) await this.tournamentsPersistence.rejectTournamentCheckoutPreparation(tournament.id, operation, 'FREE_BOOKING_PAYMENT_RULE_CHANGED');
+      return { ...response, ok: false, code: 'PURCHASE_REQUIRED', message: 'Условия турнира требуют оплаты или абонемента.' };
+    }
+    if (!original && !await this.tournamentsPersistence.reservePublicJoinPayment(tournament.id, operation, rule)) return pending;
+    const current = await this.refreshCheckoutIdentity(exerciseId, identity.actor);
+    if (current.tournament.id !== tournament.id || current.actor.clientId !== operation.clientId
+        || current.actor.phoneNorm !== operation.phone || current.studioId !== operation.studioId
+        || current.tenantKey !== operation.widgetId) return pending;
+    let currentRule;
+    try { currentRule = await this.checkCheckoutAdmission(current, auth); }
+    catch (error) {
+      // No provider write was attempted. Keep an immutable refusal and release the hold.
+      await this.tournamentsPersistence.rejectTournamentCheckoutPreparation(tournament.id, operation, 'FREE_BOOKING_ADMISSION_CHANGED');
+      throw error;
+    }
+    const currentDetails = this.toRecord(current.tournament.details) ?? {};
+    if (this.resolveBookingConfig(current.tournament, true).required
+        || this.resolveBookingConfig({ ...current.tournament, details: { joinFlow: currentDetails.joinFlow } }).required) {
+      await this.tournamentsPersistence.rejectTournamentCheckoutPreparation(tournament.id, operation, 'FREE_BOOKING_PAYMENT_RULE_CHANGED');
+      return { ...response, ok: false, code: 'PURCHASE_REQUIRED', message: 'Условия турнира требуют оплаты или абонемента.' };
+    }
+    if (!await this.tournamentsPersistence.claimTournamentCheckout(tournament.id, operation, currentRule, current.mappingChecks)) return pending;
+    const result = await this.vivaAdminService.createExerciseBooking({
+      exerciseId, clientId, phone: phoneNorm, forbidRedirect: true
+    });
+    if (result.outcome !== 'CREATED') return pending;
+    if (!await this.tournamentsPersistence.recordFreeTournamentBookingReceipt(tournament.id, operation, result.bookingId)
+      || !await this.tournamentsPersistence.completeTournamentCheckout(tournament.id, operation, result.bookingId, false, participant)) return pending;
+    this.invalidatePublicDirectoryCache();
+    return { ...response, ok: true, code: 'REGISTERED', message: 'Игрок успешно записан в турнир.',
+      participant };
+  }
+
   async getPublicRegistrationByTournamentRef(
     tournamentRef: string,
-    phone?: string
+    phone?: string,
+    actor?: TournamentActorIdentity
   ): Promise<{
-    status: 'NONE' | 'REGISTERED' | 'WAITLIST';
+    status: 'NONE' | 'REGISTERED' | 'WAITLIST' | 'PAYMENT_PENDING';
+    bookingId?: string;
+    residentDayCheckout?: true;
     placeNumber?: number;
     waitlistNumber?: number;
     canRegister: boolean;
@@ -1947,6 +2287,7 @@ export class TournamentsService {
   }> {
     this.ensurePersistenceEnabled();
     const tournament = await this.requireCustomByPublicRefReadModel(tournamentRef);
+    if (actor) this.assertTournamentActorBinding(tournament, actor);
     const normalizedPhone = this.normalizePhone(phone);
     if (!normalizedPhone) {
       return {
@@ -1957,12 +2298,23 @@ export class TournamentsService {
       };
     }
 
+    const pendingCopay = this.getPendingJoinPayments(tournament).find(payment =>
+      payment.ownerSubscription && payment.phone === normalizedPhone && payment.copayBookingId
+      && this.isCapacityHoldingPendingJoinPayment(payment));
+    if (pendingCopay) {
+      return { status: 'PAYMENT_PENDING', bookingId: pendingCopay.copayBookingId,
+        ...(pendingCopay.residency7291 ? { residentDayCheckout: true as const } : {}),
+        canRegister: false, canCancel: true, message: 'Ожидается оплата.' };
+    }
+
     const participantIndex = tournament.participants.findIndex(
       (item) => this.normalizePhone(item.phone) === normalizedPhone
     );
     if (participantIndex >= 0) {
+      const copayBookingId = this.completedCopayBookings(tournament).get(tournament.participants[participantIndex].id ?? '');
       return {
         status: 'REGISTERED',
+        ...(copayBookingId ? { bookingId: copayBookingId } : {}),
         placeNumber: participantIndex + 1,
         canRegister: false,
         canCancel: true,
@@ -2022,7 +2374,8 @@ export class TournamentsService {
 
   async cancelPublicRegistrationByTournamentRef(
     tournamentRef: string,
-    phone?: string
+    phone?: string,
+    actor?: TournamentActorIdentity
   ): Promise<{
     status: 'NONE';
     canRegister: boolean;
@@ -2031,6 +2384,7 @@ export class TournamentsService {
   }> {
     this.ensurePersistenceEnabled();
     const tournament = await this.requireCustomByPublicRef(tournamentRef);
+    if (actor) this.assertTournamentActorBinding(tournament, actor);
     const normalizedPhone = this.normalizePhone(phone);
     if (!normalizedPhone) {
       return {
@@ -2111,6 +2465,15 @@ export class TournamentsService {
       tenantKey
     });
 
+    const needsVivaProfile = !authProfile.clientId;
+    if (needsVivaProfile) {
+      const actor = await this.resolveTournamentActor(input.authorizationHeader);
+      if (actor.tenantKey !== tenantKey || actor.phoneNorm !== clientPhone
+        || (authProfile.userInfoClientId && authProfile.userInfoClientId !== actor.clientId)) {
+        throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+      }
+      authProfile.clientId = actor.clientId;
+    }
     const pricing = this.readCustomEnergyPricing(body);
     const productRecord = this.toRecord(body.product) ?? {};
     this.assertCustomEnergyProduct(productRecord);
@@ -2121,14 +2484,27 @@ export class TournamentsService {
       routeExerciseId,
       tournamentPayload
     );
+    this.assertTournamentActorBinding(tournament, { clientId: authProfile.clientId, phone: clientPhone, tenantKey });
     const rule = await this.tournamentsPersistence.readPublicAdmissionRule(tournament.id);
-    if (!rule || rule.gender !== 'MIXED' || rule.updatedAt !== tournament.updatedAt) {
+    if (!rule || rule.gender !== 'MIXED' || !this.sameAdmissionRule(rule, tournament)) {
       throw new ForbiddenException({ code: 'TOURNAMENT_SECURE_JOIN_REQUIRED',
         message: 'Используйте защищённую запись на странице турнира. Этот способ оплаты недоступен для ограниченного турнира.' });
     }
     const suppliedClientId = this.pickString(clientRecord.id);
     if (!authProfile.clientId || (suppliedClientId && suppliedClientId !== authProfile.clientId)) {
       throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH', message: 'Не удалось подтвердить игрока.' });
+    }
+    if (this.tournamentLevelMode() === 'ENFORCE' && (needsVivaProfile || isTournamentLevelRestricted(tournament))) {
+      // Level comes only from CUP canonical state for the verified actor; body fields are ignored.
+      const levelDecision = this.decideTournamentLevel(
+        tournament,
+        await this.resolveTournamentAdmissionLevel({ clientId: authProfile.clientId, phone: clientPhone })
+      );
+      if (!levelDecision.allowed) {
+        const unavailable = levelDecision.reasonCode === 'LEVEL_CHECK_UNAVAILABLE';
+        const payload = { code: levelDecision.reasonCode, message: levelDecision.message, levelDecision };
+        throw unavailable ? new ServiceUnavailableException(payload) : new ForbiddenException(payload);
+      }
     }
     const booking = this.resolveBookingConfig(tournament);
     const bookingExerciseId =
@@ -2170,9 +2546,10 @@ export class TournamentsService {
 
     const returnUrls = this.toRecord(body.returnUrls) ?? {};
     const latestRule = await this.tournamentsPersistence.readPublicAdmissionRule(tournament.id);
-    if (!latestRule || latestRule.gender !== rule.gender || latestRule.updatedAt !== rule.updatedAt) {
+    if (!latestRule || !this.sameAdmissionRule(latestRule, rule)) {
       throw new ForbiddenException({ code: 'TOURNAMENT_SECURE_JOIN_REQUIRED', message: 'Правила изменились. Используйте защищённую запись на странице турнира.' });
     }
+    this.assertTournamentOwnerNewOperationsOpen();
     const vivaCheckout = await this.vivaAdminService.createTournamentEnergyCheckout({
       clientPhone,
       clientId: authProfile.clientId,
@@ -2200,7 +2577,7 @@ export class TournamentsService {
     this.ensurePersistenceEnabled();
     const tournament = await this.requireCustomBySlug(slug);
     const normalizedPhone = this.normalizePhone(input.phone);
-    const normalizedLevel = this.normalizeLevel(input.levelLabel) ?? undefined;
+    let normalizedLevel = this.normalizeLevel(input.levelLabel) ?? undefined;
     if (!normalizedPhone) {
       return {
         ok: false,
@@ -2210,90 +2587,19 @@ export class TournamentsService {
       };
     }
 
-    const access = this.evaluateAccess(tournament, input.levelLabel);
-    if (!access.ok) {
-      return {
-        ok: false,
-        code: access.code,
-        message: access.message,
-        tournamentSlug: tournament.slug
-      };
-    }
-
-    const payment = this.resolveJoinPayment(
-      tournament,
-      {
-        id: normalizedPhone,
-        authorized: true,
-        authSource: 'headers',
-        name: input.name,
-        phone: normalizedPhone,
-        levelLabel: normalizedLevel,
-        onboardingCompleted: Boolean(normalizedLevel),
-        subscriptions: this.readClientSubscriptionsFromInput(input)
-      },
-      normalizedLevel,
-      await this.fetchVivaJoinPurchaseOptions(tournament)
-    );
-
-    if (
-      !payment.required
-      || (payment.code !== 'PURCHASE_REQUIRED' && payment.code !== 'SUBSCRIPTION_AVAILABLE')
-    ) {
-      return this.registerPublicParticipant(slug, input);
-    }
-
-    const booking = this.resolveBookingConfig(tournament);
-    const requestedSubscriptionId = this.pickString(input.selectedSubscriptionId);
-    const explicitlySelectedSubscription = payment.code === 'SUBSCRIPTION_AVAILABLE'
-      && requestedSubscriptionId
-      ? this.resolveSelectedClientSubscription(
-          payment.availableSubscriptions,
-          requestedSubscriptionId
-        )
-      : null;
-    if (
-      payment.code === 'SUBSCRIPTION_AVAILABLE'
-      && requestedSubscriptionId
-      && !explicitlySelectedSubscription
-    ) {
-      return {
-        ok: false,
-        code: 'PURCHASE_REQUIRED',
-        message: 'Выбранный абонемент больше недоступен. Обновите список и выберите его заново.',
-        tournamentId: tournament.id,
-        tournamentSlug: tournament.slug,
-        payment
-      };
-    }
-    const selectedClientSubscription = payment.code === 'SUBSCRIPTION_AVAILABLE'
-      ? (explicitlySelectedSubscription ?? payment.selectedSubscription)
-      : null;
-    const purchaseOption = selectedClientSubscription
-      ? {
-          id: selectedClientSubscription.id,
-          label: selectedClientSubscription.label,
-          priceLabel: '0',
-          productType: 'SUBSCRIPTION' as const
-        }
-      : this.resolveSelectedPurchaseOption(
-          payment.purchaseOptions,
-          input.selectedPurchaseOptionId
-        );
-    if (!purchaseOption) {
-      return {
-        ok: false,
-        code: 'PURCHASE_REQUIRED',
-        message: 'Для покупки участия нужен тариф.',
-        tournamentSlug: tournament.slug,
-        payment
-      };
-    }
-
+    this.assertTrustedRegistrationBinding(tournament, input.trustedIdentity);
     const existingPending = this.findPendingJoinPayment(tournament, normalizedPhone);
     if (existingPending) {
+      const payment: TournamentJoinPaymentState = { required: true, code: 'PURCHASE_REQUIRED',
+        message: 'Продолжите начатую операцию.', availableSubscriptions: [], purchaseOptions: [] };
+      // Current catalog/level changes cannot strand an already dispatched purchase.
+      const purchaseOption = existingPending.state === 'PROVIDER_CREATE_PENDING'
+        ? (existingPending.purchaseOptionSnapshot ?? this.resolveSelectedPurchaseOption(
+            [...this.resolveBookingConfig(tournament).purchaseOptions, ...await this.fetchVivaJoinPurchaseOptions(tournament)],
+            existingPending.selectedPurchaseOptionId)) : null;
+    if (existingPending) {
       if (
-        existingPending.state === 'PROVIDER_CREATE_PENDING'
+        purchaseOption && existingPending.state === 'PROVIDER_CREATE_PENDING'
         && this.isPreparedPendingJoinTransactionBoundToTournament(
           existingPending,
           tournament,
@@ -2386,7 +2692,108 @@ export class TournamentsService {
         payment
       };
     }
+    }
 
+    this.assertTournamentOwnerNewOperationsOpen();
+
+    // A payment that already started passed the level gate at its start. Recovery/finalization
+    // keeps that decision instead of refusing paid participation after a later range, tolerance
+    // or rating change (ENFORCE only; LEGACY keeps the historical order).
+    const startedPayment = this.tournamentLevelMode() === 'ENFORCE'
+      && Boolean(this.findPendingJoinPayment(tournament, normalizedPhone));
+    const access = startedPayment ? this.evaluateAccess(tournament, normalizedLevel)
+      : await this.checkFreshTournamentLevel(tournament, input);
+    if (!startedPayment) normalizedLevel = access.levelLabel;
+    if (!access.ok && !startedPayment) {
+      return {
+        ok: false,
+        code: access.code,
+        message: access.message,
+        tournamentSlug: tournament.slug,
+        ...(access.levelDecision ? { levelDecision: access.levelDecision } : {})
+      };
+    }
+
+    const payment = this.resolveJoinPayment(
+      tournament,
+      {
+        id: normalizedPhone,
+        authorized: true,
+        authSource: 'headers',
+        name: input.name,
+        phone: normalizedPhone,
+        levelLabel: normalizedLevel,
+        onboardingCompleted: Boolean(normalizedLevel),
+        subscriptions: this.readClientSubscriptionsFromInput(input)
+      },
+      normalizedLevel,
+      await this.fetchVivaJoinPurchaseOptions(tournament)
+    );
+
+    if (
+      !payment.required
+      || (payment.code !== 'PURCHASE_REQUIRED' && payment.code !== 'SUBSCRIPTION_AVAILABLE')
+    ) {
+      return this.registerPublicParticipant(slug, input);
+    }
+
+    const booking = this.resolveBookingConfig(tournament);
+    const requestedSubscriptionId = this.pickString(input.selectedSubscriptionId);
+    const explicitlySelectedSubscription = payment.code === 'SUBSCRIPTION_AVAILABLE'
+      && requestedSubscriptionId
+      ? this.resolveSelectedClientSubscription(
+          payment.availableSubscriptions,
+          requestedSubscriptionId
+        )
+      : null;
+    if (
+      payment.code === 'SUBSCRIPTION_AVAILABLE'
+      && requestedSubscriptionId
+      && !explicitlySelectedSubscription
+    ) {
+      return {
+        ok: false,
+        code: 'PURCHASE_REQUIRED',
+        message: 'Выбранный абонемент больше недоступен. Обновите список и выберите его заново.',
+        tournamentId: tournament.id,
+        tournamentSlug: tournament.slug,
+        payment
+      };
+    }
+    const selectedClientSubscription = payment.code === 'SUBSCRIPTION_AVAILABLE'
+      ? (explicitlySelectedSubscription ?? payment.selectedSubscription)
+      : null;
+    const purchaseOption = selectedClientSubscription
+      ? {
+          id: selectedClientSubscription.id,
+          label: selectedClientSubscription.label,
+          priceLabel: '0',
+          productType: 'SUBSCRIPTION' as const
+        }
+      : this.resolveSelectedPurchaseOption(
+          payment.purchaseOptions,
+          input.selectedPurchaseOptionId
+        );
+    if (!purchaseOption) {
+      return {
+        ok: false,
+        code: 'PURCHASE_REQUIRED',
+        message: 'Для покупки участия нужен тариф.',
+        tournamentSlug: tournament.slug,
+        payment
+      };
+    }
+
+    if (!access.ok) {
+      // Defensive: a new payment is never created without a passing level decision.
+      return { ok: false, code: access.code, message: access.message, tournamentSlug: tournament.slug,
+        ...(access.levelDecision ? { levelDecision: access.levelDecision } : {}) };
+    }
+
+    const finalAccess = await this.checkFreshTournamentLevel(tournament, input);
+    if (!finalAccess.ok) return { ok: false, code: finalAccess.code, message: finalAccess.message,
+      tournamentSlug: tournament.slug, levelDecision: finalAccess.levelDecision };
+    normalizedLevel = finalAccess.levelLabel;
     const gender = await this.checkGenderAdmission(tournament, input);
     if (!gender.ok) return this.genderRefusal(tournament, gender);
 
@@ -2418,6 +2825,7 @@ export class TournamentsService {
       levelLabel: normalizedLevel,
       notes: this.pickString(input.notes) ?? undefined,
       selectedPurchaseOptionId: purchaseOption.id,
+      purchaseOptionSnapshot: structuredClone(purchaseOption),
       productType: this.resolveVivaTransactionProductType(purchaseOption.productType),
       exerciseId,
       studioId,
@@ -2455,6 +2863,7 @@ export class TournamentsService {
     slug: string,
     input: {
       phone?: string;
+      trustedIdentity?: object;
       fallbackName?: string;
       fallbackLevelLabel?: string;
       vivaAuthorizationHeader?: string;
@@ -2462,6 +2871,7 @@ export class TournamentsService {
   ): Promise<TournamentRegistrationResponse> {
     this.ensurePersistenceEnabled();
     const tournament = await this.requireCustomBySlug(slug);
+    this.assertTrustedRegistrationBinding(tournament, input.trustedIdentity);
     const normalizedPhone = this.normalizePhone(input.phone);
     if (!normalizedPhone) {
       return {
@@ -2596,6 +3006,9 @@ export class TournamentsService {
       };
     }
 
+    const access = await this.checkFreshTournamentLevel(tournament, input);
+    if (!access.ok) return { ok: false, code: access.code, message: access.message,
+      tournamentId: tournament.id, tournamentSlug: tournament.slug, levelDecision: access.levelDecision };
     const gender = await this.checkGenderAdmission(tournament, input);
     if (!gender.ok) return this.genderRefusal(tournament, gender);
 
@@ -2611,6 +3024,7 @@ export class TournamentsService {
       notes: this.pickString(input.notes) ?? undefined
     });
 
+    this.assertTournamentOwnerNewOperationsOpen();
     const nextWaitlist: TournamentParticipant[] = [...tournament.waitlist, participant];
     const appended = await this.tournamentsPersistence.appendPublicWaitlistWithAdmission(
       tournament.id, normalizedPhone, participant, gender.decision
@@ -2694,7 +3108,8 @@ export class TournamentsService {
     // Decoded fallback claims may deny an expired token, but never grant identity.
     // Successful authenticated userinfo is the sole authority when signature verification failed.
     if (verifiedClaims && userInfo) {
-      for (const extract of [this.extractLkAuthPhone, this.extractLkAuthClientId, this.extractLkAuthTenantKey]) {
+      for (const extract of [this.extractLkAuthPhone, this.extractLkAuthClientId, this.extractLkAuthTenantKey,
+        (profile: Record<string, unknown>) => this.pickString(profile.sub)]) {
         const signed = extract.call(this, verifiedClaims);
         const observed = extract.call(this, userInfo);
         if (signed && observed && signed !== observed) {
@@ -2719,7 +3134,8 @@ export class TournamentsService {
     }
 
     return {
-      clientId: this.extractLkAuthClientId(merged),
+      clientId: this.extractLkAuthClientId(verifiedClaims ?? userInfo ?? {}),
+      userInfoClientId: this.extractLkAuthClientId(userInfo ?? {}),
       phone,
       name: this.extractLkAuthName(merged),
       tenantKey: tokenTenant
@@ -2727,6 +3143,15 @@ export class TournamentsService {
   }
 
   private async assertTournamentHostingAccess(authorizationHeader?: string): Promise<void> {
+    const token = await this.requireTournamentLkAccessToken(authorizationHeader);
+    const cacheKey = createHash('sha256').update(token).digest('base64url');
+    const hasAccess = await this.resolveTournamentHostingAccess(cacheKey, token);
+    if (!hasAccess) {
+      throw new ForbiddenException('Tournament hosting access is required');
+    }
+  }
+
+  private async requireTournamentLkAccessToken(authorizationHeader?: string): Promise<string> {
     const token = this.extractBearerToken(authorizationHeader);
     if (!token) {
       throw new UnauthorizedException('Bearer token is required');
@@ -2743,11 +3168,7 @@ export class TournamentsService {
       throw new ForbiddenException('LK auth tenant is not allowed');
     }
 
-    const cacheKey = createHash('sha256').update(token).digest('base64url');
-    const hasAccess = await this.resolveTournamentHostingAccess(cacheKey, token);
-    if (!hasAccess) {
-      throw new ForbiddenException('Tournament hosting access is required');
-    }
+    return token;
   }
 
   private async resolveTournamentHostingAccess(
@@ -2785,8 +3206,12 @@ export class TournamentsService {
   }
 
   private async fetchTournamentHostingAccess(token: string): Promise<boolean> {
+    return this.hasTournamentHostingAccess(await this.fetchVivaOwnProfile(token, this.vivaEndUserWidgetId));
+  }
+
+  private async fetchVivaOwnProfile(token: string, tenantKey: string): Promise<unknown> {
     const profileUrl = new URL(
-      `/end-user/api/v1/${encodeURIComponent(this.vivaEndUserWidgetId)}/profile`,
+      `/end-user/api/v1/${encodeURIComponent(tenantKey)}/profile`,
       `${this.vivaEndUserApiBaseUrl}/`
     );
     let response: globalThis.Response;
@@ -2797,21 +3222,86 @@ export class TournamentsService {
           Authorization: `Bearer ${token}`,
           'User-Agent': this.vivaEndUserUserAgent
         },
+        redirect: 'error',
         signal: this.buildAbortSignal(this.vivaEndUserRequestTimeoutMs)
       });
     } catch (_error) {
-      throw new ServiceUnavailableException('Viva profile is temporarily unavailable');
+      throw this.tournamentProfileUnavailable();
     }
 
     if (response.status === 401 || response.status === 403) {
       throw new UnauthorizedException('LK auth token is invalid');
     }
-    if (!response.ok) {
-      throw new ServiceUnavailableException('Viva profile is temporarily unavailable');
+    if (response.status !== 200) {
+      throw this.tournamentProfileUnavailable();
     }
 
-    const profile = await response.json().catch(() => null);
-    return this.hasTournamentHostingAccess(profile);
+    return response.json().catch(() => null);
+  }
+
+  private tournamentProfileUnavailable(): ServiceUnavailableException {
+    return new ServiceUnavailableException({ code: 'TOURNAMENT_PROFILE_UNAVAILABLE',
+      message: 'Профиль Viva временно недоступен. Повторите попытку позже.' });
+  }
+
+  private async confirmTournamentActor(actor: LkIdentityActor, auth?: string): Promise<ConfirmedTournamentActor> {
+    if (!actor.phoneNorm) throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+    if (actor.clientId) return { ...actor, clientId: actor.clientId };
+
+    const token = this.extractBearerToken(auth);
+    if (!token || !actor.verified || !/^[A-Za-z0-9_-]+$/.test(actor.tenantKey)) {
+      throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+    }
+    const profile = this.toRecord(await this.fetchVivaOwnProfile(token, actor.tenantKey));
+    if (!profile) throw this.tournamentProfileUnavailable();
+
+    const client = this.toRecord(profile.client);
+    const { id: clientId } = profile;
+    const ids = [profile.uuid, client?.id, client?.uuid, ...this.lkClientIdValues(profile)];
+    const phones = [profile, client].flatMap(row =>
+      [row?.phone, row?.phoneNumber, row?.phone_number, row?.mobile, row?.mobilePhone, row?.mobile_phone]
+    ).filter(value => value != null);
+    const tenants = [profile.tenantKey, profile.tenant_key, profile.tenant, profile.widgetId, profile.widget_id];
+    if (typeof clientId !== 'string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(clientId)
+      || ids.some(value => value != null && value !== clientId)
+      || !phones.length || phones.some(value => typeof value !== 'string' || !/^[+0-9 ().-]+$/.test(value)
+        || this.normalizePhone(value) !== actor.phoneNorm)
+      || tenants.some(value => value != null && value !== actor.tenantKey)) {
+      throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH',
+        message: 'Не удалось подтвердить игрока.' });
+    }
+    return { ...actor, clientId };
+  }
+
+  private async resolveTournamentActor(auth?: string): Promise<ConfirmedTournamentActor> {
+    if (!this.lkIdentityService) throw new ServiceUnavailableException({ code: 'TOURNAMENT_ELIGIBILITY_NOT_CONFIGURED' });
+    const { actor } = await this.lkIdentityService.verifyTrustedBearer(auth);
+    return this.confirmTournamentActor(actor, auth);
+  }
+
+  private assertTrustedRegistrationBinding(tournament: CustomTournament, trustedIdentity?: object): void {
+    const identity = trustedIdentity && this.trustedRegistrationIdentities.get(trustedIdentity);
+    if (identity) this.assertTournamentActorBinding(tournament, identity);
+  }
+
+  private assertTournamentActorBinding(tournament: CustomTournament, actor: TournamentActorIdentity): void {
+    const widgetId = this.resolveBookingConfig(tournament, true).vivaWidgetId;
+    if (actor.tenantKey && widgetId && widgetId !== actor.tenantKey) {
+      throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+    }
+    if (!actor.clientId) return;
+
+    const rows = this.toRecord(this.toRecord(tournament.details)?.booking)?.pendingJoinPayments;
+    for (const item of Array.isArray(rows) ? rows : []) {
+      const row = this.toRecord(item);
+      const clientId = this.pickString(row?.clientId);
+      const phone = this.normalizePhone(row?.phone);
+      if (!clientId || !phone || ['FAILED', 'EXPIRED', 'OWNER_CANCELLED'].includes(String(row?.state))
+        || (row?.state === 'OWNER_COMPLETED' && row.ownerCommand == null)) continue;
+      if ((clientId === actor.clientId) !== (phone === actor.phone)) {
+        throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+      }
+    }
   }
 
   private pruneTournamentHostingAccessCache(): void {
@@ -3318,40 +3808,39 @@ export class TournamentsService {
   }
 
   private extractLkAuthPhone(profile: Record<string, unknown>): string | undefined {
-    const client = this.toRecord(profile.client) ?? {};
-    return (
-      this.normalizePhone(profile.phone_number)
-      ?? this.normalizePhone(profile.phone)
-      ?? this.normalizePhone(profile.mobile)
-      ?? this.normalizePhone(profile.preferred_username)
-      ?? this.normalizePhone(client.phone_number)
-      ?? this.normalizePhone(client.phone)
-      ?? this.normalizePhone(client.mobile)
-    ) ?? undefined;
+    const client = this.toRecord(profile.client);
+    const values: unknown[] = [profile.phone_number, profile.phone, profile.mobile, client?.phone_number,
+      client?.phone, client?.mobile].filter(value => value != null);
+    if (/^7\d{10}$/.test(this.normalizePhone(profile.preferred_username) ?? '')) values.push(profile.preferred_username);
+    const phones = values.map(value => this.normalizePhone(value));
+    if (phones.includes(null) || new Set(phones).size > 1) {
+      throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+    }
+    return phones[0] ?? undefined;
+  }
+
+  private lkClientIdValues(profile: Record<string, unknown>): unknown[] {
+    const client = this.toRecord(profile.client);
+    return [profile, client].flatMap(row =>
+      [row?.clientId, row?.client_id, row?.vivaClientId, row?.viva_client_id]);
   }
 
   private extractLkAuthClientId(profile: Record<string, unknown>): string | undefined {
-    const client = this.toRecord(profile.client) ?? {};
-    return (
-      this.pickString(profile.clientId)
-      ?? this.pickString(profile.client_id)
-      ?? this.pickString(profile.userId)
-      ?? this.pickString(profile.user_id)
-      ?? this.pickString(profile.sub)
-      ?? this.pickString(profile.id)
-      ?? this.pickString(client.id)
-      ?? this.pickString(client.clientId)
-      ?? undefined
-    );
+    const ids = [...this.lkClientIdValues(profile), this.toRecord(profile.client)?.id]
+      .filter(value => value != null).map(value => this.pickString(value));
+    if (ids.includes(undefined) || new Set(ids).size > 1) {
+      throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+    }
+    return ids[0];
   }
 
   private extractLkAuthTenantKey(profile: Record<string, unknown>): string | undefined {
-    return (
-      this.pickString(profile.tenantKey)
-      ?? this.pickString(profile.tenant_key)
-      ?? this.pickString(profile.tenant)
-      ?? undefined
-    );
+    const tenants = [profile.tenantKey, profile.tenant_key, profile.tenant]
+      .filter(value => value != null).map(value => this.pickString(value));
+    if (tenants.includes(undefined) || new Set(tenants).size > 1) {
+      throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+    }
+    return tenants[0];
   }
 
   private extractLkAuthName(profile: Record<string, unknown>): string | undefined {
@@ -4063,6 +4552,7 @@ export class TournamentsService {
   private toTournamentListItem(tournament: CustomTournament): Tournament {
     return {
       ...this.ensureTournamentDefaults(tournament),
+      details: this.publicTournamentDetails(tournament.details),
       linkedCustomTournamentId: tournament.id,
       sourceTournamentId: tournament.sourceTournamentId
     };
@@ -4101,9 +4591,32 @@ export class TournamentsService {
     };
   }
 
+  private publicTournamentDetails(details: Tournament['details']): Tournament['details'] {
+    if (!details) return details;
+    const result = { ...details };
+    const source = this.toRecord(details.booking);
+    if (source) {
+      const booking = { ...source };
+      // Durable owner commands and receipts contain private payment/identity data.
+      delete booking.pendingJoinPayments;
+      result.booking = booking;
+    }
+    const snapshot = this.toRecord(details.sourceTournamentSnapshot);
+    if (Array.isArray(snapshot?.participants)) {
+      result.sourceTournamentSnapshot = { ...snapshot, participants: snapshot.participants.map((row) => {
+        const participant = this.toRecord(row);
+        if (!participant) return row;
+        const { vivaBookingId, ...display } = participant;
+        return display;
+      }) };
+    }
+    return result;
+  }
+
   private toLkCompatibleTournament(tournament: Tournament): Tournament {
     return {
       ...tournament,
+      details: this.publicTournamentDetails(tournament.details),
       format: this.pickString(tournament.format) ?? this.pickString(tournament.tournamentType) ?? undefined,
       participants: Array.isArray(tournament.participants)
         ? tournament.participants.map((participant) => this.toLkCompatibleParticipant(participant))
@@ -4123,8 +4636,9 @@ export class TournamentsService {
       ?? this.pickNullableString(participant.avatar)
       ?? this.pickNullableString(participant.photo);
 
+    const { vivaBookingId, ...display } = participant;
     return {
-      ...participant,
+      ...display,
       levelLabel: levelLabel ?? undefined,
       level: levelLabel ?? undefined,
       ratingLabel: levelLabel ?? undefined,
@@ -4166,10 +4680,22 @@ export class TournamentsService {
       sourceTournament.id
     );
     const normalizedMutation = this.buildCreateMutation(sourceTournament, mutation);
-
     if (existing) {
-      return this.updateExistingFromCreate(existing.id, normalizedMutation);
+      // A repeated import is not an implicit rule edit or roster replacement. Do not copy a
+      // stale snapshot here: updateCustom reads the current rule and fences roster additions.
+      return this.updateExistingFromCreate(existing.id, {
+        ...normalizedMutation,
+        accessLevels: mutation.accessLevels,
+        levelTolerance: mutation.levelTolerance,
+        gender: mutation.gender,
+        participants: mutation.participants,
+        waitlist: mutation.waitlist
+      });
     }
+    await this.checkRosterAdditions({ ...normalizedMutation,
+      id: sourceTournament.id, participants: sourceTournament.participants ?? [], waitlist: [],
+      accessLevels: normalizedMutation.accessLevels ?? [], levelTolerance: normalizedMutation.levelTolerance ?? 0
+    }, { participants: mutation.participants, waitlist: mutation.waitlist });
 
     const created = await this.tournamentsPersistence.createCustomTournament(normalizedMutation);
     const withSnapshot = await this.rebuildPersistedPricingSnapshot(created, {
@@ -4533,6 +5059,7 @@ export class TournamentsService {
         this.pickString(mutation.tournamentType) ?? sourceTournament.tournamentType ?? 'AMERICANO',
       isPublic: mutation.isPublic !== undefined ? mutation.isPublic : sourceTournament.isPublic !== false,
       accessLevels: Array.isArray(mutation.accessLevels) ? mutation.accessLevels : [],
+      ...(mutation.levelTolerance !== undefined ? { levelTolerance: mutation.levelTolerance } : {}),
       gender: mutation.gender ?? 'MIXED',
       maxPlayers: Number(mutation.maxPlayers || 0) || Number(sourceTournament.maxPlayers || 0) || 8,
       participants: Array.isArray(mutation.participants)
@@ -4578,7 +5105,7 @@ export class TournamentsService {
 
   private async updateExistingFromCreate(
     id: string,
-    mutation: CreateCustomTournamentMutation
+    mutation: Partial<CreateCustomTournamentMutation>
   ): Promise<CustomTournament> {
     return this.updateCustom(id, {
       exerciseId: mutation.exerciseId,
@@ -4589,6 +5116,7 @@ export class TournamentsService {
       tournamentType: mutation.tournamentType,
       isPublic: mutation.isPublic,
       accessLevels: mutation.accessLevels,
+      ...(mutation.levelTolerance !== undefined ? { levelTolerance: mutation.levelTolerance } : {}),
       gender: mutation.gender,
       maxPlayers: mutation.maxPlayers,
       participants: mutation.participants,
@@ -5200,12 +5728,35 @@ export class TournamentsService {
     const sourceTournamentSnapshot = sourceTournament
       ? this.buildSourceTournamentSnapshot(sourceTournament)
       : this.getSourceTournamentSnapshot(tournament);
-    const sourceParticipants = Array.isArray(sourceTournament?.participants)
+    const sourceRoster = Array.isArray(sourceTournament?.participants)
       ? sourceTournament.participants
       : this.readSnapshotParticipants(sourceTournamentSnapshot);
-    const customParticipants = Array.isArray(tournament.participants)
-      ? tournament.participants
-      : [];
+    const customParticipants = Array.isArray(tournament.participants) ? tournament.participants : [];
+    const reserved = this.getPendingJoinPayments(tournament).filter(payment =>
+      payment.ownerSubscription && this.isCapacityHoldingPendingJoinPayment(payment));
+    const completedCopays = this.completedCopayBookings(tournament);
+    const paidCopay = customParticipants.filter(p => p.paymentStatus === 'PAID' && completedCopays.has(p.id ?? ''));
+    const sourceParticipants: TournamentParticipant[] = [];
+    const emittedPaid = new Set<string>();
+    for (const participant of sourceRoster) {
+      const phone = this.normalizePhone(participant.phone);
+      const bookingId = participant.vivaBookingId;
+      if (!(bookingId && participant.paymentStatus === 'PAID') && reserved.some(payment => {
+        const reservedBookingId = payment.copayBookingId ?? payment.providerBookingId;
+        if (bookingId) return reservedBookingId === bookingId;
+        if (payment.clientId && participant.id) return payment.clientId === participant.id;
+        return Boolean(phone) && payment.phone === phone;
+      })) continue;
+      const settled = paidCopay.find(player => bookingId
+        ? completedCopays.get(player.id ?? '') === bookingId : this.normalizePhone(player.phone) === phone);
+      if (!settled) sourceParticipants.push(participant);
+      else if (!emittedPaid.has(settled.id ?? '')) {
+        emittedPaid.add(settled.id ?? '');
+        sourceParticipants.push({ ...settled, name: settled.name === 'Player' ? participant.name : settled.name,
+          avatarUrl: settled.avatarUrl ?? participant.avatarUrl });
+      }
+    }
+    const hiddenCarriers = sourceRoster.length - sourceParticipants.length;
     const sourceParticipantsCount =
       this.pickNumber(sourceTournament?.participantsCount)
       ?? this.pickNumber(sourceTournamentSnapshot.participantsCount);
@@ -5222,8 +5773,8 @@ export class TournamentsService {
     const paidParticipantsCount = participants.filter((item) => item.paymentStatus === 'PAID').length;
     const participantsCount = Math.max(
       participants.length,
-      sourceParticipantsCount ?? 0,
-      sourceProvidesParticipantState ? 0 : Number(tournament.participantsCount || 0) || 0
+      (sourceParticipantsCount ?? 0) - hiddenCarriers,
+      sourceProvidesParticipantState ? 0 : (Number(tournament.participantsCount || 0) || 0) - hiddenCarriers
     );
     const waitlist = Array.isArray(tournament.waitlist) ? tournament.waitlist : [];
 
@@ -5263,7 +5814,9 @@ export class TournamentsService {
       waitlistCount: waitlist.length,
       details: {
         ...(tournament.details && typeof tournament.details === 'object' ? tournament.details : {}),
-        sourceTournamentSnapshot
+        sourceTournamentSnapshot: hiddenCarriers ? { ...sourceTournamentSnapshot,
+          participants: sourceParticipants, participantsCount: Math.max(0, (sourceParticipantsCount ?? 0) - hiddenCarriers)
+        } : sourceTournamentSnapshot
       }
     };
   }
@@ -5513,7 +6066,7 @@ export class TournamentsService {
       name: sourceParticipant.name || customParticipant.name,
       phone: sourceParticipant.phone ?? customParticipant.phone,
       avatarUrl: sourceParticipant.avatarUrl ?? customParticipant.avatarUrl,
-      levelLabel: sourceParticipant.levelLabel ?? customParticipant.levelLabel,
+      levelLabel: customParticipant.levelLabel,
       gender: sourceParticipant.gender ?? customParticipant.gender,
       paymentStatus: sourceParticipant.paymentStatus ?? customParticipant.paymentStatus,
       status: sourceParticipant.status ?? customParticipant.status,
@@ -5562,6 +6115,7 @@ export class TournamentsService {
     const status = this.pickString(record.status);
     return {
       id: this.pickString(record.id) ?? undefined,
+      ...(this.pickString(record.vivaBookingId) ? { vivaBookingId: this.pickString(record.vivaBookingId) } : {}),
       name,
       phone: this.normalizePhone(record.phone) ?? undefined,
       levelLabel: this.pickString(record.levelLabel) ?? undefined,
@@ -5577,7 +6131,413 @@ export class TournamentsService {
     };
   }
 
+  private tournamentLevelMode(): TournamentLevelAdmissionMode {
+    return readTournamentLevelAdmissionMode(process.env);
+  }
+
+  /** Single mandatory owner rule; caller labels are only used by read-only previews. */
   private evaluateAccess(
+    tournament: CustomTournament,
+    levelLabel?: string
+  ): TournamentAccessCheckResponse {
+    const mode = this.tournamentLevelMode();
+    if (mode === 'LEGACY') return this.evaluateLegacyAccess(tournament, levelLabel);
+    const decision = this.decideTournamentLevel(tournament, this.levelEvidenceFromCanonicalLabel(levelLabel));
+    const code: TournamentAccessCheckResponse['code'] = decision.allowed
+      ? 'OK'
+      : decision.reasonCode === 'PLAYER_LEVEL_REQUIRED' || decision.reasonCode === 'PLAYER_LEVEL_UNKNOWN'
+        || decision.reasonCode === 'LEVEL_CHECK_UNAVAILABLE' || decision.reasonCode === 'ACTIVITY_LEVEL_INVALID'
+        ? decision.reasonCode
+        : 'LEVEL_NOT_ALLOWED';
+    return {
+      ok: decision.allowed,
+      code,
+      message: decision.message,
+      tournamentSlug: tournament.slug,
+      accessLevels: tournament.accessLevels,
+      ...(decision.playerLevel !== null ? { levelLabel: String(decision.playerLevel) } : {}),
+      levelDecision: decision
+    };
+  }
+
+  private sameAdmissionRule(left: TournamentAdmissionRule, right: { updatedAt?: string; gender?: unknown; accessLevels?: unknown; levelTolerance?: unknown }): boolean {
+    return left.updatedAt === right.updatedAt && left.gender === right.gender
+      && Array.isArray(left.accessLevels) && Array.isArray(right.accessLevels)
+      && JSON.stringify(left.accessLevels) === JSON.stringify(right.accessLevels)
+      && (left.levelTolerance ?? 0) === (right.levelTolerance ?? 0);
+  }
+
+  private async checkFreshTournamentLevel(tournament: CustomTournament, input: {
+    phone?: string; clientId?: string; trustedIdentity?: object; vivaAuthorizationHeader?: string;
+  }): Promise<TournamentAccessCheckResponse> {
+    let rule: TournamentAdmissionRule | null;
+    try { rule = await this.tournamentsPersistence.readPublicAdmissionRule(tournament.id); }
+    catch { rule = null; }
+    if (!rule || !Array.isArray(rule.accessLevels) || rule.updatedAt !== tournament.updatedAt
+      || JSON.stringify(rule.accessLevels) !== JSON.stringify(tournament.accessLevels)
+      || (rule.levelTolerance ?? 0) !== (tournament.levelTolerance ?? 0)) {
+      return { ok: false, code: 'TOURNAMENT_RULE_CHANGED', message: 'Правила турнира изменились. Повторите запись.',
+        tournamentSlug: tournament.slug, accessLevels: tournament.accessLevels };
+    }
+    let identity = input.trustedIdentity && this.trustedRegistrationIdentities.get(input.trustedIdentity);
+    if (!identity && input.vivaAuthorizationHeader) {
+      const actor = await this.resolveTournamentActor(input.vivaAuthorizationHeader);
+      identity = { clientId: actor.clientId, phone: actor.phoneNorm, tenantKey: actor.tenantKey };
+    }
+    if (!identity || this.normalizePhone(input.phone) !== this.normalizePhone(identity.phone)
+      || (input.clientId !== undefined && input.clientId !== identity.clientId)) {
+      throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+    }
+    this.assertTournamentActorBinding(tournament, identity);
+    // Subscription compatibility needs canonical evidence even for unrestricted tournaments.
+    const evidence = await this.resolveTournamentAdmissionLevel(identity);
+    return this.levelAccessResponse(tournament, this.decideTournamentLevel(tournament, evidence));
+  }
+
+  private levelAccessResponse(tournament: CustomTournament, decision: TournamentLevelDecision): TournamentAccessCheckResponse {
+    return { ok: decision.allowed, code: decision.allowed ? 'OK' : decision.reasonCode as TournamentAccessCheckResponse['code'],
+      message: decision.message, tournamentSlug: tournament.slug, accessLevels: tournament.accessLevels,
+      ...(decision.playerLevel !== null ? { levelLabel: String(decision.playerLevel) } : {}), levelDecision: decision };
+  }
+
+  /** Admin additions and manual waitlist promotion are admissions, even on a full-roster PATCH. */
+  private async checkRosterAdditions(current: TournamentLevelRuleInput & Pick<CustomTournament, 'participants' | 'waitlist'>, mutation: UpdateCustomTournamentMutation, persistedId?: string): Promise<void> {
+    const next = { ...current, ...Object.fromEntries(Object.entries(mutation).filter(([, value]) => value !== undefined)) };
+    if (mutation.participants || mutation.maxPlayers !== undefined) {
+      const phones = (mutation.participants ?? current.participants).map(p => this.normalizePhone(p.phone));
+      if (phones.some(p => !p) || new Set(phones).size !== phones.length) {
+        throw new ConflictException({ code: 'TOURNAMENT_ROSTER_IDENTITY_INVALID' });
+      }
+      const maxPlayers = Number((next as Partial<CustomTournament>).maxPlayers);
+      const held = this.getPendingJoinPayments(current as CustomTournament)
+        .filter(payment => this.isCapacityHoldingPendingJoinPayment(payment))
+        .map(payment => this.normalizePhone(payment.phone));
+      if (Number.isFinite(maxPlayers) && new Set([...phones, ...held]).size > maxPlayers) {
+        throw new ConflictException({ code: 'TOURNAMENT_FULL' });
+      }
+    }
+    const active = new Set(current.participants.map(p => this.normalizePhone(p.phone)).filter(Boolean));
+    const waiting = new Set(current.waitlist.map(p => this.normalizePhone(p.phone)).filter(Boolean));
+    const additions = [
+      ...(mutation.participants ?? []).filter(p => !active.has(this.normalizePhone(p.phone))),
+      ...(mutation.waitlist ?? []).filter(p => !active.has(this.normalizePhone(p.phone)) && !waiting.has(this.normalizePhone(p.phone)))
+    ];
+    if (additions.length && persistedId && mutation.accessLevels === undefined) {
+      let raw: TournamentAdmissionRule | null;
+      try { raw = await this.tournamentsPersistence.readPublicAdmissionRule(persistedId); }
+      catch { raw = null; }
+      if (!raw || !Array.isArray(raw.accessLevels) || raw.updatedAt !== current.updatedAt
+        || JSON.stringify(raw.accessLevels) !== JSON.stringify(current.accessLevels)
+        || (raw.levelTolerance ?? 0) !== (current.levelTolerance ?? 0)) {
+        throw new ConflictException({ code: 'TOURNAMENT_RULE_CHANGED' });
+      }
+    }
+    for (const participant of additions) {
+      const phone = this.normalizePhone(participant.phone);
+      if (!phone) throw new ConflictException({ code: 'PLAYER_LEVEL_REQUIRED' });
+      const decision = this.decideTournamentLevel(next, await this.resolveTournamentAdmissionLevel({ phone }));
+      if (!decision.allowed) throw new ConflictException({ code: decision.reasonCode, message: decision.message, levelDecision: decision });
+    }
+  }
+
+  private levelEvidenceFromCanonicalLabel(levelLabel?: string): PlayerLevelEvidence {
+    const raw = this.pickString(levelLabel);
+    if (!raw) return { status: 'MISSING' };
+    const numeric = Number(raw);
+    return Number.isFinite(numeric) ? { status: 'OK', ratingNumeric: numeric } : { status: 'UNKNOWN' };
+  }
+
+  private decideTournamentLevel(tournament: TournamentLevelRuleInput, player: PlayerLevelEvidence): TournamentLevelDecision {
+    return evaluateTournamentLevelAdmission(tournament, player, { mode: this.tournamentLevelMode() });
+  }
+
+  /**
+   * Trusted player level for admission: CUP canonical `player_rating_state` only. There is no
+   * provider read and no fallback; a missing state, an inconsistent state and an unavailable
+   * rating store are reported as different evidence.
+   */
+  async resolveTournamentAdmissionLevel(identity: { clientId?: string; phone?: string }): Promise<PlayerLevelEvidence> {
+    if (!this.playerRatingsService) return { status: 'UNAVAILABLE' };
+    const phone = this.normalizePhone(identity.phone);
+    if (!identity.clientId && !phone) return { status: 'UNKNOWN' };
+    try {
+      const canonical = await this.playerRatingsService.resolveCanonicalLevelByIdentity({
+        clientId: identity.clientId,
+        phone: phone ?? ''
+      });
+      if (!canonical) return { status: 'MISSING' };
+      return Number.isFinite(canonical.ratingNumeric)
+        ? { status: 'OK', ratingNumeric: canonical.ratingNumeric }
+        : { status: 'UNKNOWN' };
+    } catch (error) {
+      if (identity.clientId && phone && error instanceof ConflictException
+        && this.toRecord(error.getResponse())?.code === 'RATING_IDENTITY_CONFLICT') {
+        throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+      }
+      return error instanceof ConflictException ? { status: 'UNKNOWN' } : { status: 'UNAVAILABLE' };
+    }
+  }
+
+  assertTournamentOwnerNewOperationsOpen(): void {
+    if (process.env.TOURNAMENT_OWNER_RECOVERY_ONLY === 'true') {
+      throw new ServiceUnavailableException({ code: 'TOURNAMENT_NEW_OPERATIONS_PAUSED' });
+    }
+  }
+
+  async verifyCheckoutOwner(auth?: string, token?: string) {
+    if (!this.lkIdentityService) throw new ServiceUnavailableException({ code: 'TOURNAMENT_OWNER_AUTH_UNAVAILABLE' });
+    const { actor } = await this.lkIdentityService.verify(auth, token);
+    if (!actor.verified || !actor.tenantKey) throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+    return this.confirmTournamentActor(actor, auth);
+  }
+
+  async resolveCheckoutIdentity(exerciseRef: string, auth?: string, trustedIdentity?: object) {
+    const registered = trustedIdentity && this.trustedRegistrationIdentities.get(trustedIdentity)?.actor;
+    if (registered) return this.refreshCheckoutIdentity(exerciseRef, registered);
+    if (!this.lkIdentityService) throw new ServiceUnavailableException({ code: 'TOURNAMENT_ELIGIBILITY_NOT_CONFIGURED' });
+    const { actor } = await this.lkIdentityService.verifyTrustedBearer(auth);
+    const target = await this.readCheckoutTarget(exerciseRef, actor.tenantKey);
+    return this.bindCheckoutActor(target, await this.confirmTournamentActor(actor, auth));
+  }
+
+  async resolveVivaTennisCheckoutActor(auth?: string) {
+    const actor = await this.resolveTournamentActor(auth);
+    if (actor.tenantKey !== this.vivaEndUserWidgetId) {
+      throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+    }
+    return actor;
+  }
+
+  async refreshCheckoutIdentity(exerciseRef: string, actor: ConfirmedTournamentActor) {
+    return this.bindCheckoutActor(await this.readCheckoutTarget(exerciseRef, actor.tenantKey), actor);
+  }
+
+  private bindCheckoutActor(target: Awaited<ReturnType<TournamentsService['readCheckoutTarget']>>, actor: ConfirmedTournamentActor) {
+    this.assertTournamentActorBinding(target.tournament, { clientId: actor.clientId, phone: actor.phoneNorm });
+    return { ...target, actor };
+  }
+
+  isFprNetworkWidget(tenantKey: string): boolean {
+    const widgets = [process.env.VIVA_END_USER_WIDGET_ID, ...(process.env.VIVA_END_USER_WIDGET_IDS ?? '').split(',')]
+      .map(value => value?.trim()).filter(Boolean);
+    return widgets.length ? widgets.includes(tenantKey) : tenantKey === this.vivaEndUserWidgetId;
+  }
+
+  async listFprExceptions(user: RequestUser, after: string) {
+    if (typeof after !== 'string' || (after && !/^[A-Za-z0-9._:-]{1,200}$/.test(after))) {
+      throw new BadRequestException({ code: 'FPR_EXCEPTION_CURSOR_INVALID' });
+    }
+    const scope = getStationScopeForPermission(user, 'tournaments:read');
+    const page = await this.tournamentsPersistence.listFprExceptions(after, scope && this.normalizeFilterValues(scope));
+    const items = page.items.flatMap(({ tournament, exception }) => {
+      if (!this.isTournamentVisibleForUser(tournament, user, 'tournaments:read')) return [];
+      const booking = this.resolveBookingConfig(tournament, true);
+      const exerciseId = this.pickString(booking.vivaExerciseId);
+      const studioId = this.pickString(booking.vivaStudioId);
+      const tenantKey = this.pickString(booking.vivaWidgetId) ?? this.vivaEndUserWidgetId;
+      if (!exerciseId || !studioId || !tenantKey) return [];
+      const bindingChanged = exception.eventDigest !== fprEventDigest({ tournamentId: tournament.id, tenantKey, exerciseId, studioId });
+      return [{ tournamentId: tournament.id, exerciseId, studioId, bindingChanged, ...exception }];
+    });
+    return { items, next: page.next };
+  }
+
+  async readFprException(exerciseId: string, user: RequestUser, tournamentId?: string) {
+    const target = await this.readFprAdminTarget(exerciseId, user, 'tournaments:read', tournamentId);
+    return await this.tournamentsPersistence.readFprException({ ...target, tournamentId: target.tournament.id },
+      target.mappingChecks, true);
+  }
+
+  async writeFprException(exerciseId: string, user: RequestUser, body: Record<string, unknown> | undefined,
+    tournamentId?: string) {
+    if (!body || typeof body.expectedRevision !== 'number' || !Number.isSafeInteger(body.expectedRevision)
+      || body.expectedRevision < 0 || body.expectedRevision >= Number.MAX_SAFE_INTEGER
+      || typeof body.excluded !== 'boolean' || typeof body.reason !== 'string'
+      || body.reason.trim().length === 0 || body.reason.trim().length > 500
+      || (body.previousEventDigest !== undefined &&
+        (typeof body.previousEventDigest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(body.previousEventDigest)))) {
+      throw new BadRequestException({ code: 'FPR_EXCEPTION_INVALID' });
+    }
+    const target = await this.readFprAdminTarget(exerciseId, user, 'tournaments:write', tournamentId);
+    return this.tournamentsPersistence.writeFprException({ ...target, tournamentId: target.tournament.id },
+      target.mappingChecks, body.expectedRevision, body.excluded, body.reason.trim(), user.id, body.previousEventDigest);
+  }
+
+  private async readFprAdminTarget(exerciseId: string, user: RequestUser, permission: 'tournaments:read' | 'tournaments:write',
+    tournamentId?: string) {
+    const target = await this.tournamentsPersistence.findCheckoutTournamentByExerciseId(exerciseId);
+    if (!target) throw new NotFoundException({ code: 'TOURNAMENT_TARGET_UNMAPPED' });
+    this.ensureTournamentVisibleForUser(target.tournament, user, permission);
+    const booking = this.resolveBookingConfig(target.tournament, true);
+    const tenantKey = this.pickString(booking.vivaWidgetId) ?? this.vivaEndUserWidgetId;
+    const context = await this.readCheckoutTarget(exerciseId, tenantKey);
+    if (context.tournament.id !== target.tournament.id
+      || (tournamentId !== undefined && context.tournament.id !== tournamentId)) {
+      throw new ConflictException({ code: 'TOURNAMENT_TARGET_CHANGED' });
+    }
+    this.ensureTournamentVisibleForUser(context.tournament, user, permission);
+    return context;
+  }
+
+  async readCheckoutTarget(exerciseRef: string, actorTenantKey: string) {
+    this.ensurePersistenceEnabled();
+    const target = await this.tournamentsPersistence.findCheckoutTournamentByExerciseId(exerciseRef);
+    if (!target) throw new NotFoundException({ code: 'TOURNAMENT_TARGET_UNMAPPED' });
+    const { tournament, mappingChecks, fprRegistration } = target;
+    const booking = this.resolveBookingConfig(tournament, true);
+    const exerciseId = this.pickString(booking.vivaExerciseId), studioId = this.pickString(booking.vivaStudioId);
+    const tenantKey = this.pickString(booking.vivaWidgetId) ?? this.vivaEndUserWidgetId;
+    if (exerciseId !== exerciseRef || !studioId || !tenantKey) throw new ConflictException({ code: 'TOURNAMENT_TARGET_UNMAPPED' });
+    if (tenantKey !== actorTenantKey) throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
+    return { tournament, exerciseId, studioId, tenantKey, mappingChecks, fprRegistration };
+  }
+
+  async checkCheckoutAdmission(
+    context: Awaited<ReturnType<TournamentsService['resolveCheckoutIdentity']>>,
+    auth?: string,
+    channel: 'LK1' | 'PUBLIC_TOURNAMENT' = 'PUBLIC_TOURNAMENT'
+  ) {
+    const { tournament, actor } = context;
+    const input = { phone: actor.phoneNorm, clientId: actor.clientId, vivaAuthorizationHeader: auth,
+      trustedIdentity: this.rememberRegistrationIdentity({ phone: actor.phoneNorm, clientId: actor.clientId }) };
+    const access = await this.checkFreshTournamentLevel(tournament, input);
+    if (!access.ok) throw new ForbiddenException({ code: access.code, message: access.message });
+    const gender = await this.checkGenderAdmission(tournament, input, channel !== 'LK1');
+    if (!gender.ok) throw new ForbiddenException({ code: gender.code, message: gender.message });
+    return gender.decision;
+  }
+
+  /** Level decision for the authenticated LK player; the decision clients and gateways consume. */
+  async getLevelDecisionByTournamentRef(
+    tournamentRef: string,
+    authorizationHeader?: string,
+    registrationIdentity?: object
+  ): Promise<TournamentLevelDecision & { tournamentId: string; exerciseId: string | null; actorClientId: string }> {
+    this.ensurePersistenceEnabled();
+    const tournament = await this.requireCustomByPublicRef(tournamentRef);
+    const registered = registrationIdentity && this.trustedRegistrationIdentities.get(registrationIdentity);
+    let identity;
+    if (registered?.clientId) {
+      identity = { ...registered, clientId: registered.clientId };
+    } else {
+      const actor = await this.resolveTournamentActor(authorizationHeader);
+      identity = { clientId: actor.clientId, phone: actor.phoneNorm, tenantKey: actor.tenantKey };
+    }
+    const access = await this.checkFreshTournamentLevel(tournament, {
+      ...identity, trustedIdentity: this.rememberRegistrationIdentity(identity)
+    });
+    if (!access.levelDecision) throw new ConflictException({ code: access.code, message: access.message });
+    return { ...access.levelDecision, tournamentId: tournament.id,
+      exerciseId: this.resolveBookingConfig(tournament).vivaExerciseId ?? null, actorClientId: identity.clientId };
+  }
+
+  /**
+   * Admission input for the server-owned booking (disabled by default). Verifies the LK bearer,
+   * evaluates the CUP level decision and the existing gender check for that actor and reads the
+   * organizer-configured price. No provider write happens here.
+   */
+  async resolveServerBookingAdmission(
+    tournamentRef: string,
+    authorizationHeader?: string
+  ): Promise<TournamentServerBookingAdmission> {
+    this.ensurePersistenceEnabled();
+    const actor = await this.resolveTournamentActor(authorizationHeader);
+    return {
+      ...await this.evaluateServerBookingAdmission(tournamentRef, actor),
+      refresh: async () => {
+        const admission = await this.evaluateServerBookingAdmission(tournamentRef, actor);
+        if (admission.exerciseId) {
+          const current = await this.readCheckoutTarget(admission.exerciseId, actor.tenantKey);
+          if (current.tournament.id !== admission.tournamentId || current.studioId !== admission.studioId) {
+            // The coordinator still reports existing attempts by their original CUP ID.
+            return { ...admission, otherRefusal: { code: 'TOURNAMENT_RULE_CHANGED', message: 'Карточка турнира изменилась.' } };
+          }
+        }
+        return admission;
+      }
+    };
+  }
+
+  private async evaluateServerBookingAdmission(
+    tournamentRef: string,
+    actor: ConfirmedTournamentActor
+  ): Promise<TournamentServerBookingAdmission> {
+    const tournament = await this.requireCustomByPublicRef(tournamentRef);
+    const identity = { phone: actor.phoneNorm, clientId: actor.clientId, tenantKey: actor.tenantKey };
+    this.assertTournamentActorBinding(tournament, identity);
+    const player = await this.resolveTournamentAdmissionLevel(identity);
+    const decision = this.decideTournamentLevel(tournament, player);
+    const gender = await this.checkGenderAdmission(tournament, {
+      ...identity, trustedIdentity: this.rememberRegistrationIdentity(identity)
+    });
+    const booking = this.resolveBookingConfig(tournament);
+    const details = this.toRecord(tournament.details) ?? {};
+    const rawBooking = this.toRecord(details.booking) ?? {};
+    return {
+      tournamentId: tournament.id,
+      exerciseId: booking.vivaExerciseId ?? null,
+      studioId: booking.vivaStudioId ?? null,
+      levelMode: decision.mode,
+      decision,
+      actor: { clientId: actor.clientId, phone: actor.phoneNorm },
+      price: parseTournamentServerBookingPrice(rawBooking.serverBooking),
+      otherRefusal: !this.isTournamentRegistrationOpen(tournament)
+        ? { code: 'TOURNAMENT_LOCAL_CLOSED', message: 'Запись на турнир закрыта.' }
+        : gender.ok ? null : { code: gender.code, message: gender.message }
+    };
+  }
+
+  /**
+   * Read-only organizer report: what the v2 rule decides for everyone already on the roster,
+   * including players whose booking reached CUP from Viva (e.g. a direct Viva end-user booking
+   * that bypassed PadlHub). Nothing is removed, cancelled or refunded, and nothing is written to
+   * Viva; the organizer decides manually. The level comes only from CUP canonical state.
+   */
+  async getLevelAdmissionReport(id: string, user?: RequestUser): Promise<TournamentLevelAdmissionReport> {
+    this.ensurePersistenceEnabled();
+    const stored = await this.tournamentsPersistence.findCustomTournamentById(id);
+    if (!stored) throw new NotFoundException(`Custom tournament with id ${id} not found`);
+    const tournament = await this.hydrateCustomTournament(stored);
+    this.ensureTournamentVisibleForUser(tournament, user, 'tournaments:read');
+    const rule = describeTournamentLevelRule(tournament, this.tournamentLevelMode());
+    const roster = [
+      ...tournament.participants.map((participant) => ({ participant, list: 'PARTICIPANT' as const })),
+      ...tournament.waitlist.map((participant) => ({ participant, list: 'WAITLIST' as const }))
+    ];
+    const limit = 200;
+    const entries: TournamentLevelAdmissionReport['entries'] = [];
+    if (rule.ruleKind !== 'NONE') {
+      for (const { participant, list } of roster.slice(0, limit)) {
+        const phone = this.normalizePhone(participant.phone);
+        const evidence: PlayerLevelEvidence = phone
+          ? await this.resolveTournamentAdmissionLevel({ phone })
+          : { status: 'UNKNOWN' };
+        const decision = evaluateTournamentLevelAdmission(tournament, evidence, { mode: 'ENFORCE' });
+        entries.push({
+          participantId: participant.id ?? null,
+          name: participant.name,
+          phoneMasked: phone ? this.maskPhoneForLog(phone) : null,
+          list,
+          status: participant.status ?? null,
+          paymentStatus: participant.paymentStatus ?? null,
+          allowed: decision.allowed,
+          reasonCode: decision.reasonCode,
+          playerLevel: decision.playerLevel
+        });
+      }
+    }
+    return {
+      tournamentId: tournament.id,
+      rule,
+      generatedAt: new Date().toISOString(),
+      truncated: rule.ruleKind !== 'NONE' && roster.length > limit,
+      checked: entries.length,
+      outsideRule: entries.filter((entry) => !entry.allowed).length,
+      entries
+    };
+  }
+
+  private evaluateLegacyAccess(
     tournament: CustomTournament,
     levelLabel?: string
   ): TournamentAccessCheckResponse {
@@ -5678,12 +6638,19 @@ export class TournamentsService {
     };
   }
 
-  private resolveBookingConfig(tournament: CustomTournament): TournamentBookingConfig {
+  private resolveBookingConfig(tournament: CustomTournament, ownerCheckout = false): TournamentBookingConfig {
     const details =
       tournament.details && typeof tournament.details === 'object'
         ? (tournament.details as Record<string, unknown>)
         : {};
-    const rawBooking = this.toRecord(details.booking) ?? this.toRecord(details.joinFlow) ?? {};
+    const booking = this.toRecord(details.booking);
+    const nestedViva = this.toRecord(booking?.viva);
+    const hasBookingMapping = booking && [
+      booking.vivaExerciseId, booking.exerciseId, nestedViva?.exerciseId,
+      booking.vivaStudioId, booking.studioId, nestedViva?.studioId,
+      booking.vivaWidgetId, booking.widgetId, nestedViva?.widgetId
+    ].some(value => this.pickString(value) != null);
+    const rawBooking = (ownerCheckout && !hasBookingMapping ? null : booking) ?? this.toRecord(details.joinFlow) ?? {};
     const rawViva = this.toRecord(rawBooking.viva) ?? {};
     const acceptedSubscriptions = this.normalizeAcceptedSubscriptions(
       rawBooking.acceptedSubscriptions ?? rawBooking.subscriptions
@@ -5720,57 +6687,6 @@ export class TournamentsService {
         ?? this.pickString(tournament.studioId)
         ?? this.pickString(this.getSourceTournamentSnapshot(tournament).studioId)
         ?? undefined
-    };
-  }
-
-  private async createSourceTournamentBooking(
-    tournament: CustomTournament,
-    input: {
-      name: string;
-      phone: string;
-      notes?: string;
-      vivaAuthorizationHeader?: string;
-    }
-  ): Promise<{ ok: true } | { ok: false; message: string }> {
-    const sourceProvider = this.resolveSourceTournamentProvider(tournament);
-    if (sourceProvider === 'NON_VIVA') {
-      return { ok: true };
-    }
-    if (sourceProvider === 'UNKNOWN') {
-      return {
-        ok: false,
-        message:
-          'Данные источника турнира временно недоступны. Запись не сохранена, чтобы не разойтись с внешней системой.'
-      };
-    }
-
-    const booking = this.resolveBookingConfig(tournament);
-    const exerciseId =
-      this.pickString(booking.vivaExerciseId)
-      ?? this.pickString(tournament.exerciseId)
-      ?? this.pickString(tournament.sourceTournamentId);
-    if (!exerciseId) {
-      return {
-        ok: false,
-        message: 'Не найден идентификатор групповой записи Viva для записи участника.'
-      };
-    }
-
-    const created = await this.vivaTournamentsService.createTournamentBooking({
-      exerciseId,
-      phone: input.phone,
-      name: input.name,
-      comment: input.notes,
-      authorizationHeader: input.vivaAuthorizationHeader
-    });
-    if (created) {
-      return { ok: true };
-    }
-
-    return {
-      ok: false,
-      message:
-        'Не удалось добавить участника в групповую запись Viva. Запись в локальную карточку не сохранена, чтобы счетчик не расходился с Viva.'
     };
   }
 
@@ -5988,12 +6904,35 @@ export class TournamentsService {
     payment: TournamentJoinPaymentState;
     input: JoinPurchaseTransactionInput;
   }): Promise<TournamentRegistrationResponse> {
+    const recoverDispatched = (current: CustomTournament): TournamentRegistrationResponse | null => {
+      const pending = this.findPendingJoinPayment(current, input.pending.phone);
+      if (!pending || pending.transactionId !== input.pending.transactionId
+        || (pending.state === 'PROVIDER_CREATE_PENDING' && !pending.providerCreateAttemptedAt)) return null;
+      if (!pending.providerTransactionId || pending.state === 'PROVIDER_RESULT_UNKNOWN') {
+        return this.buildProviderTransactionRecoveryRequired(current, input.payment);
+      }
+      return { ok: true, code: 'PURCHASE_STARTED', message: 'Продолжите исходную оплату.',
+        tournamentId: current.id, tournamentSlug: current.slug,
+        payment: { ...input.payment, checkoutUrl: pending.checkoutUrl,
+          transactionId: pending.providerTransactionId ?? pending.transactionId } };
+    };
+    const current = await this.requireCustomBySlug(input.tournament.slug);
+    const recovered = recoverDispatched(current);
+    if (recovered) return recovered;
+    const access = await this.checkFreshTournamentLevel(current, input.input);
+    if (!access.ok) return recoverDispatched(await this.requireCustomBySlug(input.tournament.slug))
+      ?? { ok: false, code: access.code, message: access.message,
+        tournamentId: current.id, tournamentSlug: current.slug, levelDecision: access.levelDecision };
+    const gender = await this.checkGenderAdmission(current, input.input);
+    if (!gender.ok) return recoverDispatched(await this.requireCustomBySlug(input.tournament.slug))
+      ?? this.genderRefusal(current, gender);
     const attemptedAt = new Date().toISOString();
     const claimed = await this.tournamentsPersistence.claimPublicJoinTransactionCreate(
       input.tournament.id,
       input.pending.transactionId,
       input.pending.phone,
-      attemptedAt
+      attemptedAt,
+      gender.decision
     );
     if (!claimed) {
       const current = await this.requireCustomBySlug(input.tournament.slug);
@@ -6020,8 +6959,13 @@ export class TournamentsService {
       return this.buildProviderTransactionRecoveryRequired(current, input.payment);
     }
 
+    const booking = this.resolveBookingConfig(claimed);
+    if (booking.vivaExerciseId !== input.pending.exerciseId || booking.vivaStudioId !== input.pending.studioId
+      || (booking.vivaWidgetId ?? this.vivaEndUserWidgetId) !== input.pending.widgetId) {
+      return this.buildProviderTransactionRecoveryRequired(claimed, input.payment);
+    }
     const creation = await this.createVivaJoinTransaction({
-      booking: this.resolveBookingConfig(claimed),
+      booking,
       purchaseOption: input.purchaseOption,
       tournament: claimed,
       phone: input.pending.phone,
@@ -6432,7 +7376,7 @@ export class TournamentsService {
   private parsePendingJoinPayment(
     record: Record<string, unknown> | null
   ): PendingJoinPayment | null {
-    if (!record) {
+    if (!record || ['OWNER_COMPLETED', 'OWNER_CANCELLED'].includes(String(record.state))) {
       return null;
     }
     const transactionId = this.pickString(record.transactionId);
@@ -6440,6 +7384,15 @@ export class TournamentsService {
     if (!transactionId || !phone) {
       return null;
     }
+    // Public profile enrichment normalizes the holds before the display projection reads them again.
+    const ownerCommand = this.toRecord(record.ownerCommand);
+    const ownerSubscription = ownerCommand?.kind === 'SUBSCRIPTION' || record.ownerSubscription === true;
+    const residency7291 = ownerCommand?.kind === 'SUBSCRIPTION' ? ownerCommand.residency7291 === true
+      : ownerSubscription && record.residency7291 === true;
+    const receipt = this.toRecord(record.ownerReceipt);
+    const copayBookingId = ownerSubscription
+      ? this.pickString(receipt?.kind === 'COPAY' ? receipt.bookingId : record.copayBookingId)
+      : undefined;
     const rawSnapshot = this.toRecord(record.eligibilitySnapshot);
     const snapshotResult = this.pickString(rawSnapshot?.result);
     const snapshotActivityType = this.pickString(rawSnapshot?.activityType);
@@ -6531,7 +7484,10 @@ export class TournamentsService {
         }
       : undefined;
     return {
+      ...(this.toRecord(record.purchaseOptionSnapshot) ? { purchaseOptionSnapshot: record.purchaseOptionSnapshot as TournamentPurchaseOption } : {}),
       transactionId,
+      ...(ownerSubscription ? { ownerSubscription: true, copayBookingId } : {}),
+      ...(residency7291 ? { residency7291: true as const } : {}),
       ...(state === 'PROVIDER_CREATE_PENDING'
         || state === 'PROVIDER_RESULT_UNKNOWN'
         || state === 'PENDING_PAYMENT'
@@ -6690,6 +7646,15 @@ export class TournamentsService {
       && this.isPendingJoinPaymentBoundToTournament(pending, tournament, normalizedPhone)
       && Boolean(pending.checkoutUrl && this.isHttpUrl(pending.checkoutUrl))
       && this.isFutureIsoDateTime(pending.paymentExpiresAt);
+  }
+
+  private occupiedTournamentSeats(tournament: CustomTournament): number {
+    const booked = new Set(tournament.participants.flatMap(participant =>
+      participant.vivaBookingId ? [participant.vivaBookingId] : []));
+    return tournament.participants.length + this.getPendingJoinPayments(tournament).filter(payment => {
+      const bookingId = payment.copayBookingId ?? payment.providerBookingId;
+      return this.isCapacityHoldingPendingJoinPayment(payment) && (!bookingId || !booked.has(bookingId));
+    }).length;
   }
 
   private isCapacityHoldingPendingJoinPayment(pending: PendingJoinPayment): boolean {
@@ -6889,6 +7854,7 @@ export class TournamentsService {
           || !claimedPending
           || claimedPending.state !== 'BOOKING_CREATION_IN_PROGRESS'
           || claimedPending.bookingClaimId !== claimId
+          || !this.isPendingJoinPaymentBoundToTournament(claimedPending, claimed, pending.phone)
         ) {
           return this.buildPaidJoinRecoveryRequired(tournament);
         }
@@ -7241,6 +8207,7 @@ export class TournamentsService {
     const widgetId = this.pickString(booking.vivaWidgetId) ?? this.vivaEndUserWidgetId;
     const exerciseId = this.pickString(booking.vivaExerciseId);
     if (!widgetId || !exerciseId) {
+      if (options?.throwOnError) throw new Error('Missing Viva product catalog identity');
       return [];
     }
 
@@ -7271,7 +8238,11 @@ export class TournamentsService {
         const list =
           (record && (record.items ?? record.products ?? record.result ?? record.data))
           ?? payload;
-        return this.normalizeVivaProductCatalog(list, productType);
+        const normalized = this.normalizeVivaProductCatalog(list, productType);
+        if (options?.throwOnError && (!Array.isArray(list) || normalized.length !== list.length)) {
+          throw new Error(`Viva product catalog ${path} returned incomplete data`);
+        }
+        return normalized;
       };
 
       const [subscriptions, oneTimes] = await Promise.all([
@@ -7378,10 +8349,9 @@ export class TournamentsService {
     const ruleOrSubscriptionLevels =
       matchingRule?.compatibleAccessLevels ?? subscription.compatibleAccessLevels;
     if (
-      normalizedLevel
-      && Array.isArray(ruleOrSubscriptionLevels)
+      Array.isArray(ruleOrSubscriptionLevels)
       && ruleOrSubscriptionLevels.length > 0
-      && !this.isLevelAllowedByList(normalizedLevel, ruleOrSubscriptionLevels)
+      && (!normalizedLevel || !this.isLevelAllowedByList(normalizedLevel, ruleOrSubscriptionLevels))
     ) {
       return false;
     }
@@ -7649,6 +8619,7 @@ export class TournamentsService {
       tournamentTypeBadgeLabel: this.formatTournamentTypeBadgeLabel(tournament),
       gender: tournament.gender,
       accessLevels: tournament.accessLevels,
+      levelAdmission: describeTournamentLevelRule(tournament, this.tournamentLevelMode()),
       startsAt: tournament.startsAt,
       endsAt: tournament.endsAt,
       studioName: tournament.studioName,
@@ -7742,7 +8713,7 @@ export class TournamentsService {
     });
 
     this.getPendingJoinPayments(tournament)
-      .filter((payment) => this.isCapacityHoldingPendingJoinPayment(payment))
+      .filter((payment) => !payment.ownerSubscription && this.isCapacityHoldingPendingJoinPayment(payment))
       .forEach((payment, index) => {
         const participant = this.pendingJoinPaymentToParticipant(payment, index);
         const participantKey = this.buildParticipantKey(participant);
@@ -7765,6 +8736,19 @@ export class TournamentsService {
     return participants;
   }
 
+  private completedCopayBookings(tournament: CustomTournament): Map<string, string> {
+    const rows = this.toRecord(this.toRecord(tournament.details)?.booking)?.pendingJoinPayments;
+    const result = new Map<string, string>();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row?.state === 'OWNER_COMPLETED' && row.ownerCommand?.kind === 'SUBSCRIPTION'
+        && row.ownerReceipt?.kind === 'COPAY' && typeof row.providerBookingId === 'string'
+        && row.providerBookingId === row.ownerReceipt.bookingId) {
+        result.set(`owner:${row.transactionId}`, row.providerBookingId);
+      }
+    }
+    return result;
+  }
+
   private getPendingJoinPayments(tournament: CustomTournament): PendingJoinPayment[] {
     const details = this.toRecord(tournament.details) ?? {};
     const booking = this.toRecord(details.booking) ?? {};
@@ -7782,7 +8766,7 @@ export class TournamentsService {
   ): TournamentParticipant {
     return {
       id: payment.transactionId,
-      name: payment.name ?? payment.phone ?? `Заявка ${index + 1}`,
+      name: payment.name ?? `Заявка ${index + 1}`,
       phone: payment.phone,
       avatarUrl: payment.avatarUrl,
       levelLabel: payment.levelLabel,
@@ -7962,8 +8946,7 @@ export class TournamentsService {
           normalizedPhone
         ),
         phone: normalizedPhone,
-        avatarUrl: participant.avatarUrl ?? lookup.avatarUrl ?? undefined,
-        levelLabel: participant.levelLabel ?? lookup.levelLabel ?? undefined
+        avatarUrl: participant.avatarUrl ?? lookup.avatarUrl ?? undefined
       };
     } catch (error) {
       this.logger.warn(

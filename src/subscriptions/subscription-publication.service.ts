@@ -1,3 +1,4 @@
+import { residencyPublicationBlockers } from './residency-booking-policy';
 import { parseQuarterDescriptor, quarterDescriptorDigest, quarterDictionaryRevision, quarterDictionaryEvidence, assertQuarterPolicy, CreateQuarterDescriptor } from './subscription-create-quarter-contract';
 import {
   BadRequestException,
@@ -142,6 +143,18 @@ export class SubscriptionPublicationService {
     }
 
     const now = new Date().toISOString();
+    const publicationBlockers = residencyPublicationBlockers({
+      providerProductId: plan.preview.providerProductId,
+      policyVersion: input.policyVersion,
+      effectiveAt: plan.preview.runtimeProjection.effectiveAt,
+      now: Date.parse(now)
+    });
+    if (publicationBlockers.length) {
+      throw new UnprocessableEntityException({
+        code: publicationBlockers[0],
+        message: 'Residency v3 must take effect after publication to preserve historical purchases'
+      });
+    }
     const mappingId = plan.mapping?.mappingId ?? `mapping:${randomUUID()}`;
     const publicationId = `publication:${randomUUID()}`;
     const approvalAuditRef = `audit:subscription-publication:${randomUUID()}`;

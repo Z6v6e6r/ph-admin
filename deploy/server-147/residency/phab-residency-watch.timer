@@ -1,0 +1,10 @@
+[Unit]
+Description=Check CUP commercial admission independently of renewal
+
+[Timer]
+OnBootSec=12min
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
