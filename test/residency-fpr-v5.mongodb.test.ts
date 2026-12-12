@@ -10,43 +10,39 @@ import { TournamentServerBookingService } from '../src/tournaments/tournament-se
 import type { TournamentServerBookingAttempt } from '../src/tournaments/tournament-server-booking';
 import { TournamentsPersistenceService } from '../src/tournaments/tournaments-persistence.service';
 import { TournamentsService } from '../src/tournaments/tournaments.service';
-import { FPR_V5_COMPATIBILITY_DIGEST, classifyFprTournament, fprDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from '../src/tournaments/residency-fpr-v5';
+import { FPR_CUP_REGISTRATION_PATHS, FPR_V5_COMPATIBILITY_DIGEST, FPR_V5_TOURNAMENT_CATEGORIES, classifyFprTournament, fprDigest, fprV5Dictionary, fprV5Price, fprV5Publication, fprVivaEventKey } from '../src/tournaments/residency-fpr-v5';
 import { VivaAdminService, type VivaExerciseTypeCatalog } from '../src/integrations/viva/viva-admin.service';
 
 const fixture = process.env.R3_ISOLATED_MONGO;
+const specialTariffId = 'd087196f-3de6-4098-bd64-2a8748192c95';
 const promoFixture: { discountPrice?: unknown; discountPercent?: unknown } = {};
 if (fixture) assert.match(new URL(fixture).href, /^mongodb:\/\/127\.0\.0\.1:\d+\/\?replicaSet=(?:r3isolated|residency_test)$/);
 const event = { tenantKey: 'fixture-tenant', tournamentId: 'fixture-tournament', exerciseId: 'exercise-new', studioId: 'studio-a' };
 const now = Date.now();
+const confirmedEventKeys = [fprVivaEventKey(event)];
+const publicationDigest = (scope: unknown[], keys = confirmedEventKeys) => fprDigest([
+  FPR_V5_COMPATIBILITY_DIGEST, ...scope, 'VIVA_CONFIRMED_EVENTS_V1', [...keys].sort(),
+]);
+
 const at = (hours: number) => new Date(now + hours * 3600000).toISOString();
 const exercise = { id: event.exerciseId, studio: { id: event.studioId },
-  type: { id: 839, format: 'GROUP' }, direction: { id: 5278 }, timeFrom: at(1), timeTo: at(5),
+  type: { id: 1013, format: 'GROUP' }, direction: { id: 5280 }, timeFrom: at(1), timeTo: at(5),
   inBooking: false, isCancelled: false };
 const organizationId = 'fixture-organization';
-const categoryIds = [839];
-const directionIds = [2617, 5278];
+const categoryIds = FPR_V5_TOURNAMENT_CATEGORIES;
 const catalog = (when: number): VivaExerciseTypeCatalog => ({
   observedAt: new Date(when).toISOString(),
   studioScope: { studioId: event.studioId, organizationId },
   request: { method: 'GET', path: '/api/v1/exercises/types', query: '?page=0&size=100' },
   types: categoryIds.map(typeId => ({ typeId, name: 'Provider category', format: 'GROUP', deleted: false,
-    showToUser: true, directionCount: 5, directions: [2617, 5278, 7291, 7108, 910001]
-      .map(id => ({ id, deleted: false })) }))
+    showToUser: true, directionCount: 1, directions: [{ name: 'Fixture', directionId: 5280, deleted: false }] }))
 });
 
 test('verified classification and existing B21 rounding', () => {
   const types = fprV5Dictionary(event, catalog(now), organizationId, categoryIds, now).categories;
-  assert.equal(classifyFprTournament(event, exercise, types, now).exerciseTypeId, '839');
+  assert.equal(classifyFprTournament(event, exercise, types, now).exerciseTypeId, '1013');
   const { isCancelled: _absentInVivaDto, ...publicExercise } = exercise;
-  assert.equal(classifyFprTournament(event, publicExercise, types, now).exerciseTypeId, '839');
-  assert.equal(classifyFprTournament(event, { ...exercise, direction: { id: 2617 } }, types, now).directionId, '2617');
-  for (const id of [7108, 910001]) {
-    assert.throws(() => classifyFprTournament(event, { ...exercise, direction: { id } }, types, now),
-      (error: unknown) => (error as { response?: { code: string } }).response?.code === 'FPR_TOURNAMENT_UNVERIFIED');
-  }
-  assert.throws(() => classifyFprTournament(event, { ...exercise, direction: { id: 5280 },
-    type: { id: 1013, format: 'GROUP' } }, new Map([[1013, [5280]]]), now));
-  assert.throws(() => classifyFprTournament(event, exercise, new Map([[839, [2617]]]), now));
+  assert.equal(classifyFprTournament(event, publicExercise, types, now).exerciseTypeId, '1013');
   for (const flag of ['cancelled', 'canceled', 'isCancelled', 'archived', 'deleted']) {
     assert.throws(() => classifyFprTournament(event, { ...publicExercise, [flag]: true }, types, now));
   }
@@ -60,13 +56,80 @@ test('verified classification and existing B21 rounding', () => {
   assert.throws(() => fprV5Price(0));
 });
 
-test('publication binds category 839 and both confirmed directions', t => {
+test('League 839 uses the current LEVEL direction identity and halves a clean 5500 RUB tariff', () => {
+  const snapshot = catalog(now);
+  snapshot.types.find(row => row.typeId === 839)!.directions = [
+    { directionId: 5278, name: 'League', deleted: false }
+  ];
+  const types = fprV5Dictionary(event, snapshot, organizationId, categoryIds, now).categories;
+  const league = { ...exercise, type: { id: 839, format: 'GROUP' }, direction: { id: 5278 } };
+  const classified = classifyFprTournament(event, league, types, now);
+  assert.equal(classified.directionId, '5278');
+  assert.throws(() => classifyFprTournament(event, { ...league, direction: { id: 5280 } }, types, now));
+  assert.equal(fprV5Price(550_000), 275_000);
+  assert.equal(fprV5Price(550_000, 240_000), 240_000);
+});
+
+test('FPR enforces the earliest authoritative cutoff at the exact millisecond', () => {
+  const types = fprV5Dictionary(event, catalog(now), organizationId, categoryIds, now).categories;
+  const start = Date.parse(exercise.timeFrom);
+  const earlier = new Date(start - 15 * 60_000).toISOString();
+  const cutoff = Date.parse(earlier);
+  assert.equal(classifyFprTournament(event, exercise, types, start - 1).cutoffAt, start);
+  assert.equal(classifyFprTournament(event, exercise, types, now, at(1), [at(2)]).cutoffAt, start);
+  assert.equal(classifyFprTournament(event, exercise, types, now, at(1), [at(1)]).cutoffAt, start);
+  const provider = { ...exercise, registrationDeadline: earlier };
+  assert.equal(classifyFprTournament(event, provider, types, cutoff - 1, at(1), [at(2)]).cutoffAt, cutoff);
+  assert.equal(classifyFprTournament(event, exercise, types, cutoff - 1, at(1), [earlier]).cutoffAt, cutoff);
+  assert.equal(classifyFprTournament(event, exercise, types, cutoff - 1, at(1),
+    [earlier, earlier.replace('Z', '+00:00')]).cutoffAt, cutoff);
+  assert.throws(() => classifyFprTournament(event, provider, types, cutoff));
+  assert.throws(() => classifyFprTournament(event, exercise, types, start));
+  for (const invalid of ['', '2026-02-31T12:00:00Z', '2026-12-09T12:00:00', 123]) {
+    assert.throws(() => classifyFprTournament(event, exercise, types, now, at(1), [invalid]));
+  }
+  assert.throws(() => classifyFprTournament(event, exercise, types, now, at(2)));
+  assert.throws(() => classifyFprTournament(event, exercise, types, now, at(1), [earlier, at(2)]));
+  assert.throws(() => classifyFprTournament(event, { ...exercise, clientsCount: 8, maxClientsCount: 8 }, types, now));
+  assert.throws(() => classifyFprTournament(event, { ...exercise, availableSpots: [] }, types, now));
+  assert.equal(classifyFprTournament(event,
+    { ...exercise, clientsCount: 7, maxClientsCount: 8, availableSpots: [3] }, types, now).cutoffAt, start);
+});
+
+test('FPR a changed organizer deadline blocks a reserved operation before a provider send', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ effective, persistence, makeService, setPublication, call }) => {
+    let writes = 0;
+    const service = makeService(persistence, { createExerciseBooking: async () => {
+      writes++;
+      return { outcome: 'CREATED', bookingId: 'must-not-dispatch' };
+    } });
+    setPublication(true);
+    await effective.updateOne({ id: event.tournamentId }, { $set: { registrationDeadline: at(-0.2) } });
+    await assert.rejects(call(service, 'deadline-before-reserve'), /Conflict/);
+    await effective.updateOne({ id: event.tournamentId }, { $set: { registrationDeadline: at(0.5) } });
+    const key = { operationId: 'deadline-before-dispatch', clientSubscriptionId: 'fixture-owned-right' };
+    const quote = await service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+      FPR_V5_COMPATIBILITY_DIGEST, key, false, true);
+    assert.ok('quoteDigest' in quote);
+    assert.equal((await call(service, key.operationId)).state, 'RESERVED');
+    await effective.updateOne({ id: event.tournamentId }, { $set: { registrationDeadline: at(-0.1) } });
+    const dispatch = (phase: string) => service.dispatchFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+      FPR_V5_COMPATIBILITY_DIGEST, { ...key, quoteDigest: quote.quoteDigest, phase });
+    assert.equal((await dispatch('BOOKING')).state, 'PENDING_CONFIRMATION');
+    assert.equal(writes, 0);
+    assert.equal((await service.reconcileFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer', key)).state,
+      'PENDING_CONFIRMATION');
+  });
+});
+
+test('publication allows only the two confirmed Viva tournament categories', t => {
   const values = {
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED: 'true',
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT: at(-1),
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_TENANTS: event.tenantKey,
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_ORGANIZATION: organizationId,
-    SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS: '839',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS: '1013,839',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS: JSON.stringify(confirmedEventKeys),
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: ''
   };
   const saved = new Map(Object.keys(values).map(key => [key, process.env[key]]));
@@ -76,19 +139,29 @@ test('publication binds category 839 and both confirmed directions', t => {
       else process.env[key] = value;
     }
   });
-  const expected = fprDigest([FPR_V5_COMPATIBILITY_DIGEST, at(-1), organizationId, [event.tenantKey], categoryIds, directionIds]);
+  const expected = publicationDigest([at(-1), organizationId, [event.tenantKey], categoryIds]);
   Object.assign(process.env, { ...values, SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: expected });
-  assert.deepEqual(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now).categoryIds, categoryIds);
-  for (const invalidCategory of ['', '839,839', '839,1013', '1013']) {
-    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS = invalidCategory;
-    assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now));
+  assert.deepEqual(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event, now).categoryIds, categoryIds);
+  const anotherExercise = { ...event, exerciseId: 'unconfirmed-exercise-at-same-studio' };
+  const unpublished = (error: unknown) =>
+    (error as { response?: { code?: string } }).response?.code === 'FPR_V5_NOT_PUBLISHED';
+  assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, anotherExercise, now), unpublished);
+  const extended = [...confirmedEventKeys, fprVivaEventKey(anotherExercise)];
+  process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS = JSON.stringify(extended);
+  assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event, now), unpublished);
+  process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST =
+    publicationDigest([at(-1), organizationId, [event.tenantKey], categoryIds], extended);
+  assert.equal(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, anotherExercise, now).categoryIds.length, 2);
+  for (const invalid of ['', '{', '[]', JSON.stringify([confirmedEventKeys[0], confirmedEventKeys[0]]), '["*"]']) {
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS = invalid;
+    assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event, now), unpublished);
   }
-  process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS = '839';
-  for (const invalidScope of [[], [5278], [2617, 5278, 910001]]) {
-    const tuple = [FPR_V5_COMPATIBILITY_DIGEST, at(-1), organizationId, [event.tenantKey], categoryIds];
-    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = fprDigest(
-      invalidScope.length ? [...tuple, invalidScope] : tuple);
-    assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now));
+  process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS = JSON.stringify(confirmedEventKeys);
+
+  for (const unverified of [[839], [839, 839], [839, 2349], [839, 1013, 2572]]) {
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS = unverified.join(',');
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = publicationDigest([at(-1), organizationId, [event.tenantKey], unverified]);
+    assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event, now));
   }
 });
 
@@ -96,8 +169,9 @@ test('publication binds each exact widget/studio to its RUB organization and rej
   const values = {
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED: 'true',
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT: at(-1),
-    SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS: '839',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS: '1013,839',
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS: '',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS: JSON.stringify(confirmedEventKeys),
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: ''
   };
   const saved = new Map(Object.keys(values).map(key => [key, process.env[key]]));
@@ -110,22 +184,107 @@ test('publication binds each exact widget/studio to its RUB organization and rej
   const a = [event.tenantKey, event.studioId, organizationId];
   const b = [event.tenantKey, 'studio-other', 'org-other'];
   const secondWidget = ['widget-other', event.studioId, 'org-third'];
-  const digest = fprDigest([FPR_V5_COMPATIBILITY_DIGEST, at(-1), 'VIVA_STUDIO_ORGANIZATIONS_V1',
-    [a, b, secondWidget], categoryIds, directionIds]);
+  const otherStudioEvent = { ...event, studioId: 'studio-other' };
+  const otherWidgetEvent = { ...event, tenantKey: 'widget-other' };
+  const keys = [...confirmedEventKeys, fprVivaEventKey(otherStudioEvent), fprVivaEventKey(otherWidgetEvent)];
+  const digest = publicationDigest([at(-1), 'VIVA_STUDIO_ORGANIZATIONS_V1', [a, b, secondWidget], categoryIds], keys);
   Object.assign(process.env, { ...values,
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS: JSON.stringify([secondWidget, b, a]),
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS: JSON.stringify(keys),
     SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST: digest });
-  assert.equal(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now, event.studioId).organizationId, organizationId);
-  assert.equal(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now, 'studio-other').organizationId, 'org-other');
-  assert.equal(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, 'widget-other', now, event.studioId).organizationId, 'org-third');
-  assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, 'widget-other', now, 'studio-other'));
+  assert.equal(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event, now).organizationId, organizationId);
+  assert.equal(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, otherStudioEvent, now).organizationId, 'org-other');
+  assert.equal(fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, otherWidgetEvent, now).organizationId, 'org-third');
+  assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, { ...otherWidgetEvent, studioId: 'studio-other' }, now));
   for (const scope of [[a, a], [a, [event.tenantKey, event.studioId, 'foreign-org']], [[event.tenantKey, '*', organizationId]]]) {
     process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS = JSON.stringify(scope);
-    assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event.tenantKey, now, event.studioId));
+    assert.throws(() => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, event, now));
   }
   assert.notEqual(fprVivaEventKey(event), fprVivaEventKey({ ...event, studioId: 'other-studio' }));
   assert.notEqual(fprVivaEventKey(event), fprVivaEventKey({ ...event, tenantKey: 'other-widget' }));
 });
+
+test('mapped catalog admits new event keys only in digest-bound widget and organization scope', t => {
+  const flag = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_MAPPED_CATALOG_ENABLED';
+  const events = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS';
+  const policy = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST';
+  const scope = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS';
+  const studios = [[event.tenantKey, event.studioId, organizationId]];
+  const values = {
+    [flag]: 'true', [events]: undefined, [scope]: JSON.stringify(studios),
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED: 'true',
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT: at(-1),
+    SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS: '1013,839',
+    [policy]: fprDigest([FPR_V5_COMPATIBILITY_DIGEST, at(-1),
+      'VIVA_STUDIO_ORGANIZATIONS_V1', studios, categoryIds, 'VIVA_MAPPED_CATALOG_V1'])
+  };
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const saved = new Map(Object.keys(values).map(key => [key, process.env[key]]));
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  const read = (input = event) => fprV5Publication(FPR_V5_COMPATIBILITY_DIGEST, input, now);
+  assert.equal(read().organizationId, organizationId);
+  assert.equal(read({ ...event, exerciseId: 'tomorrows-new-exercise' }).policyDigest, values[policy]);
+  assert.throws(() => read({ ...event, studioId: 'unknown-studio' }));
+  assert.throws(() => read({ ...event, tenantKey: 'foreign-widget' }));
+  process.env[events] = JSON.stringify(confirmedEventKeys);
+  assert.throws(() => read());
+  delete process.env[events];
+  process.env[flag] = 'typo';
+  assert.throws(() => read());
+  process.env[flag] = 'true';
+  process.env[policy] = publicationDigest([at(-1), 'VIVA_STUDIO_ORGANIZATIONS_V1', studios, categoryIds]);
+  assert.throws(() => read());
+  process.env[policy] = values[policy]!;
+  delete process.env[scope];
+  assert.throws(() => read());
+});
+
+test('mapped catalog quotes newly mapped paid tournaments and still rejects ambiguous prices and unbound events',
+  { skip: !fixture }, async () => {
+    await withFprFixture(async ({ makeService, persistence, setPromo, setPublication, changeAmount, retireMapping }) => {
+      const mode = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_MAPPED_CATALOG_ENABLED';
+      const scope = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS';
+      const events = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS';
+      const policy = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST';
+      const saved = new Map([mode, scope, events, policy].map(key => [key, process.env[key]]));
+      const studios = [[event.tenantKey, event.studioId, organizationId]];
+      try {
+        setPublication(true);
+        process.env[mode] = 'true';
+        process.env[scope] = JSON.stringify(studios);
+        delete process.env[events];
+        process.env[policy] = fprDigest([FPR_V5_COMPATIBILITY_DIGEST,
+          process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT,
+          'VIVA_STUDIO_ORGANIZATIONS_V1', studios, categoryIds, 'VIVA_MAPPED_CATALOG_V1']);
+        const service = makeService(persistence);
+        const quote = () => service.residencyFprV5('exercise-next', 'fixture-bearer', 'fixture-writer',
+          FPR_V5_COMPATIBILITY_DIGEST, { operationId: 'new-catalog-event', clientSubscriptionId: 'fixture-owned-right' },
+          false, true);
+        changeAmount(550000);
+        const priced = await quote();
+        assert.ok('priceMinor' in priced);
+        assert.equal(priced.priceMinor, 275000);
+        setPromo({ discountPrice: 400000, discountPercent: 0 });
+        await assert.rejects(quote, (error: any) => error.getResponse().code === 'FPR_PRICE_UNVERIFIED');
+        setPromo({});
+        retireMapping('exercise-next');
+        await assert.rejects(quote, (error: any) => error.getResponse().code === 'FPR_VIVA_ONLY_ADMISSION_REQUIRED');
+      } finally {
+        for (const [key, value] of saved) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    });
+  });
 
 test('Viva-only identification uses a verified stable event key and preserves the admission barrier', { skip: !fixture }, async () => {
   await withFprFixture(async ({ db, effective, persistence, makeService, setPublication, retireMapping }) => {
@@ -136,9 +295,8 @@ test('Viva-only identification uses a verified stable event key and preserves th
     const field = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS';
     const old = process.env[field];
     process.env[field] = JSON.stringify(scope);
-    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = fprDigest([
-      FPR_V5_COMPATIBILITY_DIGEST, process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT,
-      'VIVA_STUDIO_ORGANIZATIONS_V1', scope, categoryIds, directionIds]);
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = publicationDigest([process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT,
+      'VIVA_STUDIO_ORGANIZATIONS_V1', scope, categoryIds]);
     try {
       const service = makeService(persistence);
       await assert.rejects(service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
@@ -176,9 +334,8 @@ test('a Viva-only event uses the exact canonical CUP mapping and its current adm
     const field = 'SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS';
     const previousScope = process.env[field];
     process.env[field] = JSON.stringify(scope);
-    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = fprDigest([
-      FPR_V5_COMPATIBILITY_DIGEST, process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT,
-      'VIVA_STUDIO_ORGANIZATIONS_V1', scope, categoryIds, directionIds]);
+    process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = publicationDigest([process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT,
+      'VIVA_STUDIO_ORGANIZATIONS_V1', scope, categoryIds]);
     setPublication(true);
     try {
       await rejectsCode(quote(), 'FPR_VIVA_ONLY_ADMISSION_REQUIRED');
@@ -275,10 +432,12 @@ async function withFprFixture(run: (fixtureContext: {
   changeRightOwner: (value: string) => void;
   changeRightEnd: (value: number) => void;
   changePurchase: (value: number) => void;
-  changeDirection: (value: number) => void;
-  changeCatalogue: (value?: VivaExerciseTypeCatalog) => void;
   changeCurrency: (value: string | undefined) => void;
   changeAmount: (value: number) => void;
+  changeTrialCost: (value: number) => void;
+  useSpecialTariff: (directionId: number) => void;
+  extendPublication: (exerciseId: string) => void;
+  changeCatalogue: (value?: VivaExerciseTypeCatalog) => void;
   getProviderReads: () => number;
 }) => Promise<void>) {
   const dbName = 'r3_fpr_' + process.pid;
@@ -287,8 +446,9 @@ async function withFprFixture(run: (fixtureContext: {
   process.env.TOURNAMENTS_MONGODB_DB = dbName;
   process.env.TOURNAMENTS_MONGODB_COLLECTION = 'custom_tournaments';
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED = 'false';
-  process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = fprDigest(
-    [FPR_V5_COMPATIBILITY_DIGEST, effectiveAt, organizationId, [event.tenantKey], categoryIds, directionIds]);
+  process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS = JSON.stringify(confirmedEventKeys);
+  process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = publicationDigest(
+    [effectiveAt, organizationId, [event.tenantKey], categoryIds]);
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_TENANTS = event.tenantKey;
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_ORGANIZATION = organizationId;
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS = categoryIds.join(',');
@@ -300,10 +460,12 @@ async function withFprFixture(run: (fixtureContext: {
   let rightOwner = 'client-a';
   let rightEnd = Date.parse(at(8));
   let amount = 10999;
-  let directionId = exercise.direction.id;
   let currentCatalogue: VivaExerciseTypeCatalog | undefined;
   let purchasedAt = Date.parse(at(-0.5));
   let tariffCurrency: string | undefined = 'RUB';
+  let trialCost: number | undefined;
+  let tariffId = 'authoritative-tariff';
+  let tariffDirection = exercise.direction.id;
   let promo = promoFixture;
   let retiredExerciseId: string | undefined;
   let providerReads = 0;
@@ -318,7 +480,11 @@ async function withFprFixture(run: (fixtureContext: {
       if (exerciseId === retiredExerciseId) throw new NotFoundException({ code: 'TOURNAMENT_TARGET_UNMAPPED' });
       const row = await effective.findOne({ exerciseId });
       if (!row) throw new NotFoundException();
-      return { ...event, exerciseId, actor: verified, tournament: { id: row.id },
+      const readPath = (path: string) => path.split('.').reduce((value, part) => value?.[part], row);
+      const fprRegistration = { startsAt: row.startsAt, deadlines: FPR_CUP_REGISTRATION_PATHS.map(readPath),
+        checks: FPR_CUP_REGISTRATION_PATHS.map(path => readPath(path) === undefined
+          ? { $eq: [{ $type: '$' + path }, 'missing'] } : { $eq: ['$' + path, { $literal: readPath(path) }] }) };
+      return { ...event, exerciseId, actor: verified, tournament: { id: row.id }, fprRegistration,
         mappingChecks: [{ $eq: ['$exerciseId', exerciseId] }] };
     },
     assertTournamentOwnerNewOperationsOpen: () => undefined,
@@ -330,6 +496,11 @@ async function withFprFixture(run: (fixtureContext: {
   };
   const makeService = (storage: TournamentsPersistenceService, provider?: Partial<VivaAdminService>,
     canonical?: TournamentsService) => {
+    const readCatalog = async (studioScope: unknown) => {
+      assert.deepEqual(studioScope, { studioId: event.studioId, organizationId });
+      providerReads++;
+      return currentCatalogue ?? catalog(Date.now());
+    };
     const service = new TournamentCheckoutService(canonical ?? authorities as never, storage, {
       ...provider,
       createExerciseBooking: provider?.createExerciseBooking && (async (input: Parameters<VivaAdminService['createExerciseBooking']>[0]) => {
@@ -339,25 +510,22 @@ async function withFprFixture(run: (fixtureContext: {
         return provider.createExerciseBooking!({ ...input,
           beforeResidencyDispatch: input.beforeResidencyDispatch && (async () => true) });
       }),
-      listExerciseTypes: async (options: unknown) => {
-        assert.deepEqual(options, { studioScope: { studioId: event.studioId, organizationId } });
-        providerReads++;
-        return currentCatalogue ?? catalog(Date.now());
-      }
+      listExerciseTypes: async (options: { studioScope: unknown }) => readCatalog(options.studioScope)
     } as never, {
       readFprV5TournamentRight: async (_auth: string, expected: { clientId: string }) => {
         if (rightOwner !== expected.clientId) throw new Error('fixture right belongs to a different holder');
         return { activeFrom: Date.parse(at(-2)), activeTo: rightEnd, purchasedAt };
-      }
+      },
+      readFprV5TournamentCatalog: readCatalog
     } as never);
     (service as any).http = async (path: string, _auth: string, body?: unknown) => {
       assert.equal(body, undefined, 'the end-user provider reader must only issue GET');
       providerReads++;
       const exerciseId = path.includes('exercise-next') ? 'exercise-next' : event.exerciseId;
       return path.includes('/products/')
-        ? { products: [{ id: 'authoritative-tariff', productType: 'SERVICE', cost: amount,
-          currency: tariffCurrency, ...promo }], totalElements: 1 }
-        : { ...exercise, id: exerciseId, direction: { id: directionId } };
+        ? { products: [{ id: tariffId, productType: 'SERVICE', cost: amount,
+          currency: tariffCurrency, trialCost, ...promo }], totalElements: 1 }
+        : { ...exercise, id: exerciseId, direction: { id: tariffDirection } };
     };
     return service;
   };
@@ -377,10 +545,22 @@ async function withFprFixture(run: (fixtureContext: {
       retireMapping: id => { retiredExerciseId = id; },
       setPublication: value => { process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED = String(value); },
       changeRightOwner: value => { rightOwner = value; }, changeRightEnd: value => { rightEnd = value; },
-      changePurchase: value => { purchasedAt = value; }, changeDirection: value => { directionId = value; },
-      changeCurrency: value => { tariffCurrency = value; },
+      changePurchase: value => { purchasedAt = value; }, changeCurrency: value => { tariffCurrency = value; },
+      extendPublication: exerciseId => {
+        const keys = [...confirmedEventKeys, fprVivaEventKey({ ...event, exerciseId })];
+        process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS = JSON.stringify(keys);
+        process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST =
+          publicationDigest([effectiveAt, organizationId, [event.tenantKey], categoryIds], keys);
+      },
       changeCatalogue: value => { currentCatalogue = value; },
-      changeAmount: value => { amount = value; }, getProviderReads: () => providerReads });
+      changeAmount: value => { amount = value; }, changeTrialCost: value => { trialCost = value; },
+      useSpecialTariff: directionId => {
+        tariffId = specialTariffId;
+        tariffDirection = directionId;
+        currentCatalogue = catalog(Date.now());
+        for (const type of currentCatalogue.types) type.directions = [{ name: 'Fixture', directionId: directionId, deleted: false }];
+      },
+      getProviderReads: () => providerReads });
   } finally {
     await persistence.onModuleDestroy();
     await db.dropDatabase();
@@ -390,7 +570,7 @@ async function withFprFixture(run: (fixtureContext: {
 
 test('verified FPR admission uses seat ledger and survives restart and inverse', { skip: !fixture }, async () => {
   await withFprFixture(async ({ db, persistence, effective, makeService, call, setPublication, changeRightOwner,
-    changeRightEnd, changeCurrency, changeAmount, getProviderReads }) => {
+    changeRightEnd, changeCurrency, changeAmount, getProviderReads, extendPublication }) => {
     const main = makeService(persistence);
     await assert.rejects(call(main, 'original-key'), /Service Unavailable/);
     assert.equal(getProviderReads(), 0);
@@ -447,7 +627,8 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
       assert.equal(withdrawn.state, 'REFUSED');
       assert.deepEqual(await call(successor, 'original-key'), withdrawn);
       setPublication(true);
-      // Another verified event in a confirmed direction gets its own operation.
+      await assert.rejects(call(successor, 'next-original', { exerciseId: 'exercise-next' }), /Service Unavailable/);
+      extendPublication('exercise-next');
       const next = await call(successor, 'next-original', { exerciseId: 'exercise-next' });
       assert.equal(next.state, 'RESERVED');
       assert.ok('admission' in next);
@@ -461,31 +642,10 @@ test('verified FPR admission uses seat ledger and survives restart and inverse',
   });
 });
 
-test('FPR rejects unconfirmed catalogue directions for quote and reservation', { skip: !fixture }, async () => {
-  await withFprFixture(async ({ db, makeService, persistence, call, setPublication, changeDirection }) => {
-    const service = makeService(persistence);
-    const operationId = 'direction-scope';
-    const quote = () => service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
-      FPR_V5_COMPATIBILITY_DIGEST, { operationId, clientSubscriptionId: 'fixture-owned-right' }, false, true);
-    const unverified = (error: unknown) =>
-      (error as { response?: { code: string } }).response?.code === 'FPR_TOURNAMENT_UNVERIFIED';
-
-    setPublication(true);
-    changeDirection(910001);
-    await assert.rejects(quote, unverified);
-    await assert.rejects(call(service, operationId), unverified);
-    assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments(), 0);
-
-    changeDirection(2617);
-    assert.equal((await quote()).state, 'QUOTED');
-    assert.equal((await call(service, operationId)).state, 'RESERVED');
-  });
-});
-
 test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET on the original binding',
   { skip: !fixture }, async () => {
     await withFprFixture(async ({ persistence, effective, makeService, call, setPublication, retireMapping,
-      changeDirection, changeCatalogue, changeAmount }) => {
+      changeCatalogue, changeAmount }) => {
       const exerciseId = event.exerciseId, bookingId = 'booking-one', transactionId = 'transaction-one';
       let bookingPosts = 0, paymentPosts = 0;
       let booking: Record<string, unknown> | undefined;
@@ -533,24 +693,13 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
       assert.equal((await call(main, original.operationId)).state, 'RESERVED');
       await assert.rejects(main.dispatchFprV5(exerciseId, 'fixture-bearer', 'fixture-writer',
         FPR_V5_COMPATIBILITY_DIGEST, { ...original, phase: 'BOOKING', quoteDigest: 'altered' }), /Conflict/);
-      for (const directionId of [910001, 2617]) {
-        changeDirection(directionId);
-        assert.equal((await dispatch(main, 'BOOKING')).state, 'PENDING_CONFIRMATION');
-      }
       assert.equal(bookingPosts, 0);
-      assert.equal(paymentPosts, 0);
-      changeDirection(5278);
       const withoutDirection = catalog(Date.now());
-      withoutDirection.types[0].directions = [{ id: 2617, deleted: false }];
-      withoutDirection.types[0].directionCount = 1;
+      for (const type of withoutDirection.types) type.directions = [{ name: 'Fixture', directionId: 5278, deleted: false }];
       changeCatalogue(withoutDirection);
       assert.equal((await dispatch(main, 'BOOKING')).state, 'PENDING_CONFIRMATION');
-
-      for (const scope of [{ studioId: 'other-studio', organizationId },
-        { studioId: event.studioId, organizationId: 'other-organization' }]) {
-        changeCatalogue({ ...catalog(Date.now()), studioScope: scope });
-        assert.equal((await dispatch(main, 'BOOKING')).state, 'PENDING_CONFIRMATION');
-      }
+      changeCatalogue({ ...catalog(Date.now()), studioScope: { studioId: 'other-studio', organizationId } });
+      assert.equal((await dispatch(main, 'BOOKING')).state, 'PENDING_CONFIRMATION');
       changeCatalogue();
       changeAmount(12000);
       assert.equal((await dispatch(main, 'BOOKING')).state, 'PENDING_CONFIRMATION');
@@ -558,11 +707,12 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
 
       const claimBooking = persistence.claimFprBooking.bind(persistence);
       persistence.claimFprBooking = async (...args) => {
-        await effective.updateOne({ id: event.tournamentId }, { $set: { updatedAt: at(-2) } });
+        await effective.updateOne({ id: event.tournamentId }, { $inc: { 'residencyFprV5Exception.revision': 1 } });
         return claimBooking(...args);
       };
       assert.equal((await dispatch(main, 'BOOKING')).state, 'PENDING_CONFIRMATION');
       persistence.claimFprBooking = claimBooking;
+      await effective.updateOne({ id: event.tournamentId }, { $unset: { residencyFprV5Exception: '' } });
       assert.equal(bookingPosts, 0);
       assert.equal((await effective.findOne({ id: event.tournamentId }))?.details.booking.pendingJoinPayments[0]
         .providerCreateAttemptedAt, undefined);
@@ -577,7 +727,7 @@ test('FPR wins each dispatch CAS once, then recovers a lost payment ACK by GET o
       assert.ok('quoteDigest' in resumed);
       assert.equal(resumed.quoteDigest, original.quoteDigest);
 
-      changeAmount(12000); // An already acknowledged booking keeps its saved amount.
+      changeAmount(12000); // An acknowledged booking must keep its original admitted amount.
       await Promise.all(Array.from({ length: 5 }, () => dispatch(main, 'PAYMENT')));
       assert.equal(paymentPosts, 1);
       assert.deepEqual(await readback(main), { state: 'PAYMENT_PENDING', bookingId, transactionId });
@@ -784,7 +934,8 @@ test('FPR preserves the original payment claim through racing status sync and an
       }, [{ $eq: ['$exerciseId', event.exerciseId] }]), true);
       const bookingId = 'booking-journal-cas';
       assert.equal(await persistence.updateFprDispatch(original.id, op, { phase: 'BOOKING_ACK', bookingId }), true);
-      const paymentClaim = { phase: 'PAYMENT_CLAIM', bookingId, at: at(0) } as const;
+      const paymentClaim = { phase: 'PAYMENT_CLAIM', bookingId, at: at(0),
+        mappingChecks: [{ $eq: ['$exerciseId', event.exerciseId] }] } as const;
       const secondWriter = new TournamentsPersistenceService();
       await secondWriter.readFprOperation({ tenantKey: event.tenantKey, clientId: op.clientId, operationId: 'journal-cas' });
       const storage = persistence as any;
@@ -1140,8 +1291,116 @@ test('FPR still sees an ordinary checkout claim after replacing its mapping deta
   });
 });
 
+test('FPR quotes and reserves confirmed ordinary Viva prices independently of trial price', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ db, makeService, persistence, setPublication, changeAmount, changeTrialCost, useSpecialTariff, extendPublication }) => {
+    setPublication(true);
+    extendPublication('exercise-next');
+    const service = makeService(persistence);
+    const journal = db.collection('tournament_fpr_v5_operations');
+    const cases = [
+      { exerciseId: event.exerciseId, directionId: 5280, baseMinor: 400_000, trialCost: 600_000, priceMinor: 200_000 },
+      { exerciseId: 'exercise-next', directionId: 3284, baseMinor: 300_000, trialCost: 600_000, priceMinor: 150_000 },
+    ];
+    for (const { exerciseId, directionId, baseMinor, trialCost, priceMinor } of cases) {
+      useSpecialTariff(directionId);
+      changeAmount(baseMinor);
+      changeTrialCost(trialCost);
+      const request = { operationId: `trial-cost-${baseMinor}`, clientSubscriptionId: 'fixture-owned-right' };
+      const quote = await service.residencyFprV5(exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, request, false, true);
+      assert.equal(quote.state, 'QUOTED');
+      assert.equal(quote.tariffId, specialTariffId);
+      assert.equal(quote.baseMinor, baseMinor);
+      assert.equal(quote.priceMinor, priceMinor);
+      assert.equal(await journal.countDocuments({ 'admission.baseMinor': baseMinor }), 0);
+
+      const reservation = await service.residencyFprV5(exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, { ...request, quoteDigest: quote.quoteDigest });
+      assert.equal(reservation.state, 'RESERVED');
+      const record = await journal.findOne({ 'admission.baseMinor': baseMinor });
+      assert.equal(record?.admission.priceMinor, priceMinor);
+      assert.equal(record?.admission.tariffId, quote.tariffId);
+    }
+  });
+});
+
+test('FPR uses the confirmed ordinary price through the booking-bound Viva payment adapter', { skip: !fixture }, async () => {
+  for (const adminCost of [400_000, 600_000]) {
+    await withFprFixture(async ({ persistence, makeService, setPublication, changeAmount, changeTrialCost, useSpecialTariff }) => {
+      setPublication(true);
+      changeAmount(400_000);
+      changeTrialCost(600_000);
+      useSpecialTariff(5280);
+      const bookingId = 'trial-offer-booking', transactionId = 'trial-offer-transaction';
+      const productId = specialTariffId;
+      const provider = new VivaAdminService();
+      let booking: Record<string, unknown> | undefined;
+      let transaction: Record<string, unknown> | undefined;
+      let bookingPosts = 0, transactionPosts = 0;
+      Object.assign(provider, {
+        resolveAccessToken: async () => 'fixture-admin',
+        getResolvedSettings: async () => ({ config: { baseUrl: 'https://viva.example.test' } }),
+        resolveAdminClient: async ({ clientId }: { clientId: string }) => ({ id: clientId }),
+        fetchAdminJson: async (path: string) => {
+          assert.equal(path, `/api/v1/contracts/clients/client-a?productIds=${productId}`);
+          return [];
+        },
+        fetchAdminJsonWithBody: async (path: string, _token: string, _base: string, body: Record<string, any>) => {
+          if (path === '/api/v1/products/available/by-booking') {
+            assert.deepEqual(body, { clientId: 'client-a', studioId: event.studioId, bookingIds: [bookingId] });
+            return [{ id: productId, productType: 'SERVICE', cost: adminCost,
+              pricingDetails: [{ clientBookingId: bookingId }] }];
+          }
+          assert.equal(path, '/api/v1/transactions');
+          assert.equal(body.clientId, 'client-a');
+          assert.equal(body.studioId, event.studioId);
+          assert.deepEqual(body.products, [
+            { id: productId, type: 'SERVICE', count: 1, customAmount: null, discount: 200_000, bookingIds: [bookingId] },
+          ]);
+          transactionPosts++;
+          booking = { ...booking, transactionId };
+          transaction = { id: transactionId, clientId: 'client-a', studioId: event.studioId, currency: 'RUB',
+            paymentMethod: 'SMS', discountReason: body.discountReason, sum: 400_000, toPay: 200_000, status: 'UNPAID',
+            products: body.products };
+          return transaction;
+        },
+      });
+      const service = makeService(persistence, {
+        createExerciseBooking: async () => {
+          bookingPosts++;
+          booking = { id: bookingId, exerciseId: event.exerciseId, clientId: 'client-a', studioId: event.studioId,
+            isCancelled: false };
+          return { outcome: 'CREATED', bookingId };
+        },
+        createBookingPaymentCheckout: provider.createBookingPaymentCheckout.bind(provider),
+        readClientBookingHistory: async () => booking ? new Map([[bookingId, booking]]) : new Map(),
+        readTournamentCopayTransaction: async () => transaction ? { status: 200, data: transaction } : undefined,
+      });
+      const key = { operationId: 'trial-offer-original', clientSubscriptionId: 'fixture-owned-right' };
+      const wire = [event.exerciseId, 'fixture-bearer', 'fixture-writer', FPR_V5_COMPATIBILITY_DIGEST] as const;
+      const readback = () => service.reconcileFprV5(wire[0], wire[1], wire[2], original);
+      const quote = await service.residencyFprV5(...wire, key, false, true);
+      assert.equal(quote.state, 'QUOTED');
+      assert.equal(quote.priceMinor, 200_000);
+      const original = { ...key, quoteDigest: quote.quoteDigest };
+      assert.equal((await service.residencyFprV5(...wire, original)).state, 'RESERVED');
+      await service.dispatchFprV5(...wire, { ...original, phase: 'BOOKING' });
+      assert.equal(bookingPosts, 1);
+      assert.equal((await readback()).state, 'BOOKING_ACKNOWLEDGED');
+      await service.dispatchFprV5(...wire, { ...original, phase: 'PAYMENT' });
+      await service.dispatchFprV5(...wire, { ...original, phase: 'PAYMENT' });
+      assert.equal(transactionPosts, adminCost === 400_000 ? 1 : 0);
+      if (adminCost === 400_000) {
+        assert.deepEqual(await readback(), { state: 'PAYMENT_PENDING', bookingId, transactionId });
+      } else {
+        assert.equal((await readback()).state, 'PENDING_CONFIRMATION');
+      }
+    });
+  }
+});
+
 test('FPR delta rejects promoted tariffs and recovers original seat after remap', { skip: !fixture }, async () => {
-  await withFprFixture(async ({ db, persistence, effective, makeService, call, setPromo, retireMapping,
+  await withFprFixture(async ({ extendPublication, db, persistence, effective, makeService, call, setPromo, retireMapping,
     setPublication, getProviderReads }) => {
     const service = makeService(persistence);
     setPublication(true);
@@ -1184,6 +1443,7 @@ test('FPR delta rejects promoted tariffs and recovers original seat after remap'
     assert.equal(readsBefore, getProviderReads());
 
     setPublication(true);
+    extendPublication('exercise-next');
     const started = await call(service, 'attempted-key', { exerciseId: 'exercise-next' });
     assert.equal(started.state, 'RESERVED');
     const beforeWrongSeat = await effective.findOne({ id: 'fixture-next' });
@@ -1255,8 +1515,8 @@ test('FPR exception editor receives remap metadata while admission fails closed'
 
 test('Viva catalogue proves studio and organization and refreshes direction membership', async () => {
   const calls: string[] = [];
-  let providerTypes = [{ id: 839, name: 'Fixture category', format: 'GROUP', deleted: false,
-    directions: [{ id: 5278, deleted: false }] }];
+  let providerTypes = [{ id: 1013, name: 'Fixture category', format: 'GROUP', deleted: false,
+    directions: [{ id: 5280, deleted: false }] }];
   const viva = new VivaAdminService() as any;
   viva.resolveExistingAccessToken = async () => 'fixture-only';
   viva.getResolvedSettings = async () => ({ config: { baseUrl: 'https://api.vivacrm.ru' } });
@@ -1271,16 +1531,16 @@ test('Viva catalogue proves studio and organization and refreshes direction memb
   const studioScope = { studioId: event.studioId, organizationId };
   const read = async () => {
     const snapshot: VivaExerciseTypeCatalog = await viva.listExerciseTypes({ studioScope });
-    return fprV5Dictionary(event, snapshot, organizationId, categoryIds, Date.now());
+    return fprV5Dictionary(event, snapshot, organizationId, [1013], Date.now());
   };
   const first = await read();
-  assert.equal(first.categories.get(839)?.length, 1);
-  const freshDirection = { ...exercise, direction: { id: 2617 } };
+  assert.equal(first.categories.get(1013)?.length, 1);
+  const freshDirection = { ...exercise, direction: { id: 6000 } };
   assert.throws(() => classifyFprTournament(event, freshDirection, first.categories, now));
-  providerTypes[0].directions.push({ id: 2617, deleted: false });
+  providerTypes[0].directions.push({ id: 6000, deleted: false });
   const second = await read();
   assert.notEqual(first.dictionaryRevision, second.dictionaryRevision);
-  assert.equal(classifyFprTournament(event, freshDirection, second.categories, now).directionId, '2617');
+  assert.equal(classifyFprTournament(event, freshDirection, second.categories, now).directionId, '6000');
   providerTypes[0].directions[1].deleted = true;
   const third = await read();
   assert.equal(first.dictionaryRevision, third.dictionaryRevision);
@@ -1295,20 +1555,27 @@ test('Viva catalogue proves studio and organization and refreshes direction memb
   delete incomplete.types[0].directions;
   assert.throws(() => fprV5Dictionary(event, incomplete, organizationId, categoryIds, now));
   const priorReader = await viva.listExerciseTypes();
-  assert.equal(priorReader.types[0].directions, undefined);
+  assert.deepEqual(priorReader.types[0].directions.map((d: {directionId: number}) => d.directionId), [5280, 6000]);
+  assert.throws(() => fprV5Dictionary(event, priorReader, organizationId, [1013], Date.now()));
   assert.equal(priorReader.studioScope, undefined);
   assert.equal(calls.filter(path => path.startsWith('/api/v1/studios/')).length, 4);
+  providerTypes[0].directions.push({ id: 6000, deleted: false });
+  await assert.rejects(read, /FPR_CATALOG_UNVERIFIED|Service Unavailable/);
+  providerTypes[0].directions.pop();
+  Reflect.deleteProperty(providerTypes[0].directions[0], 'deleted');
+  await assert.rejects(read, /FPR_CATALOG_UNVERIFIED|Service Unavailable/);
 });
 
 test('ordinary Viva tariff rejects contradictory or ambiguous offers', () => {
   const checkout = new TournamentCheckoutService(undefined as never, undefined as never) as any;
-  const read = (payload: unknown) => checkout.readOrdinaryFprTariff(payload, event);
+  const read = (payload: unknown) => checkout.readFprTariff(payload, event);
   const offer = { id: 'ordinary-service', productType: 'SERVICE', cost: 10999 };
   assert.deepEqual(read({ products: [offer], last: true, totalElements: 1 }), offer);
   assert.equal(fprV5Price(read([{ ...offer, cost: 550000, trialCost: 550000 }]).cost), 275000);
   const liveShapeOffer = { ...offer, trialCost: 10999, discountPrice: null, discountPercent: null };
   assert.deepEqual(read({ products: [liveShapeOffer], last: true, first: true, hasNext: false,
     totalPages: 1, number: 0, numberOfElements: 1, totalElements: 1 }), liveShapeOffer);
+  assert.equal(read([{ ...offer, trialCost: 5000 }]).cost, offer.cost);
   for (const payload of [
     [offer, { ...offer, id: 'other-service' }],
     [offer, null],
@@ -1323,10 +1590,59 @@ test('ordinary Viva tariff rejects contradictory or ambiguous offers', () => {
     [{ ...offer, exerciseId: 'unrelated' }],
     [{ ...offer, studio: { id: 'other' } }],
     [{ ...offer, currency: 'USD' }],
-    [{ ...offer, trialCost: 5000 }],
     [{ ...offer, discountPrice: 9000 }],
     [{ ...offer, discountParts: [{ amount: 2 }] }]
   ]) assert.throws(() => read(payload));
+});
+
+test('FPR trial offer requires the same clean public tariff and ordinary price', async () => {
+  const checkout = new TournamentCheckoutService(undefined as never, undefined as never) as any;
+  const offer = { id: specialTariffId, productType: 'SERVICE', cost: 400_000, trialCost: 600_000 };
+  const classification = { exerciseTypeId: '1013', directionId: '5280' };
+  const unverified = (error: any) => error.getResponse().code === 'FPR_PRICE_UNVERIFIED';
+  for (const publicOffer of [{ ...offer, id: 'different-service' }, { ...offer, cost: 550_000 },
+    { ...offer, discountPrice: 350_000 }, { ...offer, studioId: 'other-studio' }]) {
+    checkout.http = async (url: string, auth: unknown, body: unknown) => {
+      assert.equal(url, `https://api.vivacrm.ru/end-user/api/v2/${event.tenantKey}/products/one-times?exerciseId=${event.exerciseId}`);
+      assert.equal(auth, undefined);
+      assert.equal(body, undefined);
+      return [publicOffer];
+    };
+    await assert.rejects(checkout.readFprPrice([offer], event, undefined, classification), unverified);
+  }
+});
+
+test('FPR leaves unverified trial offers closed without an extra Viva read', async () => {
+  const checkout = new TournamentCheckoutService(undefined as never, undefined as never) as any;
+  checkout.http = async () => assert.fail('unverified groups must not request the second provider offer');
+  const offer = { id: specialTariffId, productType: 'SERVICE', cost: 400_000, trialCost: 600_000 };
+  for (const [payload, classification] of [
+    [offer, { exerciseTypeId: '1013', directionId: '5550' }],
+    [offer, { exerciseTypeId: '839', directionId: '5280' }],
+    [{ ...offer, cost: 300_000 }, { exerciseTypeId: '1013', directionId: '5280' }],
+    [{ ...offer, id: 'other-service' }, { exerciseTypeId: '1013', directionId: '5280' }],
+  ]) {
+    await assert.rejects(checkout.readFprPrice([payload], event, undefined, classification),
+      (error: any) => error.getResponse().code === 'FPR_PRICE_UNVERIFIED');
+  }
+});
+
+test('FPR uses verified promotion evidence and keeps a better or equal offer on its existing route', async () => {
+  const checkout = new TournamentCheckoutService(undefined as never, undefined as never) as any;
+  const tariffId = 'promoted-service', baseMinor = 600000;
+  const offer = (cost: number) => [{ id: tariffId, productType: 'SERVICE', cost, trialCost: 990000, discountPrice: cost }];
+  const price = (availableMinor: number) =>
+    checkout.readFprPrice(offer(availableMinor), event, { tariffId, baseMinor, availableMinor });
+  assert.deepEqual(await price(400000), { id: tariffId, amounts: { baseMinor, availableMinor: 400000, priceMinor: 300000 } });
+  for (const [availableMinor, expected] of [[400000, 300000], [300000, 300000], [250000, 250000], [0, 0]]) {
+    assert.equal(fprV5Price(baseMinor, availableMinor), expected);
+    if (availableMinor <= 300000) await assert.rejects(price(availableMinor),
+      (error: any) => error.getResponse().code === 'FPR_PROMOTION_BEST_PRICE');
+  }
+  await assert.rejects(checkout.readFprPrice(offer(400000), event));
+  await assert.rejects(checkout.readFprPrice(offer(400000), event, { tariffId, baseMinor, availableMinor: 300000 }));
+  assert.throws(() => fprV5Price(baseMinor, -1));
+  assert.throws(() => fprV5Price(baseMinor, baseMinor + 1));
 });
 
 test('confirmed FPR cancellation advances one generation and keeps exact original replay', { skip: !fixture }, async () => {

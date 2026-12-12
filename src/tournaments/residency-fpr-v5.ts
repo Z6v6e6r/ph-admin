@@ -2,11 +2,7 @@ import { createHash } from 'node:crypto';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { VivaExerciseTypeCatalog } from '../integrations/viva/viva-admin.service';
 
-// Keep the wire contract stable. The publication below is the narrower commercial scope.
 export const FPR_V5_TOURNAMENT_CATEGORIES = Object.freeze([839, 1013] as const);
-const confirmedCategoryId = 839;
-const confirmedDirectionIds = Object.freeze([2617, 5278] as const);
-const confirmedDirections = new Map<number, readonly number[]>([[confirmedCategoryId, confirmedDirectionIds]]);
 
 export const FPR_V5_CONTRACT = Object.freeze({
   policyVersion: 5, contractVersion: 3, category: 'TOURNAMENT', action: 'BOOK_TOURNAMENT',
@@ -68,7 +64,39 @@ export interface FprClassification {
   exerciseTypeId: string;
   startsAt: number;
   endsAt: number;
+  cutoffAt: number;
   mappingDigest: string;
+}
+
+export const FPR_REGISTRATION_DEADLINE_FIELDS = ['registrationClosesAt', 'registrationDeadline'] as const;
+export const FPR_CUP_REGISTRATION_PATHS = [
+  ...FPR_REGISTRATION_DEADLINE_FIELDS,
+  ...FPR_REGISTRATION_DEADLINE_FIELDS.map(field => 'details.booking.' + field)
+] as const;
+
+function fprTimestamp(value: unknown): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value !== 'string') return NaN;
+  const date = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
+  if (!date) return NaN;
+  const [year, month, day] = date.slice(1).map(Number);
+  const calendar = new Date(Date.UTC(year, month - 1, day));
+  return calendar.getUTCFullYear() === year && calendar.getUTCMonth() === month - 1
+    && calendar.getUTCDate() === day ? Date.parse(value) : NaN;
+}
+
+export function fprRegistrationCutoff(startsAt: number, cupStart: unknown,
+  cupDeadlines: readonly unknown[], providerDeadlines: readonly unknown[]): number {
+  const readDeadline = (values: readonly unknown[]) => {
+    const times = [...new Set(values.filter(value => value != null).map(fprTimestamp))];
+    if (times.length === 0) return startsAt;
+    return times.length === 1 ? times[0] : NaN;
+  };
+  const cutoff = Math.min(startsAt, readDeadline(cupDeadlines), readDeadline(providerDeadlines));
+  if (!Number.isSafeInteger(cutoff) || (cupStart != null && fprTimestamp(cupStart) !== startsAt)) {
+    throw new ConflictException({ code: 'FPR_TOURNAMENT_UNVERIFIED' });
+  }
+  return cutoff;
 }
 
 export function fprV5Dictionary(event: FprEvent, catalog: VivaExerciseTypeCatalog, organizationId: string,
@@ -99,7 +127,8 @@ export function fprV5Dictionary(event: FprEvent, catalog: VivaExerciseTypeCatalo
 
 export function classifyFprTournament(
   event: FprEvent, exercise: Record<string, any>,
-  categories: ReadonlyMap<number, readonly number[]>, now: number
+  categories: ReadonlyMap<number, readonly number[]>, now: number,
+  cupStart?: unknown, cupDeadlines: readonly unknown[] = []
 ): FprClassification {
   const identity = (value: unknown) => typeof value === 'string' || typeof value === 'number' ? String(value) : '';
   const type = identity(exercise.type?.id);
@@ -107,24 +136,30 @@ export function classifyFprTournament(
   if (direction === '7291' && type === '839') {
     throw new ConflictException({ code: 'FPR_B21_EXCLUSIVE' });
   }
-  const startsAt = Date.parse(exercise.timeFrom);
-  const endsAt = Date.parse(exercise.timeTo);
+  const startsAt = fprTimestamp(exercise.timeFrom);
+  const endsAt = fprTimestamp(exercise.timeTo);
+  const cutoffAt = fprRegistrationCutoff(startsAt, cupStart, cupDeadlines,
+    FPR_REGISTRATION_DEADLINE_FIELDS.map(field => exercise[field]));
   if (exercise.id !== event.exerciseId || exercise.studio?.id !== event.studioId
     || (exercise.studioId !== undefined && exercise.studioId !== event.studioId)
     || (exercise.exerciseTypeId !== undefined && identity(exercise.exerciseTypeId) !== type)
     || (exercise.directionId !== undefined && identity(exercise.directionId) !== direction)
     || !/^[1-9][0-9]{0,9}$/.test(direction) || !/^[1-9][0-9]{0,9}$/.test(type) || exercise.type?.format !== 'GROUP'
-    || !confirmedDirections.get(Number(type))?.includes(Number(direction))
-    || !categories.get(Number(type))?.includes(Number(direction))
+    || type === '2572' || !categories.get(Number(type))?.includes(Number(direction))
     || exercise.inBooking !== false || exercise.inWaitlist === true || exercise.inReserve === true
+    || ((exercise.clientsCount !== undefined || exercise.maxClientsCount !== undefined)
+      && (!Number.isSafeInteger(exercise.clientsCount) || !Number.isSafeInteger(exercise.maxClientsCount)
+        || exercise.clientsCount < 0 || exercise.clientsCount >= exercise.maxClientsCount))
+    || (exercise.availableSpots !== undefined && (!Array.isArray(exercise.availableSpots)
+      || exercise.availableSpots.length === 0 || !exercise.availableSpots.every(Number.isSafeInteger)))
     || [exercise.cancelled, exercise.canceled, exercise.isCancelled, exercise.archived, exercise.deleted]
       .some(flag => flag !== undefined && flag !== false)
-    || !Number.isFinite(startsAt) || !Number.isFinite(endsAt) || startsAt <= now || endsAt <= startsAt) {
+    || !Number.isFinite(endsAt) || cutoffAt <= now || endsAt <= startsAt) {
     throw new ConflictException({ code: 'FPR_TOURNAMENT_UNVERIFIED' });
   }
-  return { directionId: direction, exerciseTypeId: type, startsAt, endsAt,
+  return { directionId: direction, exerciseTypeId: type, startsAt, endsAt, cutoffAt,
     mappingDigest: fprDigest([event.tenantKey, event.tournamentId, event.exerciseId, event.studioId,
-      direction, type, startsAt, endsAt]) };
+      direction, type, startsAt, endsAt, ...(cutoffAt < startsAt ? [cutoffAt] : [])]) };
 }
 
 const fprScopeId = (value: unknown): value is string =>
@@ -151,7 +186,27 @@ function readFprStudioScope(raw: string): Array<[string, string, string]> {
 export const fprVivaEventKey = ({ tenantKey, exerciseId, studioId }: Omit<FprEvent, 'tournamentId'>) =>
   fprDigest([tenantKey, exerciseId, studioId]);
 
-export function fprV5Publication(consumerDigest: string | undefined, tenantKey: string, now: number, studioId?: string) {
+type FprVerifiedPromotion = [eventKey: string, tariffId: string, baseMinor: number, availableMinor: number];
+
+const fprEventKeyValid = (key: unknown): key is string => typeof key === 'string' && /^sha256:[a-f0-9]{64}$/.test(key);
+
+function readFprVerifiedPromotions(raw: string, events?: string[]): FprVerifiedPromotion[] | undefined {
+  let rows: unknown;
+  try { rows = JSON.parse(raw); } catch { return; }
+  if (!Array.isArray(rows) || rows.length === 0 || rows.length > (events?.length ?? 4096)
+    || !rows.every(row => Array.isArray(row) && row.length === 4 && fprEventKeyValid(row[0])
+      && (!events || events.includes(row[0]))
+      && fprScopeId(row[1]) && Number.isSafeInteger(row[2]) && row[2] >= 2 && row[2] <= 2_000_000
+      && Number.isSafeInteger(row[3]) && row[3] >= 0 && row[3] < row[2])
+    || new Set(rows.map(row => row[0])).size !== rows.length) return;
+  return (rows as FprVerifiedPromotion[]).sort(([left], [right]) => left.localeCompare(right));
+}
+
+export function fprV5Publication(consumerDigest: string | undefined, event: Omit<FprEvent, 'tournamentId'>, now: number) {
+  const unpublished = () => new ServiceUnavailableException({ code: 'FPR_V5_NOT_PUBLISHED' });
+  if (process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED !== 'true'
+    || consumerDigest !== FPR_V5_COMPATIBILITY_DIGEST) throw unpublished();
+  const { tenantKey, studioId } = event;
   const effectiveAt = process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_EFFECTIVE_AT;
   const ts = Date.parse(effectiveAt ?? '');
   const rawScope = process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_STUDIO_ORGANIZATIONS;
@@ -161,29 +216,50 @@ export function fprV5Publication(consumerDigest: string | undefined, tenantKey: 
     : process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_ORGANIZATION ?? '';
   const tenants = (process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_TENANTS ?? '')
     .split(',').map(value => value.trim()).sort();
-  const categoryIds = [confirmedCategoryId];
-  const matchesCategory = process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS?.trim()
-    === String(confirmedCategoryId);
+  const rawIds = (process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS ?? '')
+    .split(',').map(value => value.trim());
+  const categoryIds = rawIds.map(Number).sort((left, right) => left - right);
   const tenantAllowed = studioScope !== undefined || (tenants.length <= 64
     && new Set(tenants).size === tenants.length && tenants.every(fprScopeId) && tenants.includes(tenantKey));
-  const publicationScope = studioScope ? ['VIVA_STUDIO_ORGANIZATIONS_V1', studioScope] : [organizationId, tenants];
-  const policyDigest = fprDigest([
-    FPR_V5_COMPATIBILITY_DIGEST, effectiveAt, ...publicationScope, categoryIds, confirmedDirectionIds
-  ]);
-  if (process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED !== 'true'
-    || !fprScopeId(organizationId) || !tenantAllowed || !matchesCategory || !effectiveAt || !Number.isFinite(ts) || new Date(ts).toISOString() !== effectiveAt || ts > now
-    || process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST !== policyDigest
-    || consumerDigest !== FPR_V5_COMPATIBILITY_DIGEST) {
-    throw new ServiceUnavailableException({ code: 'FPR_V5_NOT_PUBLISHED' });
+  const scopeValid = fprScopeId(organizationId) && tenantAllowed && rawIds.length === FPR_V5_TOURNAMENT_CATEGORIES.length
+    && FPR_V5_TOURNAMENT_CATEGORIES.every(category => rawIds.includes(String(category)));
+  const catalogMode = process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_MAPPED_CATALOG_ENABLED;
+  const rawEvents = process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS;
+  const mappedCatalog = catalogMode === 'true';
+  const eventKey = fprVivaEventKey(event);
+  if (catalogMode !== undefined && catalogMode !== 'false' && !mappedCatalog) throw unpublished();
+  let approvedEvents: string[] | undefined;
+  if (mappedCatalog) {
+    if (!studioScope || rawEvents !== undefined) throw unpublished();
+  } else {
+    let rows: unknown;
+    try { rows = JSON.parse(rawEvents ?? 'null'); } catch { throw unpublished(); }
+    if (!Array.isArray(rows) || rows.length === 0 || rows.length > 4096 || !rows.every(fprEventKeyValid)
+      || new Set(rows).size !== rows.length || !rows.includes(eventKey)) throw unpublished();
+    approvedEvents = rows.sort();
   }
-  return { effectiveAt, policyDigest, compatibilityDigest: FPR_V5_COMPATIBILITY_DIGEST, organizationId, categoryIds };
+  const scope = studioScope
+    ? ['VIVA_STUDIO_ORGANIZATIONS_V1', studioScope] : [organizationId, tenants];
+  const eventScope = mappedCatalog ? ['VIVA_MAPPED_CATALOG_V1'] : ['VIVA_CONFIRMED_EVENTS_V1', approvedEvents];
+  const rawPromotions = process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_VERIFIED_PROMOTIONS;
+  const promotions = rawPromotions === undefined ? undefined : readFprVerifiedPromotions(rawPromotions, approvedEvents);
+  if (rawPromotions !== undefined && !promotions) throw unpublished();
+  const policyDigest = fprDigest([FPR_V5_COMPATIBILITY_DIGEST, effectiveAt,
+    ...scope, categoryIds, ...eventScope,
+    ...(promotions ? ['VIVA_VERIFIED_PROMOTIONS_V1', promotions] : [])]);
+  if (!scopeValid || !effectiveAt || !Number.isFinite(ts) || new Date(ts).toISOString() !== effectiveAt || ts > now
+    || process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST !== policyDigest) throw unpublished();
+  const promotion = promotions?.find(([key]) => key === eventKey);
+  return { effectiveAt, policyDigest, compatibilityDigest: FPR_V5_COMPATIBILITY_DIGEST, organizationId, categoryIds,
+    verifiedPromotion: promotion && { tariffId: promotion[1], baseMinor: promotion[2], availableMinor: promotion[3] } };
 }
 
-export function fprV5Price(baseMinor: number) {
-  if (!Number.isSafeInteger(baseMinor) || baseMinor < 2 || baseMinor > 2_000_000) {
+export function fprV5Price(baseMinor: number, availableMinor = baseMinor) {
+  if (!Number.isSafeInteger(baseMinor) || baseMinor < 2 || baseMinor > 2_000_000
+    || !Number.isSafeInteger(availableMinor) || availableMinor < 0 || availableMinor > baseMinor) {
     throw new ConflictException({ code: 'FPR_PRICE_UNVERIFIED' });
   }
-  return baseMinor - Math.floor(baseMinor / 2);
+  return Math.min(availableMinor, baseMinor - Math.floor(baseMinor / 2));
 }
 
 export const fprEventDigest = (event: FprEvent) =>
@@ -216,4 +292,5 @@ export interface FprAdmission {
   tariffId: string;
   baseMinor: number;
   priceMinor: number;
+  availableMinor?: number;
 }

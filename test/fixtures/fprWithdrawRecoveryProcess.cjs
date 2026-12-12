@@ -70,7 +70,8 @@ process.once('message', async ({ stage, event, actor, exercise, catalog, right, 
     }
   };
   const service = new TournamentCheckoutService(authorities, persistence, provider, {
-    readFprV5TournamentRight: async () => right
+    readFprV5TournamentRight: async () => right,
+    readFprV5TournamentCatalog: async studioScope => provider.listExerciseTypes({ studioScope })
   });
   service.http = async (target, _auth, body) => {
     assert.equal(body, undefined, 'provider HTTP writes are stubbed');

@@ -6383,13 +6383,13 @@ export class TournamentsService {
     this.ensurePersistenceEnabled();
     const target = await this.tournamentsPersistence.findCheckoutTournamentByExerciseId(exerciseRef);
     if (!target) throw new NotFoundException({ code: 'TOURNAMENT_TARGET_UNMAPPED' });
-    const { tournament, mappingChecks } = target;
+    const { tournament, mappingChecks, fprRegistration } = target;
     const booking = this.resolveBookingConfig(tournament, true);
     const exerciseId = this.pickString(booking.vivaExerciseId), studioId = this.pickString(booking.vivaStudioId);
     const tenantKey = this.pickString(booking.vivaWidgetId) ?? this.vivaEndUserWidgetId;
     if (exerciseId !== exerciseRef || !studioId || !tenantKey) throw new ConflictException({ code: 'TOURNAMENT_TARGET_UNMAPPED' });
     if (tenantKey !== actorTenantKey) throw new ForbiddenException({ code: 'TOURNAMENT_IDENTITY_MISMATCH' });
-    return { tournament, exerciseId, studioId, tenantKey, mappingChecks };
+    return { tournament, exerciseId, studioId, tenantKey, mappingChecks, fprRegistration };
   }
 
   async checkCheckoutAdmission(

@@ -139,6 +139,11 @@ export class ResidencyProviderSyncService {
     return this.readOwnedTournamentTerm(authorization, expected);
   }
 
+  /** Reuse the Viva authorization established by the buyer's residency read. */
+  async readFprV5TournamentCatalog(studioScope: { studioId: string; organizationId: string }) {
+    return this.viva.listExerciseTypes({ studioScope });
+  }
+
   private async readOwnedTournamentTerm(authorization: string | undefined, expected: {
     tenantId: string; clientId: string; clientSubscriptionId: string;
   }) {

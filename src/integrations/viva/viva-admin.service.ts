@@ -1006,6 +1006,12 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     // different categories (for example 2617 in 839 and 840), so only the pair
     // (typeId, directionId) identifies a direction.
     const parsedDirections = this.parseExerciseDirections(record, path, pageIndex);
+    // A studio-scoped price decision needs explicit, unique provider identities.
+    // The unscoped LEVEL reader still accepts normalised and partial metadata.
+    const verifiedDirections = !includeDirections || (record.deleted === false && Array.isArray(record.directions)
+      && record.directions.length === parsedDirections.directionCount
+      && record.directions.every(value => this.isRecord(value) && Number.isSafeInteger(value.id)
+        && (value.id as number) > 0 && typeof value.deleted === 'boolean'));
     return {
       typeId,
       name,
@@ -1013,7 +1019,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       deleted: record.deleted === true,
       showToUser: record.showToUser !== false,
       directionCount: parsedDirections.directionCount,
-      ...(parsedDirections.directions ? { directions: parsedDirections.directions } : {})
+      ...(verifiedDirections && parsedDirections.directions ? { directions: parsedDirections.directions } : {})
     };
   }
 
