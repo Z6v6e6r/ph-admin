@@ -1,4 +1,5 @@
 import { FprAdmission, FprEvent, FprException, FprOperationIdentity, FprRebookProof, FprRebookSource, FprRequest, FPR_WITHDRAWN_BEFORE_DISPATCH, fprDigest, fprEventDigest, fprOperationKey, fprRequestDigest, isFprWithdrawnBeforeDispatch } from './residency-fpr-v5';
+import { FPR_CUP_REGISTRATION_PATHS } from './residency-fpr-v5';
 import type { ResidencyEntryDocument } from './residency-included-entry';
 import type { Residency7291Attempt } from './residency-7291-checkout';
 import type { ServerBookingDispatchClaim, TournamentServerBookingAttempt, TournamentServerBookingState } from './tournament-server-booking';
@@ -314,11 +315,15 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     if (!document) return null;
     const readPath = (path: string) =>
       path.split('.').reduce<unknown>((parent, segment) => this.toRecord(parent)?.[segment], document);
-    const mappingChecks = CHECKOUT_MAPPING_PATHS.map<Document>(path => {
+    const unchanged = (path: string): Document => {
       const value = readPath(path);
       return value === undefined ? { $eq: [{ $type: `$${path}` }, 'missing'] }
         : { $eq: [`$${path}`, { $literal: value }] };
-    });
+    };
+    const mappingChecks = CHECKOUT_MAPPING_PATHS.map(unchanged);
+    const fprRegistration = { startsAt: readPath('startsAt'),
+      deadlines: FPR_CUP_REGISTRATION_PATHS.map(readPath),
+      checks: ['startsAt', ...FPR_CUP_REGISTRATION_PATHS].map(unchanged) };
     for (const path of CHECKOUT_MAPPING_CONTAINERS) {
       // The presence of a booking object controls priority over legacy joinFlow.
       mappingChecks.push({ $eq: [{ $eq: [{ $type: `$${path}` }, 'object'] }, Boolean(this.toRecord(readPath(path)))] });
@@ -333,7 +338,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       return value === undefined ? { $eq: [{ $type: `$${field}` }, 'missing'] }
         : { $eq: [`$${field}`, { $literal: value }] };
     });
-    return tournament ? { tournament, mappingChecks, rosterAccessChecks } : null;
+    return tournament ? { tournament, mappingChecks, rosterAccessChecks, fprRegistration } : null;
   }
 
   async readVivaMechanicsRoster(id: string, exerciseId: string): Promise<VivaTournamentMechanicsRoster | null> {
@@ -1197,7 +1202,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
 
   async updateFprDispatch(tournamentId: string, operation: Record<string, any>,
     transition: { phase: 'BOOKING_ACK'; bookingId: string }
-      | { phase: 'PAYMENT_CLAIM'; bookingId: string; at: string }
+      | { phase: 'PAYMENT_CLAIM'; bookingId: string; at: string; mappingChecks: readonly Document[] }
       | { phase: 'PAYMENT_ACK'; bookingId: string; transactionId: string }): Promise<boolean> {
     if (operation.ownerCommand?.kind !== 'FPR_V5') return false;
     const collection = await this.collection(false);
@@ -1223,6 +1228,8 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     }
     const result = await collection.updateOne({
       ...this.buildIdFilter(tournamentId),
+      ...(transition.phase === 'PAYMENT_CLAIM' ? { archived: { $ne: true },
+        status: { $nin: ['FINISHED', 'CANCELED', 'CANCELLED'] }, $expr: { $and: transition.mappingChecks } } : {}),
       ...(transition.phase === 'PAYMENT_ACK' ? { $nor: [{ [path]: { $elemMatch: {
         transactionId: { $ne: operation.transactionId }, providerTransactionId: transition.transactionId
       } } }] } : {}),
