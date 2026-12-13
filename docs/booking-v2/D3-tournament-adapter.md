@@ -49,7 +49,10 @@ touched.
    before the coordinator. For `READY`/`BOOKED`/`PAYMENT_PENDING`, call
    `applyResidencyTournamentDecision` and pass the result to the existing
    coordinator. Persist `binding.bindingDigest` with the operation/attempt so a
-   later audit can prove the same order/right/target/quote.
+   later audit can prove the same order/right/target/quote. It is audit evidence,
+   not a uniqueness key: a re-quote has a new `evaluatedAt` and therefore a new
+   digest. The existing attempt `_id` plus its stored price remains the
+   idempotency boundary.
 5. LK continuation: after activation, call the CUP endpoint with the residency
    order reference and the original tournament; show the returned final price
    for an explicit confirmation; then run the existing booking/checkout path.
