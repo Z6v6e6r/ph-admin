@@ -42,7 +42,9 @@ touched.
    exercise, station, start and end into `purchase.originalTarget`.
 3. Evaluate `SubscriptionShadowQuoteService.quote` with
    `action = BOOK_TOURNAMENT` for that instance and target, then map it with
-   `residencyTournamentQuoteFromShadow(result, target.targetDigest)`.
+   `residencyTournamentQuoteFromShadow(result, target.targetDigest)`. The quote
+   is accepted for 30 seconds; re-evaluate it on the coordinator's fresh
+   admission re-read, or keep the same quote short-lived.
 4. Call `resolveResidencyTournamentBooking`. For `REFUSED`/`CONFLICT`, stop
    before the coordinator. For `READY`/`BOOKED`/`PAYMENT_PENDING`, call
    `applyResidencyTournamentDecision` and pass the result to the existing

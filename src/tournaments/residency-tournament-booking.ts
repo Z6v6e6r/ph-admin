@@ -180,6 +180,7 @@ export type ResidencyTournamentRefusalCode =
   | 'RESIDENCY_TOURNAMENT_QUOTE_STALE'
   | 'RESIDENCY_TOURNAMENT_QUOTE_MISMATCH'
   | 'RESIDENCY_TOURNAMENT_BENEFIT_NOT_APPLIED'
+  | 'RESIDENCY_TOURNAMENT_PRICE_NOT_CONFIGURED'
   | 'RESIDENCY_TOURNAMENT_PRICE_MISMATCH';
 
 export type ResidencyTournamentConflictCode =
@@ -241,7 +242,7 @@ function targetValid(target: ResidencyTournamentTarget): boolean {
   return ID.test(target.tournamentId) && ID.test(target.exerciseId) && ID.test(target.studioId)
     && instant(target.startsAt) && instant(target.endsAt)
     && Date.parse(target.endsAt) > Date.parse(target.startsAt)
-    && safeInteger(target.basePriceMinor) && target.basePriceMinor <= 2_000_000
+    && safeInteger(target.basePriceMinor)
     && SHA256.test(target.targetDigest);
 }
 
@@ -288,7 +289,7 @@ export function resolveResidencyTournamentBooking(
   if (admission.otherRefusal) {
     return refused('RESIDENCY_TOURNAMENT_LEVEL_REFUSED', admission.otherRefusal.message);
   }
-  if (!admission.price) return refused('RESIDENCY_TOURNAMENT_PRICE_MISMATCH', 'Цена турнира не настроена.');
+  if (!admission.price) return refused('RESIDENCY_TOURNAMENT_PRICE_NOT_CONFIGURED', 'Цена турнира не настроена.');
   // The CUP tournament booking price is the single base for both the admission and the quote.
   if (admission.price.baseAmountMinor !== target.basePriceMinor) {
     return refused('RESIDENCY_TOURNAMENT_PRICE_MISMATCH', 'Базовая цена турнира изменилась.');
@@ -409,7 +410,7 @@ export function applyResidencyTournamentDecision(
 ): TournamentServerBookingAdmission {
   if (decision.state === 'PASS_THROUGH') return admission;
   if (decision.state === 'REFUSED' || decision.state === 'CONFLICT') {
-    throw new ResidencyTournamentBookingError(decision.code, 403, decision.message);
+    throw new ResidencyTournamentBookingError(decision.code, decision.state === 'CONFLICT' ? 409 : 403, decision.message);
   }
   return { ...admission, price: decision.price };
 }
