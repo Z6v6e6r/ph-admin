@@ -38,8 +38,10 @@ touched.
    (`subscriptionInstanceId`, `activeFrom`, `activeTo`). Never accept these
    fields from the browser.
 2. Build `ResidencyTournamentTarget` from the CUP tournament and the
-   authoritative canonical target; copy the LK order's `originalTarget` id,
-   exercise, station, start and end into `purchase.originalTarget`.
+   authoritative canonical target, computing `targetDigest` with
+   `residencyTournamentDigest` over those exact fields; copy the LK order's
+   `originalTarget` id, exercise, station, start and end into
+   `purchase.originalTarget`.
 3. Evaluate `SubscriptionShadowQuoteService.quote` with
    `action = BOOK_TOURNAMENT` for that instance and target, then map it with
    `residencyTournamentQuoteFromShadow(result, target.targetDigest)`. The quote

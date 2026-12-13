@@ -85,7 +85,7 @@ export interface ResidencyTournamentTarget {
   startsAt: string;
   endsAt: string;
   basePriceMinor: number;
-  /** Digest computed by the authoritative CUP resolver for this exact target. */
+  /** Digest computed with `residencyTournamentDigest` over these exact fields. */
   targetDigest: string;
 }
 
