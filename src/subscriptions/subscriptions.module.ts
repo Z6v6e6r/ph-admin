@@ -1,3 +1,4 @@
+import { CheckoutController, CheckoutRecovery } from './checkout-recovery';
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { VivaAdminModule } from '../integrations/viva/viva-admin.module';
@@ -42,6 +43,7 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
 @Module({
   imports: [AuthModule, LkIdentityModule, VivaAdminModule],
   controllers: [
+    CheckoutController,
     SubscriptionsController,
     SubscriptionTestController,
     SubscriptionTrustedShadowController,
@@ -49,6 +51,7 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
     CanonicalTargetIntakeController
   ],
   providers: [
+    CheckoutRecovery,
     SubscriptionsService,
     SubscriptionShadowQuoteService,
     SubscriptionCanonicalTargetResolverService,
