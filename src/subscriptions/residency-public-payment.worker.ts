@@ -3,6 +3,8 @@ import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
 
 const SCAN_BUDGET_MS = 180_000;
+const ACTIVE_SLICE_MS = 90_000;
+const MAX_ADDITIONS_PER_SCAN = 16;
 
 const emptyMetrics = () => ({ state: 'CLEAR', confirmedPayments: 0, activeRights: 0, activated: 0,
   paidWithoutRights: 0, withinGrace: 0, noIssuedInstance: 0, unverified: 0, competingClients: 0, remainingPayments: 0 });
@@ -10,6 +12,8 @@ const emptyMetrics = () => ({ state: 'CLEAR', confirmedPayments: 0, activeRights
 type PaymentScan = {
   references: Awaited<ReturnType<VivaAdminService['scanResidencyTransactions']>>;
   next: number;
+  additions: number;
+  verified: Set<string>;
   metrics: ReturnType<typeof emptyMetrics>;
   windows: Map<string, { paidAt: number; until: number }[]>;
 };
@@ -20,6 +24,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   private timer?: ReturnType<typeof setTimeout>;
   private stopped = false;
   private pendingScan?: PaymentScan;
+  private previousTransactions = new Set<string>();
 
   constructor(private readonly viva: VivaAdminService, private readonly owner: ResidencyProviderSyncService) {}
 
@@ -41,7 +46,9 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       if (metrics.state === 'CLEAR') this.logger.log(log);
       else this.logger.warn(log);
       if (!this.stopped) {
-        this.timer = setTimeout(() => void scan(), 120_000);
+        const delay = mode !== 'activate' || metrics.sliceFailed ? 120_000
+          : metrics.state === 'IN_PROGRESS' ? 5_000 : 30_000;
+        this.timer = setTimeout(() => void scan(), delay);
         this.timer.unref();
       }
     };
@@ -55,21 +62,53 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   }
 
   async runCycle(settings: { studios: number; studioId: string; graceMinutes: number; activate: boolean }) {
-    const deadline = Date.now() + SCAN_BUDGET_MS;
-    if (!this.pendingScan) {
+    const started = Date.now();
+    const deadline = started + SCAN_BUDGET_MS;
+    let scan = this.pendingScan;
+    const previousErrors = scan?.metrics.unverified ?? 0;
+    if (!scan) {
       const metrics = emptyMetrics();
       try {
         const references = await this.viva.scanResidencyTransactions(settings.studios, settings.studioId, deadline);
-        this.pendingScan = { references, next: 0, metrics, windows: new Map() };
+        // A previous sighting changes order only. Every transaction still gets fresh provider evidence.
+        if (settings.activate) {
+          references.sort((a, b) => Number(this.previousTransactions.has(a.transactionId))
+            - Number(this.previousTransactions.has(b.transactionId)));
+        }
+        scan = { references, next: 0, additions: 0, verified: new Set(), metrics, windows: new Map() };
+        this.pendingScan = scan;
       } catch {
-        return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: 1 };
+        return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: 1, sliceFailed: true };
+      }
+    } else if (settings.activate && !this.stopped) {
+      // Pick up purchases made during a long scan without restarting it or running a second writer.
+      const pending = scan;
+      try {
+        const fresh = await this.viva.scanResidencyTransactions(settings.studios, settings.studioId, started + 45_000);
+        const known = new Map(pending.references.map(r => [r.transactionId, r.clientId]));
+        if (fresh.some(r => known.has(r.transactionId) && known.get(r.transactionId) !== r.clientId)) {
+          this.pendingScan = undefined;
+          return { ...emptyMetrics(), state: 'INCOMPLETE_SCAN', unverified: 1, sliceFailed: true };
+        }
+        const incoming = fresh.filter(r => !known.has(r.transactionId));
+        const additions = incoming.slice(0, MAX_ADDITIONS_PER_SCAN - pending.additions);
+        // A changed cohort or deferred overflow must never certify a complete reconciliation.
+        if (fresh.length - incoming.length !== known.size || incoming.length > additions.length) {
+          pending.metrics.unverified += 1;
+        }
+        pending.references.splice(pending.next, 0, ...additions);
+        pending.additions += additions.length;
+      } catch {
+        // Keep the original cursor, report degraded discovery and back off.
+        pending.metrics.unverified += 1;
       }
     }
-    const scan = this.pendingScan;
     const { references, metrics, windows } = scan;
     while (scan.next < references.length) {
-      if (this.stopped || Date.now() + 32_000 > deadline) {
-        return { ...metrics, state: 'IN_PROGRESS', remainingPayments: references.length - scan.next };
+      if (this.stopped || Date.now() + 32_000 > deadline
+        || (settings.activate && Date.now() >= started + ACTIVE_SLICE_MS)) {
+        return { ...metrics, state: 'IN_PROGRESS', remainingPayments: references.length - scan.next,
+          sliceFailed: metrics.unverified > previousErrors };
       }
       const reference = references[scan.next++];
       try {
@@ -89,13 +128,17 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
           active = result.active;
           if (result.activated && active) metrics.activated += 1;
         }
-        if (active) metrics.activeRights += 1;
+        if (active) {
+          metrics.activeRights += 1;
+          scan.verified.add(reference.transactionId);
+        }
         else if (Date.now() - candidate.paidAt >= settings.graceMinutes * 60_000) metrics.paidWithoutRights += 1;
         else metrics.withinGrace += 1;
       } catch {
         metrics.unverified += 1;
       }
     }
+    this.previousTransactions = scan.verified;
     this.pendingScan = undefined;
     metrics.competingClients = [...windows.values()].filter(own => {
       own.sort((a, b) => a.paidAt - b.paidAt);
@@ -103,6 +146,6 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     }).length;
     if (metrics.unverified) metrics.state = 'INCOMPLETE';
     else if (metrics.paidWithoutRights || metrics.competingClients) metrics.state = 'ALERT';
-    return metrics;
+    return { ...metrics, sliceFailed: metrics.unverified > previousErrors };
   }
 }

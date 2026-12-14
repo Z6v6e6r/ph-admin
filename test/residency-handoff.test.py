@@ -1,6 +1,9 @@
 """Offline gate tests. With two arguments, also exercise the exact Linux runtime and packaged tools."""
 import datetime as dt
+import contextlib
+import io
 import json
+import os
 from pathlib import Path
 import runpy
 import sys
@@ -12,7 +15,8 @@ artifact = len(sys.argv) == 3
 tools = Path(sys.argv[2]) / "residency" if artifact else Path("deploy/server-147/residency")
 module = runpy.run_path(str(tools / "stage.py"))
 guard, sha, stage = (module[key] for key in ("guard", "sha", "stage"))
-seed = dict(paidFrom="2026-01-01T00:00:00.000Z", issuedAt="2026-02-01T00:00:00.000Z",
+seed = dict(version=1, scope="tenant", policyDigest="sha256:" + "b" * 64,
+            paidFrom="2026-01-01T00:00:00.000Z", issuedAt="2026-02-01T00:00:00.000Z",
             expiresAt="2026-02-01T20:00:00.000Z", tenantId="fixture", mode="autoactivate-paid")
 data = json.dumps(seed).encode()
 previous = f"SEED_SHA = '{sha(data)}'\nAPPROVED_OVERLAP = []\nAPPROVED_RIGHTS = []\n".encode()
@@ -72,6 +76,81 @@ class Handoff(unittest.TestCase):
         with self.assertRaisesRegex(guard["GuardError"], "UNTRUSTED"):
             verify(self.root, source, self.digest)
 
+    def test_explicit_continuous_admission(self):
+        prepare = guard["prepare"]
+        grant = guard["continuous_grant"](seed, seed)
+        later = guard["parse_utc"](seed["expiresAt"]) + dt.timedelta(days=90)
+        with patch.dict(prepare.__globals__, SEED_SHA=sha(data)):
+            self.assertEqual(prepare(data, json.dumps(grant).encode(), later), ("valid", grant, None))
+            self.assertEqual(prepare(data, b"stop", later)[0], "operator_stop")
+            for change in (dict(version=1), dict(version=3), dict(expiresAt=seed["expiresAt"]),
+                           dict(scope="order"), dict(paidFrom=seed["issuedAt"]), dict(policyDigest="changed"),
+                           dict(tenantId="another"), dict(issuedAt="2099-01-01T00:00:00.000Z")):
+                with self.assertRaises(guard["GuardError"]):
+                    prepare(data, json.dumps(dict(grant, **change)).encode(), later)
+        with self.assertRaises(guard["GuardError"]):
+            guard["continuous_grant"](dict(seed, scope="canary"), seed)
+
+        watch = guard["watch"]
+        record = dict(type="residency_commercial_admission", state="valid", source=source,
+                      issuedAt=grant["issuedAt"], paidFrom=grant["paidFrom"], expiresAt=None,
+                      cohortAuditSha256="a"*64)
+        scan = dict(confirmedPayments=1, activeRights=1, paidWithoutRights=0, withinGrace=0)
+        with patch.dict(watch.__globals__, SOURCE=source, check_runtime=lambda tenant: (2, source, scan),
+                        command=lambda argv: "active" if "is-active" in argv else json.dumps(record, separators=(",", ":"))):
+            watch(grant, later)
+            del record["cohortAuditSha256"]
+            with self.assertRaisesRegex(guard["GuardError"], "AUDIT_STALE"):
+                watch(grant, later)
+
+    @unittest.skipUnless(os.geteuid() == 0, "root-owned Linux control fixture")
+    def test_operator_switch_and_recurring_checks(self):
+        main = guard["main"]
+        gate, baseline, lock = [self.root / name for name in ("gate", "seed", "lock")]
+        for path in (gate, baseline, lock):
+            path.write_bytes(data)
+            path.chmod(0o600)
+        now = guard["parse_utc"](seed["issuedAt"])
+        scan = dict(confirmedPayments=2, activeRights=2, paidWithoutRights=0, withinGrace=0)
+        audits = []
+
+        def verify(*args, acceptance=False):
+            audits.append(acceptance)
+            return b"fixture", now
+
+        def invoke(*args):
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["guard", *args]), contextlib.redirect_stdout(output):
+                main()
+            return json.loads(output.getvalue())
+
+        with patch.dict(main.__globals__, SOURCE=source, MANIFEST_SHA=self.digest, AUDITOR_SHA=self.digest,
+                        SEED_SHA=sha(data), GATE=gate, SEED=baseline, LOCK=lock, now_utc=lambda: now,
+                        check_runtime=lambda tenant: ("2", source, scan), verify_overlap=verify,
+                        recent_audit=lambda admission, hours: False):
+            self.assertEqual(invoke()["state"], "valid")
+            self.assertEqual(gate.read_bytes(), data)
+            with patch.dict(main.__globals__, verify_overlap=lambda *a, **k: guard["require"](False, "AUDIT_FAILED")):
+                with self.assertRaisesRegex(guard["GuardError"], "AUDIT_FAILED"):
+                    invoke("--enable-continuous")
+            self.assertEqual(gate.read_bytes(), data)
+            self.assertIsNone(invoke("--enable-continuous")["expiresAt"])
+            v2 = gate.read_bytes()
+            self.assertEqual(json.loads(v2), dict(seed, version=2, expiresAt=None))
+            now += dt.timedelta(days=7)
+            self.assertEqual(invoke("--check")["state"], "valid")
+            self.assertEqual(audits, [True])
+            self.assertEqual(invoke()["state"], "valid")
+            self.assertEqual(audits, [True, False])
+            self.assertEqual(gate.read_bytes(), v2)
+            scan["paidWithoutRights"] = 1
+            with self.assertRaisesRegex(guard["GuardError"], "UNRECONCILED"):
+                invoke()
+            self.assertEqual(invoke("--stop")["state"], "operator_stop")
+            with self.assertRaisesRegex(guard["GuardError"], "ADMISSION_STOPPED"):
+                invoke("--enable-continuous")
+            self.assertEqual(gate.read_bytes(), b"stop\n")
+
     def test_repin_and_window(self):
         with tempfile.TemporaryDirectory() as output:
             dest = Path(output) / "new"
@@ -106,12 +185,25 @@ class Handoff(unittest.TestCase):
                      overlapping=[], verifiedRights=[])
         scan = dict(confirmedPayments=1, activeRights=1, paidWithoutRights=0, withinGrace=0, competingClients=0)
         check = guard["require_sealed_cohort"]
-        check(audit, seed, source, scan, now, now)
-        for change in (dict(paidWithoutRights=1), dict(activeRights=0), dict(competingClients=1)):
-            with self.assertRaises(guard["GuardError"]):
-                check(audit, seed, source, dict(scan, **change), now, now)
+        with patch.dict(check.__globals__, APPROVED_OVERLAP=[], APPROVED_RIGHTS=[]):
+            check(audit, seed, source, scan, now, now)
+            for change in (dict(paidWithoutRights=1), dict(activeRights=0), dict(competingClients=1)):
+                with self.assertRaises(guard["GuardError"]):
+                    check(audit, seed, source, dict(scan, **change), now, now)
         with self.assertRaisesRegex(guard["GuardError"], "STALE"):
             check(audit, seed, source, scan, now, now + dt.timedelta(minutes=1))
+        pairs = [[dict(holder=i, ref=i+j, until=seed["expiresAt"]) for j in "ab"] for i in "xyz"]
+        rights = sum(pairs, [])
+        audit.update(overlapping=pairs[::-1], verifiedRights=rights[::-1])
+        with patch.dict(check.__globals__, APPROVED_OVERLAP=pairs, APPROVED_RIGHTS=rights):
+            check(audit, seed, source, dict(scan, competingClients=3), now, now)
+            with self.assertRaisesRegex(guard["GuardError"], "UNAPPROVED"):
+                check(dict(audit, overlapping=[pairs[0]]*3), seed, source, dict(scan, competingClients=3), now, now)
+            pairs[0][0]["until"] = seed["issuedAt"]
+            check(dict(audit, overlapping=pairs[1:], verifiedRights=rights[1:]), seed, source,
+                  dict(scan, competingClients=2), now, now)
+            with self.assertRaisesRegex(guard["GuardError"], "UNAPPROVED"):
+                check(dict(audit, overlapping=[], verifiedRights=[]), seed, source, scan, now, now)
 
 
 if artifact:

@@ -48,7 +48,11 @@ fingerprints in the restricted operating record.
 
 ## Monitoring
 
-`SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE` defaults to off. Set `monitor` for a read-only rehearsal and `activate` only after the separate production approval. Set `SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXPECTED_STUDIOS` to the attested count and `SUBSCRIPTIONS_RESIDENCY_PUBLIC_ALERT_GRACE_MINUTES` to the agreed operational SLA. The initial scan runs at startup. The worker waits two minutes between completed runs or continuations.
+`SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE` defaults to off. Set `monitor` for a read-only rehearsal and `activate` only after the separate production approval. Set `SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXPECTED_STUDIOS` to the attested count and `SUBSCRIPTIONS_RESIDENCY_PUBLIC_ALERT_GRACE_MINUTES` to the agreed operational SLA. The initial scan runs at startup. Monitor mode waits two minutes between runs.
+
+Activation yields after roughly 90 seconds of work, resumes after five seconds and checks for newly paid transactions before continuing the queue. The single worker can insert up to 16 new orders across a scan. Additional orders wait for the next scan. A change in the holder of a transaction aborts the scan. A list omission, overflow or failed read invalidates completeness. A slice with new errors waits two minutes before retrying. Healthy completed cycles wait 30 seconds. On the next full list only previously verified active transactions move to the back. A restart loses this in-memory ordering hint. All purchases go through the same provider checks and reconciliation.
+
+Measure discovery latency, list traffic across all studios, provider rate limits, full scan intervals, and activation time on an authorized deployment. More frequent lists add provider reads. A healthy partial scan is never proof of a reconciled cohort.
 
 Route the structured CUP event `residency_public_viva` through the designated monitoring pipeline. Its output contains aggregate counts. Alert on `paidWithoutRights > 0` or `competingClients > 0`, including when the state is incomplete. Two distinct paid transaction IDs for one client with intersecting original windows count as competing. An absent issued instance is reported after full owned-subscription pagination. `unverified` covers provider, identity or evidence failure. Catch `CONFIG_INVALID`, `INCOMPLETE_SCAN`, sustained `INCOMPLETE` or `IN_PROGRESS`, and missing heartbeat. A signed delivery and acknowledgement rehearsal should record the agreed SLA and operator before activation.
 
