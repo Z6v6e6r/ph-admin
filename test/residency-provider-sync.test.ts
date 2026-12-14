@@ -13,6 +13,73 @@ import { ResidencyProviderSyncService } from '../src/subscriptions/residency-pro
 import { ResidencyObservationRepository } from '../src/subscriptions/residency-observation.repository';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
+import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-public-payment.worker';
+import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
+
+async function checkPriorityScan() {
+  const originalNow = Date.now;
+  let time = originalNow();
+  Date.now = () => time;
+  try {
+    const row = (transactionId: string) => ({ transactionId, clientId: 'owner-' + transactionId });
+    let rows = ['a', 'b', 'c', 'd'].map(row);
+    const reads: string[] = [];
+    let costs = 90_000, unavailable = false;
+    const viva = {
+      async scanResidencyTransactions() {
+        if (unavailable) throw Error('provider timeout');
+        return rows.slice();
+      },
+      async readResidencyPaymentCandidate({ transactionId }: { transactionId: string }) {
+        time += costs;
+        reads.push(transactionId);
+        return { paidAt: time, until: time + 86400000, eligible: true, clientSubscriptionId: transactionId };
+      }
+    };
+    const owner = {
+      async reconcilePublicPayment({ clientSubscriptionId }: { clientSubscriptionId: string }, activate: boolean) {
+        assert.ok(activate);
+        return { active: clientSubscriptionId !== 'b', activated: false };
+      }
+    };
+    const worker = new ResidencyPublicPaymentWorker(viva as unknown as VivaAdminService,
+      owner as unknown as ResidencyProviderSyncService);
+    const run = () => worker.runCycle({ studios: 1, studioId: 'fixture', graceMinutes: 5, activate: true });
+    assert.equal((await run()).remainingPayments, 3);
+    unavailable = true;
+    assert.equal((await run()).sliceFailed, true);
+    unavailable = false;
+    rows.push(row('new'));
+    assert.equal((await run()).sliceFailed, false);
+    assert.deepEqual(reads, ['a', 'b', 'new']);
+    costs = 0;
+    assert.equal((await run()).state, 'INCOMPLETE');
+    assert.deepEqual(reads, ['a', 'b', 'new', 'c', 'd']);
+    rows.push(row('latest'));
+    reads.length = 0;
+    const completed = await run();
+    assert.deepEqual(reads, ['b', 'latest', 'a', 'c', 'd', 'new']);
+    assert.equal(completed.activeRights, 5);
+    assert.equal(completed.withinGrace, 1);
+
+    costs = 90_000;
+    await run();
+    rows.push(...Array.from({ length: 17 }, (_, i) => row('extra-' + i)));
+    costs = 0;
+    const overflow = await run();
+    assert.equal(overflow.state, 'INCOMPLETE');
+    assert.equal(overflow.confirmedPayments, rows.length - 1);
+    reads.length = 0;
+    assert.equal((await run()).confirmedPayments, rows.length);
+    assert.ok(reads.indexOf('extra-16') < reads.indexOf('a'));
+    costs = 90_000;
+    await run();
+    rows[0] = { ...row('a'), clientId: 'different' };
+    const before = reads.length;
+    assert.equal((await run()).state, 'INCOMPLETE_SCAN');
+    assert.equal(reads.length, before);
+  } finally { Date.now = originalNow; }
+}
 
 export const NOW = '2026-11-10T13:00:00.000Z';
 export const actor = { tenantId: 'tenant:residency-test', providerClientId: 'client:residency-test', clientRefHash: 'a'.repeat(64) };
@@ -697,6 +764,7 @@ async function main() {
     repository.persist = async (_: any, o: any) => ({ ...o, facts: { ...o.facts, eligible: false } });
     await assert.rejects(service.refresh('Bearer test', 'test', { clientSubscriptionId: 'subscription:residency-test' })); cases += 1;
   } finally { env.forEach((k, i) => saved[i] === undefined ? delete process.env[k] : process.env[k] = saved[i]); }
-  console.log(`residency provider normalization + JIT service: ${cases} cases PASS`);
+  await checkPriorityScan();
+  console.log(`residency provider normalization + JIT service: ${cases} cases and priority scan PASS`);
 }
 if (require.main === module) main().catch(e => { console.error(e); process.exitCode = 1; });

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -73,6 +74,16 @@ def read_private(path):
         return data
 
 
+def continuous_grant(approved, existing):
+    require(set(approved) == {"version", "mode", "scope", "tenantId", "policyDigest",
+                              "issuedAt", "paidFrom", "expiresAt"}
+            and approved["version"] == 1 and type(approved["version"]) is int
+            and approved["mode"] == "autoactivate-paid" and approved["scope"] == "tenant"
+            and isinstance(approved["tenantId"], str) and approved["tenantId"]
+            and re.fullmatch(r"sha256:[a-f0-9]{64}", approved["policyDigest"]), "INVALID_TENANT_SEED")
+    return {**approved, "version": 2, "issuedAt": existing["issuedAt"], "expiresAt": None}
+
+
 def prepare(seed, current, now):
     require(hashlib.sha256(seed).hexdigest() == SEED_SHA, "SEED_MISMATCH")
     approved = json.loads(seed)
@@ -81,6 +92,12 @@ def prepare(seed, current, now):
     existing = json.loads(current)
     require(isinstance(existing, dict) and existing.keys() == approved.keys(),
             "UNMANAGED_ADMISSION")
+    if existing.get("version") == 2:
+        require(type(existing["version"]) is int and existing == continuous_grant(approved, existing),
+                "SCOPE_DRIFT")
+        require(parse_utc(approved["paidFrom"]) <= parse_utc(existing["issuedAt"]) <= now,
+                "INVALID_WINDOW_START")
+        return "valid", existing, None
     require(all(existing[key] == approved[key] for key in approved
                 if key not in {"issuedAt", "expiresAt"}), "SCOPE_DRIFT")
     start = parse_utc(existing["issuedAt"])
@@ -152,6 +169,10 @@ def verify_release(root, source, digest, full=False):
     require(expected == actual, "INCOMPLETE_RELEASE")
 
 
+def expected_pairs(now):
+    return [pair for pair in APPROVED_OVERLAP if all(parse_utc(row["until"]) > now for row in pair)]
+
+
 def check_runtime(tenant):
     pid, source, latest = read_runtime_scan(tenant)
     require(0 <= latest["paidWithoutRights"] <= 3, "WORKER_SCAN_ANOMALY")
@@ -192,7 +213,7 @@ def read_runtime_scan(tenant):
             and all(latest.get(key) == 0 for key in
                     ("remainingPayments", "unverified", "noIssuedInstance"))
             and type(latest.get("competingClients")) is int
-            and latest["competingClients"] in {0, 1}
+            and latest["competingClients"] == len({pair[0]["holder"] for pair in expected_pairs(now_utc())})
             and type(latest.get("paidWithoutRights")) is int
             and latest["paidWithoutRights"] >= 0,
             "WORKER_SCAN_ANOMALY")
@@ -223,12 +244,14 @@ def require_sealed_cohort(audit, admission, source, scan, started_after, now):
             and scan['confirmedPayments'] == counts['confirmed'] and scan['activeRights'] == counts['active']
             and scan['paidWithoutRights'] == scan['withinGrace'] == 0,
             'AUDIT_COHORT_DRIFT')
-    if scan['competingClients'] == 0:
-        require(not audit['overlapping'] and all(row in APPROVED_RIGHTS for row in audit['verifiedRights']),
-                'AUDIT_UNAPPROVED_OVERLAP')
-    else:
-        require(scan['competingClients'] == 1 and audit['overlapping'] == APPROVED_OVERLAP
-                and audit['verifiedRights'] == APPROVED_RIGHTS, 'AUDIT_UNAPPROVED_OVERLAP')
+    # Expired purchases leave the 30-day scan. Audit readers can finish in either order.
+    pairs = expected_pairs(now)
+    rights = [row for row in APPROVED_RIGHTS if parse_utc(row['until']) > now]
+    canonical = lambda row: json.dumps(row, sort_keys=True)
+    require(scan['competingClients'] == len({pair[0]['holder'] for pair in pairs})
+            and sorted(audit['overlapping'], key=canonical) == sorted(pairs, key=canonical)
+            and sorted(audit['verifiedRights'], key=canonical) == sorted(rights, key=canonical),
+            'AUDIT_UNAPPROVED_OVERLAP')
 
 
 def verify_overlap(admission, pid, source, current, acceptance=False):
@@ -264,15 +287,34 @@ def read_managed(path, limit):
         return data
 
 
+def recent_audit(admission, hours):
+    lines = command(["/usr/bin/journalctl", "-u", "phab-residency-commercial-renew.service",
+                     "--since", f"{hours} hours ago", "--no-pager", "-o", "cat"]).splitlines()
+    for line in reversed(lines):
+        if line.startswith('{"type":"residency_commercial_admission"') and '"cohortAuditSha256"' in line:
+            row = json.loads(line)
+            if (row.get("state") == "valid" and row.get("source") == SOURCE
+                    and row.get("issuedAt") == admission["issuedAt"] and row.get("paidFrom") == admission["paidFrom"]
+                    and "expiresAt" in row and row["expiresAt"] is None
+                    and re.fullmatch("[a-f0-9]{64}", row.get("cohortAuditSha256", ""))):
+                return True
+    return False
+
+
 def watch(admission, now):
     timer = "phab-residency-commercial-renew.timer"
     require(command(["/usr/bin/systemctl", "is-active", timer]).strip() == "active", "TIMER_INACTIVE")
-    require(parse_utc(admission["expiresAt"]) > now + RENEW_WITHIN, "RENEWAL_DUE")
+    if admission.get("version") != 2:
+        require(parse_utc(admission["expiresAt"]) > now + RENEW_WITHIN, "RENEWAL_DUE")
+    else:
+        require(recent_audit(admission, 20), "CONTINUOUS_AUDIT_STALE")
     lines = command(["/usr/bin/journalctl", "-u", "phab-residency-commercial-renew.service",
                      "--since", "12 minutes ago", "--no-pager", "-o", "cat"]).splitlines()
     reports = [json.loads(line) for line in lines if line.startswith('{"type":"residency_commercial_admission"')]
     require(reports and reports[-1].get("state") in {"valid", "renewed"}
-            and reports[-1].get("source") == SOURCE and reports[-1].get("expiresAt") == admission["expiresAt"],
+            and reports[-1].get("source") == SOURCE and "expiresAt" in reports[-1]
+            and reports[-1]["expiresAt"] == admission["expiresAt"]
+            and (admission.get("version") != 2 or reports[-1].get("issuedAt") == admission["issuedAt"]),
             "RENEWAL_HEARTBEAT_MISSING")
     _, _, scan = check_runtime(admission["tenantId"])
     require(scan["paidWithoutRights"] == scan["withinGrace"] == 0
@@ -285,6 +327,8 @@ def main():
     action.add_argument("--check", action="store_true", help="Validate existing admission and runtime without writing")
     action.add_argument("--watch", action="store_true", help="Independent local journal alert without provider calls")
     action.add_argument("--accept", action="store_true", help="Read-only release acceptance including provider audit")
+    action.add_argument("--enable-continuous", action="store_true",
+                        help="Convert an approved, valid tenant window after full acceptance")
     action.add_argument("--stop", action="store_true", help="Stop this admission under the shared operator lock")
     args = parser.parse_args()
     require(SOURCE and MANIFEST_SHA and AUDITOR_SHA and SEED_SHA, "UNBOUND_RELEASE")
@@ -317,17 +361,36 @@ def main():
             return
         state, admission, previous_expiry = prepare(seed, current, now_utc())
         payload = {"type": "residency_commercial_admission", "state": state, "at": utc(now_utc())}
-        if args.accept:
+        if args.accept or args.enable_continuous:
             require(admission is not None, "ADMISSION_STOPPED")
         if admission:
             pid, source, scan = check_runtime(admission["tenantId"])
             state, admission, previous_expiry = prepare(seed, current, now_utc())
             payload.update(state=state, pid=pid, source=source, paidFrom=admission["paidFrom"],
                            issuedAt=admission["issuedAt"], expiresAt=admission["expiresAt"], scan=scan)
-            if args.accept:
+            if admission.get("version") == 2:
+                require(scan["paidWithoutRights"] == 0 and scan["confirmedPayments"] == scan["activeRights"] > 0,
+                        "UNRECONCILED_PAYMENTS")
+                if not (args.check or args.accept or args.enable_continuous) and not recent_audit(admission, 16):
+                    # A continuous audit never writes the gate. STOP must not wait for provider I/O.
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    proof, _ = verify_overlap(admission, pid, source, current)
+                    payload["cohortAuditSha256"] = hashlib.sha256(proof).hexdigest()
+            if args.accept or args.enable_continuous:
                 require(state == "valid", "RENEWAL_DUE_BEFORE_CUTOVER")
+                if args.enable_continuous:
+                    require(admission.get("version") == 1, "NOT_TIMED_ADMISSION")
+                    candidate = continuous_grant(json.loads(seed), admission)
                 proof, _ = verify_overlap(admission, pid, source, current, acceptance=True)
                 require(prepare(seed, current, now_utc())[0] == "valid", "RENEWAL_DUE_BEFORE_CUTOVER")
+                if args.enable_continuous:
+                    data = (json.dumps(candidate, separators=(",", ":")) + "\n").encode()
+                    require(prepare(seed, data, now_utc())[0] == "valid", "INVALID_CONTINUOUS_GRANT")
+                    replace_checked(GATE, current, data, admission["expiresAt"])
+                    require(read_private(GATE) == data, "CONTINUOUS_READBACK_FAILED")
+                    payload.update(state="valid", expiresAt=None, cohortAuditSha256=hashlib.sha256(proof).hexdigest())
+                    print(json.dumps(payload, separators=(",", ":")))
+                    return
                 print(json.dumps(dict(type="residency_acceptance", source=source, state="verified",
                                       cohortAuditSha256=hashlib.sha256(proof).hexdigest())))
                 return

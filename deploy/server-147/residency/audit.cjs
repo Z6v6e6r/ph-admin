@@ -108,7 +108,8 @@ const ref = value => createHash('sha256').update(value).digest('hex').slice(0, 2
         } catch { counts.errors++; }
       }
     }
-    await Promise.all([consume(),consume()]);
+    // Keep the installed three read-only consumers within the shared 140 s audit budget.
+    await Promise.all([consume(),consume(),consume()]);
     const byHolder=new Map();
     for(const entry of exact) {
       const current=byHolder.get(entry.holder)??[];

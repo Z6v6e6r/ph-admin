@@ -41,14 +41,18 @@ function utcTimestamp(value: unknown): number {
 function isAutoactivationAdmitted(
   control: { [key: string]: unknown }, purchase: PublicPurchase, proof: PaidProof, allowExpiredWindow = false
 ): boolean {
-  if (Object.keys(control).length !== 8 || control.version !== 1 || control.tenantId !== purchase.tenantId
+  if (Object.keys(control).length !== 8 || control.tenantId !== purchase.tenantId
     || typeof control.policyDigest !== 'string' || !fingerprintPattern.test(control.policyDigest)) return false;
   const tenantScope = control.scope === 'tenant';
   if (!tenantScope && control.scope !== residencyAutoactivationOrderFingerprint(purchase)) return false;
   const now = Date.now();
   const start = utcTimestamp(control.issuedAt), end = utcTimestamp(control.expiresAt);
   const paidFrom = utcTimestamp(control.paidFrom);
-  if (!(start <= now && start < end && (allowExpiredWindow || now < end) && paidFrom <= start
+  if (!(paidFrom <= start && start <= now)) return false;
+  // Only an explicit v2 tenant grant is continuous. A malformed or expired v1 never upgrades itself.
+  if (control.version === 2) {
+    if (!tenantScope || control.expiresAt !== null) return false;
+  } else if (control.version !== 1 || !(start < end && (allowExpiredWindow || now < end)
     && end - start <= (tenantScope ? maxAutoactivationDurationMs : maxRecoveryDurationMs))
     || (!tenantScope && paidFrom !== start)) return false;
   if (proof.phase === 'preflight') return true;

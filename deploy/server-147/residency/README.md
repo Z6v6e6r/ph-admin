@@ -42,6 +42,33 @@ runtime files need joint LK / CUP review.
    listener, health and hashes, then release the admission lock before invoking
    the guard. On an uncertain restart inspect actual state before any retry.
 
+## Optional continuous tenant activation
+
+Install the matching v2-capable runtime, guard, auditor and independent watch together.
+First complete the release checks below with the existing v1 window. Confirm the approved
+overlaps and rights match the active cohort, leaving expired terms out of the comparison.
+Keep the original protected seed. Retain the timed configuration for rollback.
+
+Only on separate authorization for this tenant, use the installed guard with
+`--enable-continuous` under the deployment lock. The action requires a valid timed tenant
+grant outside the renewal window, fresh runtime checks and a full acceptance audit.
+It preserves the approved cutoff, tenant, policy and issue time and atomically switches
+to version 2 with `expiresAt` set to JSON null. Verify the readback and subsequent timer
+and watch events. Regular timer runs cannot upgrade a timed grant or reopen STOP.
+
+Keep the five-minute timer enabled. For v2 it checks the runtime, recent completed
+scan and payment coverage. It repeats the independent provider audit after 16 hours
+without a matching timer receipt. The watch alerts at 20 hours without a receipt.
+An initial audit after conversion is expected when the operator ran the switch outside
+the timer unit. The guard emits an alert on failures. The operator retains responsibility
+for STOP on confirmed critical discrepancies. The guard never extends individual rights.
+
+For rollback, issue `--stop` first, verify the serving worker sees STOP, wait for
+in-flight writes and reconcile them. Keep the compatible reader and all issued rights.
+Restore the previous runtime and guard only after compatibility checks. Restoring
+timed activation requires an independently approved valid v1 window. Never reuse
+an expired grant or replace a managed file with a generic open marker.
+
 ## Acceptance and monitoring
 
 Run the installed guard with `--accept` under the deployment lock after a fresh
@@ -49,7 +76,7 @@ worker scan. It verifies all 20 mapped catalog entries and the pinned LK contrac
 then reconciles 28 studios with activation disabled. It cannot extend the window.
 Verify an authenticated read-only tournament quote, the lower existing price rule,
 and automatic timer success separately. `--check` audits only when renewal is due.
-A valid heartbeat does not prove a completed extension. Require a later renewed
+For v1 a valid heartbeat does not prove a completed extension. Require a later renewed
 event and read back the new expiry. Stop markers and expired windows require
 separate operator handling. Never replay a payment or issue an automatic backfill.
 

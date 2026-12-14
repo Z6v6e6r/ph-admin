@@ -468,7 +468,23 @@ async function main() {
     };
     const setAuto = (overrides = {}) => publishControl(JSON.stringify({ ...manifest, ...overrides }));
     const preflight = () => residencyPublicPaymentAdmitted(exactPurchase, { phase: 'preflight' });
+    const continuous = { version: 2, scope: 'tenant', expiresAt: null,
+      issuedAt: timestamp(-172_800_000), paidFrom: timestamp(-172_801_000) };
+    await setAuto(continuous);
+    assert.equal(await preflight(), true, 'explicit tenant authorization survives the old 24h maximum');
+    assert.equal(await residencyAdmissionOpen(), false, 'ordinary callers still have no grant');
+    const proof = { phase: 'persist' as const, activeFrom: timestamp(-1000), policyDigest: manifest.policyDigest };
+    assert.equal(await residencyPublicPaymentAdmitted(exactPurchase, proof), true);
+    assert.equal(await residencyPublicPaymentAdmitted(exactPurchase, { ...proof, depositFunded: true }), true);
+    assert.equal(await residencyPublicPaymentAdmitted(exactPurchase, { ...proof, activeFrom: timestamp(-172_802_000) }), false);
+    assert.equal(await residencyPublicPaymentAdmitted(exactPurchase, { ...proof, policyDigest: 'sha256:' + '0'.repeat(64) }), false);
+    await publishControl('stop\n');
+    assert.equal(await residencyPublicPaymentAdmitted(exactPurchase, proof), false);
     for (const invalid of [
+      { ...continuous, scope: manifest.scope }, { ...continuous, expiresAt: undefined },
+      { ...continuous, expiresAt: timestamp(1000) }, { ...continuous, version: 1 }, { ...continuous, version: 3 },
+      { ...continuous, tenantId: randomUUID() }, { ...continuous, issuedAt: timestamp(30000) },
+      { ...continuous, paidFrom: timestamp(-10) }, { ...continuous, extra: true },
       { expiresAt: timestamp(-1500) }, { expiresAt: timestamp(900_000) },
       { tenantId: randomUUID() }, { paidFrom: timestamp(-2001) }, { extra: 'unexpected' }
     ]) {
@@ -850,6 +866,15 @@ async function main() {
     zero.transaction.refundedAt = new Date().toISOString();
     await assert.rejects(refreshZero(), httpError('RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND'));
     assert.equal((await read(zero))?.facts.eligible, false);
+
+    const newPayment = fixturePayment(Date.now() - 1000);
+    fixtures.push(newPayment);
+    const newOrder = () => service.reconcilePublicPayment(newPayment.ids, true);
+    await setAuto(continuous);
+    assert.deepEqual(await newOrder(), { active: true, activated: true });
+    assert.deepEqual(await newOrder(), { active: true, activated: false });
+    await publishControl('stop\n');
+    assert.deepEqual(await newOrder(), { active: true, activated: false });
 
     console.log(JSON.stringify({ result: 'PASS', amountMinor: 79000, currency: 'RUB',
       source: 'synthetic Viva DTO via real VivaAdminService GET reader', buyerBeforeQuotes: 'worker observation',
