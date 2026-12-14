@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { evaluate, products, Lookup, validBody } from '../src/subscriptions/checkout-policy';
 import { legacyRelease } from '../src/subscriptions/legacy-checkout';
 import { CheckoutController, CheckoutRecovery } from '../src/subscriptions/checkout-recovery';
+import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 
 const now = Date.now(),
   tx = randomUUID(),
@@ -122,6 +123,10 @@ test('paid and missing issuance are distinct', () => {
   assert.equal(evaluate(f)?.state, 'paid-review');
   f.rights.push({ status: 'NEW', productId: products.ra, transactionId: tx, cost: amount });
   assert.equal(evaluate(f)?.state, 'paid');
+  for (const conflict of [{ transactionUuid: randomUUID() }, { transaction: { uuid: randomUUID() } },
+    { client: { uuid: randomUUID() } }, { refundStatus: 'PARTIAL' }, { cancelled: true }]) {
+    assert.equal(evaluate({ ...f, rights: [{ ...f.rights[0], ...conflict }] })?.state, 'paid-review');
+  }
   f.rights.push({ ...f.rights[0] });
   assert.equal(evaluate(f)?.state, 'paid-review');
 });
@@ -354,6 +359,37 @@ function archived(offer: keyof typeof products = 'friendship') {
     run: (row = sale) => legacyRelease(api as never, viva as never, row, offer, f, Date.now() + 14000),
   };
 }
+test('a Viva UUID link on either read prevents release of an archived invoice', async () => {
+  for (const link of [{ transactionUuid: tx }, { transaction: { uuid: tx } },
+    { transactionId: randomUUID(), transactionUuid: tx }, { purchaseTransactionId: tx }]) {
+    const a = archived();
+    const reader = Object.create(VivaAdminService.prototype);
+    reader.residencyAdminReader = async () => async () => a.f.transaction;
+    reader.residencyOwnedSubscriptions = async () => new Map([['issued', link]]);
+    const evidence = await reader.checkoutEvidence(tx, Date.now() + 14000, customer);
+    assert.equal(evidence.rights.length, 1);
+    for (const first of [evidence, a.f]) {
+      assert.equal(await legacyRelease(a.api as never, reader, a.sale, 'friendship', first, Date.now() + 14000), null);
+      assert.equal(a.counts()[0], 0);
+    }
+  }
+});
+test('conflicting invoice identity, cancellation or refund evidence never releases a sale', async () => {
+  for (const patch of [{ refundStatus: 'FULL' }, { refundStatus: 'PARTIAL' }, { refundStatus: 'unknown' },
+    { cancellationDate: 'present' }, { canceled: true }, { refundedAt: 'present' }]) {
+    for (const target of ['transaction', 'product', 'sale', 'second']) {
+      const a = archived();
+      Object.assign(target === 'transaction' ? a.f.transaction : target === 'product' ? a.f.transaction.products[0]
+        : target === 'sale' ? a.sale : a.second.transaction, patch);
+      assert.equal(await a.run(), null);
+      assert.equal(a.counts()[0], 0);
+    }
+  }
+  const a = archived();
+  a.f.transaction.transactionUuid = randomUUID();
+  assert.equal(await a.run(), null);
+  assert.equal(a.counts()[0], 0);
+});
 test('legacy sale replay is bound to an exact Viva expiry, unique sale and original card', async () => {
   for (const offer of Object.keys(products) as (keyof typeof products)[]) {
     const a = archived(offer);

@@ -1,3 +1,5 @@
+import { residencyClientAliases, residencyTransactionAliases } from './residency-provider-observation';
+
 export const products = Object.freeze({
   residency: '4037a3a3-e551-4f9a-a9db-1410e46b8635',
   friendship: 'b2e6a9d4-53b5-4f79-87ec-3fb076381e9b',
@@ -25,6 +27,14 @@ export type Lookup = {
   resume: boolean;
 };
 type RecordData = Record<string, any>;
+function hasReversal(row: RecordData) {
+  return (row.refundStatus != null && row.refundStatus !== 'NONE') ||
+    (row.refunded != null && row.refunded !== false) || row.refundedAt || row.refundDate ||
+    row.refundSum || row.refundedAmount || row.cancelledAt || row.canceledAt || row.cancellationDate ||
+    row.cancelled || row.canceled ||
+    [row.refunds, row.transactionRefunds].some(value => value != null && (!Array.isArray(value) || value.length)) ||
+    [row.status, row.state, row.processingStatus].some(value => /CANCEL|VOID|REVOK|REFUND/i.test(String(value ?? '')));
+}
 export function counter(offer: Lookup['offer']) {
   return offer === 'friendship-two-hours' ? 'friendship_two_hours' : offer === 'ra-boost' ? 'ra_boost' : offer;
 }
@@ -98,7 +108,7 @@ export function evaluate({
     owner.phone !== actor.phone ||
     !validBody(b) ||
     !uuid(t.id) ||
-    !matches(t.id, t.uuid, t.transactionId, b.transactionId, sale?.transactionId) ||
+    !matches(t.id, t.uuid, t.transactionId, t.transactionUuid, b.transactionId, sale?.transactionId) ||
     (!b.transactionId && !sale) ||
     !Array.isArray(t.products) ||
     t.products.length !== 1 ||
@@ -144,15 +154,8 @@ export function evaluate({
   const base = { transactionId: t.id, amountMinor: t.toPay, productId: product };
   if (
     !Array.isArray(rights) ||
-    t.refundSum ||
-    t.refundedAmount ||
-    t.refundedAt ||
-    t.refundDate ||
-    t.refunded ||
-    line.refunded ||
+    hasReversal(t) || hasReversal(line) || (sale && hasReversal(sale)) ||
     !Array.isArray(t.transactionRefunds) ||
-    t.transactionRefunds.length ||
-    t.refunds?.length ||
     t.possibleDoublePayment !== false ||
     t.processingStatus != null
   )
@@ -172,8 +175,10 @@ export function evaluate({
       rights.length === 1 &&
       [right.productId, right.product?.id, right.subscriptionProductId].includes(product) &&
       matches(product, right.productId, right.product?.id, right.subscriptionProductId) &&
-      matches(owner.id, right.clientId, right.client?.id) &&
-      matches(t.id, right.transactionId, right.transaction?.id, right.purchaseTransactionId) &&
+      !hasReversal(right) &&
+      matches(owner.id, ...residencyClientAliases(right)) &&
+      [...residencyTransactionAliases(right), right.purchaseTransactionId].includes(t.id) &&
+      matches(t.id, ...residencyTransactionAliases(right), right.purchaseTransactionId) &&
       right.cost === t.toPay &&
       ['ACTIVE', 'NEW', 'EXPIRED', 'FINISHED', 'USED'].includes(right.status ?? right.state);
     return { ...base, state: issued ? 'paid' : 'paid-review' };

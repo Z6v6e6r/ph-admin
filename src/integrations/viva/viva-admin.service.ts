@@ -1286,10 +1286,11 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) residencyFailure('TRANSACTION_ID');
     const read = await this.residencyAdminReader(deadline);
     const transaction = await read('/api/v1/transactions/' + id);
+    exactProviderId([transaction.id, transaction.uuid, transaction.transactionId, transaction.transactionUuid], id);
     const clientId = exactProviderId(residencyClientAliases(transaction));
     if (transaction.id !== id || actorId && clientId !== actorId) residencyFailure('IDENTITY');
     const owned = await this.residencyOwnedSubscriptions(read, clientId);
-    const rights = [...owned.values()].filter(r => [r.transactionId, (r.transaction as {id?: string})?.id, r.purchaseTransactionId].includes(id));
+    const rights = [...owned.values()].filter(r => [...residencyTransactionAliases(r), r.purchaseTransactionId].includes(id));
     return { transaction, rights };
   }
 
