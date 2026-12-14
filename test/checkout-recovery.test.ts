@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { evaluate, products, Lookup, validBody } from '../src/subscriptions/checkout-policy';
+import { legacyRelease } from '../src/subscriptions/legacy-checkout';
 import { CheckoutController, CheckoutRecovery } from '../src/subscriptions/checkout-recovery';
 
 const now = Date.now(),
@@ -162,7 +163,9 @@ test('monthly release needs a receipt even on timeout or local link archival', a
       productId: products.friendship,
       status: mode === 'confirmed' ? 'FAILED' : 'PAYMENT_PENDING',
       paymentUrl: null,
-      ...(mode === 'confirmed' ? { checkoutReset: { state: 'PROVIDER_EXPIRED_UNPAID', transactionId: tx } } : {}),
+      ...(mode === 'confirmed'
+        ? { checkoutReset: { state: 'PROVIDER_EXPIRED_UNPAID', transactionId: tx } }
+        : {}),
     };
     let saved: Record<string, unknown> = {};
     const service = new CheckoutRecovery(
@@ -223,6 +226,8 @@ test('authenticated legacy resolution rechecks the exact row, denies duplicates 
         paymentPolling: { status: 'FAILED' },
         expiresAt: f.transaction.paymentDueDate,
         toPayMinor: amount,
+        discountMinor: 100,
+        providerProductCostMinor: amount + 100,
       };
       if (mode === 'failed-link') sale.status = 'FAILED';
       const svc = new CheckoutRecovery(
@@ -230,6 +235,7 @@ test('authenticated legacy resolution rechecks the exact row, denies duplicates 
         {} as never
       );
       Object.assign(svc, {
+        enqueue: async () => {},
         profile: async () => (mode === 'owner' ? { ...actor, id: randomUUID() } : actor),
         db: () => ({
           collection: () => ({
@@ -265,4 +271,239 @@ test('authenticated legacy resolution rechecks the exact row, denies duplicates 
     if (before === undefined) delete process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
     else process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = before;
   }
+});
+
+function archived(offer: keyof typeof products = 'friendship') {
+  const f = fixture(offer);
+  f.transaction.paymentMethod = 'SMS';
+  const date = new Date(now - 300000).toISOString();
+  const sale: Record<string, any> = {
+    _id: 'legacy',
+    counterKey: offer.replace('-two-hours', '_two_hours').replace('-boost', '_boost'),
+    paymentRef:
+      offer.replace('-two-hours', '_two_hours').replace('-boost', '_boost') +
+      '-summer-' +
+      String(now - 1800000) +
+      '-abc123',
+    clientPhone: actor.phone,
+    clientId: null,
+    productId: products[offer],
+    transactionId: tx,
+    toPayMinor: amount,
+    amountMinor: amount,
+    providerProductCostMinor: amount + 100,
+    discountMinor: 100,
+    expiresAt: f.transaction.paymentDueDate,
+    saleType: 'summer_campaign',
+    productType: 'SUBSCRIPTION',
+    inventoryId: 'ab_leto_20260910_epoch_friendship',
+    batchSize: 0,
+    paymentUrl: url,
+    status: 'PAYMENT_PENDING',
+    paymentPolling: {
+      status: 'FAILED',
+      archivedAt: date,
+      lastAttemptAt: date,
+      reason: 'PAYMENT_LINK_EXPIRED',
+      nextCheckAt: new Date(now + 600000).toISOString(),
+    },
+  };
+  let saved = structuredClone(sale),
+    writes = 0,
+    reads = 0;
+  let second = structuredClone(f);
+  const api = {
+    find: (filter: any) => {
+      assert(filter.$or.some((r: any) => r.paymentRef === sale.paymentRef));
+      assert(filter.$or.some((r: any) => r.transactionId === tx));
+      assert(filter.$or.some((r: any) => r._id === 'storefront-viva-close:' + tx));
+      return { limit: () => ({ toArray: async () => [structuredClone(saved)] }) };
+    },
+    updateOne: async (filter: any, patch: any, opts: any) => {
+      assert.deepEqual(filter, { _id: sale._id, $expr: { $eq: ['$$ROOT', { $literal: sale }] } });
+      assert.equal(opts.upsert, false);
+      assert.deepEqual(opts.writeConcern, { w: 'majority', j: true });
+      assert.deepEqual(Object.keys(patch.$set).sort(), [
+        'checkoutReset',
+        'paymentUrl',
+        'status',
+        'storefrontClosure',
+        'updatedAt',
+      ]);
+      saved = { ...saved, ...patch.$set };
+      writes++;
+      return { acknowledged: true, matchedCount: 1, modifiedCount: 1, upsertedCount: 0 };
+    },
+  };
+  const viva = {
+    checkoutEvidence: async (id: string, _deadline: number, owner: string) => {
+      assert.equal(id, tx);
+      assert.equal(owner, customer);
+      reads++;
+      return second;
+    },
+  };
+  return {
+    api,
+    viva,
+    sale,
+    f,
+    second,
+    counts: () => [writes, reads],
+    saved: () => saved,
+    run: (row = sale) => legacyRelease(api as never, viva as never, row, offer, f, Date.now() + 14000),
+  };
+}
+test('legacy sale replay is bound to an exact Viva expiry, unique sale and original card', async () => {
+  for (const offer of Object.keys(products) as (keyof typeof products)[]) {
+    const a = archived(offer);
+    const released = await a.run();
+    assert(released);
+    if (offer !== 'friendship') {
+      assert.deepEqual(a.counts(), [0, 0]);
+      continue;
+    }
+    assert.equal(released.paymentUrl, null);
+    assert.equal(released.status, 'FAILED');
+    assert.equal(released.checkoutReset.paymentRef, a.sale.paymentRef);
+    assert.equal(released.storefrontClosure.version, 2);
+    assert.equal(released.checkoutReset.expireAcknowledged, false);
+    assert.deepEqual(await a.run(a.saved()), released);
+    assert.deepEqual(a.counts(), [1, 1]);
+    a.saved().storefrontClosure.amountMinor++;
+    assert.equal(await a.run(a.saved()), null);
+  }
+});
+test('refuse late payment, changed invoice, missing or inconsistent evidence, pending and managed sales', async () => {
+  for (const patch of [
+    { status: 'PAID' },
+    { paid: true },
+    { refundSum: 1 },
+    { processingStatus: 'BUSY' },
+    { possibleDoublePayment: true },
+    { paymentMethod: 'CARD' },
+    { transactionRefunds: [{}] },
+    { acquiringAuthCode: 'x' },
+    { paymentDate: 'now' },
+    { status: 'WAITING' },
+  ]) {
+    const a = archived();
+    Object.assign(a.second.transaction, patch);
+    assert.equal(await a.run(), null);
+    assert.deepEqual(a.counts(), [0, 1]);
+  }
+  for (const where of [
+    'first',
+    'second',
+    'rights',
+    'card',
+    'dup',
+    'race',
+    'overlap',
+    'custody',
+    'coupon',
+    'other-owner',
+    'inventory',
+    'fresh-poll',
+    'unknown',
+  ]) {
+    const a = archived();
+    if (where === 'first') a.f.transaction.cardPaymentInfo.status = 'NEW';
+    if (where === 'second') a.second.transaction.cardPaymentInfo.status = 'NEW';
+    if (where === 'rights') a.second.rights.push({ transactionId: tx });
+    if (where === 'card') a.second.transaction.cardPaymentInfo.paymentId = 'different';
+    if (where === 'dup') a.api.find = () => ({ limit: () => ({ toArray: async () => [a.sale, a.sale] }) });
+    if (where === 'race')
+      a.api.updateOne = async () => ({
+        acknowledged: true,
+        matchedCount: 0,
+        modifiedCount: 0,
+        upsertedCount: 0,
+      });
+    if (where === 'overlap') a.saved().status = 'PAID';
+    if (where === 'custody') a.sale.monthlyCustody = {};
+    if (where === 'coupon') delete a.sale.discountMinor;
+    if (where === 'other-owner') a.sale.clientId = randomUUID();
+    if (where === 'inventory') a.sale.inventoryId = 'other';
+    if (where === 'fresh-poll') a.sale.paymentPolling.lastAttemptAt = new Date().toISOString();
+    if (where === 'unknown') a.f.transaction.processingStatus = undefined;
+    Object.assign(a.saved(), where === 'overlap' ? {} : a.sale);
+    assert.equal(await a.run(), null, where);
+    assert.equal(a.counts()[0], 0);
+  }
+});
+test('ambiguous writes require exact receipt on replay and never cause a second release', async () => {
+  const a = archived(),
+    write = a.api.updateOne;
+  a.api.updateOne = async (...args: Parameters<typeof write>) => {
+    await write(...args);
+    throw Error('timeout');
+  };
+  await assert.rejects(a.run(), /timeout/);
+  assert.equal(await a.run(), null);
+  assert(await a.run(a.saved()));
+  assert.equal(a.counts()[0], 1);
+  a.f.transaction.cardPaymentInfo.status = 'NEW';
+  assert.equal(await a.run(a.saved()), null);
+});
+test('paid after a foreground receipt is escalated even before the first closed sweep', async () => {
+  const data = fixture('friendship');
+  Object.assign(data.transaction, {
+    status: 'PAID',
+    paymentDate: new Date(now - 1000).toISOString(),
+    cardPaymentInfo: { status: 'CONFIRMED' },
+  });
+  data.rights.push({ status: 'NEW', productId: products.friendship, transactionId: tx, cost: amount });
+  const events: string[] = [];
+  const svc = new CheckoutRecovery(
+    { checkoutEvidence: async () => data } as never,
+    { appendAudit: async () => events.push('audit') } as never
+  );
+  Object.assign(svc, {
+    db: () => ({ collection: () => ({ findOne: async () => ({ _id: 'receipt' }) }) }),
+    queue: () => ({
+      updateOne: async (_: unknown, u: any) => {
+        events.push(u.$set.state);
+        return { modifiedCount: 1 };
+      },
+    }),
+  });
+  await svc['inspect']({
+    _id: tx,
+    offer: 'friendship',
+    at: new Date(),
+    started: new Date(),
+    next: new Date(),
+    open: true,
+    state: 'pending',
+  });
+  assert.deepEqual(events, ['paid-review', 'audit']);
+});
+test('legacy handoff requeues only closed entries and leaves paid outcomes alone', async () => {
+  const writes: any[] = [];
+  const svc = new CheckoutRecovery({} as never, {} as never);
+  Object.assign(svc, {
+    queue: () => ({
+      updateOne: async (...a: any[]) => {
+        writes.push(a);
+        return { modifiedCount: 0 };
+      },
+    }),
+  });
+  await svc['enqueue'](tx, 'friendship', true);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1][0], { _id: tx, offer: 'friendship', open: false, state: 'closed' });
+  assert.equal(writes[1][1].$set.open, true);
+  assert.equal(writes[1][1].$set.started, undefined);
+});
+test('legacy operator v1 is read-only and requires exact payment hashes', async () => {
+  const a = archived();
+  assert(await a.run());
+  const row = a.saved();
+  delete row.storefrontClosure;
+  row.checkoutReset.operationId = randomUUID();
+  assert(await a.run(row));
+  row.checkoutReset.paymentIdSha256 = '0'.repeat(64);
+  assert.equal(await a.run(row), null);
+  assert.equal(a.counts()[0], 1);
 });

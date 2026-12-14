@@ -26,6 +26,8 @@ import { AuthPersistenceService } from '../auth/auth-persistence.service';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { counter, evaluate, identify, Lookup, phone, products, uuid, validBody } from './checkout-policy';
 
+import { legacyRelease } from './legacy-checkout';
+
 const hash = (id: string) =>
   createHash('sha256')
     .update('checkout-review/v1/' + id)
@@ -41,7 +43,7 @@ const names = {
 };
 const reasons: Record<string, string> = {
   hold: 'Ожидается подтверждение снятия резерва',
-  review: 'Срок прошёл, банк не подтвердил отказ',
+  review: 'Срок счёта истёк, Viva не подтвердила закрытие',
   'paid-review': 'Оплата без подтверждённой выдачи',
   unknown: 'Не удалось сверить счёт',
   pending: 'Обработка платежа',
@@ -56,6 +58,7 @@ interface Check extends Document {
   state: string;
   at: Date;
   next: Date;
+  closedAt?: Date;
   open: boolean;
   started: Date;
 }
@@ -170,18 +173,19 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
       const evidence = await this.viva.checkoutEvidence(id, deadline, actor.id);
       const result = evaluate({ input: b, actor, sale, ...evidence });
       if (!result || Date.now() > deadline) return null;
-      if (
-        result.state === 'closed' &&
-        sale &&
-        !ref?.startsWith('zero-') &&
-        (b.offer === 'friendship'
-          ? sale.status !== 'FAILED' ||
-            sale.paymentUrl !== null ||
-            sale.checkoutReset?.transactionId !== id ||
-            sale.checkoutReset?.state !== 'PROVIDER_EXPIRED_UNPAID'
-          : sale.status !== 'FAILED' && sale.paymentPolling?.status !== 'FAILED')
-      )
-        return null;
+      if (result.state === 'closed' && sale && !ref?.startsWith('zero-')) {
+        await this.enqueue(id, b.offer, b.offer === 'friendship' && sale.status === 'PAYMENT_PENDING');
+        const saved = await legacyRelease(
+          this.db().collection('lk_tournament_subscription_sales'),
+          this.viva,
+          sale,
+          b.offer,
+          evidence,
+          deadline
+        );
+        if (!saved) return null;
+        sale = saved;
+      }
       if (
         sale &&
         !(await this.db()
@@ -190,7 +194,9 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
       )
         return null;
       // Only an authenticated, verified invoice may enter background follow-up.
-      if (['review', 'paid-review', 'pending', 'active'].includes(result.state)) await this.enqueue(id, b.offer);
+      if (['review', 'paid-review', 'pending', 'active'].includes(result.state))
+        await this.enqueue(id, b.offer);
+      if (Date.now() > deadline) return null;
       return {
         version: 1,
         offer: b.offer,
@@ -205,7 +211,7 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async enqueue(id: string, offer: Offer) {
+  private async enqueue(id: string, offer: Offer, retryLegacy = false) {
     if (!uuid(id)) return;
     const now = new Date();
     await this.queue().updateOne(
@@ -213,13 +219,22 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
       { $setOnInsert: { offer, started: now, state: 'pending', open: true, at: now, next: now } },
       { upsert: true, writeConcern: { w: 'majority' }, maxTimeMS: 3000 }
     );
+    if (retryLegacy) {
+      // A previous scan may have seen only the provider expiry. Preserve the audit history and any paid outcome.
+      await this.queue().updateOne(
+        { _id: id, offer, open: false, state: 'closed' },
+        { $set: { state: 'hold', open: true, at: now, next: now } },
+        { writeConcern: { w: 'majority' }, maxTimeMS: 3000 }
+      );
+    }
   }
 
   private async inspect(row: Check) {
     let state = 'unknown';
     let historical = false;
     try {
-      const info = await this.viva.checkoutEvidence(row._id, Date.now() + 11000);
+      const deadline = Date.now() + 14000;
+      const info = await this.viva.checkoutEvidence(row._id, deadline);
       const result = evaluate({
         input: { version: 1, offer: row.offer, transactionId: row._id, resume: false },
         actor: identify(info.transaction),
@@ -227,7 +242,27 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
       });
       historical = Date.parse(String(info.transaction.createDate)) < Date.now() - 86400000;
       if (result) state = result.state;
-      if (state === 'closed' && row.offer === 'friendship') {
+      if (state === 'paid') {
+        // A status request can commit the receipt before the queue observes the release.
+        if (
+          row.closedAt ||
+          row.state === 'closed' ||
+          (await this.db()
+            .collection('lk_tournament_subscription_sales')
+            .findOne(
+              {
+                transactionId: row._id,
+                $or: [
+                  { 'checkoutReset.state': 'PROVIDER_EXPIRED_UNPAID' },
+                  { 'storefrontClosure.state': 'PROVIDER_EXPIRED_UNPAID' },
+                ],
+              },
+              { ...readOptions, projection: { _id: 1 } }
+            ))
+        )
+          state = 'paid-review';
+      }
+      if (state === 'closed') {
         const sales = await this.db()
           .collection('lk_tournament_subscription_sales')
           .find({ transactionId: row._id }, readOptions)
@@ -235,8 +270,26 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
           .toArray();
         const sale = sales[0];
         if (
+          sales.length === 1 &&
+          typeof sale.paymentRef === 'string' &&
+          !sale.paymentRef.startsWith('zero-')
+        ) {
+          if (
+            !(await legacyRelease(
+              this.db().collection('lk_tournament_subscription_sales'),
+              this.viva,
+              sale,
+              row.offer,
+              info,
+              deadline
+            ))
+          )
+            state = 'hold';
+        } else if (
           sales.length > 1 ||
+          sale?.documentType === 'VIVA_SUBSCRIPTION_LINK_CLOSE_V1' ||
           (sale &&
+            row.offer === 'friendship' &&
             (sale.monthlyCustody ||
               sale.hubLk1Sale ||
               sale.inventoryLedgerSchemaVersion ||
@@ -255,7 +308,7 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     const now = new Date(),
       open = !['paid', 'closed'].includes(state);
     const alert = open && !['active', 'pending'].includes(state);
-    // Closed links are checked once more for late settlement. No second charge or entitlement write.
+    // Watch for late settlement for a day from closure, including old purchases.
     const ms =
       state === 'closed'
         ? 3600000
@@ -266,7 +319,15 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
             : interval - 10000;
     const result = await this.queue().updateOne(
       { _id: row._id, at: row.at, state: row.state },
-      { $set: { state, at: now, open, next: new Date(+now + ms) } },
+      {
+        $set: {
+          state,
+          at: now,
+          open,
+          next: new Date(+now + ms),
+          ...(state === 'closed' && (row.state !== 'closed' || !row.closedAt) ? { closedAt: now } : {}),
+        },
+      },
       { writeConcern: { w: 'majority' }, maxTimeMS: 3000 }
     );
     if (
@@ -295,7 +356,7 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
           status: 'PAYMENT_PENDING',
           inventoryId: { $in: ['ab_leto_20260910_epoch_friendship', 'ab_leto_20260910_epoch_ra'] },
         },
-        { ...readOptions, projection: { transactionId: 1, productId: 1, counterKey: 1 } }
+        { ...readOptions, projection: { transactionId: 1, productId: 1, counterKey: 1, paymentRef: 1 } }
       )
       .limit(1001)
       .toArray();
@@ -305,7 +366,13 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
         (row.counterKey === 'friendship' || row.counterKey === 'ra') &&
         row.productId === products[row.counterKey as Offer]
       )
-        await this.enqueue(row.transactionId, row.counterKey);
+        await this.enqueue(
+          row.transactionId,
+          row.counterKey,
+          row.counterKey === 'friendship' &&
+            typeof row.paymentRef === 'string' &&
+            row.paymentRef.startsWith('friendship-summer-')
+        );
     }
     this.loadedHistory = true;
   }
@@ -328,16 +395,32 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
           if (key) await this.enqueue(id, key);
         }
         this.discoveryCursor = now;
-        if (!this.loadedHistory) await this.discoverLegacy();
         discovery = true;
       } catch {
         this.logger.warn('CHECKOUT_DISCOVERY_INCOMPLETE');
+      }
+      if (!this.loadedHistory) {
+        try {
+          await this.discoverLegacy();
+        } catch {
+          discovery = false;
+          this.logger.warn('CHECKOUT_HISTORY_INCOMPLETE');
+        }
       }
       const rows = await queue
         .find(
           {
             next: { $lte: new Date() },
-            $or: [{ open: true }, { state: 'closed', started: { $gte: new Date(now - 86400000) } }],
+            $or: [
+              { open: true },
+              {
+                state: 'closed',
+                $or: [
+                  { closedAt: { $gte: new Date(now - 86400000) } },
+                  { closedAt: { $exists: false }, started: { $gte: new Date(now - 86400000) } },
+                ],
+              },
+            ],
           },
           readOptions
         )
@@ -362,7 +445,10 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     if (!enabled()) throw new ServiceUnavailableException();
     const rows = await this.queue()
       .find(
-        { open: true, $or: [{ state: { $ne: 'active' } }, { next: { $lt: new Date(Date.now() - interval) } }] },
+        {
+          open: true,
+          $or: [{ state: { $ne: 'active' } }, { next: { $lt: new Date(Date.now() - interval) } }],
+        },
         readOptions
       )
       .sort({ at: -1 })
