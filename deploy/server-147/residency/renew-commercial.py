@@ -1,0 +1,357 @@
+#!/usr/bin/python3
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+GATE = Path("/etc/phab-residency/admission-cup206")
+LOCK = GATE.parent / ".seven-recovery.lock"
+SEED = Path("/var/lib/phab-cup206-handoff/commercial-seed.json")
+UNIT = "phab-api-cup206.service"
+# Filled offline by stage.py from the verified release and incumbent policy.
+SEED_SHA = None
+APPROVED_OVERLAP = None
+APPROVED_RIGHTS = None
+SOURCE = None
+MANIFEST_SHA = None
+AUDITOR_SHA = None
+AUDITOR = SEED.parent / f"renewal-audit-{AUDITOR_SHA}.cjs"
+
+LEASE = dt.timedelta(hours=20)
+RENEW_WITHIN = dt.timedelta(hours=4)
+EXPECTED_ENV = {
+    "SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE": str(GATE),
+    "SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE": "activate",
+    "SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED": "true",
+    "SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED": "true",
+}
+
+
+class GuardError(Exception):
+    pass
+
+
+def require(condition, code):
+    if not condition:
+        raise GuardError(code)
+
+
+def now_utc():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def utc(value):
+    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def parse_utc(value):
+    try:
+        require(isinstance(value, str) and value.endswith("Z"), "INVALID_TIMESTAMP")
+        result = dt.datetime.fromisoformat(value[:-1] + "+00:00")
+        require(utc(result) == value, "INVALID_TIMESTAMP")
+        return result
+    except (TypeError, ValueError):
+        raise GuardError("INVALID_TIMESTAMP") from None
+
+
+def read_private(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(info.st_uid == 0 and stat.S_ISREG(info.st_mode)
+                and stat.S_IMODE(info.st_mode) == 0o600 and 4 <= info.st_size <= 1024,
+                "CONTROL_FILE_UNTRUSTED")
+        data = stream.read(1025)
+        require(len(data) == info.st_size, "CONTROL_FILE_CHANGED")
+        return data
+
+
+def prepare(seed, current, now):
+    require(hashlib.sha256(seed).hexdigest() == SEED_SHA, "SEED_MISMATCH")
+    approved = json.loads(seed)
+    if current.strip() == b"stop":
+        return "operator_stop", None, None
+    existing = json.loads(current)
+    require(isinstance(existing, dict) and existing.keys() == approved.keys(),
+            "UNMANAGED_ADMISSION")
+    require(all(existing[key] == approved[key] for key in approved
+                if key not in {"issuedAt", "expiresAt"}), "SCOPE_DRIFT")
+    start = parse_utc(existing["issuedAt"])
+    end = parse_utc(existing["expiresAt"])
+    require(parse_utc(approved["paidFrom"]) <= start <= now, "INVALID_WINDOW_START")
+    require(current == seed or end - start == LEASE, "UNMANAGED_WINDOW")
+    require(end > now, "WINDOW_EXPIRED_RECONCILE_FIRST")
+    if end - now > RENEW_WITHIN:
+        return "valid", existing, None
+    candidate = {**existing, "issuedAt": utc(now), "expiresAt": utc(now + LEASE)}
+    return "renewed", candidate, utc(end)
+
+
+def replace_checked(path, expected, data, previous_expiry=None, reader=None):
+    read = read_private if reader is None else lambda target: reader(target, 65536)
+    fd, pending = tempfile.mkstemp(prefix=".commercial-renew-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        require(read(path) == expected, "CONCURRENT_CONTROL_CHANGE")
+        if previous_expiry is not None:
+            require(now_utc() < parse_utc(previous_expiry), "WINDOW_EXPIRED_RECONCILE_FIRST")
+        os.replace(pending, path)
+        dir_fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        require(read(path) == data, "READBACK_MISMATCH")
+    finally:
+        Path(pending).unlink(missing_ok=True)
+    return hashlib.sha256(data).hexdigest()
+
+
+def command(argv):
+    return subprocess.check_output(argv, text=True, timeout=8)
+
+
+def verify_release(root, source, digest, full=False):
+    raw = (root / "runtime-manifest.json").read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == digest, "MANIFEST_DRIFT")
+    manifest = json.loads(raw)
+    require(manifest["schema"] == "PHAB_CUP_RUNTIME_RELEASE_V1"
+            and manifest["repository"] == "Z6v6e6r/ph-admin" and manifest["sourceCommit"] == source
+            and manifest["configurationIncluded"] is False and manifest["databaseChanges"] is False,
+            "SOURCE_DRIFT")
+    files = {row["path"]: row["sha256"] for row in manifest["files"]}
+    required = {"dist/main.js", "dist/subscriptions/residency-provider-sync.service.js",
+                "dist/tournaments/tournament-level-admission.js", "dist/tournaments/residency-fpr-v5.js",
+                "dist/integrations/viva/viva-admin.service.js", "package.json", "package-lock.json"}
+    require(required <= files.keys() and len(files) == len(manifest["files"]), "INCOMPLETE_RELEASE")
+    # Full inventory at staging. Recheck executable application code at every tick.
+    expected = set(files) if full else {name for name in files if name.startswith("dist/")}
+    base = root if full else root / "dist"
+    actual = set()
+    require(not base.is_symlink() and base.is_dir(), "UNTRUSTED_RELEASE")
+    for item in base.rglob("*"):
+        require(not item.is_symlink(), "UNTRUSTED_RELEASE")
+        if item.is_dir():
+            continue
+        name = item.relative_to(root).as_posix()
+        if name == "runtime-manifest.json":
+            continue
+        require(item.is_file() and name in expected
+                and hashlib.sha256(item.read_bytes()).hexdigest() == files[name], "FILE_DRIFT")
+        actual.add(name)
+    require(expected == actual, "INCOMPLETE_RELEASE")
+
+
+def check_runtime(tenant):
+    pid, source, latest = read_runtime_scan(tenant)
+    require(0 <= latest["paidWithoutRights"] <= 3, "WORKER_SCAN_ANOMALY")
+    return pid, source, latest
+
+
+def read_runtime_scan(tenant):
+    pid = command(["/usr/bin/systemctl", "show", UNIT, "-p", "MainPID", "--value"]).strip()
+    require(pid.isdecimal() and int(pid) > 1, "WRITER_UNAVAILABLE")
+    proc = Path("/proc") / pid
+    release = (proc / "cwd").resolve(strict=True)
+    source = SOURCE
+    require(release == Path("/opt/ph-admin-releases") / f"ph-admin-backend-{source}", "RUNTIME_DRIFT")
+    verify_release(release, source, MANIFEST_SHA)
+    require(hashlib.sha256(read_managed(AUDITOR, 65536)).hexdigest() == AUDITOR_SHA, "AUDIT_SCRIPT_DRIFT")
+    listener = command(["/usr/bin/ss", "-H", "-ltnp", "sport = :3000"]).splitlines()
+    require(len(listener) == 1 and f"pid={pid}," in listener[0], "SERVING_WRITER_MISMATCH")
+    relevant = {**EXPECTED_ENV, "SUBSCRIPTIONS_RUNTIME_TENANT_ID": tenant}
+    environment = (proc / "environ").read_bytes().split(b"\0")
+    for key, value in relevant.items():
+        name = f"{key}=".encode()
+        require([entry for entry in environment if entry.startswith(name)]
+                == [f"{key}={value}".encode()], "WRITER_CONFIG_DRIFT")
+    with urllib.request.urlopen("http://127.0.0.1:3000/api/health", timeout=5) as response:
+        require(response.status == 200 and json.load(response)["status"] == "ok", "UNHEALTHY")
+    history = command(["/usr/bin/journalctl", "-u", UNIT, f"_PID={pid}", "--since",
+                       "8 minutes ago", "--no-pager", "-o", "cat", "--no-hostname"])
+    scan_prefix = '{"type":"residency_public_viva"'
+    scans = []
+    for line in history.splitlines():
+        if scan_prefix in line:
+            scan, _ = json.JSONDecoder().raw_decode(line[line.index(scan_prefix):])
+            if scan.get("state") != "IN_PROGRESS":
+                scans.append(scan)
+    require(scans, "WORKER_HEARTBEAT_MISSING")
+    latest = scans[-1]
+    require(latest.get("mode") == "activate" and latest.get("state") in {"CLEAR", "ALERT"}
+            and all(latest.get(key) == 0 for key in
+                    ("remainingPayments", "unverified", "noIssuedInstance"))
+            and type(latest.get("competingClients")) is int
+            and latest["competingClients"] in {0, 1}
+            and type(latest.get("paidWithoutRights")) is int
+            and latest["paidWithoutRights"] >= 0,
+            "WORKER_SCAN_ANOMALY")
+    return pid, source, latest
+
+
+def service_identity(pid):
+    fields = dict(line.split('=', 1) for line in command(['/usr/bin/systemctl', 'show', UNIT,
+        '-pMainPID', '-pInvocationID', '-pActiveState', '-pWorkingDirectory']).splitlines())
+    proc = Path('/proc') / pid
+    require(fields['MainPID'] == pid and fields['ActiveState'] == 'active'
+            and len(fields['InvocationID']) == 32 and (proc / 'cwd').resolve() == Path(fields['WorkingDirectory']),
+            'RUNTIME_GENERATION_DRIFT')
+    start = (proc / 'stat').read_text().rsplit(')', 1)[1].split()[19]
+    return fields['InvocationID'], start
+
+
+def require_sealed_cohort(audit, admission, source, scan, started_after, now):
+    started = parse_utc(audit['startedAt'])
+    completed = parse_utc(audit['completedAt'])
+    require(started_after <= started <= completed <= now < completed + dt.timedelta(seconds=30), 'AUDIT_STALE')
+    require(audit['version'] == 1 and audit['source'] == source and audit['expectedStudios'] == 28
+            and admission['paidFrom'] == audit['paidFrom'] and admission['expiresAt'] == audit['oldExpiry'],
+            'AUDIT_SCOPE_DRIFT')
+    counts = audit['counts']
+    require(counts['confirmed'] > 0 and counts['errors'] == 0 and counts['confirmed'] == counts['active']
+            and counts['references'] == counts['confirmed'] + counts['excluded']
+            and scan['confirmedPayments'] == counts['confirmed'] and scan['activeRights'] == counts['active']
+            and scan['paidWithoutRights'] == scan['withinGrace'] == 0,
+            'AUDIT_COHORT_DRIFT')
+    if scan['competingClients'] == 0:
+        require(not audit['overlapping'] and all(row in APPROVED_RIGHTS for row in audit['verifiedRights']),
+                'AUDIT_UNAPPROVED_OVERLAP')
+    else:
+        require(scan['competingClients'] == 1 and audit['overlapping'] == APPROVED_OVERLAP
+                and audit['verifiedRights'] == APPROVED_RIGHTS, 'AUDIT_UNAPPROVED_OVERLAP')
+
+
+def verify_overlap(admission, pid, source, current, acceptance=False):
+    identity = service_identity(pid)
+    proc = Path('/proc') / pid
+    raw = read_managed(AUDITOR, 65536)
+    require(hashlib.sha256(raw).hexdigest() == AUDITOR_SHA, 'AUDIT_SCRIPT_DRIFT')
+    env = dict(item.split('=', 1) for item in (proc / 'environ').read_bytes().decode().split(chr(0)) if '=' in item)
+    # CLI settings inherited by Nest are only configuration. Do not allow Node preload or inspector hooks.
+    env.pop('NODE_OPTIONS', None)
+    started = parse_utc(utc(now_utc()))
+    scope = dict(source=source, acceptance=acceptance, manifest=MANIFEST_SHA, paidFrom=admission["paidFrom"],
+                 approvedRefs=[row["ref"] for row in APPROVED_RIGHTS])
+    raw = ("const scope = " + json.dumps(scope) + ";\n").encode() + raw
+    result = subprocess.run([str((proc / 'exe').resolve()), '-'], input=raw, cwd=(proc / 'cwd').resolve(), env=env,
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=150)
+    require(0 < len(result.stdout) < 32768, 'AUDIT_OUTPUT')
+    audit = json.loads(result.stdout)
+    new_pid, new_source, scan = check_runtime(admission['tenantId'])
+    require(read_private(GATE) == current and (new_pid, new_source) == (pid, source)
+            and service_identity(pid) == identity, 'RUNTIME_GENERATION_DRIFT')
+    require_sealed_cohort(audit, admission, source, scan, started, now_utc())
+    return result.stdout, parse_utc(audit['completedAt'])
+
+
+def read_managed(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        require(info.st_uid == 0 and stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                and 0 < info.st_size <= limit, 'AUDIT_FILE_UNTRUSTED')
+        data = stream.read(limit + 1)
+        require(len(data) == info.st_size, 'AUDIT_FILE_CHANGED')
+        return data
+
+
+def watch(admission, now):
+    timer = "phab-residency-commercial-renew.timer"
+    require(command(["/usr/bin/systemctl", "is-active", timer]).strip() == "active", "TIMER_INACTIVE")
+    require(parse_utc(admission["expiresAt"]) > now + RENEW_WITHIN, "RENEWAL_DUE")
+    lines = command(["/usr/bin/journalctl", "-u", "phab-residency-commercial-renew.service",
+                     "--since", "12 minutes ago", "--no-pager", "-o", "cat"]).splitlines()
+    reports = [json.loads(line) for line in lines if line.startswith('{"type":"residency_commercial_admission"')]
+    require(reports and reports[-1].get("state") in {"valid", "renewed"}
+            and reports[-1].get("source") == SOURCE and reports[-1].get("expiresAt") == admission["expiresAt"],
+            "RENEWAL_HEARTBEAT_MISSING")
+    _, _, scan = check_runtime(admission["tenantId"])
+    require(scan["paidWithoutRights"] == scan["withinGrace"] == 0
+            and scan["confirmedPayments"] == scan["activeRights"] > 0, "UNRECONCILED_PAYMENTS")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check", action="store_true", help="Validate existing admission and runtime without writing")
+    action.add_argument("--watch", action="store_true", help="Independent local journal alert without provider calls")
+    action.add_argument("--accept", action="store_true", help="Read-only release acceptance including provider audit")
+    action.add_argument("--stop", action="store_true", help="Stop this admission under the shared operator lock")
+    args = parser.parse_args()
+    require(SOURCE and MANIFEST_SHA and AUDITOR_SHA and SEED_SHA, "UNBOUND_RELEASE")
+    require(os.geteuid() == 0, "ROOT_REQUIRED")
+    for base in (GATE.parent, SEED.parent):
+        info = base.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+                and not info.st_mode & 0o022, "CONTROL_DIRECTORY_UNTRUSTED")
+    if args.watch:
+        # Observe the atomic admission snapshot without contending with renewal for its lock.
+        state, admission, _ = prepare(read_private(SEED), read_private(GATE), now_utc())
+        require(admission is not None, "ADMISSION_STOPPED")
+        require(state == "valid", "RENEWAL_DUE")
+        watch(admission, now_utc())
+        return
+    lock_fd = os.open(LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(lock_fd, "rb") as lock:
+        info = os.fstat(lock.fileno())
+        require(info.st_uid == 0 and stat.S_ISREG(info.st_mode)
+                and stat.S_IMODE(info.st_mode) == 0o600, "LOCK_UNTRUSTED")
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if args.stop else fcntl.LOCK_NB))
+        seed = read_private(SEED)
+        current = read_private(GATE)
+        if args.stop:
+            require(hashlib.sha256(seed).hexdigest() == SEED_SHA, "SEED_MISMATCH")
+            if current.strip() != b"stop":
+                require(json.loads(current).get("mode") == "autoactivate-paid", "UNMANAGED_ADMISSION")
+                replace_checked(GATE, current, b"stop\n")
+            print(json.dumps({"type": "residency_commercial_admission", "state": "operator_stop", "at": utc(now_utc())}))
+            return
+        state, admission, previous_expiry = prepare(seed, current, now_utc())
+        payload = {"type": "residency_commercial_admission", "state": state, "at": utc(now_utc())}
+        if args.accept:
+            require(admission is not None, "ADMISSION_STOPPED")
+        if admission:
+            pid, source, scan = check_runtime(admission["tenantId"])
+            state, admission, previous_expiry = prepare(seed, current, now_utc())
+            payload.update(state=state, pid=pid, source=source, paidFrom=admission["paidFrom"],
+                           issuedAt=admission["issuedAt"], expiresAt=admission["expiresAt"], scan=scan)
+            if args.accept:
+                require(state == "valid", "RENEWAL_DUE_BEFORE_CUTOVER")
+                proof, _ = verify_overlap(admission, pid, source, current, acceptance=True)
+                require(prepare(seed, current, now_utc())[0] == "valid", "RENEWAL_DUE_BEFORE_CUTOVER")
+                print(json.dumps(dict(type="residency_acceptance", source=source, state="verified",
+                                      cohortAuditSha256=hashlib.sha256(proof).hexdigest())))
+                return
+            if state == "renewed":
+                proof, _ = verify_overlap(json.loads(current), pid, source, current)
+                payload["cohortAuditSha256"] = hashlib.sha256(proof).hexdigest()
+                state, admission, previous_expiry = prepare(seed, current, now_utc())
+                require(state == "renewed", "WINDOW_DRIFT")
+                payload.update(issuedAt=admission["issuedAt"], expiresAt=admission["expiresAt"])
+            if state == "renewed" and not args.check:
+                data = (json.dumps(admission, separators=(",", ":")) + "\n").encode()
+                payload["sha256"] = replace_checked(GATE, current, data, previous_expiry)
+                payload["previousExpiresAt"] = previous_expiry
+            elif state == "renewed":
+                payload.update(state="would_renew", currentExpiresAt=previous_expiry)
+        print(json.dumps(payload, separators=(",", ":")), flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except GuardError as error:
+        print(json.dumps({"type": "residency_commercial_admission", "state": "ALERT", "code": str(error)}))
+        sys.exit(1)
+    except (OSError, TypeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(json.dumps({"type": "residency_commercial_admission", "state": "ALERT", "code": type(error).__name__}))
+        sys.exit(1)

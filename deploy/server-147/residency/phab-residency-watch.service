@@ -1,0 +1,11 @@
+[Unit]
+Description=Read-only CUP commercial admission and payment coverage check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /var/lib/phab-cup206-handoff/renew-commercial.py --watch
+TimeoutStartSec=60
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
