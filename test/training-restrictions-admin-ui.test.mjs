@@ -173,3 +173,21 @@ test('the admin panel, client-script route and release fence serve the new UI', 
   assert.match(copyScript, /'phab-training-restrictions-admin\.js'/);
   assert.match(releaseMaintenance, /'\/api\/client-script\/training-restrictions-admin\.js'/);
 });
+
+test('GAME preview expands saved game endpoints independently and clamps to the CUP scale', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const sandbox = { window: {} };
+  runInNewContext(source.replace('  start();', '  window.preview = gameRange;'), sandbox);
+  const preview = sandbox.window.preview;
+  const offsets = { lowerOffset: 0.25, upperOffset: 0.5 };
+  const range = preview('3', '4', offsets);
+  assert.deepEqual([range.minLevel, range.maxLevel], [2.75, 4.5]);
+  const clipped = preview('1.1', '6.9', offsets);
+  assert.deepEqual([clipped.minLevel, clipped.maxLevel, clipped.clampedLower, clipped.clampedUpper],
+    [1, 7, true, true]);
+  assert.equal(preview('4', '3', offsets), null);
+  assert.equal(preview('', '3', offsets), null);
+  assert.equal(preview('3', '4', { lowerOffset: -1, upperOffset: 0 }), null);
+  assert.match(source, /gameRange\(state.game.previewMin, state.game.previewMax, form\)/);
+  assert.doesNotMatch(source, /previewLevel|organizerLevel|относительно уровня организатора/);
+});

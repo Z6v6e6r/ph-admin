@@ -64,21 +64,22 @@
   }
 
   function roundLevel(value) {
-    return Math.round(Number(value) * 100000) / 100000;
+    return Number(Number(value).toFixed(5));
   }
 
-  function gameRange(organizerLevel, corridor) {
-    var level = Number(organizerLevel);
-    if (!Number.isFinite(level) || level < 1 || level > 7 || !corridor) return null;
+  function gameRange(gameMin, gameMax, corridor) {
+    var min = Number(gameMin);
+    var max = Number(gameMax);
+    if (!Number.isFinite(min) || !Number.isFinite(max) || min < 1 || max > 7 || min > max || !corridor) return null;
     var lower = Number(corridor.lowerOffset);
     var upper = Number(corridor.upperOffset);
-    if (!Number.isFinite(lower) || !Number.isFinite(upper)) return null;
-    var rawMin = roundLevel(level - lower);
-    var rawMax = roundLevel(level + upper);
+    if (!Number.isFinite(lower) || !Number.isFinite(upper) ||
+        lower < 0 || upper < 0 || lower > GAME_CORRIDOR_MAX || upper > GAME_CORRIDOR_MAX) return null;
+    var rawMin = roundLevel(roundLevel(min) - roundLevel(lower));
+    var rawMax = roundLevel(roundLevel(max) + roundLevel(upper));
     var minLevel = Math.max(1, rawMin);
     var maxLevel = Math.min(7, rawMax);
     return {
-      organizerLevel: level,
       minLevel: minLevel,
       maxLevel: maxLevel,
       minGrade: gradeFor(minLevel),
@@ -339,7 +340,8 @@
         eventsError: '',
         eventsBefore: null,
         form: null,
-        previewLevel: '4',
+        previewMin: '3',
+        previewMax: '4',
         saving: false,
         formError: ''
       }
@@ -703,35 +705,21 @@
       };
     }
 
-    function gamePreviewRange() {
-      var form = gameForm();
-      if (form.lowerOffset === '' || form.upperOffset === '') return null;
-      var lower = Number(form.lowerOffset);
-      var upper = Number(form.upperOffset);
-      if (!Number.isFinite(lower) || !Number.isFinite(upper) || lower < 0 || upper < 0 ||
-          lower > GAME_CORRIDOR_MAX || upper > GAME_CORRIDOR_MAX) {
-        return null;
-      }
-      return gameRange(Number(state.game.previewLevel), { lowerOffset: lower, upperOffset: upper });
-    }
-
     function gamePreviewHtml() {
       var form = gameForm();
       if (form.lowerOffset === '' || form.upperOffset === '') {
         return '<strong>Укажите обе границы</strong><small>Нижняя и верхняя границы — от 0 до 6 уровней.</small>';
       }
-      var range = gamePreviewRange();
+      var range = gameRange(state.game.previewMin, state.game.previewMax, form);
       if (!range) {
-        return '<strong>Проверьте границы</strong><small>Границы должны быть числами от 0 до 6, шкала 1–7.</small>';
+        return '<strong>Проверьте границы</strong><small>Укажите расширение от 0 до 6 и диапазон игры от 1 до 7. Минимум не может превышать максимум.</small>';
       }
       var notes = [];
       if (range.clampedLower) notes.push('нижняя граница ограничена уровнем 1');
       if (range.clampedUpper) notes.push('верхняя граница ограничена уровнем 7');
       return '<strong>' + escapeHtml(gameRangeLabel(range)) + '</strong>' +
-        '<small>Организатор ' + escapeHtml(formatNumber(range.organizerLevel)) +
-        ': −' + escapeHtml(formatNumber(form.lowerOffset)) + ' / +' + escapeHtml(formatNumber(form.upperOffset)) +
-        '; границы включительные' + (notes.length ? ' · ' + escapeHtml(notes.join('; ')) : '') +
-        '. Это сетевой коридор: индивидуальное правило игры может быть только уже, но не шире.</small>';
+        '<small>Пример с учётом расширения. Обе границы входят в диапазон.' +
+        (notes.length ? ' ' + escapeHtml(notes.join(' · ')) : '') + '</small>';
     }
 
     function renderGameAudit() {
@@ -782,23 +770,25 @@
         '</div></section>' +
         '<section class="phab-tr-card"><div class="phab-tr-settings-panel">' +
         '<h3>Сетевой коридор присоединения</h3>' +
-        '<p>Единый коридор задаётся администраторами ЦУП на всю сеть PadlHub. Нижняя и верхняя границы ' +
-        'отсчитываются от канонического уровня организатора. Например, −0.5 / +0.5 вокруг 4.0 даёт 3.5–4.5. ' +
-        'Организатор не может расширить или отключить сетевое ограничение, а отдельной настройки по станциям нет.</p>' +
+        '<p>ЦУП вычитает первое значение из минимума игры и прибавляет второе к максимуму. ' +
+        'Например, при расширении на 0,5 в обе стороны диапазон 3–4 станет 2,5–4,5.</p>' +
         '<div class="phab-tr-corridor-row">' +
-        '<div class="phab-tr-field"><label for="phab-game-lower">Нижняя граница (−)</label>' +
+        '<div class="phab-tr-field"><label for="phab-game-lower">Расширение вниз (−)</label>' +
         '<input id="phab-game-lower" data-game-lower type="number" min="0" max="6" step="0.01" value="' +
         escapeHtml(form.lowerOffset) + '" inputmode="decimal"></div>' +
-        '<div class="phab-tr-field"><label for="phab-game-upper">Верхняя граница (+)</label>' +
+        '<div class="phab-tr-field"><label for="phab-game-upper">Расширение вверх (+)</label>' +
         '<input id="phab-game-upper" data-game-upper type="number" min="0" max="6" step="0.01" value="' +
         escapeHtml(form.upperOffset) + '" inputmode="decimal"></div>' +
         '</div>' +
         '<div class="phab-tr-two" style="margin-top:12px">' +
-        '<div class="phab-tr-field"><label for="phab-game-preview-level">Уровень организатора для предпросмотра</label>' +
-        '<input id="phab-game-preview-level" data-game-preview-level type="number" min="1" max="7" step="0.01" value="' +
-        escapeHtml(state.game.previewLevel) + '" inputmode="decimal"></div>' +
-        '<div class="phab-tr-preview-box" data-game-preview-box>' + gamePreviewHtml() + '</div>' +
-        '</div></div></section>' +
+        '<div class="phab-tr-field"><label for="phab-game-preview-min">Минимум игры для примера</label>' +
+        '<input id="phab-game-preview-min" data-game-preview-min type="number" min="1" max="7" step="0.01" value="' +
+        escapeHtml(state.game.previewMin) + '" inputmode="decimal"></div>' +
+        '<div class="phab-tr-field"><label for="phab-game-preview-max">Максимум игры для примера</label>' +
+        '<input id="phab-game-preview-max" data-game-preview-max type="number" min="1" max="7" step="0.01" value="' +
+        escapeHtml(state.game.previewMax) + '" inputmode="decimal"></div></div>' +
+        '<div class="phab-tr-preview-box" data-game-preview-box aria-live="polite">' + gamePreviewHtml() + '</div>' +
+        '</div></section>' +
         '</div>' +
         '<section class="phab-tr-card" style="margin-top:12px"><div class="phab-tr-settings-panel">' +
         '<h3>Сохранение</h3>' +
@@ -817,7 +807,7 @@
     function renderGame() {
       var overview = state.game.overview;
       var header = '<div class="phab-tr-hero"><div><h2>Уровень → Ограничения игр</h2>' +
-        '<p>Каноническая шкала ЦУП: 1–7 (D, D+, C, C+, B, B+, A). Коридор задаётся относительно уровня организатора и показывается в предпросмотре. Глобальный переключатель использует существующие GAME OFF/SHADOW/ENFORCE; ограничения тренировок и турниров не меняются.</p></div>' +
+        '<p>Коридор расширяет сохранённый диапазон игры в пределах шкалы 1–7. Уровень организатора на расчёт не влияет.</p></div>' +
         '<div class="phab-tr-chips">' +
         (overview
           ? '<span class="phab-tr-chip" data-tone="' + (overview.mode === 'ENFORCE' ? 'ok' : overview.mode === 'SHADOW' ? 'warn' : '') + '">GAME ' + escapeHtml(overview.mode) + '</span>' +
@@ -840,10 +830,9 @@
           escapeHtml(state.game.error) + '<div style="margin-top:12px"><button type="button" class="phab-tr-btn" data-game-retry>Повторить</button></div></div></div>';
       } else if (overview) {
         body = '<div class="phab-tr-status" role="status">' +
-          '<strong>Коридор — обязательное сетевое правило (LEVEL-D04).</strong> ' +
-          'Он задаётся администраторами ЦУП на всю сеть и применяется сервером; организатор не может его расширить или отключить. ' +
-          'При ENFORCE индивидуальное правило игры может только дополнительно сузить диапазон. ' +
-          'Ограничения тренировок и турниров независимы.</div>' +
+          '<strong>Настройка действует для всей сети.</strong> ' +
+          'Если у игры нет диапазона, ограничение по уровню не применяется. ' +
+          'При OFF можно настроить коридор без ограничений для игроков.</div>' +
           (state.game.loading ? '<div class="phab-tr-status" role="status">Обновляем…</div>' : '') +
           renderGameSettings() + renderGameAudit();
       } else {
@@ -880,10 +869,12 @@
           updateGamePreview();
         });
       });
-      var previewLevel = gamePage.querySelector('[data-game-preview-level]');
-      if (previewLevel) previewLevel.addEventListener('input', function () {
-        state.game.previewLevel = previewLevel.value;
-        updateGamePreview();
+      Array.prototype.forEach.call(gamePage.querySelectorAll('[data-game-preview-min],[data-game-preview-max]'), function (input) {
+        input.addEventListener('input', function () {
+          if (input.hasAttribute('data-game-preview-min')) state.game.previewMin = input.value;
+          else state.game.previewMax = input.value;
+          updateGamePreview();
+        });
       });
       var reason = gamePage.querySelector('[data-game-reason]');
       if (reason) reason.addEventListener('input', function () {

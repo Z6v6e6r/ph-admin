@@ -52,7 +52,7 @@ SHADOW и ENFORCE фиксируются отдельными решениями
 
 - SHADOW → INSTALL: `TRAINING_LEVEL_GUARD_SHADOW=false` (или guard=false).
 - ENFORCE → SHADOW: `TRAINING_LEVEL_GUARD_SHADOW=true`; правила и журнал не удаляются.
-- Полное выключение: `TRAINING_LEVEL_GUARD_ENABLED=false`, `SHADOW=false` → 
+- Полное выключение: `TRAINING_LEVEL_GUARD_ENABLED=false`, `SHADOW=false` →
   `GUARD_DISABLED`; каталог и правила остаются для повторного включения.
 - Каталог не откатывается автоматически: предыдущий снимок сохраняется, восстановление —
   отдельное подтверждённое действие.

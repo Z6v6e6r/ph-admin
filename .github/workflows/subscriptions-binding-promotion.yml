@@ -233,6 +233,9 @@ jobs:
             "${artifact_parent}/dev-second/ph-admin-subscriptions-dev-${head_sha:0:12}.tar.gz"
           cmp "${artifact_parent}/dev-first/release-manifest.json" \
             "${artifact_parent}/dev-second/release-manifest.json"
+      - name: Check archived FPR patch bytes before source whitespace
+        working-directory: docs/subscriptions/fpr-review-7408172225
+        run: sha256sum --strict -c SHA256SUMS
       - run: git diff --check origin/main...HEAD
       - name: Station membership moderation and lifecycle regressions
         run: |

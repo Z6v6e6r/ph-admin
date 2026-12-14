@@ -225,7 +225,18 @@ async function main(): Promise<void> {
     [],
     `Production Mongo index guard bypassed by: ${offenders.join(', ')}`
   );
-  assert.equal(guardedCalls, 84, 'all existing runtime Mongo index requests stay guarded');
+  const restrictionIndexes: Record<string, number> = {
+    'game-restrictions/game-restrictions.repository.ts': 2,
+    'training-restrictions/training-restrictions.repository.ts': 9
+  };
+  for (const [file, count] of Object.entries(restrictionIndexes)) {
+    const source = fs.readFileSync(path.join(sourceRoot, file), 'utf8');
+    assert.equal(source.match(/ensureMongoIndex\s*\(/g)?.length, count, file);
+    assert.match(source, /await this\.ensureIndexes\(db\);\s*this\.client = client;\s*this\.db = db;/, file);
+    assert.match(source, /catch \(error\) \{\s*this\.client = undefined;\s*this\.db = undefined;\s*await client\.close\(\)[^\n]*\n\s*throw error;/, file);
+  }
+  const addedCalls = Object.values(restrictionIndexes).reduce((sum, count) => sum + count, 0);
+  assert.equal(guardedCalls, 84 + addedCalls, 'all existing runtime Mongo index requests stay guarded');
 
   const referralSource = fs.readFileSync(
     path.join(sourceRoot, 'referral-links/referral-links.repository.ts'),

@@ -250,9 +250,44 @@ async function testControllerBoundary(): Promise<void> {
   );
 }
 
+async function testLk1TrainingTenant(): Promise<void> {
+  configure();
+  const repo = repository();
+  const intake = service(repo);
+  const target = body({
+    action: 'BOOK_GROUP_TRAINING', category: 'GROUP_TRAINING',
+    externalEventTypeId: 'viva:direction:1001:type:605'
+  });
+  const ingest = (input: unknown) => intake.ingest(TOKEN, input, {
+    now: () => new Date('2026-10-21T08:00:00.000Z')
+  });
+  const invalidTenant = (error: unknown) => error instanceof ServiceUnavailableException
+    && (error.getResponse() as { code?: string }).code === 'SUBSCRIPTIONS_RUNTIME_TENANT_ID_INVALID';
+  process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = 'unknown-tenant';
+  await assert.rejects(ingest(target), invalidTenant);
+  process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = 'iSkq6G';
+  await assert.rejects(ingest(body()), invalidTenant);
+  await assert.rejects(ingest({ ...target, category: 'GAME' }), invalidTenant);
+  await assert.rejects(ingest({ ...target, contractVersion: 2 }), invalidTenant);
+  await assert.rejects(ingest({ ...target, tenantId: TENANT }), (error: unknown) =>
+    error instanceof CanonicalTargetIntakeError && error.status === 400);
+  assert.equal(repo.inserts, 0);
+  const first = await ingest(target);
+  assert.equal(first.replay, false);
+  assert.equal((await ingest(target)).replay, true);
+  assert.equal([...repo.store.values()][0].tenantId, 'iSkq6G');
+  await assert.rejects(ingest({ ...target, basePriceMinor: 1 }), (error: unknown) =>
+    error instanceof CanonicalTargetIntakeError && error.status === 409);
+  configure();
+  const other = await ingest(target);
+  assert.notEqual(other.snapshotId, first.snapshotId);
+  assert.equal(repo.store.size, 2);
+}
+
 async function run(): Promise<void> {
   try {
     await testValidAndReplay();
+    await testLk1TrainingTenant();
     await testConflict();
     await testValidatorFailureIs400();
     await testInvalidBodies();
