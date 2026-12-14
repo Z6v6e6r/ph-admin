@@ -53,6 +53,8 @@ export const MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256 = 'b42e553738b9b9fefce
 // This DIRECTION candidate composes the LEVEL admin panel with the gift-certificate delta, so its
 // combined SDK is a new reviewed hash; the historical recovery SDK stays pinned separately.
 export const MEDIA_CUP_LEVEL_DIRECTION_CANDIDATE_SDK_SHA256 = 'e91a58064bfaf743321ea7ab5a270686e1d2069d16ae440ab16cf629bd8678b0';
+// Checkout monitoring adds a read-only analytics view. The media rollback SDK is unchanged.
+const MEDIA_CUP_CHECKOUT_PANEL_SHA256 = 'c93814098818efc66ea9f41291e77c3333a415451c9fcd638b94c33f90c32d18';
 const digest = body => createHash('sha256').update(body).digest('hex');
 
 export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recoverySha256) {
@@ -75,6 +77,7 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
       MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256,
       MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256,
       MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256,
+      MEDIA_CUP_CHECKOUT_PANEL_SHA256,
       MEDIA_CUP_LEVEL_DIRECTION_CANDIDATE_SDK_SHA256
     ].includes(candidateSha256), 'Unreviewed candidate SDK drift');
     return;

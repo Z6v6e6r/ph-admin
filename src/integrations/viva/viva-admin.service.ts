@@ -1282,6 +1282,37 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  async checkoutEvidence(id: string, deadline: number, actorId?: string) {
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) residencyFailure('TRANSACTION_ID');
+    const read = await this.residencyAdminReader(deadline);
+    const transaction = await read('/api/v1/transactions/' + id);
+    exactProviderId([transaction.id, transaction.uuid, transaction.transactionId, transaction.transactionUuid], id);
+    const clientId = exactProviderId(residencyClientAliases(transaction));
+    if (transaction.id !== id || actorId && clientId !== actorId) residencyFailure('IDENTITY');
+    const owned = await this.residencyOwnedSubscriptions(read, clientId);
+    const rights = [...owned.values()].filter(r => [...residencyTransactionAliases(r), r.purchaseTransactionId].includes(id));
+    return { transaction, rights };
+  }
+
+  async recentCheckoutIds(from: number, deadline: number, products: string[]) {
+    const read = await this.residencyAdminReader(deadline);
+    const studios = await this.residencyPages(read, '/api/v1/studios', {}, 100, 10, r => exactProviderId([r.id]));
+    if (studios.size !== Number(process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXPECTED_STUDIOS)) residencyFailure('STUDIO_SCOPE');
+    const msk = (t: number) => new Date(t + 10800000).toISOString().slice(0, 19);
+    const found = new Map<string,string>();
+    for (const studioId of studios.keys()) {
+      const rows = await this.residencyPages(read, '/api/v1/transactions',
+        { studioId, dateFrom: msk(from), dateTo: msk(Date.now()+60000), sort:'createDate,DESC' }, 100, 30,
+        r => exactProviderId([r.id]));
+      for (const [id, row] of rows) {
+        if (!Array.isArray(row.products) || row.products.length !== 1) continue;
+        const product = providerObject(row.products[0]).id;
+        if (typeof product === 'string' && products.includes(product) && ['WIDGET','SMS','CARD'].includes(String(row.paymentMethod))) found.set(id,product);
+      }
+    }
+    return found;
+  }
+
   private residencyOwnedSubscriptions(read: ResidencyAdminReader, clientId: string) {
     return this.residencyPages(read, `/api/v1/clients/${encodeURIComponent(clientId)}/subscriptions`,
       { includeFinished: 'true' }, 200, 25, row => exactProviderId([row.subscriptionId, row.clientSubscriptionId, row.id, row.uuid]));
