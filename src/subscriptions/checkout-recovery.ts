@@ -1,0 +1,411 @@
+import {
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  Header,
+  Headers,
+  HttpCode,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+  Post,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { MongoClient, Collection, Document } from 'mongodb';
+import { createHash, randomUUID } from 'node:crypto';
+import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { CurrentAdminSession } from '../common/rbac/roles.decorator';
+import { Permissions } from '../common/rbac/permissions.decorator';
+import { getStationScopeForPermission } from '../common/rbac/permissions';
+import { RequestUser } from '../common/rbac/request-user.interface';
+import { SkipAdminMutationAudit } from '../common/observability/admin-audit.decorator';
+import { AuthPersistenceService } from '../auth/auth-persistence.service';
+import { VivaAdminService } from '../integrations/viva/viva-admin.service';
+import { counter, evaluate, identify, Lookup, phone, products, uuid, validBody } from './checkout-policy';
+
+const hash = (id: string) =>
+  createHash('sha256')
+    .update('checkout-review/v1/' + id)
+    .digest('hex')
+    .slice(0, 16);
+const names = {
+  ra: 'РА',
+  friendship: 'Дружба 1 час',
+  'friendship-two-hours': 'Дружба 2 часа',
+  'ra-boost': 'РАбуста',
+  residency: 'Резидентство',
+  energy5: 'Энергия 5',
+};
+const reasons: Record<string, string> = {
+  hold: 'Ожидается подтверждение снятия резерва',
+  review: 'Срок прошёл, банк не подтвердил отказ',
+  'paid-review': 'Оплата без подтверждённой выдачи',
+  unknown: 'Не удалось сверить счёт',
+  pending: 'Обработка платежа',
+  active: 'Ожидание оплаты',
+  closed: 'Закрыт без оплаты',
+  paid: 'Оплачен, подписка выдана',
+};
+type Offer = keyof typeof names;
+interface Check extends Document {
+  _id: string;
+  offer: Offer;
+  state: string;
+  at: Date;
+  next: Date;
+  open: boolean;
+  started: Date;
+}
+const readOptions = { readConcern: { level: 'majority' as const }, maxTimeMS: 3000 };
+const enabled = () => process.env.SUBSCRIPTION_CHECKOUT_RECOVERY === 'true';
+const interval = 300_000;
+
+@Injectable()
+export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger('CheckoutRecovery');
+  private mongo?: MongoClient;
+  private running = false;
+  private timer?: NodeJS.Timeout;
+  private startup?: NodeJS.Timeout;
+  private lastScan?: Date;
+  private lastSuccess?: Date;
+  private discoveryCursor?: number;
+  private loadedHistory = false;
+  private inflight = 0;
+  private remaining = 0;
+  private second = -1;
+
+  constructor(
+    private readonly viva: VivaAdminService,
+    private readonly audit: AuthPersistenceService
+  ) {}
+  onModuleInit() {
+    if (!enabled()) return;
+    this.startup = setTimeout(() => void this.sweep(), 30_000);
+    this.timer = setInterval(() => void this.sweep(), interval);
+    this.startup.unref();
+    this.timer.unref();
+  }
+  async onModuleDestroy() {
+    clearTimeout(this.startup);
+    clearInterval(this.timer);
+    await this.mongo?.close();
+  }
+  private db() {
+    const uri = process.env.TOURNAMENTS_MONGODB_URI || process.env.MONGODB_URI;
+    if (!uri || (process.env.TOURNAMENTS_MONGODB_DB || 'games') !== 'games')
+      throw new ServiceUnavailableException();
+    this.mongo ??= new MongoClient(uri, {
+      serverSelectionTimeoutMS: 3000,
+      socketTimeoutMS: 8000,
+      maxPoolSize: 5,
+      retryWrites: false,
+    });
+    return this.mongo.db('games');
+  }
+  private queue(): Collection<Check> {
+    return this.db().collection<Check>('lk_checkout_review_v1');
+  }
+
+  private async profile(authorization: string) {
+    const url = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/profile';
+    const response = await fetch(url, {
+      headers: { Authorization: authorization, Accept: 'application/json' },
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(4500),
+    });
+    if (response.status !== 200 || response.url !== url) throw new UnauthorizedException();
+    const p = (await response.json()) as { id?: string; clientId?: string; phone?: string };
+    const id = p.id ?? p.clientId,
+      number = phone(p.phone);
+    if (!number || !uuid(id) || (p.clientId != null && p.clientId !== id)) throw new UnauthorizedException();
+    return { id, phone: number };
+  }
+
+  async status(auth: string, b: Lookup) {
+    if (!enabled()) throw new ServiceUnavailableException();
+    if (typeof auth !== 'string' || !/^Bearer [A-Za-z0-9._~-]{20,8000}$/.test(auth))
+      throw new UnauthorizedException();
+    const sec = Math.floor(Date.now() / 1000);
+    if (sec !== this.second) {
+      this.second = sec;
+      this.remaining = 6;
+    }
+    if (
+      !validBody(b) ||
+      (b.offer === 'friendship' && !b.paymentRef) ||
+      this.inflight >= 8 ||
+      this.remaining-- <= 0
+    )
+      return null;
+    this.inflight++;
+    try {
+      const deadline = Date.now() + 14000;
+      const actor = await this.profile(auth);
+      const ref = b.paymentRef;
+      let sale: Document | undefined;
+      if (ref) {
+        const matches = await this.db()
+          .collection('lk_tournament_subscription_sales')
+          .find({ paymentRef: ref }, readOptions)
+          .limit(2)
+          .toArray();
+        if (matches.length !== 1) return null;
+        sale = matches[0];
+        if (
+          sale.counterKey !== counter(b.offer) ||
+          sale.productId !== products[b.offer] ||
+          phone(sale.clientPhone) !== actor.phone ||
+          (sale.clientId != null && sale.clientId !== actor.id) ||
+          (b.transactionId && b.transactionId !== sale.transactionId)
+        )
+          return null;
+      }
+      const id = b.transactionId ?? sale?.transactionId;
+      if (!uuid(id)) return null;
+      const evidence = await this.viva.checkoutEvidence(id, deadline, actor.id);
+      const result = evaluate({ input: b, actor, sale, ...evidence });
+      if (!result || Date.now() > deadline) return null;
+      if (
+        result.state === 'closed' &&
+        sale &&
+        !ref?.startsWith('zero-') &&
+        (b.offer === 'friendship'
+          ? sale.status !== 'FAILED' ||
+            sale.paymentUrl !== null ||
+            sale.checkoutReset?.transactionId !== id ||
+            sale.checkoutReset?.state !== 'PROVIDER_EXPIRED_UNPAID'
+          : sale.status !== 'FAILED' && sale.paymentPolling?.status !== 'FAILED')
+      )
+        return null;
+      if (
+        sale &&
+        !(await this.db()
+          .collection('lk_tournament_subscription_sales')
+          .findOne({ _id: sale._id, $expr: { $eq: ['$$ROOT', { $literal: sale }] } }, readOptions))
+      )
+        return null;
+      // Only an authenticated, verified invoice may enter background follow-up.
+      if (['review', 'paid-review', 'pending', 'active'].includes(result.state)) await this.enqueue(id, b.offer);
+      return {
+        version: 1,
+        offer: b.offer,
+        ...(ref ? { paymentRef: ref } : {}),
+        ...result,
+        checkedAt: new Date().toISOString(),
+      };
+    } catch {
+      return null;
+    } finally {
+      this.inflight--;
+    }
+  }
+
+  private async enqueue(id: string, offer: Offer) {
+    if (!uuid(id)) return;
+    const now = new Date();
+    await this.queue().updateOne(
+      { _id: id },
+      { $setOnInsert: { offer, started: now, state: 'pending', open: true, at: now, next: now } },
+      { upsert: true, writeConcern: { w: 'majority' }, maxTimeMS: 3000 }
+    );
+  }
+
+  private async inspect(row: Check) {
+    let state = 'unknown';
+    let historical = false;
+    try {
+      const info = await this.viva.checkoutEvidence(row._id, Date.now() + 11000);
+      const result = evaluate({
+        input: { version: 1, offer: row.offer, transactionId: row._id, resume: false },
+        actor: identify(info.transaction),
+        ...info,
+      });
+      historical = Date.parse(String(info.transaction.createDate)) < Date.now() - 86400000;
+      if (result) state = result.state;
+      if (state === 'closed' && row.offer === 'friendship') {
+        const sales = await this.db()
+          .collection('lk_tournament_subscription_sales')
+          .find({ transactionId: row._id }, readOptions)
+          .limit(2)
+          .toArray();
+        const sale = sales[0];
+        if (
+          sales.length > 1 ||
+          (sale &&
+            (sale.monthlyCustody ||
+              sale.hubLk1Sale ||
+              sale.inventoryLedgerSchemaVersion ||
+              sale.counterKey !== 'friendship' ||
+              sale.productId !== products.friendship ||
+              sale.status !== 'FAILED' ||
+              sale.checkoutReset?.state !== 'PROVIDER_EXPIRED_UNPAID' ||
+              sale.checkoutReset?.transactionId !== row._id ||
+              sale.paymentUrl !== null))
+        )
+          state = 'hold';
+      }
+    } catch {
+      state = 'unknown'; // A timeout reading a reservation is never proof of its release.
+    }
+    const now = new Date(),
+      open = !['paid', 'closed'].includes(state);
+    const alert = open && !['active', 'pending'].includes(state);
+    // Closed links are checked once more for late settlement. No second charge or entitlement write.
+    const ms =
+      state === 'closed'
+        ? 3600000
+        : state === 'paid'
+          ? 86400000
+          : state === 'review' && historical
+            ? 3600000
+            : interval - 10000;
+    const result = await this.queue().updateOne(
+      { _id: row._id, at: row.at, state: row.state },
+      { $set: { state, at: now, open, next: new Date(+now + ms) } },
+      { writeConcern: { w: 'majority' }, maxTimeMS: 3000 }
+    );
+    if (
+      result.modifiedCount === 1 &&
+      state !== row.state &&
+      (alert || ['paid-review', 'review', 'unknown', 'hold'].includes(row.state))
+    ) {
+      await this.audit.appendAudit({
+        id: randomUUID(),
+        at: now.toISOString(),
+        action: reasons[state],
+        actor: { id: 'checkout-monitor', title: 'Сверка счетов' },
+        targetType: 'RESOURCE',
+        targetId: hash(row._id),
+        targetLabel: names[row.offer] + ' · ' + hash(row._id),
+      });
+    }
+  }
+
+  private async discoverLegacy() {
+    // Limit automatic historical reconciliation to the current storefront inventories.
+    const rows = await this.db()
+      .collection('lk_tournament_subscription_sales')
+      .find(
+        {
+          status: 'PAYMENT_PENDING',
+          inventoryId: { $in: ['ab_leto_20260910_epoch_friendship', 'ab_leto_20260910_epoch_ra'] },
+        },
+        { ...readOptions, projection: { transactionId: 1, productId: 1, counterKey: 1 } }
+      )
+      .limit(1001)
+      .toArray();
+    if (rows.length > 1000) throw new Error('CHECKOUT_HISTORY_LIMIT');
+    for (const row of rows) {
+      if (
+        (row.counterKey === 'friendship' || row.counterKey === 'ra') &&
+        row.productId === products[row.counterKey as Offer]
+      )
+        await this.enqueue(row.transactionId, row.counterKey);
+    }
+    this.loadedHistory = true;
+  }
+
+  async sweep() {
+    if (this.running || !enabled()) return;
+    this.running = true;
+    const now = Date.now(),
+      deadline = now + 200000;
+    this.lastScan = new Date(now);
+    let checked = 0,
+      discovery = false;
+    try {
+      const queue = this.queue();
+      try {
+        const since = this.discoveryCursor ? this.discoveryCursor - interval : now - 86400000;
+        const recent = await this.viva.recentCheckoutIds(since, now + 70000, Object.values(products));
+        for (const [id, product] of recent) {
+          const key = (Object.keys(products) as Offer[]).find((k) => products[k] === product);
+          if (key) await this.enqueue(id, key);
+        }
+        this.discoveryCursor = now;
+        if (!this.loadedHistory) await this.discoverLegacy();
+        discovery = true;
+      } catch {
+        this.logger.warn('CHECKOUT_DISCOVERY_INCOMPLETE');
+      }
+      const rows = await queue
+        .find(
+          {
+            next: { $lte: new Date() },
+            $or: [{ open: true }, { state: 'closed', started: { $gte: new Date(now - 86400000) } }],
+          },
+          readOptions
+        )
+        .sort({ next: 1 })
+        .limit(76)
+        .toArray();
+      for (const row of rows.slice(0, 75)) {
+        if (Date.now() > deadline) break;
+        await this.inspect(row);
+        checked++;
+      }
+      if (discovery && checked === rows.length && rows.length <= 75) this.lastSuccess = new Date(now);
+      this.logger.log(JSON.stringify({ type: 'checkout_review', checked, discovery }));
+    } catch {
+      this.logger.warn('CHECKOUT_SWEEP_INCOMPLETE');
+    } finally {
+      this.running = false;
+    }
+  }
+
+  async problems() {
+    if (!enabled()) throw new ServiceUnavailableException();
+    const rows = await this.queue()
+      .find(
+        { open: true, $or: [{ state: { $ne: 'active' } }, { next: { $lt: new Date(Date.now() - interval) } }] },
+        readOptions
+      )
+      .sort({ at: -1 })
+      .limit(501)
+      .toArray();
+    return {
+      lastScan: this.lastScan ?? null,
+      lastSuccess: this.lastSuccess ?? null,
+      truncated: rows.length > 500,
+      rows: rows.slice(0, 500).map((r) => ({
+        key: hash(r._id),
+        name: names[r.offer],
+        reason: r.state === 'active' ? 'Проверка задерживается' : reasons[r.state] || reasons.unknown,
+        checkedAt: r.at,
+      })),
+    };
+  }
+}
+
+@Controller('subscriptions')
+export class CheckoutController {
+  constructor(private readonly service: CheckoutRecovery) {}
+  @Post('checkout-status')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @SkipAdminMutationAudit()
+  async status(@Headers('authorization') auth: string, @Body() body: unknown) {
+    if (!validBody(body)) return { state: 'unavailable' };
+    return (await this.service.status(auth, body)) ?? { state: 'unavailable' };
+  }
+
+  @Get('checkout-review')
+  @CurrentAdminSession()
+  @Permissions('subscriptions:analytics:read')
+  @Header('Cache-Control', 'private, no-store')
+  problems(@CurrentUser() user: RequestUser) {
+    if (
+      !user ||
+      user.authSource !== 'token' ||
+      user.storedRightsConfirmed === false ||
+      getStationScopeForPermission(user, 'subscriptions:analytics:read') !== null
+    )
+      throw new ForbiddenException();
+    return this.service.problems();
+  }
+}

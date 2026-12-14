@@ -9418,6 +9418,7 @@
       deleteAdminRole: function (roleId) {
         return request('/auth/roles/' + encodeURIComponent(roleId), 'DELETE');
       },
+      getCheckoutReview: function () { return request('/subscriptions/checkout-review', 'GET'); },
       getAdminAudit: function (query) {
         var params = new URLSearchParams();
         if (query && query.actorId) params.set('actorId', String(query.actorId));
@@ -10883,7 +10884,7 @@
       '<section class="phab-subscriptions-card"><h3>Сохранённые программы</h3><div class="phab-subscriptions-note">Тестовая ссылка не списывает деньги, не вызывает Viva и не выпускает клиентскую подписку.</div><div class="phab-subscriptions-list" data-subscription-programs-list></div></section></div>' +
       '<div class="phab-subscriptions-panel phab-admin-hidden" data-subscriptions-panel="resident"><div data-resident-rules></div></div>' +
       '<div class="phab-subscriptions-panel phab-admin-hidden" data-subscriptions-panel="instances"><section class="phab-subscriptions-card"><h3>Список подписок</h3><div class="phab-subscriptions-unavailable"><strong>Источник экземпляров пока не подключён.</strong><br>Раздел не показывает фиктивный пустой список: синхронизация Viva productId → clientSubscriptionId, состояние оплаты и pinned policy требуют проверенного provider-контракта. До этого freeze, revoke, refund и ручное изменение остатка отключены.</div></section></div>' +
-      '<div class="phab-subscriptions-panel phab-admin-hidden" data-subscriptions-panel="analytics"><section class="phab-subscriptions-card"><h3>Аналитика подписок</h3><div class="phab-subscriptions-unavailable"><strong>Метрики недоступны до подключения append-only ledger.</strong><br>Активные подписки, непродление 7/14/21/30 дней, новые и продлившие клиенты, посещения, LTV, загрузка слотов, ёмкость овердрафта, выручка и возвраты будут показываться только из сверенного источника. Отсутствующие данные обозначаются «недоступно», а не нулём.</div></section></div>';
+      '<div class="phab-subscriptions-panel phab-admin-hidden" data-subscriptions-panel="analytics"><section class="phab-subscriptions-card phab-admin-hidden" data-checkout-review aria-live="polite"></section><section class="phab-subscriptions-card"><h3>Аналитика подписок</h3><div class="phab-subscriptions-unavailable"><strong>Метрики недоступны до подключения append-only ledger.</strong><br>Активные подписки, непродление 7/14/21/30 дней, новые и продлившие клиенты, посещения, LTV, загрузка слотов, ёмкость овердрафта, выручка и возвраты будут показываться только из сверенного источника. Отсутствующие данные обозначаются «недоступно», а не нулём.</div></section></div>';
     content.appendChild(subscriptionsSection);
     var subscriptionSectionTabButtons = Array.prototype.slice.call(subscriptionsSection.querySelectorAll('[data-subscriptions-tab]'));
     var subscriptionSectionPanels = Array.prototype.slice.call(subscriptionsSection.querySelectorAll('[data-subscriptions-panel]'));
@@ -41126,10 +41127,52 @@
       setValue('attribution-tag', analytics.attributionTag);
     }
 
+    var reviewGeneration = 0;
+    async function showCheckoutReview() {
+      var panel = dom.subscriptionSectionPanels.find(function (p) { return p.dataset.subscriptionsPanel === 'analytics'; });
+      var box = panel && panel.querySelector('[data-checkout-review]');
+      if (!box) return;
+      var generation = ++reviewGeneration;
+      clearNode(box);
+      var allowed = hasGlobalPermission(cfg, 'subscriptions:analytics:read');
+      box.classList.toggle('phab-admin-hidden', !allowed);
+      if (!allowed) return;
+      function add(tag, text) {
+        var node = document.createElement(tag);
+        node.textContent = text;
+        box.appendChild(node);
+        return node;
+      }
+      add('h3', 'Счета, требующие проверки');
+      var status = add('p', 'Проверяем состояние счетов…');
+      try {
+        var data = await api.getCheckoutReview();
+        if (generation !== reviewGeneration || !hasGlobalPermission(cfg, 'subscriptions:analytics:read')) return;
+        if (!data || !Array.isArray(data.rows)) throw new Error();
+        var last = data.lastSuccess ? formatDateTimeFull(data.lastSuccess) : 'ожидается первая сверка';
+        status.textContent = 'Последняя успешная загрузка — ' + last + '. ' +
+          (data.rows.length ? (data.truncated ? 'Показаны первые 500 счетов.' : 'Требуют проверки — ' + data.rows.length)
+            : data.lastSuccess ? 'Нет открытых вопросов.' : '');
+        if (data.lastScan && data.lastScan !== data.lastSuccess) add('p', 'Последняя загрузка не завершена. Показаны сохранённые данные.');
+        data.rows.forEach(function (row) {
+          add('p', row.name + ' · ' + row.reason + ' · ' + formatDateTimeFull(row.checkedAt) + ' · ' + row.key);
+        });
+      } catch {
+        if (generation === reviewGeneration) status.textContent = 'Не удалось загрузить список счетов.';
+      }
+      if (generation !== reviewGeneration) return;
+      var reload = add('button', 'Обновить список');
+      reload.type = 'button';
+      reload.className = 'phab-admin-btn';
+      reload.addEventListener('click', showCheckoutReview);
+    }
+
     function setSubscriptionsSection(section) {
       var available = subscriptionSectionAvailability();
       var nextSection = available[section] ? section : firstAvailableSubscriptionSection();
       state.subscriptions.activeSection = nextSection;
+      if (nextSection === 'analytics') void showCheckoutReview();
+      else reviewGeneration++;
       dom.subscriptionSectionTabButtons.forEach(function (item) {
         var key = String(item.dataset.subscriptionsTab || '');
         item.classList.toggle('phab-admin-hidden', !available[key]);
