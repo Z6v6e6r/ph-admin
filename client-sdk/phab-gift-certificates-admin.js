@@ -121,6 +121,15 @@
     };
   }
 
+  function artworkCode(format, denomination) {
+    if (!format) return 'PhuL02-ABC123';
+    var amountMinor = denomination ? denomination.amountMinor : 500000;
+    var rubles = Math.floor(amountMinor / 100);
+    var kopecks = amountMinor % 100;
+    var amount = kopecks === 0 ? String(rubles) : rubles + '.' + String(kopecks).padStart(2, '0');
+    return format.prefix + '-' + amount + '-A1-_.*9Z';
+  }
+
   function toInput(view) {
     return {
       title: view.title,
@@ -129,6 +138,7 @@
       availableTo: view.availableTo || null,
       flowSteps: Array.isArray(view.flowSteps) ? view.flowSteps.slice() : [],
       policy: Object.assign({}, view.policy),
+      codeFormat: view.codeFormat ? { prefix: view.codeFormat.prefix } : view.codeFormat,
       designs: (view.designs || []).map(function (item) {
         return {
           key: item.key,
@@ -381,6 +391,9 @@
       if (catalog.policy.validityStart === 'ACTIVATION' && !catalog.policy.activationDeadlineDays) {
         issues.push('Укажите срок активации.');
       }
+      if (catalog.codeFormat && !/^[A-Za-z]{2,8}$/.test(catalog.codeFormat.prefix)) {
+        issues.push('Для префикса кода укажите от 2 до 8 латинских букв.');
+      }
       return issues;
     }
 
@@ -458,7 +471,7 @@
         '<label class="phab-gift-field">Код · Y, %<input type="number" min="0" max="100" step="0.1" value="' + Number(item.codeYPercent) + '" data-design-field="codeYPercent"></label>' +
         '<label class="phab-gift-field">Номинал · X, %<input type="number" min="0" max="100" step="0.1" value="' + Number(item.amountXPercent) + '" data-design-field="amountXPercent"></label>' +
         '<label class="phab-gift-field">Номинал · Y, %<input type="number" min="0" max="100" step="0.1" value="' + Number(item.amountYPercent) + '" data-design-field="amountYPercent"></label>' +
-        '</div><div style="margin-top:16px"><div class="phab-gift-card-head"><div><h3>Положение на фоне</h3><p>Координаты отсчитываются от левого верхнего угла.</p></div></div><div class="phab-gift-certificate"' + artworkStyle + '><span class="phab-gift-certificate-code" data-gift-overlay="code" style="left:' + Number(item.codeXPercent) + '%;top:' + Number(item.codeYPercent) + '%;bottom:auto">FM15-NI*KZ4</span><span class="phab-gift-certificate-amount" data-gift-overlay="amount" style="' + artworkAmountStyle(item, amount) + '">' + escapeHtml(amount) + '</span></div></div><div class="phab-gift-actions">' +
+        '</div><div style="margin-top:16px"><div class="phab-gift-card-head"><div><h3>Положение на фоне</h3><p>Координаты отсчитываются от левого верхнего угла.</p></div></div><div class="phab-gift-certificate"' + artworkStyle + '><span class="phab-gift-certificate-code" data-gift-overlay="code" style="left:' + Number(item.codeXPercent) + '%;top:' + Number(item.codeYPercent) + '%;bottom:auto">' + escapeHtml(artworkCode(state.catalog.codeFormat, denomination)) + '</span><span class="phab-gift-certificate-amount" data-gift-overlay="amount" style="' + artworkAmountStyle(item, amount) + '">' + escapeHtml(amount) + '</span></div></div><div class="phab-gift-actions">' +
         '<label class="phab-gift-check"><input type="checkbox" data-design-field="active"' + (item.active ? ' checked' : '') + '>Активен</label>' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-remove-design="' + index + '">Удалить</button>' +
         '</div></article>';
@@ -781,6 +794,7 @@
         ? ' style="background-image:url(&quot;' + escapeHtml(mediaUrl(previewDesign.imageUrl)) + '&quot;)"'
         : '';
       var previewAmount = artworkAmount(previewDenomination);
+      var previewCode = artworkCode(catalog.codeFormat, previewDenomination);
       var previewCodeStyle = previewDesign ? ' style="left:' + Number(previewDesign.codeXPercent) + '%;top:' + Number(previewDesign.codeYPercent) + '%;bottom:auto"' : '';
       var previewAmountStyle = previewDesign ? ' style="' + artworkAmountStyle(previewDesign, previewAmount) + '"' : ' hidden';
       var action = !access.manage ? '' : state.view === 'designs'
@@ -804,6 +818,14 @@
           '<label class="phab-gift-field">Доступен с · ISO 8601<input value="' + escapeHtml(catalog.availableFrom || '') + '" placeholder="Без ограничения" data-gift-field="availableFrom"></label>' +
           '<label class="phab-gift-field">Доступен до · ISO 8601<input value="' + escapeHtml(catalog.availableTo || '') + '" placeholder="Без ограничения" data-gift-field="availableTo"></label>' +
           '<label class="phab-gift-check phab-gift-wide"><input type="checkbox" data-gift-field="publicEnabled"' + (catalog.publicEnabled ? ' checked' : '') + '>Показывать опубликованную версию на витрине</label></div></section>' +
+          '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Формат кода сертификата</h3><p>Применяется к заказам из опубликованной версии каталога.</p></div></div>' +
+          '<div class="phab-gift-grid"><label class="phab-gift-field">Формат<select data-gift-code-format>' +
+          '<option value="short"' + (!catalog.codeFormat ? ' selected' : '') + '>Короткий</option>' +
+          '<option value="amount"' + (catalog.codeFormat ? ' selected' : '') + '>Префикс, номинал и восемь символов</option></select></label>' +
+          (catalog.codeFormat ? '<label class="phab-gift-field">Префикс<input maxlength="8" pattern="[A-Za-z]{2,8}" spellcheck="false" autocapitalize="off" value="' + escapeHtml(catalog.codeFormat.prefix) + '" data-gift-code-prefix></label>' : '') +
+          '<p class="phab-gift-wide">Пример: <output data-gift-code-example>' + escapeHtml(previewCode) + '</output></p>' +
+          (catalog.codeFormat ? '<p class="phab-gift-wide">Латинские буквы, цифры и знаки - _ . *. На каждый номинал доступно 6 553 600 000 000 комбинаций.</p>' : '') +
+          '</div></section>' +
           '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Срок действия и доставка</h3><p>Правило фиксируется в версии каталога и сертификате.</p></div></div>' +
           '<div class="phab-gift-grid"><label class="phab-gift-field">Отсчёт срока<select data-policy-field="validityStart"><option value="ISSUE"' + (catalog.policy.validityStart === 'ISSUE' ? ' selected' : '') + '>С момента оплаты</option><option value="ACTIVATION"' + (catalog.policy.validityStart === 'ACTIVATION' ? ' selected' : '') + '>С момента активации</option></select></label>' +
           '<label class="phab-gift-field">Срок действия, дней<input type="number" min="1" max="3650" value="' + Number(catalog.policy.validityDays) + '" data-policy-field="validityDays"></label>' +
@@ -831,7 +853,7 @@
         (access.manage ? '<button class="phab-gift-btn secondary" type="button" data-gift-save>Сохранить черновик</button>' : '') +
         (access.publish ? '<button class="phab-gift-btn" type="button" data-gift-publish>Опубликовать</button>' : '') +
         '</div></footer>' : '') +
-        (state.previewOpen ? '<div class="phab-gift-modal" data-gift-close-preview><section class="phab-gift-modal-card" role="dialog" aria-modal="true" aria-label="Предпросмотр сертификата"><div class="phab-gift-card-head"><div><h3>Первая страница сертификата</h3><p>На готовый дизайн наносятся только код и номинал по координатам выбранного фона.</p></div><button class="phab-gift-btn secondary" type="button" data-gift-close-preview>Закрыть</button></div><div class="phab-gift-certificate"' + previewStyle + '><span class="phab-gift-certificate-code"' + previewCodeStyle + '>FM15-NI*KZ4</span><span class="phab-gift-certificate-amount"' + previewAmountStyle + '>' + escapeHtml(previewAmount) + '</span></div></section></div>' : '') +
+        (state.previewOpen ? '<div class="phab-gift-modal" data-gift-close-preview><section class="phab-gift-modal-card" role="dialog" aria-modal="true" aria-label="Предпросмотр сертификата"><div class="phab-gift-card-head"><div><h3>Первая страница сертификата</h3><p>На готовый дизайн наносятся только код и номинал по координатам выбранного фона.</p></div><button class="phab-gift-btn secondary" type="button" data-gift-close-preview>Закрыть</button></div><div class="phab-gift-certificate"' + previewStyle + '><span class="phab-gift-certificate-code"' + previewCodeStyle + '>' + escapeHtml(previewCode) + '</span><span class="phab-gift-certificate-amount"' + previewAmountStyle + '>' + escapeHtml(previewAmount) + '</span></div></section></div>' : '') +
         '</div>';
       if (!access.manage) {
         section.querySelectorAll('input:not([data-gift-search]), select, [data-gift-remove-design], [data-gift-remove-denomination]').forEach(function (control) {
@@ -897,6 +919,19 @@
           state.catalog[field] = element.type === 'checkbox' ? element.checked : (String(element.value || '').trim() || null);
           markDirty();
         });
+      });
+      var codeFormat = section.querySelector('[data-gift-code-format]');
+      if (codeFormat) codeFormat.addEventListener('change', function () {
+        state.catalog.codeFormat = codeFormat.value === 'amount' ? { prefix: 'PhuB' } : null;
+        markDirty();
+        renderEditor();
+      });
+      var codePrefix = section.querySelector('[data-gift-code-prefix]');
+      if (codePrefix) codePrefix.addEventListener('input', function () {
+        state.catalog.codeFormat.prefix = codePrefix.value;
+        var denomination = state.catalog.denominations.find(function (item) { return item.active; }) || state.catalog.denominations[0];
+        section.querySelector('[data-gift-code-example]').textContent = artworkCode(state.catalog.codeFormat, denomination);
+        markDirty();
       });
       Array.prototype.slice.call(section.querySelectorAll('[data-policy-field]')).forEach(function (element) {
         element.addEventListener('change', function () {
