@@ -5,7 +5,7 @@ import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { approvedLegacyZeroBindings, legacyZeroBindingDigest, residencyLegacyZeroReplacementAdmitted,
-  residencyPublicPaymentAdmitted } from './residency-admission-control';
+  residencyPublicPaymentAdmitted, ZeroReplacementTarget } from './residency-admission-control';
 import { RESIDENCY_FPR_EVENT_TYPES, RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
 import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
@@ -53,11 +53,13 @@ function hasConfirmedResidencyCard(transaction: Record<string, unknown>): boolea
     && card.declineReason == null && card.declineOutcome == null && card.declineMessage == null;
 }
 
-function hasConfirmedZeroReplacementEvidence(transaction: Record<string, unknown>): boolean {
+function hasConfirmedZeroReplacementEvidence(transaction: Record<string, unknown>, legacyRead = false): boolean {
   const { products, paymentLegs, deposit, cardPaymentInfo, acquiringRrnCode, acquiringAuthCode, organization } = transaction;
-  if (!Array.isArray(products) || products.length !== 1 || products[0]?.type !== 'SUBSCRIPTION'
-    || !Number.isSafeInteger(products[0].cost) || products[0].cost <= 0
-    || !Array.isArray(paymentLegs) || paymentLegs.length !== 0 || (deposit != null && deposit !== 0)
+  if (!Array.isArray(products) || products.length !== 1 || !products[0]
+    || (products[0].type !== 'SUBSCRIPTION' && !(legacyRead && products[0].type === undefined))
+    || !Number.isSafeInteger(products[0].cost) || products[0].cost < (legacyRead ? 0 : 1)
+    || (!(legacyRead && paymentLegs === undefined) && (!Array.isArray(paymentLegs) || paymentLegs.length !== 0))
+    || (deposit != null && deposit !== 0)
     || cardPaymentInfo != null || acquiringRrnCode != null || acquiringAuthCode != null
     || (organization != null && (typeof organization !== 'object' || Array.isArray(organization)))) return false;
   const organizationCurrency = (organization as Record<string, unknown> | null | undefined)?.currency;
@@ -200,6 +202,30 @@ export class ResidencyProviderSyncService {
     if (!readback) return this.activateExact(actor, dto);
     const exists = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, dto.clientSubscriptionId);
     return this.activationProof(actor, dto, exists);
+  }
+
+  async reconcileZeroReplacement(target: ZeroReplacementTarget) {
+    const { providerClientId, clientSubscriptionId, previousClientSubscriptionId } = target;
+    const actor = this.identity.residencyBackgroundIdentity(providerClientId);
+    const { studioId } = this.readConfig();
+    const deadline = Date.now() + 16_000;
+    const previous = await this.repository.read(actor.tenantId, previousClientSubscriptionId, deadline);
+    if (!previous || previous.providerClientId !== providerClientId || previous.facts.purchaseAmountMinor !== 0
+      || previous.clientSubscriptionId !== previousClientSubscriptionId || previousClientSubscriptionId === clientSubscriptionId) {
+      residencyFailure('REPLACEMENT_PREDECESSOR');
+    }
+    const old = await this.readEvidence(actor, previousClientSubscriptionId, studioId, deadline, false, true);
+    if ((old.source.transaction.transactionUuid != null && old.source.transaction.transactionUuid !== old.facts.transactionId)
+      || old.facts.providerStatus !== 'REFUNDED' || old.facts.paymentStatus !== 'REFUND'
+      || old.facts.denialReason !== 'REFUND_OR_PENDING_REFUND' || old.facts.transactionId !== previous.facts.transactionId
+      || old.facts.purchaseAmountMinor !== 0) residencyFailure('REPLACEMENT_PREDECESSOR');
+    const current = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline, false, true);
+    if (!current.facts.eligible || current.facts.purchaseAmountMinor !== 0
+      || current.source.transaction.sum !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+      || !hasConfirmedZeroReplacementEvidence(current.source.transaction)
+      || current.facts.transactionId === old.facts.transactionId
+      || Date.parse(current.facts.purchasedAt) <= Date.parse(old.facts.purchasedAt)) residencyFailure('REPLACEMENT_INVALID');
+    await this.readLegacyZeroProof(actor, current, deadline, target);
   }
 
   async reconcilePublicPayment(dto: ResidencyWorkerActivationDto, activate: boolean) {
@@ -444,12 +470,13 @@ export class ResidencyProviderSyncService {
 
   private async readLegacyZeroProof(
     actor: SubscriptionRuntimeIdentity, evidence: Awaited<ReturnType<ResidencyProviderSyncService['readEvidence']>>,
-    deadline: number, allowReplacement = false
+    deadline: number, allowReplacement: boolean | ZeroReplacementTarget = false
   ) {
     const { source, facts } = evidence;
     const reject = () => new ConflictException({ code: 'RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH' });
     const allowed = approvedLegacyZeroBindings();
-    if (source.transaction.paymentMethod !== 'NO_PAYMENT' || !allowed.length) throw reject();
+    if (source.transaction.paymentMethod !== 'NO_PAYMENT' || !allowed.length
+      || (source.transaction.transactionUuid != null && source.transaction.transactionUuid !== facts.transactionId)) throw reject();
     let snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
     const { publication, binding } = this.bindPurchase(snapshot, facts);
     const { tenantId, providerClientId, clientRefHash } = actor;
@@ -460,13 +487,17 @@ export class ResidencyProviderSyncService {
     let stored = await withinResidencyDeadline(readStored, deadline);
     if (!stored && allowReplacement && hasConfirmedZeroReplacementEvidence(source.transaction)) {
       const observation = this.buildObservation(actor, evidence, snapshot, binding);
-      if (await withinResidencyDeadline(() => residencyLegacyZeroReplacementAdmitted(observation), deadline)) {
-        await this.repository.persist(snapshot, observation, deadline, false, 'legacy-zero-replacement');
+      const auto = typeof allowReplacement === 'object' ? allowReplacement : undefined;
+      if (await withinResidencyDeadline(() => residencyLegacyZeroReplacementAdmitted(observation, auto), deadline)) {
+        await this.repository.persist(snapshot, observation, deadline, false,
+          auto ?? 'legacy-zero-replacement');
         snapshot = await withinResidencyDeadline(() => this.repository.binding(tenantId, deadline), deadline);
         if (!isDeepStrictEqual(binding, this.bindPurchase(snapshot, facts).binding)) residencyFailure('BINDING_CHANGED');
         stored = await withinResidencyDeadline(readStored, deadline);
       }
     }
+    // Older zero-cost lines may omit type and paymentLegs. Explicit funding conflicts still deny replay.
+    if (!hasConfirmedZeroReplacementEvidence(source.transaction, true)) throw reject();
     if (!stored || stored.schemaVersion !== 1 || stored.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
       || stored.tenantId !== tenantId || stored.providerClientId !== providerClientId || stored.clientRefHash !== clientRefHash
       || stored.clientSubscriptionId !== clientSubscriptionId || stored.subscriptionInstanceId !== residencyInstanceId(tenantId, clientSubscriptionId)

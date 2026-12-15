@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { compileFunction } from 'node:vm';
 import { Db, MongoClient, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
-import { legacyZeroBindingDigest, residencyAdmissionOpen, residencyAutoactivationOrderFingerprint, residencyPaidRecoveryFingerprint,
+import { legacyZeroBindingDigest, pendingZeroReplacement, residencyAdmissionOpen, residencyAutoactivationOrderFingerprint, residencyPaidRecoveryFingerprint,
   residencyPublicPaymentAdmitted, residentDayEventAdmissionOpen } from '../src/subscriptions/residency-admission-control';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { ResidencyObservationRepository } from '../src/subscriptions/residency-observation.repository';
@@ -867,6 +867,86 @@ async function main() {
     await assert.rejects(refreshZero(), httpError('RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND'));
     assert.equal((await read(zero))?.facts.eligible, false);
 
+    const replacement = fixturePayment(Date.now() - 1000, zero.ids.providerClientId);
+    Object.assign(replacement.transaction, { paymentMethod: 'NO_PAYMENT', toPay: 0, discount: 79000,
+      paymentLegs: [], cardPaymentInfo: null });
+    replacement.transaction.products[0].discount = 79000;
+    Object.assign(replacement.subscription, { status: 'NEW', activationDate: null });
+    fixtures.push(replacement);
+    const freshFacts = normalizeResidencyProviderFacts({ ...replacement, ...replacement.ids,
+      observedAt: new Date().toISOString() });
+    const freshDigest = legacyZeroBindingDigest({ ...replacement.ids, tenantId: actor.tenantId }, freshFacts, zeroSaved.binding);
+    const auto = { version: 2, mode: 'autoactivate-zero-replacement', purchases: [freshDigest],
+      providerClientId: replacement.ids.providerClientId, clientSubscriptionId: replacement.ids.clientSubscriptionId,
+      previousClientSubscriptionId: zero.ids.clientSubscriptionId };
+    const preview = () => buyerRefresh(zeroBearer, replacement);
+    await writeZero(auto);
+    assert.equal(await pendingZeroReplacement(), null, 'unlisted replacement');
+    process.env.SUBSCRIPTIONS_RESIDENCY_LEGACY_ZERO_BINDINGS = freshDigest;
+    await writeZero({ purchases: [freshDigest] });
+    assert.equal(await pendingZeroReplacement(), null, 'v1 does not authorize the worker');
+    await assert.rejects(preview(), exactAmountError, 'v1 cannot admit NEW');
+    for (const invalid of [{ expiresAt: zeroGrant.issuedAt }, { extra: true }, { tenantId: randomUUID() },
+      { previousClientSubscriptionId: auto.clientSubscriptionId }, { purchases: [freshDigest, freshDigest] }]) {
+      await writeZero({ ...auto, ...invalid });
+      assert.equal(await pendingZeroReplacement(), null);
+    }
+    await writeZero(auto);
+    const target = await pendingZeroReplacement();
+    assert.ok(target);
+    await setAuto(commercial);
+    await assert.rejects(service.reconcileZeroReplacement(target), httpError('RESIDENCY_SYNC_REPLACEMENT_PREDECESSOR'));
+    Object.assign(zero.subscription, { status: 'REFUNDED' });
+    Object.assign(zero.transaction, { status: 'REFUND' });
+    await publishControl('stop\n');
+    await assert.rejects(service.reconcileZeroReplacement(target), exactAmountError);
+    await setAuto(continuous);
+    await writeZero({ ...auto, previousClientSubscriptionId: randomUUID() });
+    await assert.rejects(service.reconcileZeroReplacement(target), exactAmountError, 'grant changed during read');
+    await writeZero(auto);
+    await assert.rejects(preview(), exactAmountError, 'buyer cannot use the background grant');
+    for (const patch of [{ holdUntil: new Date().toISOString() }, { status: 'EXPIRED' }, { refunded: true }]) {
+      const original = replacement.subscription;
+      replacement.subscription = { ...original, ...patch };
+      await assert.rejects(service.reconcileZeroReplacement(target), httpError('RESIDENCY_SYNC_REPLACEMENT_INVALID'));
+      replacement.subscription = original;
+    }
+    transactionDetail = tx => tx === replacement.transaction ? { ...tx, deposit: 1 } : tx;
+    await assert.rejects(service.reconcileZeroReplacement(target), httpError('RESIDENCY_SYNC_REPLACEMENT_INVALID'));
+    transactionDetail = undefined;
+    await observations.insertOne({ tenantId: actor.tenantId, clientSubscriptionId: conflictingId,
+      subscriptionInstanceId: conflictingId, providerClientId: auto.providerClientId,
+      facts: { eligible: true, activeTo: replacement.subscription.expirationDate } });
+    await assert.rejects(service.reconcileZeroReplacement(target), httpError('RESIDENCY_SYNC_OBSERVATION_CHANGED'));
+    await observations.deleteOne({ clientSubscriptionId: conflictingId });
+    const isolated = new ResidencyPublicPaymentWorker(Object.assign(Object.create(viva), {
+      scanResidencyTransactions: async () => []
+    }), service);
+    const runZero = (activate: boolean) => isolated.runCycle({ studios: 1, studioId: fixtureStudio, graceMinutes: 5, activate });
+    await runZero(false);
+    assert.equal(await read(replacement), null);
+    const beforeAuto = await revisions();
+    const [counts] = await Promise.all([runZero(true), runZero(true)]);
+    assert.equal(counts.confirmedPayments, 0);
+    assert.equal(counts.activated, 0);
+    const imported = await read(replacement);
+    assert.ok(imported);
+    assert.equal(imported.facts.providerStatus, 'NEW');
+    assert.equal(imported.facts.activeFrom, replacement.transaction.paymentDate);
+    assert.equal(imported.facts.activeTo, replacement.subscription.expirationDate);
+    assert.equal((await preview()).context.subscriptionInstanceId, imported.subscriptionInstanceId);
+    for (const conflict of [{ deposit: 1 }, { paymentLegs: [{ amountKopecks: 1 }] }, { transactionUuid: randomUUID() }]) {
+      transactionDetail = tx => tx === replacement.transaction ? { ...tx, ...conflict } : tx;
+      await assert.rejects(preview(), exactAmountError, 'conflicting funding on replay');
+    }
+    transactionDetail = undefined;
+    Object.assign(replacement.subscription, { status: 'ACTIVE', activationDate: new Date().toISOString() });
+    await Promise.all([runZero(true), service.reconcileZeroReplacement(target), preview()]);
+    assert.deepEqual(await revisions(), { mapping: beforeAuto.mapping + 1, count: beforeAuto.count + 1 });
+    assert.deepEqual(await read(replacement), imported);
+    await rm(zeroFile);
+    assert.equal((await preview()).context.subscriptionInstanceId, imported.subscriptionInstanceId);
+
     const newPayment = fixturePayment(Date.now() - 1000);
     fixtures.push(newPayment);
     const newOrder = () => service.reconcilePublicPayment(newPayment.ids, true);
@@ -890,7 +970,7 @@ async function main() {
         buyerReadbackWithLegacyFlag: true, durableRefund: true },
       historical: { exactCardAndDeposit: true, originalTerm: true, ordinaryAutoactivationPreserved: true,
         stopRevokes: true, refundExcluded: true, replayIdempotent: true },
-      zeroReplacement: { exactOwnerAndGrant: true, originalTerm: true, singleObservation: true,
+      zeroReplacement: { backgroundNew: true, activeReplay: true, exactOwnerAndGrant: true, originalTerm: true, singleObservation: true,
         refundExcluded: true, groupDiscountPercent: 50, groupQuoteMinor: replacementQuote },
       quote: consumer ? { graphSha256: consumer.graphSha256, routerSha256: consumer.routerSha256,
         finalSha256: consumer.finalSha256, game: 86420, group: 61729, base: 123457 } : 'GRAPH_NOT_SUPPLIED' }));

@@ -453,6 +453,15 @@ async function testExactPublicPaymentGuard() {
       cases += 1;
     }
 
+    const legacy = structuredClone(purchases[0]);
+    delete legacy.transaction.products[0].type;
+    legacy.transaction.products[0].cost = legacy.transaction.products[0].discount = 0;
+    legacy.transaction.sum = legacy.transaction.discount = 0;
+    const legacyReplay = await run(legacy, undefined, [stored[0], stored[0]]);
+    assert.equal(legacyReplay.code, null);
+    assert.equal(legacyReplay.calls.length, 0);
+    cases += 1;
+
     const revoked = structuredClone(stored[0]);
     revoked.facts.eligible = false;
     const corrupt = { ...stored[0], refreshId: 'corrupt' };

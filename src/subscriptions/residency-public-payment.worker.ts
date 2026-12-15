@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
+import { pendingZeroReplacement } from './residency-admission-control';
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
 
 const SCAN_BUDGET_MS = 180_000;
@@ -64,6 +65,18 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   async runCycle(settings: { studios: number; studioId: string; graceMinutes: number; activate: boolean }) {
     const started = Date.now();
     const deadline = started + SCAN_BUDGET_MS;
+    // Independent of paid counters. Retry only on the next scheduled slice.
+    if (settings.activate && !this.stopped) {
+      try {
+        const target = await pendingZeroReplacement();
+        if (target && !this.stopped) {
+          await this.owner.reconcileZeroReplacement(target);
+          this.logger.log(JSON.stringify({ type: 'residency_zero_replacement', state: 'VERIFIED' }));
+        }
+      } catch {
+        this.logger.warn(JSON.stringify({ type: 'residency_zero_replacement', state: 'UNVERIFIED' }));
+      }
+    }
     let scan = this.pendingScan;
     const previousErrors = scan?.metrics.unverified ?? 0;
     if (!scan) {
