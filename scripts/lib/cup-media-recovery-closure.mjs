@@ -11,6 +11,7 @@ export const MEDIA_RECOVERY_TS = Object.freeze([
     'support-media.service', 'support-media-store'].map(n => `src/support/${n}.ts`),
   'src/support/dto/confirm-max-station-contact.dto.ts',
   'src/support/support.controller.ts', 'src/support/support.module.ts',
+  'src/support/support-viva-callback.ts', 'src/support/support.types.ts',
   'src/messenger/messenger.controller.ts', 'src/messenger/messenger.service.ts',
   'src/common/messages/message-attachment.types.ts',
   'src/integrations/viva/viva-request-governor.service.ts',
@@ -131,7 +132,7 @@ export function verifyMediaRecoveryCompilation(beforeRows, after) {
   const allowed = new Set([...modules.flatMap(m => ['js', 'd.ts', 'js.map'].map(ext => `${m}.${ext}`)), ...sdk]);
   assert.ok(changed.every(r => allowed.has(r.path)), 'Media recovery compiled closure expanded');
   const executable = changed.filter(r => r.path.endsWith('.js'));
-  const required = [...modules.filter(m => m !== 'common/messages/message-attachment.types').map(m => m + '.js'), ...sdk].sort();
+  const required = [...modules.filter(m => m !== 'common/messages/message-attachment.types' && m !== 'support/support.types').map(m => m + '.js'), ...sdk].sort();
   assert.deepEqual(executable.map(r => r.path).sort(), required, 'Media recovery reader/custody closure incomplete');
   return executable;
 }
