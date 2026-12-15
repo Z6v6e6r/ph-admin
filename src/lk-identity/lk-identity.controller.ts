@@ -15,4 +15,14 @@ export class LkIdentityController {
   ): Promise<LkIdentityVerificationResult> {
     return this.service.verify(authorization, integrationToken);
   }
+
+  @Post('verify-games')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  verifyGames(
+    @Headers('authorization') authorization?: string,
+    @Headers('x-cup-integration-token') integrationToken?: string
+  ): Promise<LkIdentityVerificationResult> {
+    return this.service.verifyGames(authorization, integrationToken);
+  }
 }
