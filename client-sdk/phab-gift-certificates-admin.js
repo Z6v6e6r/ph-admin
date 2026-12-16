@@ -195,6 +195,12 @@
       getCatalog: function () {
         return request('/gift-certificate-catalog', 'GET');
       },
+      history: function (before) {
+        return request('/registry/operator-actions', 'POST', 'application/json', JSON.stringify(before ? {before:before} : {}));
+      },
+      service: function (command, input) {
+        return request('/gift-certificates/' + command, 'POST', 'application/json', JSON.stringify(input));
+      },
       lookupCertificates: function (code) {
         return request('/gift-certificates/lookup', 'POST', 'application/json', JSON.stringify({ code: code }));
       },
@@ -259,6 +265,8 @@
       '.phab-gift-actionbar{position:sticky;z-index:4;bottom:0;display:flex;align-items:center;gap:14px;padding:13px 16px;margin-top:0;border:1px solid rgba(51,0,32,.13);border-radius:16px;background:rgba(255,255,255,.96);box-shadow:0 -8px 24px rgba(51,0,32,.08);backdrop-filter:blur(10px)}.phab-gift-actionbar .phab-gift-note{min-width:0;flex:1}.phab-gift-actionbar .phab-gift-actions{margin:0;flex:0 0 auto}' +
       '.phab-gift-modal{position:fixed;z-index:10000;inset:0;display:grid;place-items:center;padding:20px;background:rgba(30,0,19,.48)}.phab-gift-modal-card{width:min(520px,100%);padding:18px;border-radius:18px;background:#fff;box-shadow:0 24px 80px rgba(20,0,13,.3)}' +
       '.phab-gift-journal{overflow-x:auto;margin:16px 0}.phab-gift-journal table{border-collapse:collapse;width:100%;min-width:860px;text-align:left}.phab-gift-journal th,.phab-gift-journal td{padding:12px;vertical-align:top;border-bottom:1px solid rgba(127,127,127,.23)}.phab-gift-journal small{display:block;margin-top:4px;font-weight:400}.phab-gift-journal a{text-decoration:underline}' +
+      '.phab-gift-operator{display:grid;gap:12px;margin-top:16px;padding-top:14px;border-top:1px solid rgba(51,0,32,.12)}.phab-gift-operator form{display:grid;gap:10px;padding:14px;border:1px solid rgba(51,0,32,.12);border-radius:14px;background:#faf9f7}.phab-gift-operator h4{margin:0;font-size:13px}.phab-gift-operator p{margin:0;color:rgba(51,0,32,.6);font-size:12px;line-height:1.45}.phab-gift-field textarea{width:100%;border:1px solid rgba(51,0,32,.18);border-radius:10px;padding:9px 10px;background:#fff;color:#330020;font:13px inherit;text-transform:none;letter-spacing:0;resize:vertical}' +
+      '.phab-gift-operator .phab-gift-field input{min-width:0}.phab-gift-operator label{font-size:14px}.phab-gift-operator button{white-space:normal;height:auto;min-height:44px}.phab-gift-operator p{font-size:14px;color:#56424b}.phab-gift-operator .error{color:#9f1735}.phab-gift-operator li{overflow-wrap:anywhere;line-height:1.55}' +
       '.phab-gift-lookup-form{display:grid;grid-template-columns:minmax(0,420px) auto;gap:10px;justify-content:start;align-items:end}.phab-gift-lookup-results{display:grid;gap:12px;margin-top:12px}.phab-gift-lookup-result{padding:16px;min-width:0}.phab-gift-lookup-result h3{margin-bottom:12px}.phab-gift-lookup-result dl{margin:0}.phab-gift-lookup-result dt{font-size:12px;color:#664b60}.phab-gift-lookup-result dd{margin:3px 0 0;overflow-wrap:anywhere}.phab-gift-lookup-summary{margin:12px 0 0;min-height:1.4em;font-size:13px}.phab-gift-lookup-summary.error{color:#9f1735}@media(max-width:480px){.phab-gift-lookup-form{grid-template-columns:1fr;justify-content:stretch}}' +
       '@media(max-width:920px){.phab-gift-manager-grid{grid-template-columns:1fr}.phab-gift-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.phab-gift-settings{grid-template-columns:1fr}.phab-gift-settings .phab-gift-card:last-child{grid-column:auto}}' +
       '@media(max-width:640px){.phab-gift-section{padding:16px 10px 88px}.phab-gift-page-head{flex-direction:column}.phab-gift-toolbar{justify-content:flex-start}.phab-gift-status{display:grid;grid-template-columns:44px minmax(0,1fr);align-items:start}.phab-gift-badges{grid-column:2}.phab-gift-grid{grid-template-columns:1fr}.phab-gift-wide{grid-column:auto}.phab-gift-list{grid-template-columns:1fr}.phab-gift-actionbar{align-items:stretch;flex-direction:column;bottom:0}.phab-gift-actionbar .phab-gift-actions{width:100%}.phab-gift-actionbar .phab-gift-btn{flex:1}}';
@@ -324,6 +332,8 @@
     content.appendChild(section);
 
     function setSectionVisible(visible) {
+      if (!visible && state.view === 'operator-history') section.replaceChildren();
+      if (visible && state.loaded && state.view === 'operator-history' && !section.firstChild) void renderOperatorHistory([null]);
       if (!visible && state.view === 'lookup' && !section.classList.contains('phab-admin-hidden')) {
         renderLookup();
       }
@@ -663,6 +673,7 @@
       if (previewBridge && access.check) views.push(['lookup', 'Проверка сертификата']);
       if (previewBridge && access.salesRead) views.push(['journal', 'Попытки покупки']);
       if (previewBridge && access.analytics) views.push(['analytics', 'Аналитика']);
+      if (previewBridge && access.salesRead) views.push(['operator-history', 'Реестр обслуживания']);
       return views;
     }
 
@@ -674,6 +685,39 @@
             '" data-gift-view="' + item[0] + '">' + item[1] +
             (item.length === 3 ? ' <strong>' + item[2] + '</strong>' : '') + '</button>';
         }).join('') + '</div>';
+    }
+
+    function operatorPanelHtml(item) {
+      if (item.source !== 'GIFT04') return '';
+      var labels = { BIND_PHONE: 'Привязка телефона', RESERVE: 'Резерв для пополнения', ACTIVATE: 'Подтверждение пополнения' };
+      var history = (item.operatorActions || []).map(function (action) {
+        return '<li>' + escapeHtml([journalDate(action.occurredAt), labels[action.kind],
+          action.result === 'SUCCESS' ? 'Успешно' : 'Отказ', action.actorRef].join(' · ')) + '</li>';
+      }).join('');
+      var panel = history ? '<h4>История обслуживания</h4><ol>' + history + '</ol>' : '';
+      if (item.serviceMessage) panel += '<p role="alert">' + escapeHtml(item.serviceMessage) + '</p>';
+      var step = item.serviceStep;
+      if (access.activate === true && item.paymentStatus === 'PAID' && item.issuedAt &&
+          item.activationStatus === 'NOT_ACTIVATED' && item.refundStatus === 'NONE' &&
+          item.amountMinor > 1000 && item.currency === 'RUB' && item.certificateNumber &&
+          ['bind-phone', 'reserve', 'resume', 'activate'].includes(step)) {
+        var title = step === 'bind-phone' ? 'Привязать телефон' : step === 'reserve' ? 'Взять в работу' : step === 'resume' ? 'Сверить телефон' : 'Подтвердить пополнение';
+        var amount = journalAmountFormat.format(item.amountMinor / 100);
+        panel += '<form class="phab-gift-operation" data-gift-operation="' + step + '">' +
+          '<h4>' + title + '</h4><p>' + (step === 'bind-phone'
+            ? 'Сверьте номер с клиентом. После привязки изменить его здесь нельзя. Деньги не зачисляются.'
+            : step === 'resume' ? 'За вами уже закреплён резерв. Не повторяйте пополнение. Сверьте номер клиента и историю Viva.'
+            : step === 'reserve' ? 'Повторите привязанный номер. Дождитесь резерва перед ручным пополнением в Viva.'
+            : 'Сертификат в вашей работе. Сначала проверьте историю Viva. Если пополнение уже есть, не повторяйте его. Сверьте номер клиента и сумму ' + escapeHtml(amount) + '.') + '</p>' +
+          '<label class="phab-gift-field">Телефон клиента<input type="tel" name="phone" required maxlength="24" autocomplete="off" placeholder="+7 (___) ___-__-__"></label>' +
+          (step === 'activate' ? '<label class="phab-gift-field">Номер выполненной операции Viva<input name="reference" required maxlength="96" autocomplete="off"></label>' +
+            '<label><input type="checkbox" name="confirmed" required> Подтверждаю, что ' + escapeHtml(amount) + ' зачислено в Viva на счёт этого клиента</label>' : '') +
+          '<p class="phab-gift-lookup-summary error" role="alert"></p>' +
+          '<div class="phab-gift-actions"><button class="phab-gift-btn" type="submit">' + title + '</button></div></form>';
+      } else if (item.serviceStep === 'busy') {
+        panel += '<p>Сертификат уже в работе у другого сотрудника. Не пополняйте счёт.</p>';
+      }
+      return panel ? '<section class="phab-gift-operator">' + panel + '</section>' : '';
     }
 
     function lookupResultHtml(item) {
@@ -696,11 +740,12 @@
           ? new Intl.NumberFormat('ru-RU', { style: 'unit', unit: 'day', unitDisplay: 'long' }).format(item.validityDays) + ' с активации'
           : 'Срок не найден в реестре';
       var fields = [
-        ['Контакт покупателя', [item.buyerPhone, item.buyerEmail].filter(Boolean).join(' · ') || 'Не указан'],
-        ['Почта получателя', item.recipientEmail || 'Не указана'],
-        ['Срок действия', validity],
+        ['Оплата', item.paymentStatus === 'PAID' ? 'Подтверждена' : 'Не подтверждена'],
+        ['Привязка телефона', item.bindingStatus === 'BOUND' ? 'Привязан' : item.bindingStatus === 'UNBOUND' ? 'Не привязан' : 'Нет данных'],
+        ['Возврат', ({ NONE:'Нет', HOLD:'На проверке', PARTIAL:'Частичный', REFUNDED:'Выполнен' })[item.refundStatus] || 'Нет данных'],
         ['Статус активации', labels[item.status] || 'Неизвестен']
       ];
+      if (item.validUntil || item.validityDays) fields.push(['Срок действия', validity]);
       if (item.activationDeadlineAt && !item.validUntil) {
         fields.push(['Крайний срок активации', dateFormat.format(new Date(item.activationDeadlineAt)) + ' МСК']);
       }
@@ -708,7 +753,7 @@
       return '<article class="phab-gift-card phab-gift-lookup-result"><h3>' + escapeHtml(amount) +
         ' · ' + escapeHtml(item.certificateNumber || 'Сумма сделки в Bitrix') + '</h3><dl class="phab-gift-grid">' + fields.map(function (field) {
           return '<div><dt>' + escapeHtml(field[0]) + '</dt><dd>' + escapeHtml(field[1]) + '</dd></div>';
-        }).join('') + '</dl></article>';
+        }).join('') + '</dl>' + operatorPanelHtml(item) + '</article>';
     }
 
     function renderLookup() {
@@ -724,7 +769,64 @@
       var submit = form.querySelector('button');
       var summary = section.querySelector('.phab-gift-lookup-summary');
       var results = section.querySelector('.phab-gift-lookup-results');
+      var selected;
+      results.addEventListener('submit', async function (event) {
+        event.preventDefault();
+        var action = event.target;
+        if (!selected || submit.disabled || !action.matches('.phab-gift-operation')) return;
+        var step = action.dataset.giftOperation;
+        var error = action.querySelector('[role=alert]');
+        var phone = action.elements.phone.value.replace(/[ ()-]/g, '');
+        if (!/^(?:[+]7|7|8)[0-9]{10}$/.test(phone)) {
+          error.textContent = 'Введите полный российский номер с +7 или 8.';
+          return;
+        }
+        var payload = { code: selected.code, certificateId: selected.id, phone: '+7' + phone.slice(-10) };
+        if (step === 'activate') {
+          payload.externalReference = action.elements.reference.value.trim();
+          payload.confirmed = action.elements.confirmed.checked;
+          payload.amountMinor = selected.amountMinor;
+          payload.reservationId = selected.reservationId;
+        }
+        submit.disabled = true;
+        input.readOnly = true;
+        var button = action.querySelector('button');
+        button.disabled = true;
+        error.textContent = '';
+        summary.textContent = 'Сохраняем операцию…';
+        try {
+          var saved = await api.service(step, payload);
+          if (!action.isConnected) return;
+          if (saved.result !== 'SUCCESS') throw new Error();
+          results.innerHTML = lookupResultHtml(saved.certificate);
+          selected.reservationId = saved.certificate.reservationId;
+          if (selected.reservationId) {
+            var verifiedPhone = results.querySelector('input[name=phone]');
+            verifiedPhone.value = payload.phone;
+            verifiedPhone.readOnly = true;
+          }
+          summary.textContent = step === 'activate' ? 'Пополнение подтверждено. Сертификат использован.'
+            : step === 'resume' ? 'Номер совпадает. Сверьте выполненные операции в Viva.'
+            : step === 'reserve' ? 'Резерв закреплён за вами. Сверьте счёт в Viva.' : 'Телефон привязан. Деньги не зачислялись.';
+        } catch (failure) {
+          if (!action.isConnected) return;
+          summary.textContent = '';
+          if (failure.status === 400) {
+            error.textContent = failure.message;
+            button.disabled = false;
+          } else {
+            results.replaceChildren();
+            summary.classList.add('error');
+            summary.textContent = (failure.status && failure.status < 500 ? failure.message : 'Результат операции неизвестен.') +
+              ' Проверьте код ещё раз и сверьте историю Viva. Не повторяйте пополнение.';
+          }
+        } finally {
+          submit.disabled = false;
+          input.readOnly = false;
+        }
+      });
       input.addEventListener('input', function () {
+        selected = null;
         summary.textContent = '';
         results.replaceChildren();
       });
@@ -746,6 +848,8 @@
           var response = await api.lookupCertificates(code);
           if (!form.isConnected) return;
           var matches = response.certificates;
+          selected = matches.length === 1 ? { code: code, id: matches[0].certificateNumber,
+            amountMinor: matches[0].amountMinor, reservationId: matches[0].reservationId } : null;
           results.innerHTML = matches.map(lookupResultHtml).join('');
           summary.textContent = matches.length ? 'Найдено: ' + matches.length : 'По этому коду сертификаты не найдены.';
         } catch (error) {
@@ -759,9 +863,43 @@
       });
     }
 
+    async function renderOperatorHistory(cursors) {
+      section.innerHTML = '<div class="phab-gift-shell"><section class="phab-gift-card phab-gift-manager">' + renderTabs() +
+        '<h2>История обслуживания · МСК</h2><div data-operator-history role="status">Загружаем операции…</div></section></div>';
+      bindViewButtons();
+      var list = section.querySelector('[data-operator-history]');
+      try {
+        var page = await api.history(cursors[cursors.length - 1]);
+        if (!list.isConnected) return;
+        var kinds = { BIND_PHONE: 'Привязка телефона', RESERVE: 'Резерв', ACTIVATE: 'Подтверждение пополнения' };
+        list.innerHTML = (page.items.map(function (row) {
+          var description = [journalDate(row.occurredAt), journalAmountFormat.format(row.amountMinor / 100),
+            row.result === 'SUCCESS' ? 'Успешно' : 'Отказ', row.reason].filter(Boolean).join(' · ');
+          return '<article class="phab-gift-card" style="overflow-wrap:anywhere"><h3>' + escapeHtml(kinds[row.kind]) +
+            '</h3><p>' + escapeHtml(description) + '</p><p>Сотрудник ' + escapeHtml(row.actor) + ' · Клиент ' +
+            escapeHtml(row.client) + '</p><small>Заказ ' + escapeHtml(row.orderId) + '<br>Сертификат ' +
+            escapeHtml(row.certificateId) + '</small></article>';
+        }).join('') || '<p>Операций пока нет.</p>') +
+          '<div class="phab-gift-actions"><button class="phab-gift-btn secondary" data-back>Назад</button>' +
+          '<button class="phab-gift-btn" data-next>Далее</button></div>';
+        var back = list.querySelector('[data-back]');
+        var next = list.querySelector('[data-next]');
+        back.disabled = cursors.length < 2;
+        next.disabled = !page.next;
+        back.onclick = function () { void renderOperatorHistory(cursors.slice(0, -1)); };
+        next.onclick = function () { void renderOperatorHistory(cursors.concat(page.next)); };
+      } catch (error) {
+        list.textContent = 'Не удалось прочитать историю обслуживания. Проверьте права и откройте раздел ещё раз.';
+      }
+    }
+
     function renderEditor() {
       if (state.view === 'journal') {
         renderJournal();
+        return;
+      }
+      if (state.view === 'operator-history') {
+        void renderOperatorHistory([null]);
         return;
       }
       if (state.view === 'analytics') {

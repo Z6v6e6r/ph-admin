@@ -3,6 +3,7 @@
 const { createHmac, randomUUID } = require('node:crypto');
 const { createServer } = require('node:http');
 
+const operator = require('./gift-operator.cjs');
 const verification = require('./gift-verification.cjs');
 const allowed = verification.limiter();
 const previewOrigin = 'https://padlhub.su';
@@ -15,7 +16,11 @@ const operations = new Map([
   ['PUT /gift-certificate-catalog/draft', ['configure', 'gift_certificates.catalog.manage']],
   ['POST /gift-certificate-catalog/draft/publish', ['configure', 'gift_certificates.catalog.publish']],
   ['POST /gift-certificates/lookup', ['check', 'gift_certificates.issued.read']],
+  ['POST /gift-certificates/bind-phone', ['activate']],
+  ['POST /gift-certificates/resume', ['activate']],
+  ['POST /gift-certificates/reserve', ['activate']],
   ['POST /gift-certificates/activate', ['activate']],
+  ['POST /registry/operator-actions', ['salesRead']],
   ['GET /gift-certificate-analytics', ['analytics', 'gift_certificates.analytics.read']]
 ]);
 const bodyLimits = new Map([
@@ -170,11 +175,9 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
       });
     }
     const [, upstreamPermission] = operation;
-    if (!upstreamPermission) {
-      return respond(response, 503, {
-        code: 'GIFT_CERTIFICATE_ACTIVATION_UNAVAILABLE',
-        message: 'Активация сертификатов пока недоступна.'
-      });
+    const service = operation[0] === 'activate';
+    if (service && !granted.check) {
+      return respond(response, 403, { code: 'GIFT_CHECK_REQUIRED', message: 'Нужно право проверки сертификата.' });
     }
     let upstreamPath = isJournal ? target.slice(basePath.length) : path;
     if (path === '/gift-certificate-analytics') {
@@ -205,20 +208,42 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
       if (typeof idempotency !== 'string' || !/^[a-zA-Z0-9._-]{8,128}$/.test(idempotency)) {
         return respond(response, 400, { code: 'IDEMPOTENCY_KEY_REQUIRED' });
       }
-      const maximum = path === '/gift-certificates/lookup' ? 1024 : upload ? 8 * 1024 * 1024 : 256 * 1024;
+      const maximum = path === '/gift-certificates/lookup' || path === '/registry/operator-actions' ? 1024 : service ? 2048 : upload ? 8 * 1024 * 1024 : 256 * 1024;
       body = await bodyWithLimit(request, maximum);
       if (!body) return respond(response, 413, { code: 'GIFT_PREVIEW_BODY_TOO_LARGE', message: 'Файл превышает допустимый размер.' });
       headers['Content-Type'] = contentType;
       headers['Idempotency-Key'] = idempotency;
     }
-    if (path === '/gift-certificates/lookup') {
+    if (path === '/registry/operator-actions') {
+      const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
+      let page;
+      try { page = JSON.parse(body.toString('utf8')); } catch { page = null; }
+      if (!page || typeof page !== 'object' || Array.isArray(page) ||
+          Object.keys(page).some(k => k !== 'before') || ('before' in page && !uuid.test(page.before))) {
+        return respond(response, 400, {code:'GIFT_HISTORY_INPUT'});
+      }
+      const history = await (config.privateService ?? operator.privateService)({action:'history',actorRef,...page});
+      const fresh = await fetchRequest(cupAccessURL, {
+        headers:{Accept:'application/json',Cookie:cookie},redirect:'error',signal:AbortSignal.timeout(3000)
+      });
+      const current = fresh.ok && await fresh.json();
+      if (current.actorId !== actorId || current.access?.salesRead !== true)
+        return respond(response,403,{code:'GIFT_PREVIEW_PERMISSION_REQUIRED'});
+      const pageResult = operator.historyPage(history);
+      audit({operation:path, actorRef, correlationId, status:200});
+      return respond(response,200,pageResult);
+    }
+    if (service || path === '/gift-certificates/lookup') {
       const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
       function finish(status, result) {
         audit({ operation: path, actorRef, correlationId, status });
         return respond(response, status, result);
       }
-      if (!allowed(actorRef)) return finish(429, { code: 'GIFT_LOOKUP_LIMIT' });
-      const query = verification.parseInput(body);
+      if (!allowed(actorRef)) return finish(429, { code: 'GIFT_LOOKUP_LIMIT', message:'Слишком много запросов. Подождите минуту.' });
+      const action = path.split('/').pop();
+      const input = service && operator.parse(body, action);
+      if (service && !input) return finish(400, { code:'GIFT_INPUT', message:operator.errors.INPUT });
+      const query = service ? {code: input.code.toUpperCase()} : verification.parseInput(body);
       if (!query) return finish(400, { code: 'GIFT_LOOKUP_INPUT' });
       try {
         let data;
@@ -238,8 +263,36 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
           headers: { Accept: 'application/json', Cookie: cookie }, redirect: 'error', signal: AbortSignal.timeout(3000)
         });
         const current = fresh.ok && await fresh.json();
-        if (current.actorId !== actorId || current.access?.check !== true)
-          return finish(403, { code: 'GIFT_PREVIEW_PERMISSION_REQUIRED' });
+        if (current.actorId !== actorId || current.access?.check !== true || (service && current.access?.activate !== true))
+          return finish(403, { code: 'GIFT_PREVIEW_PERMISSION_REQUIRED', message: 'Сессия или права изменились. Обновите страницу.' });
+        const item = result.certificates.length === 1 && result.certificates[0];
+        const sales = item && item.source === 'GIFT04' && query.code && /^PHUL02-[A-Z0-9]{6}$/.test(query.code);
+        const run = config.privateService ?? operator.privateService;
+        if (service) {
+          if (!sales || item.certificateNumber !== input.certificateId || item.amountMinor <= 1000 ||
+              !item.issuedAt || item.activationStatus === 'UNKNOWN' || item.bindingStatus === 'UNKNOWN')
+            return finish(409, {code:'GIFT_INELIGIBLE',message:operator.errors.INELIGIBLE});
+          const reason = item.refundStatus !== 'NONE' ? 'REFUND'
+            : item.paymentStatus !== 'PAID' ? 'STALE'
+            : item.activationStatus === 'ACTIVATED' ? 'USED'
+            : item.status !== 'NOT_ACTIVATED' ? 'INELIGIBLE' : null;
+          if (reason) return finish(409, {code:'GIFT_' + reason, message:operator.errors[reason]});
+          const saved = await run({ ...input, action, actorRef, key:headers['Idempotency-Key'] });
+          if (Object.hasOwn(operator.errors, saved.error)) {
+            return finish(saved.error === 'INPUT' ? 400 : 409,
+              {code:'GIFT_' + saved.error, message:operator.errors[saved.error]});
+          }
+          if (saved.result !== 'SUCCESS') throw new Error('Unknown outcome');
+          return finish(200, {result:'SUCCESS',certificate:operator.decorate(item, saved.certificate)});
+        }
+        if (sales && current.access.activate === true) {
+          try {
+            const state = await run({action:'lookup',actorRef,code:query.code});
+            result.certificates = [operator.decorate(item,state.certificate)];
+          } catch {
+            item.serviceMessage = 'Не удалось проверить операции. До сверки пополнение запрещено.';
+          }
+        }
         return finish(200, result);
       } catch {
         return finish(503, { code: 'GIFT_LOOKUP_UNAVAILABLE', message: 'Не удалось проверить реестры сертификатов.' });

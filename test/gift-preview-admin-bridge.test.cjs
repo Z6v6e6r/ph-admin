@@ -134,10 +134,9 @@ test('scopes every certificate request to a verified CUP session and one preview
     const activation = await request('/gift-certificates/activate', {
       method: 'POST', headers: { cookie, origin }
     });
-    assert.equal(activation.status, access.activate ? 503 : 403);
-    if (access.activate) assert.equal((await activation.json()).code, 'GIFT_CERTIFICATE_ACTIVATION_UNAVAILABLE');
+    assert.equal(activation.status, 403);
   }
-  assert.equal(calls.length, beforeActivation + 2, 'activation must stop at CUP while LK2 has no handler');
+  assert.equal(calls.length, beforeActivation + 2);
   currentOperator = operator;
 
   assert.equal((await request('/gift-certificate-media', {
@@ -317,4 +316,69 @@ test('preview compatibility preserves dates but removes buyer/recipient contacts
   assert.equal(item.validityDays,365);
   assert.equal(item.source,'LK2_PREVIEW');
   assert.doesNotMatch(JSON.stringify(item),/example.test/);
+});
+
+test('operator commands require a fresh authorized actor and one verified sale, never the pilot', async t => {
+  const sale = {source:'GIFT04',certificateNumber:config.actor,amountMinor:500000,currency:'RUB',
+    paymentStatus:'PAID',activationStatus:'NOT_ACTIVATED',status:'NOT_ACTIVATED',refundStatus:'NONE',
+    bindingStatus:'UNBOUND',issuedAt:'2026-12-01T00:00:00.000Z'};
+  let extra = {}, actor = operator;
+  const calls = [], audits = [];
+  const server = createBridge({...config,
+    privateLookup:async () => ({certificates:[{...sale,...extra}]}),
+    privateService:async input => {
+      calls.push(input);
+      return { result:'SUCCESS',certificate:{...sale, bindingStatus:'BOUND',serviceStep:'reserve',operatorActions:[],
+        phone:'private',code:'private'} };
+    }
+  }, async () => Response.json(actor), e => audits.push(e));
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port + prefix + '/gift-certificates/bind-phone';
+  const input = {code:'PhuL02-ABC123',phone:'+70000000000',certificateId:config.actor};
+  async function send(expected, payload=input) {
+    const response = await fetch(url,{method:'POST',headers:{cookie,origin,'content-type':'application/json',
+      'idempotency-key':config.session,'x-operator-id':'spoof'},body:JSON.stringify(payload)});
+    assert.equal(response.status,expected);
+    assert.doesNotMatch(JSON.stringify(await response.json()),/private|70000000000|ABC123/);
+  }
+  for (extra of [{source:'GIFT106',amountMinor:1000},{paymentStatus:'UNKNOWN'}, {refundStatus:'REFUNDED'},
+    {refundStatus:'HOLD'}, {refundStatus:'PARTIAL'}, {activationStatus:'ACTIVATED'}, {bindingStatus:'UNKNOWN'}]) {
+    await send(409);
+  }
+  extra = {};
+  await send(400,{...input,actorRef:'spoof'});
+  assert.equal(calls.length,0);
+  await send(200);
+  assert.deepEqual(calls,[{...input,action:'bind-phone',key:config.session,
+    actorRef:createHmac('sha256',config.secret).update('cup-gift-audit-v1\ntest-operator').digest('hex')}]);
+  assert.doesNotMatch(JSON.stringify(audits),/spoof|70000000000|ABC123/);
+});
+
+test('registry history requires current sales access and returns only projected event fields', async t => {
+  let access = {check:true, activate:true};
+  let revoke = false;
+  const calls = [];
+  const server = createBridge({...config, privateService: async command => {
+    calls.push(command);
+    if (revoke) access = {};
+    return { next:null, items:[{eventId:config.actor,orderId:config.session,certificateId:config.tenant,
+      occurredAt:'2026-12-01T00:00:00Z',actor:'a'.repeat(10),client:'b'.repeat(10),
+      kind:'ACTIVATE',result:'SUCCESS',amountMinor:500000,phone:'private',viva_reference:'hidden'}]};
+  }},async () => Response.json({actorId:operator.actorId,access}));
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port + prefix + '/registry/operator-actions';
+  const send = body => fetch(url,{method:'POST',headers:{cookie,origin,'content-type':'application/json',
+    'idempotency-key':'synthetic-page-0001'},body:JSON.stringify(body)});
+  assert.equal((await send({})).status,403);
+  access = {salesRead:true};
+  assert.equal((await send({tenant:'other'})).status,400);
+  assert.equal(calls.length,0);
+  const response = await send({before:config.tenant});
+  assert.equal(response.status,200);
+  assert.doesNotMatch(await response.text(),/private|hidden/);
+  assert.equal(calls[0].action,'history');
+  revoke = true;
+  assert.equal((await send({})).status,403);
 });
