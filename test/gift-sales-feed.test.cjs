@@ -84,3 +84,19 @@ test('the sale card distinguishes the reservation, successful credit and rejecte
   row.activations.push(at);
   assert.throws(card);
 });
+
+test('keeps the fixed private 100 RUB sale visible alongside normal sales', () => {
+  const raw = fixture();
+  const control = fixture().items[0];
+  Object.assign(control.current, { amountMinor: 10000, orderId: randomUUID() });
+  raw.items.push(control);
+  const items = combine({items: []}, raw, tenant).items;
+  assert.equal(items.length, 2);
+  assert.equal(items[1].amount, 10000);
+  assert.equal(items[1].nominal, 10000);
+  assert.equal(items[1].receiptStatus, 'VERIFIED');
+  for (const n of [1000, 9999, 10001, 499999, 10000.1]) {
+    control.current.amountMinor = n;
+    assert.throws(() => combine({items: []}, raw, tenant));
+  }
+});
