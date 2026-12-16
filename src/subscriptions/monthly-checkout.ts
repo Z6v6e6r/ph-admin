@@ -25,6 +25,7 @@ export async function monthlyCheckout(
     !ref?.startsWith('zero-') ||
     !uuid(ref.slice(5)) ||
     !uuid(id) ||
+    (input.transactionId !== undefined && input.transactionId !== id) ||
     sale._id !== owner + ':' + ref ||
     sale.paymentRef !== ref ||
     sale.counterKey !== 'friendship' ||
@@ -88,7 +89,7 @@ export async function monthlyCheckout(
     r.amountMinor !== t.toPay ||
     r.providerProductCostMinor !== t.sum ||
     r.discountMinor !== t.discount ||
-    r.amountMinor !== sale.toPayMinor ||
+    (sale.toPayMinor !== undefined && r.amountMinor !== sale.toPayMinor) ||
     r.amountMinor !== sale.amountMinor ||
     r.providerProductCostMinor !== sale.providerProductCostMinor ||
     r.discountMinor !== sale.discountMinor ||
@@ -121,7 +122,9 @@ export async function monthlyCheckout(
     return null;
 
   // Validate all live provider facts. Never remove the legacy policy's custody exclusion.
-  const result = evaluate({ input, actor, transaction: t, rights: evidence.rights });
+  // A browser that lost the create response only has the reference. The verified
+  // projection, owner operation and immutable provider claim agree on this ID.
+  const result = evaluate({ input: { ...input, transactionId: id }, actor, transaction: t, rights: evidence.rights });
   if (!result) return null;
   if (result.state === 'paid' || result.state === 'paid-review') {
     if (

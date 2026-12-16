@@ -590,7 +590,6 @@ test('monthly custody rechecks owner, identity, live card and revision before ex
     paidAt: null,
     clientSubscriptionId: null,
     transactionId: tx,
-    toPayMinor: amount,
     paymentPolling: { status: 'FAILED' },
   };
   const ledger = { revision: 4, operations: [op] };
@@ -612,6 +611,9 @@ test('monthly custody rechecks owner, identity, live card and revision before ex
     },
   };
   const run = (resume = false) => monthlyCheckout(group, sale, { ...input, resume }, actor, f);
+  sale.toPayMinor = amount + 1;
+  assert.equal(await run(), null);
+  delete sale.toPayMinor;
   const closed = await run();
   assert.equal(closed?.state, 'closed');
   assert.equal(closed?.reservationReleased, false);
@@ -642,6 +644,15 @@ test('monthly custody rechecks owner, identity, live card and revision before ex
     const auth = 'Bearer ' + randomUUID();
     assert.equal(((await ctrl.status(auth + 'owner', input)) as any).paymentUrl, undefined);
     assert.equal(((await ctrl.status(auth + 'owner', { ...input, resume: true })) as any).paymentUrl, url);
+    const byReference = { ...input, transactionId: undefined, resume: true };
+    const recovered = (await ctrl.status(auth + 'owner', byReference)) as any;
+    assert.equal(recovered.transactionId, tx);
+    assert.equal(recovered.paymentUrl, url);
+    assert.equal(recovered.monthlyOwner, true);
+    assert.equal(recovered.reservationReleased, false);
+    assert.deepEqual(await ctrl.status(auth + 'owner', { ...input, transactionId: randomUUID(), resume: true }), {
+      state: 'unavailable',
+    });
     assert.deepEqual(await ctrl.status(auth + 'different', { ...input, resume: true }), {
       state: 'unavailable',
     });
