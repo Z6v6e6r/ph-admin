@@ -319,7 +319,7 @@ test('preview compatibility preserves dates but removes buyer/recipient contacts
 });
 
 test('operator commands require a fresh authorized actor and one verified sale, never the pilot', async t => {
-  const sale = {source:'GIFT04',certificateNumber:config.actor,amountMinor:500000,currency:'RUB',
+  const sale = {source:'GIFT04',certificateNumber:config.actor,amountMinor:1000,currency:'RUB',
     paymentStatus:'PAID',activationStatus:'NOT_ACTIVATED',status:'NOT_ACTIVATED',refundStatus:'NONE',
     bindingStatus:'UNBOUND',issuedAt:'2026-12-01T00:00:00.000Z'};
   let extra = {}, actor = operator;
