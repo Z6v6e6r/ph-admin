@@ -1,6 +1,8 @@
 'use strict';
 
-const { createHmac, randomUUID } = require('node:crypto');
+const { createHmac, createHash, randomUUID } = require('node:crypto');
+const registry = require('./gift-registry.cjs');
+const pilot = require('./gift-pilot-view.cjs');
 const { createServer } = require('node:http');
 
 const previewOrigin = 'https://padlhub.su';
@@ -27,6 +29,7 @@ const journalPath = '/gift-certificate-purchase-attempts';
 const uuidSource = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const journalPages = new RegExp('^' + journalPath + '(?:\\?before=' + uuidSource + ')?$', 'i');
 const journalPdf = new RegExp('^' + journalPath + '/(' + uuidSource + ')/certificate\\.pdf$', 'i');
+const registryDocument = new RegExp('^/registry/(' + uuidSource + ')/(receipt|certificate[.]pdf)$');
 const maximumPdfBytes = 8 * 1024 * 1024;
 
 async function readPdf(upstream) {
@@ -117,16 +120,23 @@ async function bodyWithLimit(request, maximum) {
   return Buffer.concat(chunks);
 }
 
-function createBridge(config, fetchRequest = fetch, audit = () => {}) {
+function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot = pilot.readPilot, readPilotPdf = pilot.readPdf, readRegistry = registry.readRegistry) {
   async function handle(request, response) {
     const target = request.url ?? '';
     const queryStart = target.indexOf('?');
     const pathname = queryStart === -1 ? target : target.slice(0, queryStart);
     const path = pathname.slice(basePath.length);
+    const isPilotPage = request.method === 'GET' && target === basePath + '/pilot-10';
+    const document = request.method === 'GET' && queryStart === -1 && registryDocument.exec(path);
+    const isRegistry = request.method === 'GET' && target === basePath + '/registry';
+    const isReceipt = document && document[2] === 'receipt';
+    const isPilotPdf = (document && document[2] === 'certificate.pdf') || request.method === 'GET' && target === basePath + '/pilot-10/certificate.pdf';
+    const isPilot = isPilotPdf || isPilotPage || (request.method === 'GET' && target === basePath + '/pilot-journal');
+    const refuse = (status, body) => isPilotPage ? pilot.denied(response, status) : respond(response, status, body);
     const isSession = request.method === 'GET' && path === '/session';
     const pdfOrder = request.method === 'GET' && queryStart === -1 ? journalPdf.exec(path)?.[1] : undefined;
     const isJournal = request.method === 'GET' && journalPages.test(target.slice(basePath.length));
-    const operation = pdfOrder ? ['salesCopy', 'gift_certificates.sales.copy']
+    const operation = isPilot || isRegistry || isReceipt ? ['salesRead'] : pdfOrder ? ['salesCopy', 'gift_certificates.sales.copy']
       : isJournal ? ['salesRead', 'gift_certificates.sales.read']
       : operations.get(request.method + ' ' + path);
     if (!pathname.startsWith(basePath + '/') || (!isSession && !operation) ||
@@ -138,19 +148,19 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
       return respond(response, 403, { code: 'GIFT_PREVIEW_ORIGIN_REQUIRED', message: 'Откройте редактор в ЦУП.' });
     }
     const cookie = cupCookie(request.headers.cookie);
-    if (!cookie) return respond(response, 401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
+    if (!cookie) return refuse(401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
     const identityResponse = await fetchRequest(cupAccessURL, {
       headers: { Accept: 'application/json', Cookie: cookie },
       redirect: 'error',
       signal: AbortSignal.timeout(3000)
     });
     if (identityResponse.status === 401 || identityResponse.status === 403) {
-      return respond(response, 401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
+      return refuse(401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
     }
     if (!identityResponse.ok) throw new Error('CUP identity unavailable');
     const { actorId, access } = await identityResponse.json();
     if (typeof actorId !== 'string' || !actorId || actorId === 'anonymous') {
-      return respond(response, 401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
+      return refuse(401, { code: 'CUP_SESSION_REQUIRED', message: 'Войдите в ЦУП.' });
     }
     const granted = {
       check: access?.check === true,
@@ -162,10 +172,76 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
     };
     if (isSession && Object.values(granted).some(Boolean)) return respond(response, 200, { ok: true, access: granted });
     if (!operation || !granted[operation[0]]) {
-      return respond(response, 403, {
+      return refuse(403, {
         code: 'GIFT_PREVIEW_PERMISSION_REQUIRED',
         message: 'У вашей роли ЦУП нет права на эту операцию с сертификатами.'
       });
+    }
+    if (isRegistry || isReceipt) {
+      if (isReceipt && (!granted.salesCopy || request.headers['sec-fetch-site'] === 'cross-site'))
+        return refuse(403, { code: 'GIFT_RECEIPT_DENIED' });
+      const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
+      const raw = registry.validate(await readRegistry());
+      if (isRegistry) {
+        const view = await registry.list(raw, granted.salesCopy ? actorRef : null, readPilot);
+        audit({ operation:'gift-registry-read', actorRef, correlationId:randomUUID(), status:200 });
+        return respond(response, 200, view);
+      }
+      const row = raw.items.find(r => r.order === document[1]);
+      const location = registry.receiptFor(row, actorRef);
+      if (!location) return refuse(404, { code:'GIFT_RECEIPT_UNAVAILABLE' });
+      const confirm = await fetchRequest(cupAccessURL, {
+        headers:{ Accept:'application/json', Cookie:cookie }, redirect:'error', signal:AbortSignal.timeout(3000)
+      });
+      const current = confirm.ok && await confirm.json();
+      if (current.actorId !== actorId || current.access?.salesRead !== true || current.access.salesCopy !== true)
+        return refuse(403, { code:'GIFT_SESSION_CHANGED' });
+      response.once('finish', () => audit({ operation:'gift-receipt-open', actorRef,
+        correlationId:randomUUID(), status:303, order:row.order }));
+      response.writeHead(303, { Location:location, 'Cache-Control':'private, no-store',
+        'Referrer-Policy':'no-referrer', 'X-Robots-Tag':'noindex, nofollow' });
+      return response.end();
+    }
+    if (isPilot) {
+      if (isPilotPdf && !granted.salesCopy) return refuse(403, { code: 'PILOT_COPY_REQUIRED' });
+      const raw = await readPilot();
+      const view = pilot.snapshot(raw);
+      const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
+      const digest = granted.salesCopy && pilot.permittedPdf(raw, view, actorRef);
+      if (isPilotPdf) {
+        const hold = () => refuse(409, { code: 'PILOT_COPY_HELD' });
+        if (!digest || (document && document[1] !== view.attempt.order) || request.headers.range || request.headers['sec-fetch-site'] === 'cross-site') return hold();
+        const pdf = await readPilotPdf();
+        if (!Buffer.isBuffer(pdf) || pdf.length < 4096 || pdf.length > 900000 ||
+            pdf.subarray(0, 5).toString('ascii') !== '%PDF-' ||
+            createHash('sha256').update(pdf).digest('hex') !== digest) return hold();
+        const confirm = await fetchRequest(cupAccessURL, {
+          headers: { Accept: 'application/json', Cookie: cookie },
+          redirect: 'error', signal: AbortSignal.timeout(3000)
+        });
+        if (!confirm.ok) return refuse(403, { code: 'PILOT_SESSION_CHANGED' });
+        const current = await confirm.json();
+        if (current.actorId !== actorId || current.access?.salesRead !== true || current.access.salesCopy !== true)
+          return refuse(403, { code: 'PILOT_SESSION_CHANGED' });
+        const latest = await readPilot();
+        const refreshed = pilot.snapshot(latest);
+        if (pilot.permittedPdf(latest, refreshed, actorRef) !== digest ||
+            refreshed.attempt.id !== view.attempt.id || refreshed.attempt.order !== view.attempt.order) return hold();
+        const correlationId = randomUUID();
+        response.once('finish', () => audit({ operation: 'gift-pilot-pdf-served', actorRef,
+          correlationId, status: 200, order: view.attempt.order, attempt: view.attempt.id }));
+        response.writeHead(200, {
+          'Content-Type': 'application/pdf', 'Content-Length': pdf.length,
+          'Content-Disposition': 'attachment; filename="PadlHub-gift.pdf"',
+          'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; sandbox",
+          'Cross-Origin-Resource-Policy': 'same-origin', 'Referrer-Policy': 'no-referrer',
+          'X-Robots-Tag': 'noindex, nofollow'
+        });
+        return response.end(pdf);
+      }
+      audit({ operation: 'gift-pilot-read', actorRef, correlationId: randomUUID(), status: 200 });
+      return isPilotPage ? pilot.showPilot(response, view, Boolean(digest)) : respond(response, 200, view);
     }
     const [, upstreamPermission] = operation;
     if (!upstreamPermission) {
@@ -246,6 +322,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}) {
   return createServer((request, response) => {
     void handle(request, response).catch(() => {
       if (!response.headersSent) {
+        if (request.method === 'GET' && request.url === basePath + '/pilot-10') return pilot.denied(response, 503);
         respond(response, 502, {
           code: 'GIFT_PREVIEW_ADMIN_UNAVAILABLE',
           message: 'Раздел сертификатов временно недоступен.'
