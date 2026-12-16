@@ -1,0 +1,21 @@
+[Unit]
+Description=CUP private gift registry snapshot
+DefaultDependencies=no
+BindsTo=padlhub-gift-preview-cup-admin.service
+PartOf=padlhub-gift-preview-cup-admin.service
+After=padlhub-gift-preview-cup-admin.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Socket]
+ListenStream=/run/padlhub-gift-registry.sock
+SocketUser=padlhub-gift-cup-bridge
+SocketMode=0600
+RemoveOnStop=yes
+Accept=yes
+MaxConnections=3
+Backlog=8
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=padlhub-gift-preview-cup-admin.service

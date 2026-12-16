@@ -73,7 +73,7 @@
       '<td>' + (paid ? escapeHtml(delivery || 'Ожидает выпуска') + '<small>' +
         escapeHtml(servedAt ? 'PDF выдан покупателю · ' + servedAt : 'Выдача PDF не зафиксирована') + '</small>' : '—') + '</td>' +
       '<td>' + (receipt ? '<a href="' + escapeHtml(receipt) + '" target="_blank" rel="noopener noreferrer">Открыть чек</a>'
-        : paid ? 'Чек недоступен' : '—') + '</td></tr>';
+        : paid ? 'Нет ссылки на чек' : '—') + '</td></tr>';
   }
 
   function operationId() {
@@ -185,6 +185,9 @@
       getPreviewAccess: function () {
         return request('/session', 'GET');
       },
+      getRegistry: function () {
+        return request('/registry', 'GET');
+      },
       listPurchaseAttempts: function (before) {
         return request(journalPath + (before ? '?before=' + encodeURIComponent(before) : ''), 'GET');
       },
@@ -258,6 +261,11 @@
       '.phab-gift-settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.phab-gift-settings .phab-gift-card{padding:18px}.phab-gift-settings .phab-gift-card:last-child{grid-column:1/-1}.phab-gift-flow{display:flex;flex-wrap:wrap;gap:8px}.phab-gift-flow label{padding:8px 10px;border:1px solid rgba(51,0,32,.15);border-radius:10px;background:#faf9f7}' +
       '.phab-gift-actionbar{position:sticky;z-index:4;bottom:0;display:flex;align-items:center;gap:14px;padding:13px 16px;margin-top:0;border:1px solid rgba(51,0,32,.13);border-radius:16px;background:rgba(255,255,255,.96);box-shadow:0 -8px 24px rgba(51,0,32,.08);backdrop-filter:blur(10px)}.phab-gift-actionbar .phab-gift-note{min-width:0;flex:1}.phab-gift-actionbar .phab-gift-actions{margin:0;flex:0 0 auto}' +
       '.phab-gift-modal{position:fixed;z-index:10000;inset:0;display:grid;place-items:center;padding:20px;background:rgba(30,0,19,.48)}.phab-gift-modal-card{width:min(520px,100%);padding:18px;border-radius:18px;background:#fff;box-shadow:0 24px 80px rgba(20,0,13,.3)}' +
+      '.phab-reg-filters{display:flex;gap:12px;flex-wrap:wrap;align-items:end}.phab-reg-filters label{display:grid;gap:5px;font-size:13px;font-weight:600;flex:1;min-width:145px}.phab-reg-filters label:first-child{flex:2;min-width:min(100%,230px)}' +
+      '.phab-reg-filters input,.phab-reg-filters select{border:1px solid #c7bfc6;border-radius:9px;padding:9px;color:#330020;background:white;min-width:0;width:100%;font-size:14px;height:40px}' +
+      '.phab-reg-order{border:1px solid #e6dfe4;border-radius:13px;margin:9px 0;font-size:14px;overflow-wrap:anywhere}.phab-reg-order summary{display:grid;grid-template-columns:1.2fr 1fr 1.4fr 1fr 16px;align-items:center;gap:12px;padding:15px;cursor:pointer;border-radius:13px}.phab-reg-order summary:after{content:"＋";font-size:18px}.phab-reg-order[open] summary:after{content:"−"}.phab-reg-order summary:hover,.phab-reg-order[open] summary{background:#f8f3f6}.phab-reg-order small{display:block;color:#655760;margin-top:5px}.phab-reg-paid{color:#12624b}' +
+      '.phab-reg-body{padding:16px}.phab-reg-body dl{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr))}.phab-reg-body dt,.phab-reg-body time{font-size:13px;color:#655760}.phab-reg-body dd{margin:5px 0 0}.phab-reg-body h3{margin:18px 0 10px}.phab-reg-body h3:first-child{margin-top:0}.phab-reg-body ol{margin:0;padding-left:22px}.phab-reg-body li{padding:5px 0}.phab-reg-body time{display:inline-block;min-width:150px}.phab-reg-docs{display:flex;gap:10px;flex-wrap:wrap}.phab-reg-docs a{padding:11px 15px;border-radius:10px;font-weight:700;color:white;background:#65003f;text-decoration:none}' +
+      '@media(max-width:720px){.phab-reg-order summary{grid-template-columns:1fr 1fr 16px;padding:12px;font-size:13px}.phab-reg-order summary:after{grid-column:3;grid-row:1/3}.phab-reg-body time{display:block}.phab-reg-filters label{min-width:125px}.phab-reg-filters input,.phab-reg-filters select{font-size:16px}}' +
       '.phab-gift-journal{overflow-x:auto;margin:16px 0}.phab-gift-journal table{border-collapse:collapse;width:100%;min-width:860px;text-align:left}.phab-gift-journal th,.phab-gift-journal td{padding:12px;vertical-align:top;border-bottom:1px solid rgba(127,127,127,.23)}.phab-gift-journal small{display:block;margin-top:4px;font-weight:400}.phab-gift-journal a{text-decoration:underline}' +
       '.phab-gift-lookup-form{display:grid;grid-template-columns:minmax(0,420px) auto;gap:10px;justify-content:start;align-items:end}.phab-gift-lookup-results{display:grid;gap:12px;margin-top:12px}.phab-gift-lookup-result{padding:16px;min-width:0}.phab-gift-lookup-result h3{margin-bottom:12px}.phab-gift-lookup-result dl{margin:0}.phab-gift-lookup-result dt{font-size:12px;color:#664b60}.phab-gift-lookup-result dd{margin:3px 0 0;overflow-wrap:anywhere}.phab-gift-lookup-summary{margin:12px 0 0;min-height:1.4em;font-size:13px}.phab-gift-lookup-summary.error{color:#9f1735}@media(max-width:480px){.phab-gift-lookup-form{grid-template-columns:1fr;justify-content:stretch}}' +
       '@media(max-width:920px){.phab-gift-manager-grid{grid-template-columns:1fr}.phab-gift-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.phab-gift-settings{grid-template-columns:1fr}.phab-gift-settings .phab-gift-card:last-child{grid-column:auto}}' +
@@ -292,6 +300,7 @@
     var analyticsRequest = 0;
     var state = {
       catalog: defaultCatalog(),
+      catalogRequested: false,
       catalogId: '',
       revision: null,
       published: null,
@@ -327,7 +336,9 @@
       if (!visible && state.view === 'lookup' && !section.classList.contains('phab-admin-hidden')) {
         renderLookup();
       }
+      if (!visible && state.view === 'registry') section.replaceChildren();
       section.className = visible ? 'phab-gift-section' : 'phab-admin-hidden';
+      if (visible && state.view === 'registry' && !section.firstChild && state.loaded) void renderRegistry();
       tab.classList.toggle('phab-admin-tab-active', visible);
     }
 
@@ -474,6 +485,127 @@
         '<button class="phab-gift-btn secondary" type="button" data-gift-remove-denomination="' + index + '">Удалить</button></div></article>';
     }
 
+    function registryCard(row) {
+      function money(value) { return journalAmountFormat.format(value / 100); }
+      function field(title, value) {
+        return '<div><dt>' + title + '</dt><dd>' + escapeHtml(value || 'Нет данных') + '</dd></div>';
+      }
+      var certificate = row.issued ? 'Выпущен' : 'Нет выпуска';
+      if (row.activations && row.activations.length) certificate = 'Активирован';
+      if (row.refund || row.held) certificate += ' · выдача заблокирована';
+      var receipt = row.verified ? 'Чек подтверждён' : row.confirmed ? 'Чек ожидается' : 'Нет подтверждения чека';
+      var events = [{ at: row.created, label: 'Заказ создан' }];
+      row.events.forEach(function (event) {
+        events.push({ at: event.at, label: event.label + (event.refund ? ' · всего ' + money(event.refund) : '') });
+      });
+      if (row.queued) events.push({ at: row.queued, label: 'Чек поставлен в очередь' });
+      if (row.verified) events.push({ at: row.verified, label: 'Чек прихода подтверждён · CloudKassir' });
+      if (row.issued) events.push({ at: row.issued, label: 'Сертификат выпущен' });
+      if (row.held) events.push({ at: row.held, label: 'Выдача приостановлена для сверки возврата' });
+      (row.activations || []).forEach(function (at) { events.push({ at: at, label: 'Активация' }); });
+      var path = previewAdminRoot + '/registry/' + encodeURIComponent(row.order) + '/';
+      var links = (access.salesCopy && row.canReceipt ? '<a href="' + path +
+        'receipt" target="_blank" rel="noopener noreferrer">Открыть чек ↗</a>' : '') +
+        (access.salesCopy && row.canPdf ? '<a href="' + path + 'certificate.pdf" download>Скачать PDF</a>' : '');
+      return '<details class="phab-reg-order"><summary><span><b>Заказ …' + escapeHtml(row.order.slice(-8)) +
+        '</b><small>' + escapeHtml(journalDate(row.created)) + '</small></span><span><b>' + money(row.amount) +
+        '</b><small>Номинал ' + money(row.nominal) + '</small></span><span><b class="' +
+        (row.confirmed && !row.refund ? 'phab-reg-paid' : '') + '">' + escapeHtml(row.paymentLabel) + '</b><small>' +
+        receipt + '</small></span><span>' + certificate + '</span></summary>' +
+        '<div class="phab-reg-body"><h3>Карточка заказа</h3>' +
+        (links ? '<div class="phab-reg-docs">' + links + '</div>' : '') +
+        (row.issued && (!row.canPdf || !row.canReceipt) ? '<p>Часть документов недоступна. Для просмотра нужны права и привязка оператора. При возврате выдача PDF заблокирована.</p>' : '') +
+        '<dl>' +
+        field('Покупатель', row.buyer) + field('Получатель', row.recipient) +
+        field('Сумма покупки', money(row.amount)) + field('Номинал', money(row.nominal)) +
+        field('Заказ', row.order) + field('Попытка', row.attempt) + field('ID платежа · Альфа-Банк', row.payment) +
+        field('Оплата подтверждена, МСК', journalDate(row.confirmed) || 'Нет подтверждения') +
+        field('Чек прихода · CloudKassir', receipt) + field('ID сертификата', row.certificate) +
+        field('Возвращено', money(row.refund)) + field('Активации', row.activations === null ?
+          'Источник не подключён' : String(row.activations.length)) + '</dl>' +
+        '<h3>История операций · МСК</h3><ol>' +
+        events.sort(function (a,b) { return Date.parse(a.at) - Date.parse(b.at); }).map(function (event) {
+          return '<li><time>' + escapeHtml(eventTime.format(new Date(event.at))) + '</time>' + escapeHtml(event.label) + '</li>';
+        }).join('') + '</ol></div></details>';
+    }
+
+    var eventTime = new Intl.DateTimeFormat('ru-RU', {
+      dateStyle: 'short', timeStyle: 'medium', timeZone: 'Europe/Moscow'
+    });
+
+    async function renderRegistry() {
+      if (!access.salesRead || section.classList.contains('phab-admin-hidden')) {
+        section.replaceChildren();
+        return;
+      }
+      section.innerHTML = '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div>' +
+        '<h2 tabindex="-1">Реестр сертификатов</h2><p>Рабочие продажи · Альфа-Банк · МСК</p></div>' +
+        '<button type="button" class="phab-gift-btn secondary" data-reg-refresh>Обновить</button></header>' +
+        '<section class="phab-gift-card phab-gift-manager">' + renderTabs() +
+        '<div data-reg-content><p role="status">Загружаем заказы…</p></div></section></div>';
+      bindViewButtons();
+      section.querySelector('h2').focus({ preventScroll: true });
+      section.querySelector('[data-reg-refresh]').onclick = renderRegistry;
+      var content = section.querySelector('[data-reg-content]');
+      try {
+        var data = await api.getRegistry();
+        if (!content.isConnected) return;
+        if (data.source !== 'gift106' || !Array.isArray(data.items)) throw new Error('Не удалось проверить источник данных.');
+        content.innerHTML = '<form class="phab-reg-filters" autocomplete="off"><label>Поиск<input type="search" name="query" placeholder="Заказ, платёж, имя, сумма"></label>' +
+          '<label>Статус<select name="status"><option value="">Все заказы</option><option value="paid">Оплачено</option>' +
+          '<option value="declined">Отказ банка</option><option value="pending">Ожидают оплаты</option>' +
+          '<option value="cancelled">Отмена</option><option value="receipt">Есть чек</option><option value="issued">Выпущены</option>' +
+          '<option value="refund">Возвраты</option><option value="hold">Выдача приостановлена</option>' +
+          '<option value="activated">Активированы</option></select></label>' +
+          '<label>С даты<input name="from" type="date"></label><label>По дату<input name="through" type="date"></label>' +
+          '<button class="phab-gift-btn secondary" type="reset">Сбросить</button></form>' +
+          '<div role="status" class="phab-gift-report-context"></div><div data-orders></div>';
+        var form = content.querySelector('form');
+        if (!data.items.some(function (row) { return Array.isArray(row.activations); })) {
+          var activated = form.querySelector('[value=activated]');
+          activated.disabled = true;
+          activated.textContent = 'Активации недоступны';
+        }
+        function filter() {
+          var fields = form.elements;
+          var query = fields.query.value.trim().toLowerCase();
+          var from = fields.from.value;
+          var through = fields.through.value;
+          var rows = data.items.filter(function (row) {
+            var day = dateFormatter.format(new Date(row.created));
+            if ((from && day < from) || (through && day > through)) return false;
+            var values = [row.order, row.attempt, row.payment, row.certificate, row.buyer, row.recipient,
+              row.amount / 100, row.nominal / 100, row.paymentLabel];
+            if (query && !values.join(' ').toLowerCase().includes(query)) return false;
+            switch (fields.status.value) {
+              case 'paid': return row.confirmed && !row.refund;
+              case 'declined': return row.state === 'DECLINE_OBSERVED';
+              case 'cancelled': return row.state === 'CANCEL_OBSERVED';
+              case 'pending': return !row.state || ['REGISTERING','REGISTERED','UNKNOWN'].includes(row.state);
+              case 'receipt': return row.verified;
+              case 'issued': return row.issued;
+              case 'refund': return row.refund > 0;
+              case 'hold': return row.held;
+              case 'activated': return row.activations && row.activations.length;
+              default: return true;
+            }
+          });
+          content.querySelector('[role=status]').textContent = (from && through && from > through ?
+            'Проверьте диапазон дат' : !data.items.length ? 'Заказов пока нет' : !rows.length ? 'Совпадений нет' :
+              'Показано ' + rows.length + ' из ' + data.items.length) + ' · Обновлено ' + journalDate(data.checked);
+          content.querySelector('[data-orders]').innerHTML = rows.map(registryCard).join('');
+        }
+        form.onsubmit = function (event) { event.preventDefault(); };
+        form.oninput = filter;
+        form.onreset = function () { setTimeout(filter, 0); };
+        filter();
+      } catch (error) {
+        if (content.isConnected) content.innerHTML = '<p role="alert">' +
+          escapeHtml(error.status === 401 || error.status === 403 ? error.message :
+            'Не удалось загрузить рабочий реестр. Проверьте доступ и обновите данные.') + '</p>';
+      }
+    }
+
     function renderJournal(focusSelector) {
       var journal = state.journal;
       var page = journal.page;
@@ -487,11 +619,12 @@
           '<th scope="col">Чек</th></tr></thead><tbody>' +
           page.items.map(function (row) { return purchaseAttemptHtml(row, access.salesCopy); }).join('') + '</tbody></table></div>';
       section.innerHTML =
-        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2 tabindex="-1" data-gift-journal-title>Попытки покупки</h2>' +
-        '<p>Тестовая витрина подарочных сертификатов</p></div><div class="phab-gift-toolbar">' +
+        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2 tabindex="-1" data-gift-journal-title>Тестовая витрина</h2>' +
+        '<p>Только тестовые попытки покупки</p></div><div class="phab-gift-toolbar">' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-journal-refresh' +
         (journal.loading ? ' disabled' : '') + '>Обновить</button></div></header>' +
-        '<section class="phab-gift-card phab-gift-manager">' + renderTabs() + result +
+        '<section class="phab-gift-card phab-gift-manager">' + renderTabs() +
+        result +
         (history.length > 1 || (page && page.nextCursor)
           ? '<div class="phab-gift-toolbar"><button class="phab-gift-btn secondary" type="button" data-gift-journal-back' +
             (history.length <= 1 || journal.loading ? ' disabled' : '') + '>Назад</button>' +
@@ -661,7 +794,7 @@
         ['settings', 'Настройки']
       );
       if (previewBridge && access.check) views.push(['lookup', 'Проверка сертификата']);
-      if (previewBridge && access.salesRead) views.push(['journal', 'Попытки покупки']);
+      if (previewBridge && access.salesRead) views.push(['registry', 'Реестр продаж'], ['journal', 'Тестовая витрина']);
       if (previewBridge && access.analytics) views.push(['analytics', 'Аналитика']);
       return views;
     }
@@ -672,7 +805,7 @@
           var active = state.view === item[0];
           return '<button class="phab-gift-tab' + (active ? ' active' : '') + '" type="button" aria-pressed="' + active +
             '" data-gift-view="' + item[0] + '">' + item[1] +
-            (item.length === 3 ? ' <strong>' + item[2] + '</strong>' : '') + '</button>';
+            (item.length === 3 && (!previewBridge || !access.salesRead || state.catalogRequested) ? ' <strong>' + item[2] + '</strong>' : '') + '</button>';
         }).join('') + '</div>';
     }
 
@@ -760,6 +893,10 @@
     }
 
     function renderEditor() {
+      if (state.view === 'registry') {
+        void renderRegistry();
+        return;
+      }
       if (state.view === 'journal') {
         renderJournal();
         return;
@@ -847,6 +984,13 @@
         button.addEventListener('click', function () {
           state.view = button.getAttribute('data-gift-view') || 'designs';
           state.previewOpen = false;
+          if (previewBridge && access.salesRead && !state.catalogRequested &&
+              ['designs','denominations','settings'].includes(state.view)) {
+            state.catalogRequested = true;
+            state.loaded = false;
+            void ensureLoaded();
+            return;
+          }
           if (state.view === 'journal') {
             void loadJournal([null]);
             return;
@@ -1008,6 +1152,12 @@
             manage: session.access?.configure === true,
             publish: session.access?.configure === true
           });
+          if (access.salesRead && !state.catalogRequested) {
+            state.view = 'registry';
+            state.loaded = true;
+            void renderRegistry();
+            return;
+          }
           if (!access.read) {
             var view = availableViews()[0];
             if (!view) throw new Error('Для этой роли пока нет доступных разделов сертификатов.');
@@ -1034,6 +1184,17 @@
           escapeHtml(error && error.message ? error.message : 'Не удалось загрузить каталог.') +
           '</div><div class="phab-gift-actions"><button type="button" class="phab-gift-btn secondary" data-gift-retry>Повторить</button></div></div>';
         section.querySelector('[data-gift-retry]').addEventListener('click', function () { void ensureLoaded(); });
+        if (previewBridge && access.salesRead && state.catalogRequested) {
+          var back = document.createElement('button');
+          back.className = 'phab-gift-btn secondary';
+          back.type = 'button';
+          back.textContent = 'Вернуться в реестр';
+          back.onclick = function () {
+            state.catalogRequested = false;
+            void ensureLoaded();
+          };
+          section.querySelector('.phab-gift-actions').appendChild(back);
+        }
       } finally {
         state.loading = false;
       }
