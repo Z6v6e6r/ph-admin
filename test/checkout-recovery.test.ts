@@ -1,3 +1,6 @@
+import { monthlyCheckout } from '../src/subscriptions/monthly-checkout';
+import { createHash } from 'node:crypto';
+
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -542,4 +545,155 @@ test('legacy operator v1 is read-only and requires exact payment hashes', async 
   row.checkoutReset.paymentIdSha256 = '0'.repeat(64);
   assert.equal(await a.run(row), null);
   assert.equal(a.counts()[0], 1);
+});
+
+test('monthly custody rechecks owner, identity, live card and revision before exposing a link or release', async () => {
+  const tenant = 'iSkq6G',
+    inventory = 'ab_leto_20260910_epoch_friendship';
+  const owner = 'monthly-friendship:' + tenant + ':' + inventory;
+  const ref = 'zero-' + randomUUID();
+  const f = fixture('friendship');
+  const input = { ...f.input, paymentRef: ref };
+  const r = {
+    paymentRef: ref,
+    clientId: customer,
+    clientPhone: actor.phone,
+    productId: products.friendship,
+    tenant_id: tenant,
+    inventoryId: inventory,
+    counterKey: 'friendship',
+    providerPayload: { paymentMethod: 'SMS' },
+    amountMinor: amount,
+    providerProductCostMinor: amount + 100,
+    discountMinor: 100,
+  };
+  const t = f.transaction;
+  t.paymentMethod = 'SMS';
+  const op: any = {
+    request: r,
+    state: 'PROVIDER_UNKNOWN',
+    generation: 1,
+    transactionId: tx,
+    attemptedAt: t.createDate,
+    paymentUrl: null,
+    expiresAt: null,
+    subscriptionId: null,
+    paidAt: null,
+  };
+  const sale: any = {
+    ...r,
+    _id: owner + ':' + ref,
+    monthlyCustody: { ledgerId: owner, version: 1, tenantId: tenant, revision: 4 },
+    status: 'PAYMENT_PENDING',
+    paymentUrl: null,
+    expiresAt: null,
+    paidAt: null,
+    clientSubscriptionId: null,
+    transactionId: tx,
+    toPayMinor: amount,
+    paymentPolling: { status: 'FAILED' },
+  };
+  const ledger = { revision: 4, operations: [op] };
+  let identity = true,
+    stable = true;
+  const observation = {
+    statusCode: 201,
+    amountMinor: amount,
+    transactionId: tx,
+    paymentUrl: null,
+    expiresAt: null,
+  };
+  const group: any = {
+    findOne: async (q: any) => {
+      if (q.identityKind) return identity && q.paymentRefOwner === ref && q.identityValue === tx ? {} : null;
+      if (q['response.transactionId']) return { response: observation };
+      if (q.revision !== undefined) return stable && q.revision === ledger.revision ? ledger : null;
+      return q._id === owner && q.tenant_id === tenant ? ledger : null;
+    },
+  };
+  const run = (resume = false) => monthlyCheckout(group, sale, { ...input, resume }, actor, f);
+  const closed = await run();
+  assert.equal(closed?.state, 'closed');
+  assert.equal(closed?.reservationReleased, false);
+  const expired = structuredClone(t);
+  t.status = 'WAITING';
+  t.paymentDueDate = new Date(now + 600000).toISOString();
+  t.cardPaymentInfo = { status: 'NEW', paymentId: 'example', paymentUrl: url };
+  assert.equal((await run())?.paymentUrl, undefined);
+  assert.equal((await run(true))?.paymentUrl, url);
+  const previous = process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+  process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = 'true';
+  try {
+    const svc = new CheckoutRecovery(
+      { checkoutEvidence: async () => ({ transaction: t, rights: [] }) } as never,
+      {} as never
+    );
+    Object.assign(svc, {
+      profile: async (token: string) => (token.endsWith('owner') ? actor : { ...actor, id: randomUUID() }),
+      enqueue: async () => {},
+      db: () => ({
+        collection: () => ({
+          find: () => ({ limit: () => ({ toArray: async () => [sale] }) }),
+          findOne: (q: any) => (q.$expr ? sale : group.findOne(q)),
+        }),
+      }),
+    });
+    const ctrl = new CheckoutController(svc);
+    const auth = 'Bearer ' + randomUUID();
+    assert.equal(((await ctrl.status(auth + 'owner', input)) as any).paymentUrl, undefined);
+    assert.equal(((await ctrl.status(auth + 'owner', { ...input, resume: true })) as any).paymentUrl, url);
+    assert.deepEqual(await ctrl.status(auth + 'different', { ...input, resume: true }), {
+      state: 'unavailable',
+    });
+  } finally {
+    if (previous === undefined) delete process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+    else process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = previous;
+  }
+  identity = false;
+  assert.equal(await run(true), null);
+  identity = true;
+  stable = false;
+  assert.equal(await run(true), null);
+  stable = true;
+  ledger.operations.push(op);
+  assert.equal(await run(true), null);
+  ledger.operations.pop();
+  for (const [obj, field] of [
+    [op.request, 'clientId'],
+    [sale, 'tenant_id'],
+    [op, 'transactionId'],
+    [op.request, 'discountMinor'],
+    [observation, 'amountMinor'],
+    [sale, 'inventoryId'],
+  ] as const) {
+    const row: any = obj,
+      before = row[field];
+    row[field] = 'drift';
+    assert.equal(await run(true), null);
+    row[field] = before;
+  }
+  Object.assign(t, expired);
+  const digest = (s: string) => createHash('sha256').update(s).digest('hex');
+  op.state = 'CLOSED_UNPAID';
+  op.expiresAt = sale.expiresAt = t.paymentDueDate;
+  op.paymentUrl = url;
+  sale.status = 'FAILED';
+  assert.equal(await run(), null);
+  op.checkoutReset = {
+    version: 1,
+    paymentRef: ref,
+    transactionId: tx,
+    operationId: tx,
+    state: 'PROVIDER_EXPIRED_UNPAID',
+    closureKind: 'PROVIDER_CARD_EXPIRED_UNPAID',
+    expireAcknowledged: false,
+    terminalCardStatus: 'REJECTED',
+    declineOutcome: 'EXPIRED',
+    paymentIdSha256: digest('example'),
+    paymentUrlSha256: digest(url),
+    verifiedAt: new Date(now).toISOString(),
+  };
+  assert.equal((await run())?.reservationReleased, true);
+  op.checkoutReset.paymentIdSha256 = digest('other');
+  assert.equal(await run(), null);
 });

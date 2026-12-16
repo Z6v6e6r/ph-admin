@@ -1282,6 +1282,113 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  /** Read the catalogue or a non-issuing Viva promo preview with the buyer's token. */
+  async storefrontQuote(auth: string, phone: string, productId: string, promoCode?: string) {
+    const base = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/';
+    const url = base + (promoCode ? 'transactions/preview' : 'products/subscriptions/' + productId);
+    const response = await fetch(url, {
+      method: promoCode ? 'POST' : 'GET',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(5500),
+      headers: { Authorization: auth, 'Content-Type': 'application/json', Accept: 'application/json' },
+      ...(promoCode
+        ? {
+            body: JSON.stringify({
+              clientPhone: '+' + phone,
+              paymentMethod: 'WIDGET',
+              promoCode,
+              products: [{ id: productId, type: 'SUBSCRIPTION', count: 1 }],
+              count: 1,
+              id: productId,
+              type: 'SUBSCRIPTION',
+            }),
+          }
+        : {}),
+    });
+    if (response.status === 429 || response.status >= 500)
+      throw Object.assign(new Error('STOREFRONT_QUOTE_UNAVAILABLE'), { status: response.status });
+    if (response.status !== 200 || response.url !== url) return null;
+    const raw = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const minor = (...keys: string[]) => {
+      const values = keys.map((k) => raw[k]).filter((x) => x !== undefined);
+      return typeof values[0] === 'number' &&
+        Number.isSafeInteger(values[0]) &&
+        values[0] >= 0 &&
+        values.every((x) => x === values[0])
+        ? values[0]
+        : null;
+    };
+    if (promoCode) {
+      const sum = minor('sumKopecks', 'sumMinor', 'sum'),
+        discount = minor('discountKopecks', 'discountMinor', 'discount');
+      const amount = minor('toPayKopecks', 'toPayMinor', 'toPay');
+      if (
+        !sum ||
+        !discount ||
+        amount == null ||
+        sum !== discount + amount ||
+        (raw.productId != null && raw.productId !== productId) ||
+        (raw.promoCode != null && raw.promoCode !== promoCode)
+      )
+        return null;
+      return { productId, sum, discount, amount, at: Date.now() };
+    }
+    const sum = minor('cost'),
+      amount = raw.discountPrice == null ? sum : minor('discountPrice');
+    if (
+      raw.id !== productId ||
+      raw.onlyInternalSale === true ||
+      raw.showToUser === false ||
+      (raw.productType != null && raw.productType !== 'SUBSCRIPTION') ||
+      !sum ||
+      !amount ||
+      amount > sum
+    )
+      return null;
+    return { productId, sum, amount, discount: sum - amount, at: Date.now() };
+  }
+
+  /** One widget request under the buyer's own token. No admin credential, fallback or retry. */
+  async createStorefrontWidget(
+    auth: string,
+    phone: string,
+    productId: string,
+    returnUrl: string,
+    promoCode?: string
+  ) {
+    const url = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/transactions';
+    const response = await fetch(url, {
+      method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(12000),
+      headers: { Authorization: auth, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        clientPhone: '+' + phone,
+        paymentMethod: 'WIDGET',
+        ...(promoCode ? { promoCode } : {}),
+        products: [{ id: productId, type: 'SUBSCRIPTION', count: 1 }],
+        id: productId,
+        count: 1,
+        type: 'SUBSCRIPTION',
+        baseRedirectUrl: returnUrl,
+        redirectUrl: returnUrl,
+        failUrl: returnUrl,
+        failRedirectUrl: returnUrl,
+        failureRedirectUrl: returnUrl,
+        returnUrl,
+        successRedirectUrl: returnUrl,
+        successUrl: returnUrl,
+      }),
+    });
+    if (response.status === 429 || response.status >= 500)
+      throw Object.assign(new Error('STOREFRONT_WIDGET_UNAVAILABLE'), { status: response.status });
+    if (response.url !== url || ![200, 201].includes(response.status)) return null;
+    return (await response.json()) as { id?: unknown; transactionId?: unknown; uuid?: unknown };
+  }
+
   async checkoutEvidence(id: string, deadline: number, actorId?: string) {
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) residencyFailure('TRANSACTION_ID');
     const read = await this.residencyAdminReader(deadline);

@@ -1,3 +1,6 @@
+import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
+import { directIntent, directInvoice, InvoiceJournal, unavailable } from './direct-invoice';
+import { monthlyCheckout } from './monthly-checkout';
 import {
   Body,
   Controller,
@@ -77,6 +80,8 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
   private lastSuccess?: Date;
   private discoveryCursor?: number;
   private loadedHistory = false;
+  private readonly invoiceGovernor = new VivaRequestGovernorService();
+  private invoiceInflight = 0;
   private inflight = 0;
   private remaining = 0;
   private second = -1;
@@ -129,6 +134,36 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     return { id, phone: number };
   }
 
+  async invoice(auth: string, key: string, origin: string, body: unknown) {
+    if (!enabled()) throw new ServiceUnavailableException();
+    if (typeof auth !== 'string' || !/^Bearer [A-Za-z0-9._~-]{20,8000}$/.test(auth))
+      throw new UnauthorizedException();
+    const input = directIntent(body, key, origin);
+    if (!input) return { state: 'unavailable', code: 'INVOICE_REQUEST_INVALID' };
+    if (input.action === 'create' && process.env.SUBSCRIPTION_STOREFRONT_WIDGET_CREATE !== 'true')
+      return { state: 'unavailable', code: 'INVOICE_CREATION_DISABLED', providerAttempted: false,
+        offer: input.offer, paymentRef: input.paymentRef };
+    if (this.invoiceInflight >= 8) return unavailable;
+    this.invoiceInflight++;
+    try {
+      const actor = await this.profile(auth);
+      const journal = this.db().collection<InvoiceJournal>('lk_storefront_invoice_v1');
+      if (input.action === 'lookup') return await directInvoice(journal, this.viva, actor, auth, input);
+      return await this.invoiceGovernor.run({
+        bucket: 'storefront-widget',
+        key: createHash('sha256').update(JSON.stringify([actor.id, input])).digest('hex'),
+        priority: 'command',
+        timeoutMs: 45000,
+        execute: () => directInvoice(journal, this.viva, actor, auth, input),
+      });
+    } catch {
+      this.logger.warn('STOREFRONT_INVOICE_UNAVAILABLE');
+      return unavailable;
+    } finally {
+      this.invoiceInflight--;
+    }
+  }
+
   async status(auth: string, b: Lookup) {
     if (!enabled()) throw new ServiceUnavailableException();
     if (typeof auth !== 'string' || !/^Bearer [A-Za-z0-9._~-]{20,8000}$/.test(auth))
@@ -171,7 +206,9 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
       const id = b.transactionId ?? sale?.transactionId;
       if (!uuid(id)) return null;
       const evidence = await this.viva.checkoutEvidence(id, deadline, actor.id);
-      const result = evaluate({ input: b, actor, sale, ...evidence });
+      const result = sale?.monthlyCustody != null
+        ? await monthlyCheckout(this.db().collection<Document & {_id:string}>('lk_tournament_subscription_sales'), sale, b, actor, evidence)
+        : evaluate({ input: b, actor, sale, ...evidence });
       if (!result || Date.now() > deadline) return null;
       if (result.state === 'closed' && sale && !ref?.startsWith('zero-')) {
         await this.enqueue(id, b.offer, b.offer === 'friendship' && sale.status === 'PAYMENT_PENDING');
@@ -269,7 +306,12 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
           .limit(2)
           .toArray();
         const sale = sales[0];
-        if (
+        if (sales.length === 1 && row.offer === 'friendship' && sale?.monthlyCustody != null) {
+          const actor = identify(info.transaction);
+          const checked = actor && await monthlyCheckout(this.db().collection<Document & {_id:string}>('lk_tournament_subscription_sales'),
+            sale, {version:1,offer:row.offer,transactionId:row._id,paymentRef:sale.paymentRef,resume:false},actor,info);
+          if (!checked?.reservationReleased) state = 'hold';
+        } else if (
           sales.length === 1 &&
           typeof sale.paymentRef === 'string' &&
           !sale.paymentRef.startsWith('zero-')
@@ -471,6 +513,19 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
 @Controller('subscriptions')
 export class CheckoutController {
   constructor(private readonly service: CheckoutRecovery) {}
+  @Post('checkout-invoice')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @SkipAdminMutationAudit()
+  async invoice(
+    @Headers('authorization') auth: string,
+    @Headers('idempotency-key') key: string,
+    @Headers('origin') origin: string,
+    @Body() body: unknown
+  ) {
+    return this.service.invoice(auth, key, origin, body);
+  }
+
   @Post('checkout-status')
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')
