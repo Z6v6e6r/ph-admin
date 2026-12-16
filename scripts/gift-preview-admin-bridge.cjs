@@ -146,7 +146,11 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
     const isSession = request.method === 'GET' && path === '/session';
     const pdfOrder = request.method === 'GET' && queryStart === -1 ? journalPdf.exec(path)?.[1] : undefined;
     const isJournal = request.method === 'GET' && journalPages.test(target.slice(basePath.length));
-    const operation = isPilot || isRegistry || isReceipt ? ['salesRead'] : pdfOrder ? ['salesCopy', 'gift_certificates.sales.copy']
+    const summary = config.salesTenant && request.method === 'GET' && target === basePath + '/sales-summary';
+    if (config.salesTenant && (isPilot || isJournal || pdfOrder || path === '/gift-certificate-analytics')) {
+      return respond(response, 404, { code: 'NOT_FOUND' });
+    }
+    const operation = summary ? ['analytics'] : isPilot || isRegistry || isReceipt ? ['salesRead'] : pdfOrder ? ['salesCopy', 'gift_certificates.sales.copy']
       : isJournal ? ['salesRead', 'gift_certificates.sales.read']
       : operations.get(request.method + ' ' + path);
     if (!pathname.startsWith(basePath + '/') || (!isSession && !operation) ||
@@ -187,23 +191,32 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
         message: 'У вашей роли ЦУП нет права на эту операцию с сертификатами.'
       });
     }
-    if (isRegistry || isReceipt) {
+    if (isRegistry || isReceipt || summary) {
       if (isReceipt && (!granted.salesCopy || request.headers['sec-fetch-site'] === 'cross-site'))
         return refuse(403, { code: 'GIFT_RECEIPT_DENIED' });
       const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
+      if (config.salesTenant && (isRegistry || summary)) {
+        const view = salesFeed.combine({items:[]}, await readSales(), config.salesTenant);
+        const items = view.items.filter(row => row.amount >= 500000);
+        const again = await fetchRequest(cupAccessURL, {
+          headers:{ Accept:'application/json', Cookie:cookie }, redirect:'error', signal:AbortSignal.timeout(3000)
+        });
+        const current = again.ok && await again.json();
+        if (current.actorId !== actorId || current.access?.[operation[0]] !== true ||
+            (!summary && granted.salesCopy && current.access.salesCopy !== true))
+          return refuse(403, { code:'GIFT_SESSION_CHANGED' });
+        audit({ operation:summary ? 'gift-sales-summary' : 'gift-registry-read', actorRef, correlationId:randomUUID(), status:200 });
+        if (summary) {
+          const paid = items.filter(row => row.confirmed && !row.refund);
+          return respond(response, 200, { checked:view.checked, more:view.more, orders:items.length, paid:paid.length,
+            amount:paid.reduce((sum,row) => sum + row.amount,0), refunds:items.reduce((sum,row) => sum + row.refund,0),
+            issued:items.filter(row => row.issued).length });
+        }
+        return respond(response, 200, { ...view, items });
+      }
       const raw = registry.validate(await readRegistry());
       if (isRegistry) {
-        let view = await registry.list(raw, granted.salesCopy ? actorRef : null, readPilot);
-        if (config.salesTenant) {
-          view = salesFeed.combine(view, await readSales(), config.salesTenant);
-          const again = await fetchRequest(cupAccessURL, {
-            headers:{ Accept:'application/json', Cookie:cookie }, redirect:'error', signal:AbortSignal.timeout(3000)
-          });
-          const current = again.ok && await again.json();
-          if (current.actorId !== actorId || current.access?.salesRead !== true ||
-              (granted.salesCopy && current.access.salesCopy !== true))
-            return refuse(403, { code:'GIFT_SESSION_CHANGED' });
-        }
+        const view = await registry.list(raw, granted.salesCopy ? actorRef : null, readPilot);
         audit({ operation:'gift-registry-read', actorRef, correlationId:randomUUID(), status:200 });
         return respond(response, 200, view);
       }
@@ -336,6 +349,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
       if (!query) return finish(400, { code: 'GIFT_LOOKUP_INPUT' });
       try {
         let data;
+        if (config.salesTenant && query.preview) return finish(200, { certificates: [] });
         if (query.preview) {
           headers.Authorization = 'Bearer ' + mintToken(config, upstreamPermission);
           const preview = await fetchRequest(previewAPI + path, {
@@ -382,6 +396,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
             item.serviceMessage = 'Не удалось проверить операции. До сверки пополнение запрещено.';
           }
         }
+        if (config.salesTenant) result.certificates = result.certificates.filter(row => row.source !== 'GIFT106');
         return finish(200, result);
       } catch {
         return finish(503, { code: 'GIFT_LOOKUP_UNAVAILABLE', message: 'Не удалось проверить реестры сертификатов.' });

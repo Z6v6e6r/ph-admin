@@ -24,56 +24,13 @@
       .replace(/'/g, '&#39;');
   }
 
-  var journalPath = '/gift-certificate-purchase-attempts';
   var journalDateFormat = new Intl.DateTimeFormat('ru-RU', {
     dateStyle: 'short', timeStyle: 'short', timeZone: 'Europe/Moscow'
   });
   var journalAmountFormat = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB' });
-  var paymentLabels = {
-    NOT_STARTED: 'Платёж не создан', STARTING: 'Ожидает регистрации в банке',
-    PENDING: 'Ожидает оплаты', CONFIRMED: 'Оплачено', FAILED: 'Отказ', CANCELLED: 'Отменён',
-    DECLINED_OBSERVED: 'Последняя проверка: отказ банка', CANCELLATION_OBSERVED: 'Последняя проверка: отмена в банке'
-  };
-  var providerLabels = { TBANK_TEST: 'Т-Банк · тест', ALFA_TEST: 'Альфа-Банк · тест', PADLHUB_SANDBOX: 'Симулятор' };
-  var deliveryLabels = { PENDING: 'Ожидает отправки', SANDBOXED: 'Тест отправки', DELIVERED: 'Отправлен', FAILED: 'Ошибка отправки' };
-
   function journalDate(value) {
     var date = new Date(value);
     return value && Number.isFinite(date.getTime()) ? journalDateFormat.format(date) : '';
-  }
-
-  function receiptHref(value) {
-    if (typeof value !== 'string' || value.length > 2048) return '';
-    try {
-      var url = new URL(value);
-      return url.protocol === 'https:' && !url.username && !url.password ? url.href : '';
-    } catch (_) {
-      return '';
-    }
-  }
-
-  function purchaseAttemptHtml(row, mayCopy) {
-    var paid = row.status === 'CONFIRMED';
-    var pdf = mayCopy && row.certificateReady && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(row.orderId || '')
-      ? '<a href="' + previewAdminRoot + journalPath + '/' + encodeURIComponent(row.orderId) + '/certificate.pdf">Скачать PDF</a>'
-      : 'Ожидает выпуска';
-    var delivery = (row.deliveries || []).map(function (item) {
-      var channel = item.channel === 'EMAIL' ? 'Почта' : item.channel;
-      var date = journalDate(item.deliveredAt);
-      return [channel, deliveryLabels[item.status] || 'Статус неизвестен', date].filter(Boolean).join(' · ');
-    }).join(', ');
-    var servedAt = journalDate(row.buyerPdfServedAt);
-    var receipt = paid ? receiptHref(row.receiptUrl) : '';
-    return '<tr><th scope="row">' + escapeHtml(row.orderNumber) + '<small>' + escapeHtml(journalDate(row.attemptedAt)) + '</small></th>' +
-      '<td>' + escapeHtml(row.designTitle || 'Подарочный сертификат') + '<small>' + escapeHtml(journalAmountFormat.format(row.amountMinor / 100)) + '</small></td>' +
-      '<td>' + escapeHtml(paymentLabels[row.status] || 'Статус неизвестен') + '<small>' +
-      escapeHtml([providerLabels[row.provider], journalDate(row.confirmedAt)].filter(Boolean).join(' · ')) + '</small></td>' +
-      '<td>' + escapeHtml(row.sellerLegalEntity || 'Нет данных') + '</td>' +
-      '<td>' + (paid ? pdf : '—') + '</td>' +
-      '<td>' + (paid ? escapeHtml(delivery || 'Ожидает выпуска') + '<small>' +
-        escapeHtml(servedAt ? 'PDF выдан покупателю · ' + servedAt : 'Выдача PDF не зафиксирована') + '</small>' : '—') + '</td>' +
-      '<td>' + (receipt ? '<a href="' + escapeHtml(receipt) + '" target="_blank" rel="noopener noreferrer">Открыть чек</a>'
-        : paid ? 'Нет ссылки на чек' : '—') + '</td></tr>';
   }
 
   function operationId() {
@@ -185,15 +142,9 @@
       getPreviewAccess: function () {
         return request('/session', 'GET');
       },
+      getSummary: function () { return request('/sales-summary', 'GET'); },
       getRegistry: function () {
         return request('/registry', 'GET');
-      },
-      listPurchaseAttempts: function (before) {
-        return request(journalPath + (before ? '?before=' + encodeURIComponent(before) : ''), 'GET');
-      },
-      getAnalytics: function (from, through) {
-        var query = new URLSearchParams({ from: from, through: through });
-        return request('/gift-certificate-analytics?' + query, 'GET');
       },
       getCatalog: function () {
         return request('/gift-certificate-catalog', 'GET');
@@ -300,12 +251,6 @@
     var api = createApi(access.tenantKey);
     var mediaBaseUrl = previewBridge ? previewMediaBase : String(access.mediaBaseUrl || '').replace(/\/+$/, '');
     var dateFormatter = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Moscow' });
-    var analyticsPeriod = {
-      from: dateFormatter.format(new Date(Date.now() - 29 * 86400000)),
-      through: dateFormatter.format(new Date())
-    };
-    var analyticsDesignKey = '';
-    var analyticsRequest = 0;
     var state = {
       catalog: defaultCatalog(),
       catalogRequested: false,
@@ -321,8 +266,7 @@
       view: 'designs',
       selectedDesign: 0,
       selectedDenomination: 0,
-      previewOpen: false,
-      journal: { loading: false, page: null, history: [null], error: '' }
+      previewOpen: false
     };
 
     var tab = document.createElement('button');
@@ -341,6 +285,8 @@
     content.appendChild(section);
 
     function setSectionVisible(visible) {
+      if (!visible && state.view === 'analytics') section.replaceChildren();
+      if (visible && state.loaded && state.view === 'analytics' && !section.firstChild) void renderSummary();
       if (!visible && state.view === 'operator-history') section.replaceChildren();
       if (visible && state.loaded && state.view === 'operator-history' && !section.firstChild) void renderOperatorHistory([null]);
       if (!visible && state.view === 'lookup' && !section.classList.contains('phab-admin-hidden')) {
@@ -392,8 +338,8 @@
         issues.push('Нужен хотя бы один активный номинал.');
       }
       catalog.denominations.forEach(function (item, index) {
-        if (!Number.isInteger(item.amountMinor) || item.amountMinor < 10000) {
-          issues.push('Номинал ' + (index + 1) + ' должен быть не меньше 100 ₽.');
+        if (!Number.isInteger(item.amountMinor) || item.amountMinor < (previewBridge ? 500000 : 10000) || item.amountMinor > 100000000) {
+          issues.push('Номинал ' + (index + 1) + (previewBridge ? ' должен быть от 5 000 до 1 000 000 ₽.' : ' вне допустимого диапазона.'));
         }
       });
       if (!Number.isInteger(catalog.policy.validityDays) || catalog.policy.validityDays < 1) {
@@ -462,7 +408,7 @@
       var amount = artworkAmount(denomination);
       var artworkStyle = item.imageUrl ? ' style="background-image:url(&quot;' + escapeHtml(mediaUrl(item.imageUrl)) + '&quot;)"' : '';
       return '<article class="phab-gift-editor phab-gift-card" data-gift-design="' + index + '">' +
-        '<div class="phab-gift-card-head"><div><h3>Редактор дизайна</h3><p>Изменения применятся после сохранения черновика.</p></div></div>' +
+        '<div class="phab-gift-card-head"><div><h3>Редактор дизайна</h3><p>Сохраните изменения в черновик каталога.</p></div></div>' +
         '<div class="phab-gift-grid">' +
         '<label class="phab-gift-field">Ключ<input value="' + escapeHtml(item.key) + '" data-design-field="key"></label>' +
         '<label class="phab-gift-field">Для кого<select data-design-field="audience">' +
@@ -489,7 +435,7 @@
       if (!item) return '<article class="phab-gift-editor phab-gift-card"><h3>Нет номиналов</h3><p>Добавьте первый доступный номинал.</p></article>';
       return '<article class="phab-gift-editor phab-gift-card" data-gift-denomination="' + index + '">' +
         '<div class="phab-gift-card-head"><div><h3>Редактор номинала</h3><p>Сумма повторно проверяется сервером при оформлении заказа.</p></div></div><div class="phab-gift-grid">' +
-        '<label class="phab-gift-field">Номинал, ₽<input type="number" min="100" max="1000000" value="' + Number(item.amountMinor || 0) / 100 + '" data-denomination-field="amount"></label>' +
+        '<label class="phab-gift-field">Номинал, ₽<input type="number" min="' + (previewBridge ? 5000 : 100) + '" max="1000000" value="' + Number(item.amountMinor || 0) / 100 + '" data-denomination-field="amount"></label>' +
         '<label class="phab-gift-field">Порядок<input type="number" min="0" max="999" value="' + Number(item.sortOrder || 0) + '" data-denomination-field="sortOrder"></label>' +
         '</div><div class="phab-gift-actions"><label class="phab-gift-check"><input type="checkbox" data-denomination-field="active"' + (item.active ? ' checked' : '') + '>Активен</label>' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-remove-denomination="' + index + '">Удалить</button></div></article>';
@@ -522,7 +468,7 @@
       var links = (access.salesCopy && row.canReceipt ? '<a href="' + path +
         'receipt" target="_blank" rel="noopener noreferrer">Открыть чек ↗</a>' : '') +
         (access.salesCopy && row.canPdf ? '<a href="' + path + 'certificate.pdf" download>Скачать PDF</a>' : '');
-      return '<details class="phab-reg-order"><summary><span><b>' + (row.source === 'GIFT04' ? 'Продажа …' : 'Пилот …') + escapeHtml(row.order.slice(-8)) +
+      return '<details class="phab-reg-order"><summary><span><b>Продажа …' + escapeHtml(row.order.slice(-8)) +
         '</b><small>' + escapeHtml(journalDate(row.created)) + '</small></span><span><b>' + money(row.amount) +
         '</b><small>Номинал ' + money(row.nominal) + '</small></span><span><b class="' +
         (row.confirmed && !row.refund ? 'phab-reg-paid' : '') + '">' + escapeHtml(row.paymentLabel) + '</b><small>' +
@@ -554,8 +500,8 @@
         return;
       }
       section.innerHTML = '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div>' +
-        '<h2 tabindex="-1">Реестр сертификатов</h2><p>Рабочие продажи · Альфа-Банк · МСК</p></div>' +
-        '<button type="button" class="phab-gift-btn secondary" data-reg-refresh>Обновить</button></header>' +
+        '<h2 tabindex="-1">Реестр сертификатов</h2><p>Продажи · Альфа-Банк · МСК</p></div><div class="phab-gift-toolbar"><a class="phab-gift-btn" href="/giftcard/" target="_blank" rel="noopener noreferrer">Открыть витрину ↗</a>' +
+        '<button type="button" class="phab-gift-btn secondary" data-reg-refresh>Обновить</button></div></header>' +
         '<section class="phab-gift-card phab-gift-manager">' + renderTabs() +
         '<div data-reg-content><p role="status">Загружаем заказы…</p></div></section></div>';
       bindViewButtons();
@@ -565,7 +511,8 @@
       try {
         var data = await api.getRegistry();
         if (!content.isConnected) return;
-        if (!['gift106','gift106+GIFT04'].includes(data.source) || !Array.isArray(data.items)) throw new Error('Не удалось проверить источник данных.');
+        if (!['GIFT04','gift106+GIFT04'].includes(data.source) || !Array.isArray(data.items)) throw new Error('Не удалось проверить источник данных.');
+        data.items = data.items.filter(function (row) { return row.source === 'GIFT04' && row.amount >= 500000; });
         content.innerHTML = '<form class="phab-reg-filters" autocomplete="off"><label>Поиск<input type="search" name="query" placeholder="Заказ, платёж, имя, сумма"></label>' +
           '<label>Статус<select name="status"><option value="">Все заказы</option><option value="paid">Оплачено</option>' +
           '<option value="declined">Отказ банка</option><option value="pending">Ожидают оплаты</option>' +
@@ -574,7 +521,7 @@
           '<option value="activated">Активированы</option></select></label>' +
           '<label>С даты<input name="from" type="date"></label><label>По дату<input name="through" type="date"></label>' +
           '<button class="phab-gift-btn secondary" type="reset">Сбросить</button></form>' +
-          '<div role="status" class="phab-gift-report-context"></div><div data-orders></div>';
+          '<div role="status" class="phab-gift-report-context"></div><p data-sales-total hidden></p><div data-orders></div>';
         var form = content.querySelector('form');
         if (!data.items.some(function (row) { return Array.isArray(row.activations); })) {
           var activated = form.querySelector('[value=activated]');
@@ -608,6 +555,14 @@
           content.querySelector('[role=status]').textContent = (from && through && from > through ?
             'Проверьте диапазон дат' : !data.items.length ? 'Заказов пока нет' : !rows.length ? 'Совпадений нет' :
               'Показано ' + rows.length + ' из ' + data.items.length) + ' · Обновлено ' + journalDate(data.checked) + (data.more ? ' · Для продаж показаны 100 недавно изменённых заказов' : '');
+          var total = content.querySelector('[data-sales-total]');
+          if (access.analytics && total) {
+            var paid = rows.filter(function (row) { return row.confirmed && !row.refund; });
+            total.hidden = !rows.length;
+            total.textContent = 'В выборке оплачено ' + paid.length + ' на ' +
+              journalAmountFormat.format(paid.reduce(function (sum, row) { return sum + row.amount; }, 0) / 100) +
+              ' · Возвраты ' + journalAmountFormat.format(rows.reduce(function (sum, row) { return sum + row.refund; }, 0) / 100);
+          }
           content.querySelector('[data-orders]').innerHTML = rows.map(registryCard).join('');
         }
         form.onsubmit = function (event) { event.preventDefault(); };
@@ -621,184 +576,25 @@
       }
     }
 
-    function renderJournal(focusSelector) {
-      var journal = state.journal;
-      var page = journal.page;
-      var history = journal.history;
-      var result = journal.loading ? '<p role="status">Загружаем попытки покупки…</p>'
-        : journal.error ? '<p role="alert">' + escapeHtml(journal.error) + '</p>'
-        : !page || !page.items.length ? '<p>Попыток покупки пока нет.</p>'
-        : '<div class="phab-gift-journal" tabindex="0" role="region" aria-label="Таблица попыток покупки"><table>' +
-          '<thead><tr><th scope="col">Заказ и время (МСК)</th><th scope="col">Тип и номинал</th><th scope="col">Оплата</th>' +
-          '<th scope="col">Юрлицо</th><th scope="col">Сертификат</th><th scope="col">Отправка и скачивание</th>' +
-          '<th scope="col">Чек</th></tr></thead><tbody>' +
-          page.items.map(function (row) { return purchaseAttemptHtml(row, access.salesCopy); }).join('') + '</tbody></table></div>';
-      section.innerHTML =
-        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2 tabindex="-1" data-gift-journal-title>Тестовая витрина</h2>' +
-        '<p>Только тестовые попытки покупки</p></div><div class="phab-gift-toolbar">' +
-        '<button class="phab-gift-btn secondary" type="button" data-gift-journal-refresh' +
-        (journal.loading ? ' disabled' : '') + '>Обновить</button></div></header>' +
+    async function renderSummary() {
+      section.innerHTML = '<div class="phab-gift-shell"><header class="phab-gift-page-head"><h2>Аналитика продаж</h2>' +
+        '<button type="button" class="phab-gift-btn secondary" data-refresh>Обновить</button></header>' +
         '<section class="phab-gift-card phab-gift-manager">' + renderTabs() +
-        result +
-        (history.length > 1 || (page && page.nextCursor)
-          ? '<div class="phab-gift-toolbar"><button class="phab-gift-btn secondary" type="button" data-gift-journal-back' +
-            (history.length <= 1 || journal.loading ? ' disabled' : '') + '>Назад</button>' +
-            '<button class="phab-gift-btn secondary" type="button" data-gift-journal-next' +
-            (!page || !page.nextCursor || journal.error || journal.loading ? ' disabled' : '') + '>Далее</button></div>'
-          : '') + '</section></div>';
+        '<div role="status" data-summary>Загружаем данные…</div></section></div>';
       bindViewButtons();
-      section.querySelector('[data-gift-journal-refresh]').addEventListener('click', function () {
-        void loadJournal(history, '[data-gift-journal-refresh]');
-      });
-      var back = section.querySelector('[data-gift-journal-back]');
-      var next = section.querySelector('[data-gift-journal-next]');
-      if (back) back.addEventListener('click', function () {
-        void loadJournal(history.slice(0, -1), '[data-gift-journal-back]');
-      });
-      if (next) next.addEventListener('click', function () {
-        void loadJournal(history.concat(page.nextCursor), '[data-gift-journal-next]');
-      });
-      if (focusSelector) {
-        var control = section.querySelector(focusSelector);
-        var target = control && !control.disabled ? control : section.querySelector('[data-gift-journal-title]');
-        target.focus({ preventScroll: true });
-      }
-    }
-
-    async function loadJournal(history, focusSelector) {
-      var journal = state.journal;
-      if (journal.loading) {
-        renderJournal();
-        return;
-      }
-      journal.loading = true;
-      journal.error = '';
-      renderJournal();
+      section.querySelector('[data-refresh]').onclick = renderSummary;
+      var result = section.querySelector('[data-summary]');
       try {
-        var page = await api.listPurchaseAttempts(history[history.length - 1]);
-        if (!page || !Array.isArray(page.items)) throw new Error('Не удалось загрузить попытки покупки.');
-        journal.page = page;
-        journal.history = history;
-      } catch (error) {
-        journal.error = error.message || 'Не удалось загрузить попытки покупки.';
-      } finally {
-        journal.loading = false;
-        if (state.view === 'journal') {
-          renderJournal(section.classList.contains('phab-gift-section')
-            ? focusSelector || '[data-gift-journal-title]'
-            : '');
-        }
+        var summary = await api.getSummary();
+        if (!result.isConnected) return;
+        result.textContent = (summary.more ? 'Последние изменения · ' : '') +
+          'Заказы ' + summary.orders + ' · Оплачено без возвратов ' + summary.paid +
+          ' на ' + journalAmountFormat.format(summary.amount / 100) +
+          ' · Возвраты ' + journalAmountFormat.format(summary.refunds / 100) +
+          ' · Выпущено ' + summary.issued + ' · Обновлено ' + journalDate(summary.checked);
+      } catch (_) {
+        result.textContent = 'Не удалось получить данные продаж.';
       }
-    }
-
-    function renderAnalytics() {
-      section.innerHTML =
-        '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2 tabindex="-1" data-gift-report-heading>Аналитика сертификатов</h2>' +
-        '<p>Открытия оформления и подтверждённые покупки по дизайнам.</p></div>' +
-        '</header>' +
-        '<section class="phab-gift-card phab-gift-report">' + renderTabs() + '<form class="phab-gift-report-controls" data-gift-report-form>' +
-        '<label class="phab-gift-field">С<input type="date" name="from" required value="' + escapeHtml(analyticsPeriod.from) + '"></label>' +
-        '<label class="phab-gift-field">По<input type="date" name="through" required value="' + escapeHtml(analyticsPeriod.through) + '"></label>' +
-        '<button class="phab-gift-btn" type="submit">Показать</button></form>' +
-        '<p class="phab-gift-report-context">Даты по Москве, обе даты включены.' +
-        (previewBridge ? ' В отчёте показаны тестовые продажи.' : '') +
-        ' Открытия учитываются с запуска аналитики.</p>' +
-        '<label class="phab-gift-field phab-gift-report-design" hidden>Дизайн<select data-gift-report-design></select></label>' +
-        '<p role="status" class="phab-gift-report-context" data-gift-report-status></p>' +
-        '<div data-gift-report-results></div></section></div>';
-
-      var form = section.querySelector('[data-gift-report-form]');
-      var filter = section.querySelector('[data-gift-report-design]');
-      var result = section.querySelector('[data-gift-report-results]');
-      var status = section.querySelector('[data-gift-report-status]');
-      var rows = [];
-
-      function renderRows() {
-        var visible = rows.filter(function (row) {
-          return !analyticsDesignKey || analyticsDesignKey === row.designKey;
-        });
-        if (!visible.length) {
-          result.innerHTML = '';
-          status.textContent = 'За выбранный период данных нет.';
-          return;
-        }
-
-        var totals = { openings: 0, convertedOpenings: 0, purchases: 0, revenueMinor: 0 };
-        var integer = new Intl.NumberFormat('ru-RU');
-        var percent = new Intl.NumberFormat('ru-RU', { style: 'percent', maximumFractionDigits: 1 });
-        var rubles = new Intl.NumberFormat('ru-RU', {
-          style: 'currency', currency: 'RUB', minimumFractionDigits: 0, maximumFractionDigits: 2
-        });
-
-        function cells(row, title) {
-          return '<th scope="row">' + escapeHtml(title) + '</th><td>' + integer.format(row.openings) +
-            '</td><td>' + integer.format(row.purchases) + '</td><td>' +
-            (row.openings ? percent.format(row.convertedOpenings / row.openings) : '—') +
-            '</td><td>' + rubles.format(row.revenueMinor / 100) + '</td>';
-        }
-
-        var body = visible.map(function (row) {
-          Object.keys(totals).forEach(function (key) { totals[key] += row[key]; });
-          var title = rows.some(function (other) { return other !== row && other.title === row.title; })
-            ? row.title + ' (' + row.designKey + ')'
-            : row.title;
-          return '<tr>' + cells(row, title) + '</tr>';
-        }).join('');
-        status.textContent = totals.openings || totals.purchases ? '' : 'За выбранный период открытий и покупок нет.';
-        result.innerHTML =
-          '<div class="phab-gift-report-table" role="region" aria-label="Показатели по дизайнам" tabindex="0">' +
-          '<table aria-label="Показатели по дизайнам"><thead><tr><th scope="col">Дизайн</th>' +
-          '<th scope="col">Открытия</th><th scope="col">Покупки</th><th scope="col">Конверсия</th>' +
-          '<th scope="col">Сумма продаж</th></tr></thead><tbody>' + body + '</tbody>' +
-          '<tfoot><tr>' + cells(totals, 'Итого') + '</tr></tfoot></table></div>' +
-          '<p class="phab-gift-report-context">Конверсия — доля открытий, после которых в этом же периоде подтвердили хотя бы одну покупку. Покупки и сумма продаж учитываются по дате оплаты.</p>';
-      }
-
-      async function loadAnalytics() {
-        var request = ++analyticsRequest;
-        rows = [];
-        filter.parentElement.hidden = true;
-        result.innerHTML = '';
-        status.textContent = 'Загружаем аналитику…';
-        try {
-          var report = await api.getAnalytics(analyticsPeriod.from, analyticsPeriod.through);
-          if (request !== analyticsRequest || state.view !== 'analytics' || !section.contains(form)) return;
-          if (!report || !Array.isArray(report.rows)) throw new Error('Сервис вернул неполный отчёт.');
-          rows = report.rows;
-          if (!rows.some(function (row) { return row.designKey === analyticsDesignKey; })) analyticsDesignKey = '';
-          filter.replaceChildren(new Option('Все дизайны', ''));
-          rows.forEach(function (row) { filter.add(new Option(row.title + ' · ' + row.designKey, row.designKey)); });
-          filter.value = analyticsDesignKey;
-          filter.parentElement.hidden = rows.length === 0;
-          renderRows();
-        } catch (error) {
-          if (request !== analyticsRequest || state.view !== 'analytics' || !section.contains(form)) return;
-          status.textContent = error && error.message ? error.message : 'Не удалось загрузить аналитику.';
-        }
-      }
-
-      form.addEventListener('submit', function (event) {
-        event.preventDefault();
-        var dates = new FormData(form);
-        var from = String(dates.get('from'));
-        var through = String(dates.get('through'));
-        if (from > through || Date.parse(through) - Date.parse(from) >= 366 * 86400000) {
-          analyticsRequest += 1;
-          filter.parentElement.hidden = true;
-          result.innerHTML = '';
-          status.textContent = 'Проверьте даты. Можно выбрать период до 366 дней.';
-          return;
-        }
-        analyticsPeriod = { from: from, through: through };
-        void loadAnalytics();
-      });
-      filter.addEventListener('change', function () {
-        analyticsDesignKey = filter.value;
-        renderRows();
-      });
-      bindViewButtons();
-      section.querySelector('[data-gift-report-heading]').focus();
-      void loadAnalytics();
     }
 
     function availableViews() {
@@ -808,9 +604,9 @@
         ['denominations', 'Номиналы', state.catalog.denominations.length],
         ['settings', 'Настройки']
       );
-      if (previewBridge && access.check) views.push(['lookup', 'Проверка сертификата']);
-      if (previewBridge && access.salesRead) views.push(['registry', 'Реестр продаж'], ['journal', 'Тестовая витрина']);
       if (previewBridge && access.analytics) views.push(['analytics', 'Аналитика']);
+      if (previewBridge && access.check) views.push(['lookup', 'Проверка сертификата']);
+      if (previewBridge && access.salesRead) views.push(['registry', 'Реестр продаж']);
       if (previewBridge && access.salesRead) views.push(['operator-history', 'Реестр обслуживания']);
       return views;
     }
@@ -1008,7 +804,7 @@
         try {
           var response = await api.lookupCertificates(byPhone ? { phone: '+7' + value.slice(-10) } : { code: value });
           if (!form.isConnected) return;
-          var matches = response.certificates;
+          var matches = response.certificates.filter(function (item) { return item.source !== 'LK2_PREVIEW' && item.source !== 'GIFT106'; });
           selected = !byPhone && matches.length === 1 ? { code: value, id: matches[0].certificateNumber,
             amountMinor: matches[0].amountMinor, reservationId: matches[0].reservationId } : null;
           results.innerHTML = matches.map(function (item) { return lookupResultHtml(item, byPhone); }).join('');
@@ -1060,16 +856,9 @@
         void renderRegistry();
         return;
       }
-      if (state.view === 'journal') {
-        renderJournal();
-        return;
-      }
+      if (state.view === 'analytics') { void renderSummary(); return; }
       if (state.view === 'operator-history') {
         void renderOperatorHistory([null]);
-        return;
-      }
-      if (state.view === 'analytics') {
-        renderAnalytics();
         return;
       }
       if (state.view === 'lookup') {
@@ -1103,11 +892,11 @@
           denominationHtml(catalog.denominations[state.selectedDenomination], state.selectedDenomination) + '</div>';
       } else {
         managerContent = '<div class="phab-gift-settings">' +
-          '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Основные настройки</h3><p>На витрину попадает только опубликованная версия.</p></div></div>' +
+          '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Основные настройки</h3><p>Настройки относятся к выбранной версии каталога.</p></div></div>' +
           '<div class="phab-gift-grid"><label class="phab-gift-field phab-gift-wide">Заголовок витрины<input value="' + escapeHtml(catalog.title) + '" data-gift-field="title"></label>' +
           '<label class="phab-gift-field">Доступен с · ISO 8601<input value="' + escapeHtml(catalog.availableFrom || '') + '" placeholder="Без ограничения" data-gift-field="availableFrom"></label>' +
           '<label class="phab-gift-field">Доступен до · ISO 8601<input value="' + escapeHtml(catalog.availableTo || '') + '" placeholder="Без ограничения" data-gift-field="availableTo"></label>' +
-          '<label class="phab-gift-check phab-gift-wide"><input type="checkbox" data-gift-field="publicEnabled"' + (catalog.publicEnabled ? ' checked' : '') + '>Показывать опубликованную версию на витрине</label></div></section>' +
+          '<label class="phab-gift-check phab-gift-wide"><input type="checkbox" data-gift-field="publicEnabled"' + (catalog.publicEnabled ? ' checked' : '') + '>Показывать после установки версии</label></div></section>' +
           '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Срок действия и доставка</h3><p>Правило фиксируется в версии каталога и сертификате.</p></div></div>' +
           '<div class="phab-gift-grid"><label class="phab-gift-field">Отсчёт срока<select data-policy-field="validityStart"><option value="ISSUE"' + (catalog.policy.validityStart === 'ISSUE' ? ' selected' : '') + '>С момента оплаты</option><option value="ACTIVATION"' + (catalog.policy.validityStart === 'ACTIVATION' ? ' selected' : '') + '>С момента активации</option></select></label>' +
           '<label class="phab-gift-field">Срок действия, дней<input type="number" min="1" max="3650" value="' + Number(catalog.policy.validityDays) + '" data-policy-field="validityDays"></label>' +
@@ -1120,23 +909,34 @@
       }
       section.innerHTML =
         '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2>Подарочные сертификаты</h2><p>' + (previewBridge
-          ? 'Изменения публикуются в тестовую витрину на 147.'
+          ? 'Сохраните изменения и утвердите версию каталога. На витрину она попадёт после отдельной установки.'
           : 'Управляйте дизайнами, номиналами и правилами витрины.') + '</p></div><div class="phab-gift-toolbar">' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-preview>◉ Предпросмотр</button>' +
         action + '</div></header>' +
+        (previewBridge ? '<section class="phab-gift-card"><h3>В продаже сейчас</h3><p role="status" data-sale-catalog>Проверяем витрину…</p><a href="/giftcard/" target="_blank" rel="noopener noreferrer">Открыть витрину ↗</a></section>' : '') +
         '<section class="phab-gift-card phab-gift-status"><span class="phab-gift-status-icon">✓</span><div class="phab-gift-status-copy"><strong>' +
-        (state.published ? 'Витрина опубликована' : 'Витрина ещё не опубликована') + '</strong><span>' +
-        (state.published ? 'Покупатели видят версию ' + Number(state.published.catalogNumber) + '. Сохраняйте изменения в черновик перед новой публикацией.' : 'Заполните каталог, сохраните черновик и опубликуйте первую версию.') +
+        (state.published ? 'Версия каталога утверждена' : 'Каталог ещё не утверждён') + '</strong><span>' +
+        (state.published ? 'В ЦУП утверждена версия ' + Number(state.published.catalogNumber) + '. Сохраняйте изменения в черновик перед утверждением.' : 'Заполните каталог, сохраните черновик и утвердите первую версию.') +
         '</span></div><div class="phab-gift-badges"><span class="phab-gift-badge' + (state.published ? ' live' : '') + '">' +
-        (state.published ? 'Опубликовано · v' + Number(state.published.catalogNumber) : 'Не опубликовано') + '</span><span class="phab-gift-badge" data-gift-draft-badge>' +
+        (state.published ? 'Утверждено · v' + Number(state.published.catalogNumber) : 'Не утверждено') + '</span><span class="phab-gift-badge" data-gift-draft-badge>' +
         (state.dirty ? 'Есть изменения' : 'Черновик сохранён') + '</span></div></section>' +
         '<section class="phab-gift-card phab-gift-manager">' + renderTabs() + managerContent + '</section>' +
         (access.manage || access.publish ? '<footer class="phab-gift-actionbar"><div class="phab-gift-note" role="status" data-gift-validation></div><div class="phab-gift-actions">' +
         (access.manage ? '<button class="phab-gift-btn secondary" type="button" data-gift-save>Сохранить черновик</button>' : '') +
-        (access.publish ? '<button class="phab-gift-btn" type="button" data-gift-publish>Опубликовать</button>' : '') +
+        (access.publish ? '<button class="phab-gift-btn" type="button" data-gift-publish>Утвердить версию</button>' : '') +
         '</div></footer>' : '') +
         (state.previewOpen ? '<div class="phab-gift-modal" data-gift-close-preview><section class="phab-gift-modal-card" role="dialog" aria-modal="true" aria-label="Предпросмотр сертификата"><div class="phab-gift-card-head"><div><h3>Первая страница сертификата</h3><p>На готовый дизайн наносятся только код и номинал по координатам выбранного фона.</p></div><button class="phab-gift-btn secondary" type="button" data-gift-close-preview>Закрыть</button></div><div class="phab-gift-certificate"' + previewStyle + '><span class="phab-gift-certificate-code"' + previewCodeStyle + '>FM15-NI*KZ4</span><span class="phab-gift-certificate-amount"' + previewAmountStyle + '>' + escapeHtml(previewAmount) + '</span></div></section></div>' : '') +
         '</div>';
+      var live = section.querySelector('[data-sale-catalog]');
+      if (live) {
+        fetch('/giftcard/api/v1/catalog', { credentials: 'omit', cache: 'no-store', redirect: 'error' })
+          .then(function (response) { if (!response.ok) throw new Error(); return response.json(); })
+          .then(function (value) {
+            if (!live.isConnected) return;
+            live.textContent = value.designs.map(function (item) { return item.title; }).join(' · ') + ' — ' +
+              value.denominations.map(function (item) { return (item.amountMinor / 100).toLocaleString('ru-RU') + ' ₽'; }).join(', ');
+          }).catch(function () { live.textContent = 'Не удалось проверить доступность витрины.'; });
+      }
       if (!access.manage) {
         section.querySelectorAll('input:not([data-gift-search]), select, [data-gift-remove-design], [data-gift-remove-denomination]').forEach(function (control) {
           control.disabled = true;
@@ -1156,10 +956,6 @@
             state.catalogRequested = true;
             state.loaded = false;
             void ensureLoaded();
-            return;
-          }
-          if (state.view === 'journal') {
-            void loadJournal([null]);
             return;
           }
           renderEditor();
@@ -1273,7 +1069,7 @@
       });
       var addDenomination = section.querySelector('[data-gift-add-denomination]');
       if (addDenomination) addDenomination.addEventListener('click', function () {
-        state.catalog.denominations.push({ amountMinor: 100000, currency: 'RUB', active: false, sortOrder: (state.catalog.denominations.length + 1) * 10 });
+        state.catalog.denominations.push({ amountMinor: 500000, currency: 'RUB', active: false, sortOrder: (state.catalog.denominations.length + 1) * 10 });
         state.selectedDenomination = state.catalog.denominations.length - 1;
         markDirty();
         renderEditor();
@@ -1330,18 +1126,21 @@
             if (!view) throw new Error('Для этой роли пока нет доступных разделов сертификатов.');
             state.view = view[0];
             state.loaded = true;
-            if (state.view === 'journal') await loadJournal([null]);
-            else renderEditor();
+            renderEditor();
             return;
           }
         }
         var response = await api.getCatalog();
         var source = response.draft || response.published;
         state.catalog = source ? toInput(source) : defaultCatalog();
+        if (previewBridge) {
+          var original = state.catalog.denominations;
+          state.catalog.denominations = original.filter(function (item) { return item.amountMinor >= 500000; });
+        }
         state.catalogId = response.draft ? String(response.draft.id) : '';
         state.revision = response.draft ? Number(response.draft.revision) : null;
         state.published = response.published || null;
-        state.dirty = !source;
+        state.dirty = !source || (previewBridge && original.length !== state.catalog.denominations.length);
         state.loaded = true;
         state.message = source ? '' : 'Каталог ещё не настроен.';
         renderEditor();
@@ -1414,7 +1213,7 @@
       if (!access.publish || !state.catalogId || state.revision === null || state.dirty) return;
       state.busy = 'publish';
       state.error = '';
-      state.message = 'Публикуем витрину…';
+      state.message = 'Утверждаем каталог…';
       updateActionState();
       try {
         var published = await api.publish(state.catalogId, state.revision);
@@ -1423,10 +1222,10 @@
         state.catalogId = '';
         state.revision = null;
         state.dirty = false;
-        state.message = 'Витрина опубликована.';
+        state.message = 'Версия каталога утверждена.';
         renderEditor();
       } catch (error) {
-        state.error = error && error.message ? error.message : 'Не удалось опубликовать витрину.';
+        state.error = error && error.message ? error.message : 'Не удалось утвердить каталог.';
       } finally {
         state.busy = '';
         updateActionState();
