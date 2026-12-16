@@ -382,3 +382,11 @@ test('registry history requires current sales access and returns only projected 
   revoke = true;
   assert.equal((await send({})).status,403);
 });
+
+test('legacy punctuation is literal and cannot broaden new codes or inject queries', () => {
+  const {parseInput} = require('../scripts/gift-verification.cjs');
+  const parse = code => parseInput(Buffer.from(JSON.stringify({code})));
+  assert.deepEqual(parse('old-!@#$%^&()*'), {code:'OLD-!@#$%^&()*'});
+  for (const invalid of ['PhuL02-ABC!23','OLD-*/12','OLD-?id=1','OLD-<tag>','OLD-123\nabc'])
+    assert.equal(parse(invalid), undefined);
+});
