@@ -200,7 +200,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
       if (config.salesTenant && (isRegistry || summary)) {
         const view = salesFeed.combine({items:[]}, await readSales(), config.salesTenant);
         const items = view.items.filter(row => row.amount >= 500000 ||
-          (row.amount === 10000 && Date.parse(row.created) >= publicSalesStart));
+          (row.amount >= 100 && Date.parse(row.created) >= publicSalesStart));
         const again = await fetchRequest(cupAccessURL, {
           headers:{ Accept:'application/json', Cookie:cookie }, redirect:'error', signal:AbortSignal.timeout(3000)
         });
@@ -375,7 +375,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
         const sales = item && item.source === 'GIFT04' && query.code && /^PHUL02-[A-Z0-9]{6}$/.test(query.code);
         const run = config.privateService ?? operator.privateService;
         if (service) {
-          if (!sales || item.certificateNumber !== input.certificateId || item.amountMinor <= 1000 ||
+          if (!sales || item.certificateNumber !== input.certificateId || !Number.isSafeInteger(item.amountMinor) || item.amountMinor < 100 ||
               !item.issuedAt || item.activationStatus === 'UNKNOWN' || item.bindingStatus === 'UNKNOWN')
             return finish(409, {code:'GIFT_INELIGIBLE',message:operator.errors.INELIGIBLE});
           const reason = item.refundStatus !== 'NONE' ? 'REFUND'

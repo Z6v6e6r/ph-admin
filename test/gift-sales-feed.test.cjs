@@ -22,7 +22,7 @@ function fixture() {
 test('rejects stale, foreign, truncated or mixed snapshots', () => {
   for (const change of [
     f=>f.checked='2020-01-01T00:00:00Z', f=>f.tenant=randomUUID(), f=>f.items[0].current.tenantId=randomUUID(),
-    f=>f.items[0].current.amountMinor=1000, f=>f.items[0].verified=null, f=>f.items[0].events=[],
+    f=>f.items[0].current.amountMinor=0, f=>f.items[0].verified=null, f=>f.items[0].events=[],
     f=>f.items[0].current.issuanceStatus='PENDING', f=>f.items.push(f.items[0])
   ]) {
     const raw=fixture(); change(raw);
@@ -95,7 +95,11 @@ test('keeps the fixed private 100 RUB sale visible alongside normal sales', () =
   assert.equal(items[1].amount, 10000);
   assert.equal(items[1].nominal, 10000);
   assert.equal(items[1].receiptStatus, 'VERIFIED');
-  for (const n of [1000, 9999, 10001, 499999, 10000.1]) {
+  for (const n of [100, 1000, 10001, 499999]) {
+    control.current.amountMinor = n;
+    assert.equal(combine({items: []}, raw, tenant).items[1].amount, n);
+  }
+  for (const n of [0, 100-1, 10000.1, 100000001]) {
     control.current.amountMinor = n;
     assert.throws(() => combine({items: []}, raw, tenant));
   }
@@ -110,7 +114,7 @@ test('sales mode isolates real sales and aggregate permissions from retired jour
   Object.assign(prior.current, {orderId:randomUUID(), amountMinor:10000});
   prior.created = '2026-12-16T14:32:46Z';
   const sale = fixture().items[0];
-  Object.assign(sale.current, {orderId:randomUUID(), amountMinor:10000, receiptStatus:'PENDING'});
+  Object.assign(sale.current, {orderId:randomUUID(), amountMinor:1000, receiptStatus:'PENDING'});
   Object.assign(sale, {created:'2026-12-16T14:32:47Z', queued:null, verified:null});
   raw.items.push(prior, sale);
   const server = createBridge({secret:randomUUID(),salesTenant:tenant}, async () =>
@@ -125,7 +129,7 @@ test('sales mode isolates real sales and aggregate permissions from retired jour
   }
   assert.equal((await get('registry')).status,403);
   assert.deepEqual(await (await get('sales-summary')).json(),
-    { checked:raw.checked,more:false,orders:2,paid:2,amount:522345,refunds:0,issued:2 });
+    { checked:raw.checked,more:false,orders:2,paid:2,amount:513345,refunds:0,issued:2 });
   access = {salesRead:true};
   assert.equal((await get('sales-summary')).status,403);
   const data = await (await get('registry')).json();

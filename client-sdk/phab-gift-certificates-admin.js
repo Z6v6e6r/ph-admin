@@ -340,8 +340,8 @@
         issues.push('Нужен хотя бы один активный номинал.');
       }
       catalog.denominations.forEach(function (item, index) {
-        if (!Number.isInteger(item.amountMinor) || item.amountMinor < (previewBridge ? 500000 : 10000) || item.amountMinor > 100000000) {
-          issues.push('Номинал ' + (index + 1) + (previewBridge ? ' должен быть от 5 000 до 1 000 000 ₽.' : ' вне допустимого диапазона.'));
+        if (!Number.isInteger(item.amountMinor) || item.amountMinor < (previewBridge ? 100 : 10000) || item.amountMinor > 100000000) {
+          issues.push('Номинал ' + (index + 1) + (previewBridge ? ' должен быть от 1 до 1 000 000 ₽. Укажите не более двух знаков после запятой.' : ' вне допустимого диапазона.'));
         }
       });
       if (!Number.isInteger(catalog.policy.validityDays) || catalog.policy.validityDays < 1) {
@@ -437,7 +437,7 @@
       if (!item) return '<article class="phab-gift-editor phab-gift-card"><h3>Нет номиналов</h3><p>Добавьте первый доступный номинал.</p></article>';
       return '<article class="phab-gift-editor phab-gift-card" data-gift-denomination="' + index + '">' +
         '<div class="phab-gift-card-head"><div><h3>Редактор номинала</h3><p>Сумма повторно проверяется сервером при оформлении заказа.</p></div></div><div class="phab-gift-grid">' +
-        '<label class="phab-gift-field">Номинал, ₽<input type="number" min="' + (previewBridge ? 5000 : 100) + '" max="1000000" value="' + Number(item.amountMinor || 0) / 100 + '" data-denomination-field="amount"></label>' +
+        '<label class="phab-gift-field">Номинал, ₽<input type="number" min="' + (previewBridge ? 1 : 100) + '" step="0.01" max="1000000" value="' + Number(item.amountMinor || 0) / 100 + '" data-denomination-field="amount"></label>' +
         '<label class="phab-gift-field">Порядок<input type="number" min="0" max="999" value="' + Number(item.sortOrder || 0) + '" data-denomination-field="sortOrder"></label>' +
         '</div><div class="phab-gift-actions"><label class="phab-gift-check"><input type="checkbox" data-denomination-field="active"' + (item.active ? ' checked' : '') + '>Активен</label>' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-remove-denomination="' + index + '">Удалить</button></div></article>';
@@ -514,7 +514,7 @@
         var data = await api.getRegistry();
         if (!content.isConnected) return;
         if (!['GIFT04','gift106+GIFT04'].includes(data.source) || !Array.isArray(data.items)) throw new Error('Не удалось проверить источник данных.');
-        data.items = data.items.filter(function (row) { return row.source === 'GIFT04' && (row.amount === 10000 || row.amount >= 500000); });
+        data.items = data.items.filter(function (row) { return row.source === 'GIFT04' && Number.isSafeInteger(row.amount) && row.amount >= 100; });
         content.innerHTML = '<form class="phab-reg-filters" autocomplete="off"><label>Поиск<input type="search" name="query" placeholder="Заказ, платёж, имя, сумма"></label>' +
           '<label>Статус<select name="status"><option value="">Все заказы</option><option value="paid">Оплачено</option>' +
           '<option value="declined">Отказ банка</option><option value="pending">Ожидают оплаты</option>' +
@@ -635,7 +635,7 @@
       var step = item.serviceStep;
       if (access.activate === true && item.paymentStatus === 'PAID' && item.issuedAt &&
           item.activationStatus === 'NOT_ACTIVATED' && item.refundStatus === 'NONE' &&
-          item.amountMinor > 1000 && item.currency === 'RUB' && item.certificateNumber &&
+          item.source === 'GIFT04' && item.amountMinor >= 100 && item.currency === 'RUB' && item.certificateNumber &&
           ['bind-phone', 'reserve', 'resume', 'activate'].includes(step)) {
         var title = step === 'bind-phone' ? 'Привязать телефон' : step === 'reserve' ? 'Взять в работу' : step === 'resume' ? 'Сверить телефон' : 'Подтвердить пополнение';
         var amount = journalAmountFormat.format(item.amountMinor / 100);
@@ -1086,7 +1086,10 @@
           element.addEventListener('change', function () {
             var field = element.getAttribute('data-denomination-field');
             if (field === 'active') state.catalog.denominations[index].active = element.checked;
-            else if (field === 'amount') state.catalog.denominations[index].amountMinor = Math.round(Number(element.value) * 100);
+            else if (field === 'amount') {
+              var parts = /^(\d+)(?:[.,](\d{1,2}))?$/.exec(element.value);
+              state.catalog.denominations[index].amountMinor = parts ? Number(parts[1]) * 100 + Number(((parts[2] || '') + '00').slice(0, 2)) : 0;
+            }
             else state.catalog.denominations[index].sortOrder = Number(element.value);
             markDirty();
           });
@@ -1176,13 +1179,11 @@
               adjusted = true;
             }
           });
-          var original = state.catalog.denominations;
-          state.catalog.denominations = original.filter(function (item) { return item.amountMinor >= 500000; });
         }
         state.catalogId = response.draft ? String(response.draft.id) : '';
         state.revision = response.draft ? Number(response.draft.revision) : null;
         state.published = response.published || null;
-        state.dirty = !source || adjusted || (previewBridge && original.length !== state.catalog.denominations.length);
+        state.dirty = !source || adjusted;
         state.loaded = true;
         state.message = adjusted ? 'Сверьте подписи изображений и условия доставки, затем сохраните черновик.' : source ? '' : 'Каталог ещё не настроен.';
         renderEditor();
