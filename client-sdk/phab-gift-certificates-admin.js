@@ -1170,6 +1170,12 @@
           var supported = defaultCatalog().policy;
           adjusted = Object.keys(supported).some(function (field) { return state.catalog.policy[field] !== supported[field]; });
           state.catalog.policy = supported;
+          state.catalog.designs.forEach(function (item) {
+            if (/^тестовый сертификат(?:\s|$)/iu.test(item.alt)) {
+              item.alt = item.title;
+              adjusted = true;
+            }
+          });
           var original = state.catalog.denominations;
           state.catalog.denominations = original.filter(function (item) { return item.amountMinor >= 500000; });
         }
@@ -1178,7 +1184,7 @@
         state.published = response.published || null;
         state.dirty = !source || adjusted || (previewBridge && original.length !== state.catalog.denominations.length);
         state.loaded = true;
-        state.message = adjusted ? 'Сверьте срок 365 дней и доставку PDF, затем сохраните черновик.' : source ? '' : 'Каталог ещё не настроен.';
+        state.message = adjusted ? 'Сверьте подписи изображений и условия доставки, затем сохраните черновик.' : source ? '' : 'Каталог ещё не настроен.';
         renderEditor();
       } catch (error) {
         state.loaded = false;
