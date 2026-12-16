@@ -47,7 +47,7 @@ function parseInput(body) {
     const compact = input.phone.replace(/[ ()-]/g, '');
     if (/^(?:\+7|7|8)\d{10}$/.test(compact)) return { phone: '+7' + compact.slice(-10) };
   }
-  if (typeof input.code !== 'string' || !/^[a-z0-9][a-z0-9*_.-]{4,39}$/i.test(input.code.trim())) return;
+  if (typeof input.code !== 'string' || !/^[a-z0-9][a-z0-9*_.!@#$%^&()-]{4,39}$/i.test(input.code.trim())) return;
   const code = input.code.trim().toUpperCase();
   if (/^PHGC(?:-[A-F0-9]{4}){6}$|^PHGC[A-F0-9]{24}$/.test(code)) return { code, preview: true };
   if (code.startsWith('PHUL02-') && !/^PHUL02-[A-Z0-9]{6}$/.test(code)) return;
