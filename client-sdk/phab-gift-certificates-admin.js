@@ -512,7 +512,7 @@
         var data = await api.getRegistry();
         if (!content.isConnected) return;
         if (!['GIFT04','gift106+GIFT04'].includes(data.source) || !Array.isArray(data.items)) throw new Error('Не удалось проверить источник данных.');
-        data.items = data.items.filter(function (row) { return row.source === 'GIFT04' && row.amount >= 500000; });
+        data.items = data.items.filter(function (row) { return row.source === 'GIFT04' && (row.amount === 10000 || row.amount >= 500000); });
         content.innerHTML = '<form class="phab-reg-filters" autocomplete="off"><label>Поиск<input type="search" name="query" placeholder="Заказ, платёж, имя, сумма"></label>' +
           '<label>Статус<select name="status"><option value="">Все заказы</option><option value="paid">Оплачено</option>' +
           '<option value="declined">Отказ банка</option><option value="pending">Ожидают оплаты</option>' +
