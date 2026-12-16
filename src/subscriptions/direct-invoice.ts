@@ -1,0 +1,235 @@
+import { createHash } from 'node:crypto';
+import type { Collection } from 'mongodb';
+import { evaluate, Lookup, products, uuid } from './checkout-policy';
+import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
+
+const offers = ['residency', 'ra', 'energy5', 'friendship-two-hours'] as const;
+type Offer = (typeof offers)[number];
+type Actor = { id: string; phone: string };
+type Intent = {
+  version: 1;
+  action: 'create' | 'lookup';
+  offer: Offer;
+  amountMinor: number;
+  paymentRef: string;
+  returnUrl?: string;
+  promoCode?: string;
+};
+type Attempt = {
+  ref: string;
+  amount: number;
+  fingerprint: string;
+  quoteHash: string;
+  quotedAt: Date;
+  started: Date;
+  transactionId?: string;
+};
+export type InvoiceJournal = {
+  _id: string;
+  tenant_id: string;
+  offer: Offer;
+  revision: number;
+  attempts: Attempt[];
+};
+const tenant = 'iSkq6G';
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+const read = { readConcern: { level: 'majority' as const }, maxTimeMS: 3000 };
+const write = { writeConcern: { w: 'majority' as const, j: true, wtimeoutMS: 4000 }, maxTimeMS: 4500 };
+export const unavailable = { state: 'unavailable', code: 'INVOICE_RECONCILIATION_REQUIRED' } as const;
+
+export function directIntent(body: unknown, key: string, origin: string): Intent | null {
+  if (
+    !['https://padlhub.ru', 'https://www.padlhub.ru'].includes(origin) ||
+    !body ||
+    typeof body !== 'object' ||
+    Array.isArray(body)
+  )
+    return null;
+  const b = body as Intent;
+  if (
+    b.version !== 1 ||
+    !offers.includes(b.offer) ||
+    !['create', 'lookup'].includes(b.action) ||
+    typeof key !== 'string' ||
+    b.paymentRef !== key ||
+    !key.startsWith('zero-') ||
+    !uuid(key.slice(5)) ||
+    !Number.isSafeInteger(b.amountMinor) ||
+    b.amountMinor < 0 ||
+    Object.keys(b).some(
+      (k) =>
+        !['version', 'offer', 'action', 'amountMinor', 'paymentRef', 'promoCode', 'returnUrl'].includes(k)
+    )
+  )
+    return null;
+  if (b.action === 'lookup') return b.returnUrl === undefined && b.promoCode === undefined ? b : null;
+  if (
+    b.promoCode !== undefined &&
+    (typeof b.promoCode !== 'string' ||
+      !b.promoCode.trim() ||
+      b.promoCode.trim() !== b.promoCode ||
+      b.promoCode.length > 256)
+  )
+    return null;
+  if ((!b.promoCode && !b.amountMinor) || typeof b.returnUrl !== 'string' || b.returnUrl.length > 4096)
+    return null;
+  try {
+    const url = new URL(b.returnUrl);
+    const allowed = [
+      'authMode',
+      'phCheckoutReturn',
+      'utm_source',
+      'utm_medium',
+      'utm_campaign',
+      'utm_content',
+      'utm_term',
+    ];
+    if (
+      url.origin !== origin ||
+      url.username ||
+      url.password ||
+      url.hash ||
+      !['/sub_hab', '/sub_hab/'].includes(url.pathname) ||
+      url.searchParams.get('phCheckoutReturn') !== b.offer ||
+      [...url.searchParams.keys()].some(
+        (k) => !allowed.includes(k) || url.searchParams.getAll(k).length !== 1
+      )
+    )
+      return null;
+  } catch {
+    return null;
+  }
+  return b;
+}
+
+type Provider = Pick<VivaAdminService, 'checkoutEvidence' | 'createStorefrontWidget' | 'storefrontQuote'>;
+
+// One majority-committed CAS per actor/product authorizes one end-user POST.
+// Retain old refs for replay protection. An ambiguous dispatch has no TTL unlock.
+export async function directInvoice(
+  journal: Collection<InvoiceJournal>,
+  viva: Provider,
+  actor: Actor,
+  auth: string,
+  input: Intent
+) {
+  const { offer, amountMinor, paymentRef } = input;
+  const productId = products[offer];
+  const _id = sha(JSON.stringify(['subhab/v1', tenant, actor.id, productId]));
+  const scope = { _id, tenant_id: tenant, offer };
+  const ref = sha(paymentRef);
+  const fingerprint = (quoteHash: string) =>
+    sha(JSON.stringify([ref, amountMinor, input.returnUrl, input.promoCode, quoteHash]));
+  const deadline = Date.now() + 26000;
+  const snapshot = await journal.findOne(scope, read);
+  if (
+    snapshot &&
+    (!Array.isArray(snapshot.attempts) ||
+      !snapshot.attempts.length ||
+      !Number.isSafeInteger(snapshot.revision) ||
+      snapshot.revision !== snapshot.attempts.length * 2)
+  )
+    return unavailable;
+  const known = snapshot?.attempts.find((a) => a.ref === ref);
+  const response = (transactionId: string) => ({
+    version: 1,
+    offer,
+    productId,
+    paymentRef,
+    amountMinor,
+    transactionId,
+  });
+  if (known) {
+    if (
+      known.amount !== amountMinor ||
+      !uuid(known.transactionId) ||
+      (input.action === 'create' && fingerprint(known.quoteHash) !== known.fingerprint)
+    )
+      return unavailable;
+    return response(known.transactionId);
+  }
+  if (input.action !== 'create' || !input.returnUrl) return unavailable;
+
+  if (snapshot) {
+    if (snapshot.attempts.length >= 512) return unavailable;
+    const prev = snapshot.attempts[snapshot.attempts.length - 1];
+    if (!uuid(prev.transactionId)) return unavailable;
+    const facts = await viva.checkoutEvidence(prev.transactionId, deadline, actor.id);
+    const prior: Lookup = {
+      version: 1,
+      offer,
+      transactionId: prev.transactionId,
+      amountMinor: prev.amount,
+      resume: false,
+    };
+    const decision = evaluate({ input: prior, actor, transaction: facts.transaction, rights: facts.rights });
+    if (!decision || !['closed', 'paid'].includes(decision.state) || Date.now() >= deadline)
+      return unavailable;
+  }
+  const quote = await viva.storefrontQuote(auth, actor.phone, productId, input.promoCode);
+  if (
+    !quote ||
+    quote.productId !== productId ||
+    quote.amount !== amountMinor ||
+    !Number.isSafeInteger(quote.at) ||
+    quote.at > Date.now() ||
+    Date.now() - quote.at > 5000 ||
+    Date.now() >= deadline ||
+    !Number.isSafeInteger(quote.sum) ||
+    !Number.isSafeInteger(quote.discount) ||
+    quote.sum <= 0 ||
+    quote.discount < 0 ||
+    quote.sum !== quote.discount + amountMinor ||
+    (input.promoCode && !quote.discount)
+  ) {
+    return { state: 'unavailable', code: 'INVOICE_QUOTE_UNVERIFIED', providerAttempted: false, offer, paymentRef } as const;
+  }
+  const quoteHash = sha(JSON.stringify([_id, productId, quote.sum, quote.discount, quote.amount, quote.at]));
+  const attempt: Attempt = {
+    ref,
+    amount: amountMinor,
+    fingerprint: fingerprint(quoteHash),
+    quoteHash,
+    quotedAt: new Date(quote.at),
+    started: new Date(),
+  };
+  if (snapshot) {
+    const claim = await journal.updateOne(
+      { ...scope, revision: snapshot.revision, attempts: snapshot.attempts },
+      { $push: { attempts: attempt }, $inc: { revision: 1 } },
+      write
+    );
+    if (!claim.acknowledged || claim.matchedCount !== 1 || claim.modifiedCount !== 1) return unavailable;
+  } else {
+    const claim = await journal.insertOne({ ...scope, revision: 1, attempts: [attempt] }, write);
+    if (!claim.acknowledged || claim.insertedId !== _id) return unavailable;
+  }
+
+  const created = await viva.createStorefrontWidget(
+    auth,
+    actor.phone,
+    productId,
+    input.returnUrl,
+    input.promoCode
+  );
+  const transactionId = created?.id ?? created?.transactionId;
+  if (
+    !created ||
+    !uuid(transactionId) ||
+    [created.id, created.transactionId, created.uuid].some(
+      (value) => value != null && value !== transactionId
+    )
+  )
+    return unavailable;
+  const revision = (snapshot?.revision ?? 0) + 1;
+  const index = snapshot?.attempts.length ?? 0;
+  const saved = await journal.updateOne(
+    { ...scope, revision, ['attempts.' + index]: attempt },
+    { $set: { ['attempts.' + index + '.transactionId']: transactionId }, $inc: { revision: 1 } },
+    write
+  );
+  if (!saved.acknowledged || saved.matchedCount !== 1 || saved.modifiedCount !== 1) return unavailable;
+  // Never send the provider response or its URL to the client. checkout-status is
+  // the single decision point for navigation, including the very first click.
+  return response(transactionId);
+}
