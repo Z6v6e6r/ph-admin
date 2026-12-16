@@ -492,29 +492,34 @@
       }
       var certificate = row.issued ? 'Выпущен' : 'Нет выпуска';
       if (row.activations && row.activations.length) certificate = 'Активирован';
-      if (row.refund || row.held) certificate += ' · выдача заблокирована';
+      if (row.reserved) certificate += ' · номинал в резерве';
+      if (row.refund || row.held || row.blocked) certificate += ' · выдача заблокирована';
       var receipt = row.verified ? 'Чек подтверждён' : row.confirmed ? 'Чек ожидается' : 'Нет подтверждения чека';
+      if (row.receiptStatus === 'UNKNOWN') receipt = 'Статус чека уточняется';
       var events = [{ at: row.created, label: 'Заказ создан' }];
       row.events.forEach(function (event) {
         events.push({ at: event.at, label: event.label + (event.refund ? ' · всего ' + money(event.refund) : '') });
       });
-      if (row.queued) events.push({ at: row.queued, label: 'Чек поставлен в очередь' });
-      if (row.verified) events.push({ at: row.verified, label: 'Чек прихода подтверждён · CloudKassir' });
-      if (row.issued) events.push({ at: row.issued, label: 'Сертификат выпущен' });
-      if (row.held) events.push({ at: row.held, label: 'Выдача приостановлена для сверки возврата' });
+      function missing(reason) {
+        return !row.events.some(function (event) { return event.reason === reason; });
+      }
+      if (row.queued && missing('RECEIPT_QUEUED')) events.push({ at: row.queued, label: 'Чек поставлен в очередь' });
+      if (row.verified && missing('DOCUMENT_VERIFIED')) events.push({ at: row.verified, label: 'Чек прихода подтверждён · CloudKassir' });
+      if (row.issued && missing('CERTIFICATE_ISSUED')) events.push({ at: row.issued, label: 'Сертификат выпущен' });
+      if (row.held && missing('REFUND_HOLD_CHANGED')) events.push({ at: row.held, label: 'Выдача приостановлена для сверки возврата' });
       (row.activations || []).forEach(function (at) { events.push({ at: at, label: 'Активация' }); });
       var path = previewAdminRoot + '/registry/' + encodeURIComponent(row.order) + '/';
       var links = (access.salesCopy && row.canReceipt ? '<a href="' + path +
         'receipt" target="_blank" rel="noopener noreferrer">Открыть чек ↗</a>' : '') +
         (access.salesCopy && row.canPdf ? '<a href="' + path + 'certificate.pdf" download>Скачать PDF</a>' : '');
-      return '<details class="phab-reg-order"><summary><span><b>Заказ …' + escapeHtml(row.order.slice(-8)) +
+      return '<details class="phab-reg-order"><summary><span><b>' + (row.source === 'GIFT04' ? 'Продажа …' : 'Пилот …') + escapeHtml(row.order.slice(-8)) +
         '</b><small>' + escapeHtml(journalDate(row.created)) + '</small></span><span><b>' + money(row.amount) +
         '</b><small>Номинал ' + money(row.nominal) + '</small></span><span><b class="' +
         (row.confirmed && !row.refund ? 'phab-reg-paid' : '') + '">' + escapeHtml(row.paymentLabel) + '</b><small>' +
         receipt + '</small></span><span>' + certificate + '</span></summary>' +
         '<div class="phab-reg-body"><h3>Карточка заказа</h3>' +
         (links ? '<div class="phab-reg-docs">' + links + '</div>' : '') +
-        (row.issued && (!row.canPdf || !row.canReceipt) ? '<p>Часть документов недоступна. Для просмотра нужны права и привязка оператора. При возврате выдача PDF заблокирована.</p>' : '') +
+        (row.source === 'GIFT04' ? '<p>Просмотр документов для новых продаж пока не подключён.</p>' : row.issued && (!row.canPdf || !row.canReceipt) ? '<p>Часть документов недоступна. Для просмотра нужны права и привязка оператора. При возврате выдача PDF заблокирована.</p>' : '') +
         '<dl>' +
         field('Покупатель', row.buyer) + field('Получатель', row.recipient) +
         field('Сумма покупки', money(row.amount)) + field('Номинал', money(row.nominal)) +
@@ -523,7 +528,7 @@
         field('Чек прихода · CloudKassir', receipt) + field('ID сертификата', row.certificate) +
         field('Возвращено', money(row.refund)) + field('Активации', row.activations === null ?
           'Источник не подключён' : String(row.activations.length)) + '</dl>' +
-        '<h3>История операций · МСК</h3><ol>' +
+        '<h3>История операций · МСК</h3>' + (row.moreEvents ? '<p>Последние 20 событий и основные этапы</p>' : '') + '<ol>' +
         events.sort(function (a,b) { return Date.parse(a.at) - Date.parse(b.at); }).map(function (event) {
           return '<li><time>' + escapeHtml(eventTime.format(new Date(event.at))) + '</time>' + escapeHtml(event.label) + '</li>';
         }).join('') + '</ol></div></details>';
@@ -550,7 +555,7 @@
       try {
         var data = await api.getRegistry();
         if (!content.isConnected) return;
-        if (data.source !== 'gift106' || !Array.isArray(data.items)) throw new Error('Не удалось проверить источник данных.');
+        if (!['gift106','gift106+GIFT04'].includes(data.source) || !Array.isArray(data.items)) throw new Error('Не удалось проверить источник данных.');
         content.innerHTML = '<form class="phab-reg-filters" autocomplete="off"><label>Поиск<input type="search" name="query" placeholder="Заказ, платёж, имя, сумма"></label>' +
           '<label>Статус<select name="status"><option value="">Все заказы</option><option value="paid">Оплачено</option>' +
           '<option value="declined">Отказ банка</option><option value="pending">Ожидают оплаты</option>' +
@@ -585,14 +590,14 @@
               case 'receipt': return row.verified;
               case 'issued': return row.issued;
               case 'refund': return row.refund > 0;
-              case 'hold': return row.held;
+              case 'hold': return row.held || row.blocked;
               case 'activated': return row.activations && row.activations.length;
               default: return true;
             }
           });
           content.querySelector('[role=status]').textContent = (from && through && from > through ?
             'Проверьте диапазон дат' : !data.items.length ? 'Заказов пока нет' : !rows.length ? 'Совпадений нет' :
-              'Показано ' + rows.length + ' из ' + data.items.length) + ' · Обновлено ' + journalDate(data.checked);
+              'Показано ' + rows.length + ' из ' + data.items.length) + ' · Обновлено ' + journalDate(data.checked) + (data.more ? ' · Для продаж показаны 100 недавно изменённых заказов' : '');
           content.querySelector('[data-orders]').innerHTML = rows.map(registryCard).join('');
         }
         form.onsubmit = function (event) { event.preventDefault(); };

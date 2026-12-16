@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHmac, createHash, randomUUID } = require('node:crypto');
+const salesFeed = require('./gift-sales-feed.cjs');
 const registry = require('./gift-registry.cjs');
 const pilot = require('./gift-pilot-view.cjs');
 const { createServer } = require('node:http');
@@ -68,7 +69,9 @@ function previewConfig(environment) {
       ![tenant, actor, session].every((id) => uuid.test(id || ''))) {
     throw new Error('Invalid isolated gift preview configuration');
   }
-  return { secret, issuer, tenant, actor, session };
+  const salesTenant = environment.GIFT04_REGISTRY_TENANT;
+  if (salesTenant !== undefined && !uuid.test(salesTenant)) throw Error('Invalid sales tenant');
+  return { secret, issuer, tenant, actor, session, ...(salesTenant ? { salesTenant } : {}) };
 }
 
 function mintToken(config, permission) {
@@ -120,7 +123,7 @@ async function bodyWithLimit(request, maximum) {
   return Buffer.concat(chunks);
 }
 
-function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot = pilot.readPilot, readPilotPdf = pilot.readPdf, readRegistry = registry.readRegistry) {
+function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot = pilot.readPilot, readPilotPdf = pilot.readPdf, readRegistry = registry.readRegistry, readSales = salesFeed.readSales) {
   async function handle(request, response) {
     const target = request.url ?? '';
     const queryStart = target.indexOf('?');
@@ -183,7 +186,17 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
       const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
       const raw = registry.validate(await readRegistry());
       if (isRegistry) {
-        const view = await registry.list(raw, granted.salesCopy ? actorRef : null, readPilot);
+        let view = await registry.list(raw, granted.salesCopy ? actorRef : null, readPilot);
+        if (config.salesTenant) {
+          view = salesFeed.combine(view, await readSales(), config.salesTenant);
+          const again = await fetchRequest(cupAccessURL, {
+            headers:{ Accept:'application/json', Cookie:cookie }, redirect:'error', signal:AbortSignal.timeout(3000)
+          });
+          const current = again.ok && await again.json();
+          if (current.actorId !== actorId || current.access?.salesRead !== true ||
+              (granted.salesCopy && current.access.salesCopy !== true))
+            return refuse(403, { code:'GIFT_SESSION_CHANGED' });
+        }
         audit({ operation:'gift-registry-read', actorRef, correlationId:randomUUID(), status:200 });
         return respond(response, 200, view);
       }

@@ -1,0 +1,31 @@
+[Unit]
+Description=Read-only CUP gift sales snapshot
+
+[Service]
+User=gift04registry
+DynamicUser=yes
+Type=exec
+Environment=LD_LIBRARY_PATH=/opt/padlhub-gift-payment-106/runtime/usr/lib/x86_64-linux-gnu
+Environment="PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=1500 -c lock_timeout=500"
+Environment=PGCONNECT_TIMEOUT=2
+ExecStart=/opt/padlhub-gift-payment-106/runtime/usr/lib/postgresql/16/bin/psql -w -XAtq -v ON_ERROR_STOP=1 -U gift04registry -h /run/gift04-pg -d gift04 -f /opt/padlhub-gift04/registry-read.sql
+StandardInput=null
+StandardOutput=socket
+StandardError=journal
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=yes
+PrivateIPC=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectProc=invisible
+ProtectHome=yes
+ProtectSystem=strict
+InaccessiblePaths=/var/lib /srv -/etc/padlhub-giftcard-preview -/opt/padlhub-giftcard-preview -/run/docker.sock
+RestrictSUIDSGID=yes
+UMask=0077
+RuntimeMaxSec=4
+LimitCORE=0
+MemoryMax=48M
+TasksMax=5

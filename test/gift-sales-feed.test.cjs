@@ -1,0 +1,67 @@
+'use strict';
+
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {randomUUID} = require('node:crypto');
+const {createBridge} = require('../scripts/gift-preview-admin-bridge.cjs');
+const {combine} = require('../scripts/gift-sales-feed.cjs');
+const tenant = randomUUID();
+const orderId = randomUUID();
+const at = new Date().toISOString();
+function fixture() {
+  return {source:'GIFT04',version:1,more:false,checked:new Date().toISOString(),tenant,items:[{
+    current:{version:1,tenantId:tenant,orderId,occurredAt:at,paymentStatus:'PAID',
+      amountMinor:512345,currency:'RUB',receiptStatus:'VERIFIED',issuanceStatus:'ISSUED',
+      certificateId:randomUUID(),reason:'CERTIFICATE_ISSUED',refundHold:false,
+      redemptionReserved:false,refundedMinor:0,secret:'not-for-cup'},
+    created:at,paid:at,queued:at,verified:at,issued:at,held:null,
+    events:[{version:1,at,refund:0,reason:'CERTIFICATE_ISSUED'}]
+  }]};
+}
+
+test('rejects stale, foreign, truncated or mixed snapshots', () => {
+  for (const change of [
+    f=>f.checked='2020-01-01T00:00:00Z', f=>f.tenant=randomUUID(), f=>f.items[0].current.tenantId=randomUUID(),
+    f=>f.items[0].current.amountMinor=1000, f=>f.items[0].verified=null, f=>f.items[0].events=[],
+    f=>f.items[0].current.issuanceStatus='PENDING', f=>f.items.push(f.items[0])
+  ]) {
+    const raw=fixture(); change(raw);
+    assert.throws(()=>combine({items:[]},raw,tenant));
+  }
+  assert.throws(()=>combine({items:[{order:orderId}]},fixture(),tenant));
+});
+test('a refund first seen by reconciliation never invents a time of payment', () => {
+  const raw=fixture(), row=raw.items[0];
+  Object.assign(row.current,{paymentStatus:'REFUNDED',receiptStatus:'PENDING',issuanceStatus:'HOLD',
+    certificateId:null,reason:'REFUND_OBSERVED',refundedMinor:512345});
+  Object.assign(row,{paid:null,queued:null,verified:null,issued:null});
+  Object.assign(row.events[0],{reason:'REFUND_OBSERVED',refund:512345});
+  const item=combine({items:[]},raw,tenant).items[0];
+  assert.equal(item.confirmed,null);
+  assert.equal(item.blocked,true);
+  assert.equal(item.refund,512345);
+});
+test('bridge checks permission before reading and again before returning the combined list', async t=>{
+  let grant=false, revoke=false, reads=0, down=false;
+  const server=createBridge({secret:randomUUID(),salesTenant:tenant},async ()=>
+    Response.json({actorId:'fixture',access:{salesRead:grant,salesCopy:true}}),()=>{},
+    undefined,undefined,async()=>({source:'gift106',version:1,checked:new Date().toISOString(),items:[]}),
+    async()=>{reads++; if(down) throw Error('unavailable');if(revoke)grant=false;return fixture();});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const get=(path='')=>fetch('http://127.0.0.1:'+server.address().port+'/api/ui/gift-preview-admin/registry'+path,
+    {headers:{cookie:'phab_admin_token=synthetic.jwt'},redirect:'manual'});
+  assert.equal((await get()).status,403);assert.equal(reads,0);
+  grant=true;revoke=true;assert.equal((await get()).status,403);
+  grant=true;revoke=false;down=true;assert.equal((await get()).status,502);
+  down=false;
+  const response=await get();
+  assert.equal(response.status,200);
+  const data=await response.json();
+  assert.equal(data.source,'gift106+GIFT04');
+  assert.equal(data.items[0].amount,512345);
+  assert.equal(data.items[0].canReceipt,false);
+  assert.equal(data.items[0].canPdf,false);
+  assert.ok(!JSON.stringify(data).includes('not-for-cup'));
+  assert.equal((await get('/'+orderId+'/receipt')).status,404);
+});
