@@ -45,7 +45,7 @@ function combine(pilot, raw, tenant) {
     const p = r.current;
     check(p.tenantId === tenant && typeof p.orderId === 'string' && uuid.test(p.orderId) &&
       !seen.has(p.orderId) && states.has(p.paymentStatus) && p.currency === 'RUB' &&
-      Number.isSafeInteger(p.amountMinor) && p.amountMinor >= 100 && p.amountMinor <= 100000000 &&
+      Number.isSafeInteger(p.amountMinor) && p.amountMinor >= 1000 && p.amountMinor <= 100000000 &&
       Number.isSafeInteger(p.refundedMinor) && p.refundedMinor >= 0 && p.refundedMinor <= p.amountMinor &&
       (p.paymentStatus === 'REFUNDED') === (p.refundedMinor > 0) &&
       time(r.created) && time(p.occurredAt) && [r.paid,r.queued,r.verified,r.issued,r.held].every(t => t === null || time(t)) &&

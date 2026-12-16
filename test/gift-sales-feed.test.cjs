@@ -95,11 +95,11 @@ test('keeps the fixed private 100 RUB sale visible alongside normal sales', () =
   assert.equal(items[1].amount, 10000);
   assert.equal(items[1].nominal, 10000);
   assert.equal(items[1].receiptStatus, 'VERIFIED');
-  for (const n of [100, 1000, 10001, 499999]) {
+  for (const n of [1000, 1001, 10001, 499999]) {
     control.current.amountMinor = n;
     assert.equal(combine({items: []}, raw, tenant).items[1].amount, n);
   }
-  for (const n of [0, 100-1, 10000.1, 100000001]) {
+  for (const n of [0, 999, 10000.1, 100000001]) {
     control.current.amountMinor = n;
     assert.throws(() => combine({items: []}, raw, tenant));
   }
