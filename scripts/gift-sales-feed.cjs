@@ -65,11 +65,26 @@ function combine(pilot, raw, tenant) {
         typeof e.reason === 'string' && /^[A-Z_]{2,64}$/.test(e.reason));
       return {at:e.at, refund:e.refund, reason:e.reason, label:labels.get(e.reason) || 'Событие обработки заказа'};
     });
+    const activations = r.activations ?? null;
+    check(activations === null || (Array.isArray(activations) && activations.length <= 1 &&
+      activations.every(at => r.issued && p.redemptionReserved && time(at) && Date.parse(at) >= Date.parse(r.issued))));
+    const actions = r.actions ?? [];
+    const kinds = new Map([['BIND_PHONE','Привязка телефона'],['RESERVE','Резерв'],['ACTIVATE','Подтверждение пополнения']]);
+    check(Array.isArray(actions) && actions.length <= 20);
+    for (const action of actions) {
+      check(r.issued && time(action.at) && kinds.has(action.kind) && ['SUCCESS','REJECTED'].includes(action.result));
+      if (action.result === 'SUCCESS' && action.kind === 'ACTIVATE') {
+        check(activations?.length === 1 && Date.parse(activations[0]) === Date.parse(action.at));
+        continue; // The card renders the confirmed activation separately.
+      }
+      if (action.result === 'SUCCESS' && action.kind === 'RESERVE' && events.some(e => e.reason === 'REDEMPTION_RESERVED')) continue;
+      events.push({at:action.at,refund:0,label:kinds.get(action.kind) + (action.result === 'SUCCESS' ? ' · успешно' : ' · отказ')});
+    }
     return {source:'GIFT04',order:p.orderId,created:r.created,amount:p.amountMinor,nominal:p.amountMinor,
       buyer:null,recipient:null,attempt:null,payment:null,updated:p.occurredAt,state,paymentLabel,
       confirmed:r.paid,queued:r.queued,verified:r.verified,held:r.held,refund:p.refundedMinor,
-      certificate:p.certificateId,issued:r.issued,activations:null,canReceipt:false,canPdf:false,
-      blocked:p.issuanceStatus==='HOLD',reserved:p.redemptionReserved,receiptStatus:p.receiptStatus,events,moreEvents:p.version>20};
+      certificate:p.certificateId,issued:r.issued,activations,canReceipt:false,canPdf:false,
+      blocked:p.issuanceStatus==='HOLD',reserved:p.redemptionReserved && !activations?.length,receiptStatus:p.receiptStatus,events,moreEvents:p.version>20};
   });
   return {source:'gift106+GIFT04',checked:raw.checked,more:raw.more,items:rows.concat(pilot.items)};
 }

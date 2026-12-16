@@ -2,11 +2,16 @@
 begin read only;
 set local gift04.tenant='__SALES_TENANT_UUID__';
 with recent as (
- select tenant_id,order_id,version,payload,occurred_at
- from gift04.registry where tenant_id=current_setting('gift04.tenant')::uuid
+ select tenant_id,order_id,version,payload,occurred_at,
+        to_jsonb(g)->'activations' as activations,
+        (select jsonb_agg(jsonb_build_object('at',a.v->>'at','kind',a.v->>'kind','result',a.v->>'result') order by a.n)
+           from (select v,n from jsonb_array_elements(nullif(to_jsonb(g)->'operator_events','null'::jsonb))
+              with ordinality as x(v,n) order by n desc limit 20) a) operator_events
+ from gift04.registry g where tenant_id=current_setting('gift04.tenant')::uuid
  order by occurred_at desc,order_id limit 101
 ), items as (
  select r.occurred_at, r.order_id, jsonb_build_object(
+   'activations',r.activations,'actions',coalesce(r.operator_events,'[]'::jsonb),
    'current',r.payload,'created',min(e.occurred_at),
    'paid',min(e.occurred_at) filter(where e.payload->>'paymentStatus' ='PAID'),
    'queued',min(e.occurred_at) filter(where e.payload->>'receiptStatus'='QUEUED'),
@@ -19,7 +24,7 @@ with recent as (
  ) as item
  from (select * from recent order by occurred_at desc,order_id limit 100) r
  join gift04.events e using(tenant_id,order_id)
- group by r.order_id,r.occurred_at,r.version,r.payload
+ group by r.order_id,r.occurred_at,r.version,r.payload,r.activations,r.operator_events
 )
 select json_build_object('source','GIFT04','version',1,'tenant',current_setting('gift04.tenant'),
  'checked',statement_timestamp(),'more',(select count(*)>100 from recent),
