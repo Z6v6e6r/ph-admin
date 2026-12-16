@@ -204,8 +204,8 @@
       service: function (command, input) {
         return request('/gift-certificates/' + command, 'POST', 'application/json', JSON.stringify(input));
       },
-      lookupCertificates: function (code) {
-        return request('/gift-certificates/lookup', 'POST', 'application/json', JSON.stringify({ code: code }));
+      lookupCertificates: function (query) {
+        return request('/gift-certificates/lookup', 'POST', 'application/json', JSON.stringify(query));
       },
       saveDraft: function (expectedRevision, catalog) {
         return request('/gift-certificate-catalog/draft', 'PUT', 'application/json',
@@ -275,7 +275,7 @@
       '.phab-gift-journal{overflow-x:auto;margin:16px 0}.phab-gift-journal table{border-collapse:collapse;width:100%;min-width:860px;text-align:left}.phab-gift-journal th,.phab-gift-journal td{padding:12px;vertical-align:top;border-bottom:1px solid rgba(127,127,127,.23)}.phab-gift-journal small{display:block;margin-top:4px;font-weight:400}.phab-gift-journal a{text-decoration:underline}' +
       '.phab-gift-operator{display:grid;gap:12px;margin-top:16px;padding-top:14px;border-top:1px solid rgba(51,0,32,.12)}.phab-gift-operator form{display:grid;gap:10px;padding:14px;border:1px solid rgba(51,0,32,.12);border-radius:14px;background:#faf9f7}.phab-gift-operator h4{margin:0;font-size:13px}.phab-gift-operator p{margin:0;color:rgba(51,0,32,.6);font-size:12px;line-height:1.45}.phab-gift-field textarea{width:100%;border:1px solid rgba(51,0,32,.18);border-radius:10px;padding:9px 10px;background:#fff;color:#330020;font:13px inherit;text-transform:none;letter-spacing:0;resize:vertical}' +
       '.phab-gift-operator .phab-gift-field input{min-width:0}.phab-gift-operator label{font-size:14px}.phab-gift-operator button{white-space:normal;height:auto;min-height:44px}.phab-gift-operator p{font-size:14px;color:#56424b}.phab-gift-operator .error{color:#9f1735}.phab-gift-operator li{overflow-wrap:anywhere;line-height:1.55}' +
-      '.phab-gift-lookup-form{display:grid;grid-template-columns:minmax(0,420px) auto;gap:10px;justify-content:start;align-items:end}.phab-gift-lookup-results{display:grid;gap:12px;margin-top:12px}.phab-gift-lookup-result{padding:16px;min-width:0}.phab-gift-lookup-result h3{margin-bottom:12px}.phab-gift-lookup-result dl{margin:0}.phab-gift-lookup-result dt{font-size:12px;color:#664b60}.phab-gift-lookup-result dd{margin:3px 0 0;overflow-wrap:anywhere}.phab-gift-lookup-summary{margin:12px 0 0;min-height:1.4em;font-size:13px}.phab-gift-lookup-summary.error{color:#9f1735}@media(max-width:480px){.phab-gift-lookup-form{grid-template-columns:1fr;justify-content:stretch}}' +
+      '.phab-gift-lookup-form{display:grid;grid-template-columns:minmax(135px,170px) minmax(0,420px) auto;gap:10px;justify-content:start;align-items:end}.phab-gift-lookup-results{display:grid;gap:12px;margin-top:12px}.phab-gift-lookup-result{padding:16px;min-width:0}.phab-gift-lookup-result h3{margin-bottom:12px}.phab-gift-lookup-result dl{margin:0}.phab-gift-lookup-result dt{font-size:12px;color:#664b60}.phab-gift-lookup-result dd{margin:3px 0 0;overflow-wrap:anywhere}.phab-gift-lookup-summary{margin:12px 0 0;min-height:1.4em;font-size:13px}.phab-gift-lookup-summary.error{color:#9f1735}@media(max-width:480px){.phab-gift-lookup-form{grid-template-columns:1fr;justify-content:stretch}}' +
       '@media(max-width:920px){.phab-gift-manager-grid{grid-template-columns:1fr}.phab-gift-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.phab-gift-settings{grid-template-columns:1fr}.phab-gift-settings .phab-gift-card:last-child{grid-column:auto}}' +
       '@media(max-width:640px){.phab-gift-section{padding:16px 10px 88px}.phab-gift-page-head{flex-direction:column}.phab-gift-toolbar{justify-content:flex-start}.phab-gift-status{display:grid;grid-template-columns:44px minmax(0,1fr);align-items:start}.phab-gift-badges{grid-column:2}.phab-gift-grid{grid-template-columns:1fr}.phab-gift-wide{grid-column:auto}.phab-gift-list{grid-template-columns:1fr}.phab-gift-actionbar{align-items:stretch;flex-direction:column;bottom:0}.phab-gift-actionbar .phab-gift-actions{width:100%}.phab-gift-actionbar .phab-gift-btn{flex:1}}';
     document.head.appendChild(style);
@@ -858,7 +858,7 @@
       return panel ? '<section class="phab-gift-operator">' + panel + '</section>' : '';
     }
 
-    function lookupResultHtml(item) {
+    function lookupResultHtml(item, readOnly) {
       var labels = {
         NOT_ACTIVATED: 'Не активирован',
         ACTIVATED: 'Активирован',
@@ -891,19 +891,26 @@
       return '<article class="phab-gift-card phab-gift-lookup-result"><h3>' + escapeHtml(amount) +
         ' · ' + escapeHtml(item.certificateNumber || 'Сумма сделки в Bitrix') + '</h3><dl class="phab-gift-grid">' + fields.map(function (field) {
           return '<div><dt>' + escapeHtml(field[0]) + '</dt><dd>' + escapeHtml(field[1]) + '</dd></div>';
-        }).join('') + '</dl>' + operatorPanelHtml(item) + '</article>';
+        }).join('') + '</dl>' + (readOnly ? '' : operatorPanelHtml(item)) + '</article>';
     }
 
     function renderLookup() {
       section.innerHTML = '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2>Подарочные сертификаты</h2></div></header>' +
         '<section class="phab-gift-card phab-gift-manager">' + renderTabs() +
-        '<form class="phab-gift-lookup-form"><label class="phab-gift-field">Код сертификата' +
+        '<form class="phab-gift-lookup-form" method="post" autocomplete="off">' +
+        '<label class="phab-gift-field">Искать по<select name="lookupMode">' +
+        '<option value="code">Коду сертификата</option><option value="phone">Телефону</option></select></label>' +
+        '<label class="phab-gift-field"><span data-lookup-label>Код сертификата</span>' +
         '<input type="text" name="certificateCode" required maxlength="40" autocomplete="off" spellcheck="false" autocapitalize="characters"></label>' +
         '<button type="submit" class="phab-gift-btn">Найти</button></form>' +
+        '<p class="phab-gift-note" data-phone-note hidden>По телефону доступен только просмотр. Номер может принадлежать покупателю. Для обслуживания введите код сертификата.</p>' +
         '<p class="phab-gift-lookup-summary" role="status"></p><div class="phab-gift-lookup-results"></div></section></div>';
       bindViewButtons();
       var form = section.querySelector('.phab-gift-lookup-form');
+      var mode = form.elements.namedItem('lookupMode');
       var input = form.elements.namedItem('certificateCode');
+      var label = form.querySelector('[data-lookup-label]');
+      var note = section.querySelector('[data-phone-note]');
       var submit = form.querySelector('button');
       var summary = section.querySelector('.phab-gift-lookup-summary');
       var results = section.querySelector('.phab-gift-lookup-results');
@@ -911,7 +918,7 @@
       results.addEventListener('submit', async function (event) {
         event.preventDefault();
         var action = event.target;
-        if (!selected || submit.disabled || !action.matches('.phab-gift-operation')) return;
+        if (mode.value !== 'code' || !selected || submit.disabled || !action.matches('.phab-gift-operation')) return;
         var step = action.dataset.giftOperation;
         var error = action.querySelector('[role=alert]');
         var phone = action.elements.phone.value.replace(/[ ()-]/g, '');
@@ -926,7 +933,7 @@
           payload.amountMinor = selected.amountMinor;
           payload.reservationId = selected.reservationId;
         }
-        submit.disabled = true;
+        mode.disabled = submit.disabled = true;
         input.readOnly = true;
         var button = action.querySelector('button');
         button.disabled = true;
@@ -959,43 +966,60 @@
               ' Проверьте код ещё раз и сверьте историю Viva. Не повторяйте пополнение.';
           }
         } finally {
-          submit.disabled = false;
+          mode.disabled = submit.disabled = false;
           input.readOnly = false;
         }
       });
-      input.addEventListener('input', function () {
+      function resetLookup() {
         selected = null;
+        summary.classList.remove('error');
         summary.textContent = '';
         results.replaceChildren();
+      }
+      input.addEventListener('input', resetLookup);
+      mode.addEventListener('change', function () {
+        resetLookup();
+        var byPhone = mode.value === 'phone';
+        input.value = '';
+        input.type = byPhone ? 'tel' : 'text';
+        input.maxLength = byPhone ? 32 : 40;
+        input.placeholder = byPhone ? '+7 (___) ___-__-__' : '';
+        label.textContent = byPhone ? 'Телефон клиента' : 'Код сертификата';
+        note.hidden = !byPhone;
+        input.focus();
       });
       form.addEventListener('submit', async function (event) {
         event.preventDefault();
         if (submit.disabled) return;
-        var code = input.value.trim();
-        if (!code) {
-          summary.textContent = 'Введите код сертификата.';
+        resetLookup();
+        var byPhone = mode.value === 'phone';
+        var value = input.value.trim();
+        if (byPhone) value = value.replace(/[ ()-]/g, '');
+        if (!value || (byPhone && !/^(?:[+]7|7|8)[0-9]{10}$/.test(value))) {
+          summary.classList.add('error');
+          summary.textContent = byPhone ? 'Введите полный российский номер с +7 или 8.' : 'Введите код сертификата.';
           input.focus();
           return;
         }
-        submit.disabled = true;
+        mode.disabled = submit.disabled = true;
         input.readOnly = true;
-        results.replaceChildren();
-        summary.classList.remove('error');
+        if (byPhone) input.value = '';
         summary.textContent = 'Ищем сертификат…';
         try {
-          var response = await api.lookupCertificates(code);
+          var response = await api.lookupCertificates(byPhone ? { phone: '+7' + value.slice(-10) } : { code: value });
           if (!form.isConnected) return;
           var matches = response.certificates;
-          selected = matches.length === 1 ? { code: code, id: matches[0].certificateNumber,
+          selected = !byPhone && matches.length === 1 ? { code: value, id: matches[0].certificateNumber,
             amountMinor: matches[0].amountMinor, reservationId: matches[0].reservationId } : null;
-          results.innerHTML = matches.map(lookupResultHtml).join('');
-          summary.textContent = matches.length ? 'Найдено: ' + matches.length : 'По этому коду сертификаты не найдены.';
+          results.innerHTML = matches.map(function (item) { return lookupResultHtml(item, byPhone); }).join('');
+          summary.textContent = matches.length ? 'Найдено: ' + matches.length
+            : byPhone ? 'По этому телефону сертификаты не найдены.' : 'По этому коду сертификаты не найдены.';
         } catch (error) {
           if (!form.isConnected) return;
           summary.classList.add('error');
           summary.textContent = error && error.message ? error.message : 'Не удалось проверить сертификат.';
         } finally {
-          submit.disabled = false;
+          mode.disabled = submit.disabled = false;
           input.readOnly = false;
         }
       });
