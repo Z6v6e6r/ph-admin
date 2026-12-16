@@ -100,3 +100,28 @@ test('keeps the fixed private 100 RUB sale visible alongside normal sales', () =
     assert.throws(() => combine({items: []}, raw, tenant));
   }
 });
+
+test('sales mode isolates real sales and aggregate permissions from retired journals', async t => {
+  let access = { analytics:true };
+  const raw = fixture();
+  const prior = fixture().items[0];
+  Object.assign(prior.current, {orderId:randomUUID(), amountMinor:10000});
+  raw.items.push(prior);
+  const server = createBridge({secret:randomUUID(),salesTenant:tenant}, async () =>
+    Response.json({actorId:'staff',access}), () => {}, undefined, undefined,
+    async () => { throw Error('retired'); }, async () => raw);
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const get=path=>fetch('http://127.0.0.1:'+server.address().port+'/api/ui/gift-preview-admin/'+path,
+    {headers:{cookie:'phab_admin_token=synthetic.jwt'}});
+  for (const path of ['pilot-10','pilot-journal','pilot-10/certificate.pdf','gift-certificate-purchase-attempts','gift-certificate-analytics']) {
+    assert.equal((await get(path)).status,404);
+  }
+  assert.equal((await get('registry')).status,403);
+  assert.deepEqual(await (await get('sales-summary')).json(),
+    { checked:raw.checked,more:false,orders:1,paid:1,amount:512345,refunds:0,issued:1 });
+  access = {salesRead:true};
+  assert.equal((await get('sales-summary')).status,403);
+  const data = await (await get('registry')).json();
+  assert.deepEqual(data.items.map(row=>row.order),[orderId]);
+});
