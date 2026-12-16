@@ -6,6 +6,8 @@ const registry = require('./gift-registry.cjs');
 const pilot = require('./gift-pilot-view.cjs');
 const { createServer } = require('node:http');
 
+const verification = require('./gift-verification.cjs');
+const allowed = verification.limiter();
 const previewOrigin = 'https://padlhub.su';
 const basePath = '/api/ui/gift-preview-admin';
 const previewAPI = 'http://127.0.0.1:53007/admin/api/v1/local-padel';
@@ -297,6 +299,40 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
       if (!body) return respond(response, 413, { code: 'GIFT_PREVIEW_BODY_TOO_LARGE', message: 'Файл превышает допустимый размер.' });
       headers['Content-Type'] = contentType;
       headers['Idempotency-Key'] = idempotency;
+    }
+    if (path === '/gift-certificates/lookup') {
+      const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
+      function finish(status, result) {
+        audit({ operation: path, actorRef, correlationId, status });
+        return respond(response, status, result);
+      }
+      if (!allowed(actorRef)) return finish(429, { code: 'GIFT_LOOKUP_LIMIT' });
+      const query = verification.parseInput(body);
+      if (!query) return finish(400, { code: 'GIFT_LOOKUP_INPUT' });
+      try {
+        let data;
+        if (query.preview) {
+          headers.Authorization = 'Bearer ' + mintToken(config, upstreamPermission);
+          const preview = await fetchRequest(previewAPI + path, {
+            method: 'POST', headers, body: JSON.stringify({code: query.code}),
+            redirect: 'error', signal: AbortSignal.timeout(5000)
+          });
+          if (!preview.ok) throw new Error('Preview unavailable');
+          data = await preview.json();
+        } else {
+          data = await (config.privateLookup ?? verification.privateLookup)(actorRef, query);
+        }
+        const result = verification.sanitize(data, query.preview);
+        const fresh = await fetchRequest(cupAccessURL, {
+          headers: { Accept: 'application/json', Cookie: cookie }, redirect: 'error', signal: AbortSignal.timeout(3000)
+        });
+        const current = fresh.ok && await fresh.json();
+        if (current.actorId !== actorId || current.access?.check !== true)
+          return finish(403, { code: 'GIFT_PREVIEW_PERMISSION_REQUIRED' });
+        return finish(200, result);
+      } catch {
+        return finish(503, { code: 'GIFT_LOOKUP_UNAVAILABLE', message: 'Не удалось проверить реестры сертификатов.' });
+      }
     }
     headers.Authorization = 'Bearer ' + mintToken(config, upstreamPermission);
 

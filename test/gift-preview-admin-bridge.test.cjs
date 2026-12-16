@@ -40,6 +40,7 @@ test('scopes every certificate request to a verified CUP session and one preview
         ? Response.json(currentOperator)
         : Response.json({}, { status: 401 });
     }
+    if (url.endsWith('/gift-certificates/lookup')) return Response.json({certificates:[]});
     return Response.json({ result: 'preview' });
   }, (event) => audits.push(event));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -72,7 +73,7 @@ test('scopes every certificate request to a verified CUP session and one preview
     ['PUT', '/gift-certificate-catalog/draft', 'configure', 'gift_certificates.catalog.manage', 'application/json', '{}'],
     ['POST', '/gift-certificate-catalog/draft/publish', 'configure', 'gift_certificates.catalog.publish', 'application/json', '{}'],
     ['POST', '/gift-certificate-media', 'configure', 'gift_certificates.catalog.manage', 'image/png', Buffer.from('synthetic image')],
-    ['POST', '/gift-certificates/lookup', 'check', 'gift_certificates.issued.read', 'application/json', '{}'],
+    ['POST', '/gift-certificates/lookup', 'check', 'gift_certificates.issued.read', 'application/json', JSON.stringify({code:'PHGC-0000-0000-0000-0000-0000-0000'})],
     ['GET', '/gift-certificate-analytics?from=2026-12-01&through=2026-12-09', 'analytics', 'gift_certificates.analytics.read']
   ];
   for (const [method, path, required, permission, contentType, body] of routes) {
@@ -96,7 +97,7 @@ test('scopes every certificate request to a verified CUP session and one preview
       body
     });
     assert.equal(response.status, 200);
-    const [identity, upstream] = calls.slice(-2);
+    const [identity, upstream] = calls.slice(required === 'check' ? -3 : -2);
     assert.deepEqual(identity.init.headers, { Accept: 'application/json', Cookie: cookie });
     assert.equal(upstream.url, 'http://127.0.0.1:53007/admin/api/v1/local-padel' + path);
     assert.equal(upstream.init.headers.Cookie, undefined);
@@ -240,4 +241,80 @@ test('forwards only a permitted analytics GET with its dates and dedicated read 
   assert.equal(forwarded[0].url, 'http://127.0.0.1:53007/admin/api/v1/local-padel/gift-certificate-analytics' + query);
   const claims = JSON.parse(Buffer.from(forwarded[0].init.headers.Authorization.split('.')[1], 'base64url'));
   assert.deepEqual(claims.permissions, ['gift_certificates.analytics.read']);
+});
+
+test('unified verification never forwards phone or gift106 codes to preview and rechecks access', async t => {
+  const calls = [], audits = [];
+  let active = true;
+  let mode = 'ok';
+  const certificate = {
+    source: 'GIFT106', certificateNumber: config.actor, amountMinor: 1000, currency: 'RUB',
+    issuedAt: '2026-12-10T12:00:00.000Z', paymentStatus: 'PAID', refundStatus: 'NONE',
+    activationStatus: 'UNKNOWN', bindingStatus: 'UNKNOWN', status: 'UNKNOWN'
+  };
+  const server = createBridge({ ...config, privateLookup: async (actor, query) => {
+    calls.push(query);
+    assert.equal(actor, createHmac('sha256', config.secret).update('cup-gift-audit-v1\nverification-operator').digest('hex'));
+    if (mode === 'revoked') active = false;
+    if (mode === 'fail') throw new Error('sensitive');
+    return { certificates: [{...certificate, buyerPhone: 'sensitive', code: 'sensitive', actor,
+      ...(mode === 'malformed' ? {status:'sensitive'} : {}) }] };
+  } }, async (url) => {
+    assert.equal(url, 'http://127.0.0.1:3000/api/auth/gift-certificate-access');
+    return Response.json({actorId: 'verification-operator',access:{check: active}});
+  }, event => audits.push(event));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port + prefix + '/gift-certificates/lookup';
+  async function check(body, expected, suffix = '') {
+    const response = await fetch(url + suffix, {method:'POST', headers:{
+      cookie, origin, 'content-type':'application/json','idempotency-key':'synthetic-test'
+    }, body: JSON.stringify(body)});
+    assert.equal(response.status, expected);
+    assert.equal(response.headers.get('cache-control'),'private, no-store');
+    const data = await response.json();
+    assert.doesNotMatch(JSON.stringify(data), /sensitive/);
+    if(expected === 200) assert.deepEqual(data, { certificates:[certificate] });
+  }
+  const code = { code:'PhuL02-ABC123' };
+  const phone = { phone:'8 (000) 000-00-00' };
+  await check(code, 404, '?code=private');
+  for(const invalid of [{}, {code:'ab'}, {...code,...phone}, {phone:'12345'}, {...phone,tenant: config.tenant}])
+    await check(invalid,400);
+  assert.equal(calls.length, 0);
+  await check(code,200);
+  await check(phone,200);
+  assert.deepEqual(calls, [{code:'PHUL02-ABC123'},{phone:'+70000000000'}]);
+  mode = 'revoked';
+  await check(phone,403);
+  active = true;
+  for(mode of ['malformed','fail']) await check(code,503);
+  mode = 'ok';
+  await Promise.all([check(code,200),check(code,200)]);
+  await check(code,429);
+  assert.equal(calls.length,7);
+  assert.doesNotMatch(JSON.stringify(audits), /ABC123|70000000000|sensitive|verification-operator/);
+});
+
+test('verification window has a global bound across distinct operators', () => {
+  let now = 0;
+  const allowed = require('../scripts/gift-verification.cjs').limiter(() => now);
+  for(let i=0;i<100;i++) assert.equal(allowed(i),true);
+  assert.equal(allowed(101),false);
+  now = 60000;
+  assert.equal(allowed(101),true);
+});
+
+test('preview compatibility preserves dates but removes buyer/recipient contacts', () => {
+  const { sanitize } = require('../scripts/gift-verification.cjs');
+  const validUntil = '2027-01-09T12:00:00.000Z';
+  const [item] = sanitize({certificates:[{
+    certificateNumber:'PH-GC-0000000000000000', amountMinor:500000, validUntil,
+    validityDays:365, activationDeadlineAt:null, status:'NOT_ACTIVATED',
+    buyerEmail:'buyer@example.test',recipientEmail:'recipient@example.test'
+  }]},true).certificates;
+  assert.equal(item.validUntil,validUntil);
+  assert.equal(item.validityDays,365);
+  assert.equal(item.source,'LK2_PREVIEW');
+  assert.doesNotMatch(JSON.stringify(item),/example.test/);
 });
