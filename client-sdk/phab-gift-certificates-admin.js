@@ -51,7 +51,7 @@
         validityStart: 'ISSUE',
         validityDays: 365,
         activationDeadlineDays: null,
-        scheduledDeliveryEnabled: true,
+        scheduledDeliveryEnabled: !previewBridge,
         emailAttachmentEnabled: true
       },
       designs: [
@@ -334,6 +334,8 @@
           return !Number.isFinite(item[field]) || item[field] < 0 || item[field] > 100;
         })) issues.push('Координаты дизайна ' + (index + 1) + ' должны быть от 0 до 100%.');
       });
+      if (previewBridge && catalog.designs.some(function (item) {return item.active && (item.codeXPercent > 85 || item.codeYPercent > 93);})) issues.push('Код должен находиться в пределах 85% по горизонтали и 93% по вертикали.');
+      if (previewBridge && catalog.designs.some(function (item) {return item.active && !/^\/public\/api\/v1\/local-padel\/gift-certificate-media\/[a-f0-9-]{36}$/.test(item.imageUrl);})) issues.push('Загрузите изображения активных дизайнов в ЦУП.');
       if (!catalog.denominations.some(function (item) { return item.active; })) {
         issues.push('Нужен хотя бы один активный номинал.');
       }
@@ -410,7 +412,7 @@
       return '<article class="phab-gift-editor phab-gift-card" data-gift-design="' + index + '">' +
         '<div class="phab-gift-card-head"><div><h3>Редактор дизайна</h3><p>Сохраните изменения в черновик каталога.</p></div></div>' +
         '<div class="phab-gift-grid">' +
-        '<label class="phab-gift-field">Ключ<input value="' + escapeHtml(item.key) + '" data-design-field="key"></label>' +
+        '<label class="phab-gift-field">Ключ в ссылке<input value="' + escapeHtml(item.key) + '" data-design-field="key"></label>' +
         '<label class="phab-gift-field">Для кого<select data-design-field="audience">' +
         ['UNIVERSAL', 'FOR_HER', 'FOR_HIM'].map(function (value) {
           var label = value === 'FOR_HER' ? 'Для неё' : value === 'FOR_HIM' ? 'Для него' : 'Универсальный';
@@ -896,24 +898,24 @@
           '<div class="phab-gift-grid"><label class="phab-gift-field phab-gift-wide">Заголовок витрины<input value="' + escapeHtml(catalog.title) + '" data-gift-field="title"></label>' +
           '<label class="phab-gift-field">Доступен с · ISO 8601<input value="' + escapeHtml(catalog.availableFrom || '') + '" placeholder="Без ограничения" data-gift-field="availableFrom"></label>' +
           '<label class="phab-gift-field">Доступен до · ISO 8601<input value="' + escapeHtml(catalog.availableTo || '') + '" placeholder="Без ограничения" data-gift-field="availableTo"></label>' +
-          '<label class="phab-gift-check phab-gift-wide"><input type="checkbox" data-gift-field="publicEnabled"' + (catalog.publicEnabled ? ' checked' : '') + '>Показывать после установки версии</label></div></section>' +
-          '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Срок действия и доставка</h3><p>Правило фиксируется в версии каталога и сертификате.</p></div></div>' +
-          '<div class="phab-gift-grid"><label class="phab-gift-field">Отсчёт срока<select data-policy-field="validityStart"><option value="ISSUE"' + (catalog.policy.validityStart === 'ISSUE' ? ' selected' : '') + '>С момента оплаты</option><option value="ACTIVATION"' + (catalog.policy.validityStart === 'ACTIVATION' ? ' selected' : '') + '>С момента активации</option></select></label>' +
+          '<label class="phab-gift-check phab-gift-wide"><input type="checkbox" data-gift-field="publicEnabled"' + (catalog.publicEnabled ? ' checked' : '') + '>Открыть продажи после утверждения</label></div></section>' +
+          '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Срок действия и доставка</h3><p>' + (previewBridge ? 'Для продаж на .su действует срок 365 дней с выдачи и доставка PDF на почту.' : 'Правило фиксируется в версии каталога и сертификате.') + '</p></div></div>' +
+          '<div class="phab-gift-grid"><label class="phab-gift-field">Отсчёт срока<select data-policy-field="validityStart"><option value="ISSUE"' + (catalog.policy.validityStart === 'ISSUE' ? ' selected' : '') + '>С момента выдачи</option><option value="ACTIVATION"' + (catalog.policy.validityStart === 'ACTIVATION' ? ' selected' : '') + '>С момента активации</option></select></label>' +
           '<label class="phab-gift-field">Срок действия, дней<input type="number" min="1" max="3650" value="' + Number(catalog.policy.validityDays) + '" data-policy-field="validityDays"></label>' +
           (catalog.policy.validityStart === 'ACTIVATION' ? '<label class="phab-gift-field">Активировать в течение, дней<input type="number" min="1" max="3650" value="' + Number(catalog.policy.activationDeadlineDays || 90) + '" data-policy-field="activationDeadlineDays"></label>' : '') +
           '<label class="phab-gift-check"><input type="checkbox" data-policy-field="scheduledDeliveryEnabled"' + (catalog.policy.scheduledDeliveryEnabled ? ' checked' : '') + '>Разрешить отложенную доставку</label>' +
           '<label class="phab-gift-check"><input type="checkbox" data-policy-field="emailAttachmentEnabled"' + (catalog.policy.emailAttachmentEnabled ? ' checked' : '') + '>Прикладывать PDF к письму</label></div></section>' +
-          '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Структура оформления</h3><p>Дизайн, номинал и проверка заказа обязательны.</p></div></div><div class="phab-gift-flow">' +
+          '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Структура оформления</h3><p>' + (previewBridge ? 'Дизайн задан ссылкой. Покупатель выбирает сумму и заполняет форму.' : 'Дизайн, номинал и проверка заказа обязательны.') + '</p></div></div><div class="phab-gift-flow">' +
           FLOW_STEPS.map(function (step) { return '<label class="phab-gift-check"><input type="checkbox" value="' + step[0] + '" data-gift-flow' + (catalog.flowSteps.indexOf(step[0]) >= 0 ? ' checked' : '') + (REQUIRED_STEPS.indexOf(step[0]) >= 0 ? ' disabled' : '') + '>' + step[1] + '</label>'; }).join('') +
           '</div></section></div>';
       }
       section.innerHTML =
         '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div><h2>Подарочные сертификаты</h2><p>' + (previewBridge
-          ? 'Сохраните изменения и утвердите версию каталога. На витрину она попадёт после отдельной установки.'
+          ? 'Сохраните изменения и утвердите версию каталога. После проверки файлов витрина обновится автоматически. Ссылки зависят от ключей дизайнов.'
           : 'Управляйте дизайнами, номиналами и правилами витрины.') + '</p></div><div class="phab-gift-toolbar">' +
         '<button class="phab-gift-btn secondary" type="button" data-gift-preview>◉ Предпросмотр</button>' +
         action + '</div></header>' +
-        (previewBridge ? '<section class="phab-gift-card"><h3>В продаже сейчас</h3><p role="status" data-sale-catalog>Проверяем витрину…</p><a href="/giftcard/" target="_blank" rel="noopener noreferrer">Открыть витрину ↗</a></section>' : '') +
+        (previewBridge ? '<section class="phab-gift-card"><h3>В продаже сейчас</h3><div role="status" data-sale-catalog>Проверяем витрину…</div></section>' : '') +
         '<section class="phab-gift-card phab-gift-status"><span class="phab-gift-status-icon">✓</span><div class="phab-gift-status-copy"><strong>' +
         (state.published ? 'Версия каталога утверждена' : 'Каталог ещё не утверждён') + '</strong><span>' +
         (state.published ? 'В ЦУП утверждена версия ' + Number(state.published.catalogNumber) + '. Сохраняйте изменения в черновик перед утверждением.' : 'Заполните каталог, сохраните черновик и утвердите первую версию.') +
@@ -927,15 +929,45 @@
         '</div></footer>' : '') +
         (state.previewOpen ? '<div class="phab-gift-modal" data-gift-close-preview><section class="phab-gift-modal-card" role="dialog" aria-modal="true" aria-label="Предпросмотр сертификата"><div class="phab-gift-card-head"><div><h3>Первая страница сертификата</h3><p>На готовый дизайн наносятся только код и номинал по координатам выбранного фона.</p></div><button class="phab-gift-btn secondary" type="button" data-gift-close-preview>Закрыть</button></div><div class="phab-gift-certificate"' + previewStyle + '><span class="phab-gift-certificate-code"' + previewCodeStyle + '>FM15-NI*KZ4</span><span class="phab-gift-certificate-amount"' + previewAmountStyle + '>' + escapeHtml(previewAmount) + '</span></div></section></div>' : '') +
         '</div>';
+      if (previewBridge) {
+        section.querySelectorAll('[data-policy-field],[data-gift-flow]').forEach(function (element) { element.disabled = true; });
+      }
       var live = section.querySelector('[data-sale-catalog]');
       if (live) {
-        fetch('/giftcard/api/v1/catalog', { credentials: 'omit', cache: 'no-store', redirect: 'error' })
-          .then(function (response) { if (!response.ok) throw new Error(); return response.json(); })
-          .then(function (value) {
-            if (!live.isConnected) return;
-            live.textContent = value.designs.map(function (item) { return item.title; }).join(' · ') + ' — ' +
-              value.denominations.map(function (item) { return (item.amountMinor / 100).toLocaleString('ru-RU') + ' ₽'; }).join(', ');
-          }).catch(function () { live.textContent = 'Не удалось проверить доступность витрины.'; });
+        var remaining = 12;
+        function readPublished() {
+          if (!live.isConnected) return;
+          fetch('/giftcard/api/v1/catalog', { credentials: 'omit', cache: 'no-store', redirect: 'error' })
+            .then(function (response) { if (!response.ok) throw new Error(); return response.json(); })
+            .then(function (value) {
+              if (!live.isConnected) return;
+              var matching = state.published && value.id === state.published.id;
+              live.textContent = (matching ? 'На витрине версия ' + Number(state.published.catalogNumber) + '. ' : 'Витрина ещё не обновилась. ') +
+                value.denominations.map(function (item) { return (item.amountMinor / 100).toLocaleString('ru-RU') + ' ₽'; }).join(', ');
+              var links = document.createElement('div');
+              links.className = 'phab-gift-toolbar';
+              value.designs.forEach(function (item) {
+                if (!/^[a-z][a-z0-9-]{1,62}$/.test(item.key)) return;
+                var link = document.createElement('a');
+                link.href = '/giftcard/?design=' + encodeURIComponent(item.key);
+                link.textContent = item.title + ' ↗';
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.className = 'phab-gift-btn secondary';
+                link.style.whiteSpace = 'normal';
+                link.style.overflowWrap = 'anywhere';
+                link.style.maxWidth = '100%';
+                links.appendChild(link);
+              });
+              live.appendChild(links);
+              if (!matching && remaining-- > 0) setTimeout(readPublished, 2500);
+            }).catch(function () {
+              if (!live.isConnected) return;
+              live.textContent = state.published && !state.published.publicEnabled ? 'Продажи отключены.' : 'Продажи временно недоступны. Проверьте даты и изображения.';
+              if (state.published && state.published.publicEnabled && remaining-- > 0) setTimeout(readPublished, 2500);
+            });
+        }
+        readPublished();
       }
       if (!access.manage) {
         section.querySelectorAll('input:not([data-gift-search]), select, [data-gift-remove-design], [data-gift-remove-denomination]').forEach(function (control) {
@@ -1133,16 +1165,26 @@
         var response = await api.getCatalog();
         var source = response.draft || response.published;
         state.catalog = source ? toInput(source) : defaultCatalog();
+        var adjusted = false;
         if (previewBridge) {
+          var supported = defaultCatalog().policy;
+          adjusted = Object.keys(supported).some(function (field) { return state.catalog.policy[field] !== supported[field]; });
+          state.catalog.policy = supported;
+          state.catalog.designs.forEach(function (item) {
+            if (/^тестовый сертификат(?:\s|$)/iu.test(item.alt)) {
+              item.alt = item.title;
+              adjusted = true;
+            }
+          });
           var original = state.catalog.denominations;
           state.catalog.denominations = original.filter(function (item) { return item.amountMinor >= 500000; });
         }
         state.catalogId = response.draft ? String(response.draft.id) : '';
         state.revision = response.draft ? Number(response.draft.revision) : null;
         state.published = response.published || null;
-        state.dirty = !source || (previewBridge && original.length !== state.catalog.denominations.length);
+        state.dirty = !source || adjusted || (previewBridge && original.length !== state.catalog.denominations.length);
         state.loaded = true;
-        state.message = source ? '' : 'Каталог ещё не настроен.';
+        state.message = adjusted ? 'Сверьте подписи изображений и условия доставки, затем сохраните черновик.' : source ? '' : 'Каталог ещё не настроен.';
         renderEditor();
       } catch (error) {
         state.loaded = false;
