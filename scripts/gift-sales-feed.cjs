@@ -25,6 +25,7 @@ const labels = new Map([
   ['STATUS_INVALID','Неизвестный ответ кассы'], ['DOCUMENT_UNAVAILABLE','Документ временно недоступен'],
   ['REDEMPTION_RESERVED','Номинал в резерве'], ['RESERVATION_RELEASED','Резерв снят'],
   ['DOCUMENT_MISMATCH','Расхождение данных чека'], ['ISSUE_FAILED','Ошибка выпуска'],
+  ['REFUND_BEFORE_INCOME_REVIEW','Возврат до отправки чека · нужна сверка'],
   ['REFUND_OBSERVED','Банк подтвердил возврат'], ['REFUND_HOLD','Возврат на проверке']
 ]);
 function check(ok) { if (!ok) throw Error('Invalid sales feed'); }
@@ -53,7 +54,10 @@ function combine(pilot, raw, tenant) {
       (p.receiptStatus === 'VERIFIED') === Boolean(r.verified) && (!r.verified || r.paid || p.paymentStatus==='REFUNDED') &&
       ['PENDING','ISSUED','HOLD'].includes(p.issuanceStatus) &&
       typeof p.redemptionReserved === 'boolean' && Boolean(r.held) === p.refundHold && (!(r.held || p.refundedMinor) || p.issuanceStatus === 'HOLD') &&
-      (r.issued ? r.verified && uuid.test(p.certificateId) && p.issuanceStatus !== 'PENDING' :
+      (!p.redemptionReserved || (r.issued && r.verified)) &&
+      (r.issued ? r.paid && Date.parse(r.paid) <= Date.parse(r.issued) &&
+        (p.paymentStatus === 'PAID' || p.paymentStatus === 'REFUNDED') &&
+        typeof p.certificateId === 'string' && uuid.test(p.certificateId) && p.issuanceStatus !== 'PENDING' :
         p.certificateId === null && p.issuanceStatus !== 'ISSUED') &&
       Number.isSafeInteger(p.version) && p.version > 0 && Array.isArray(r.events) &&
       r.events.length === Math.min(20,p.version) && r.events.at(-1).reason === p.reason);
@@ -73,6 +77,7 @@ function combine(pilot, raw, tenant) {
     check(Array.isArray(actions) && actions.length <= 20);
     for (const action of actions) {
       check(r.issued && time(action.at) && kinds.has(action.kind) && ['SUCCESS','REJECTED'].includes(action.result));
+      if (action.result === 'SUCCESS') check(r.verified);
       if (action.result === 'SUCCESS' && action.kind === 'ACTIVATE') {
         check(activations?.length === 1 && Date.parse(activations[0]) === Date.parse(action.at));
         continue; // The card renders the confirmed activation separately.

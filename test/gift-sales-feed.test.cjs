@@ -102,11 +102,17 @@ test('keeps the fixed private 100 RUB sale visible alongside normal sales', () =
 });
 
 test('sales mode isolates real sales and aggregate permissions from retired journals', async t => {
+  t.mock.method(Date, 'now', () => Math.max(Date.parse(at), Date.parse('2026-12-16T15:00:00Z')));
   let access = { analytics:true };
   const raw = fixture();
+  raw.checked = new Date(Date.now()).toISOString();
   const prior = fixture().items[0];
   Object.assign(prior.current, {orderId:randomUUID(), amountMinor:10000});
-  raw.items.push(prior);
+  prior.created = '2026-12-16T14:32:46Z';
+  const sale = fixture().items[0];
+  Object.assign(sale.current, {orderId:randomUUID(), amountMinor:10000, receiptStatus:'PENDING'});
+  Object.assign(sale, {created:'2026-12-16T14:32:47Z', queued:null, verified:null});
+  raw.items.push(prior, sale);
   const server = createBridge({secret:randomUUID(),salesTenant:tenant}, async () =>
     Response.json({actorId:'staff',access}), () => {}, undefined, undefined,
     async () => { throw Error('retired'); }, async () => raw);
@@ -119,9 +125,34 @@ test('sales mode isolates real sales and aggregate permissions from retired jour
   }
   assert.equal((await get('registry')).status,403);
   assert.deepEqual(await (await get('sales-summary')).json(),
-    { checked:raw.checked,more:false,orders:1,paid:1,amount:512345,refunds:0,issued:1 });
+    { checked:raw.checked,more:false,orders:2,paid:2,amount:522345,refunds:0,issued:2 });
   access = {salesRead:true};
   assert.equal((await get('sales-summary')).status,403);
   const data = await (await get('registry')).json();
-  assert.deepEqual(data.items.map(row=>row.order),[orderId]);
+  assert.deepEqual(data.items.map(row=>row.order),[orderId, sale.current.orderId]);
+});
+
+test('paid issuance is independent of the receipt but redemption still requires it', () => {
+  for (const receiptStatus of ['PENDING','UNKNOWN','QUEUED']) {
+    const raw = fixture(), row = raw.items[0];
+    row.current.receiptStatus = receiptStatus;
+    row.verified = null;
+    const card = () => combine({items:[]}, raw, tenant).items[0];
+    assert.equal(card().issued,at);
+    assert.equal(card().verified,null);
+    assert.equal(card().canReceipt,false);
+    row.current.redemptionReserved = true;
+    assert.throws(card);
+    row.current.redemptionReserved = false;
+    row.actions = [{kind:'BIND_PHONE', result:'SUCCESS', at}];
+    assert.throws(card);
+    row.actions = [];
+    row.paid = null;
+    row.current.paymentStatus = 'PENDING';
+    assert.throws(card);
+    Object.assign(row.current,{paymentStatus:'REFUNDED',issuanceStatus:'HOLD',refundedMinor:512345});
+    assert.throws(card);
+    row.paid = at;
+    assert.equal(card().blocked,true);
+  }
 });

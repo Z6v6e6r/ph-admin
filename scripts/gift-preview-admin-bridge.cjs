@@ -2,6 +2,8 @@
 
 const { createHmac, createHash, randomUUID } = require('node:crypto');
 const salesFeed = require('./gift-sales-feed.cjs');
+// GIFT04 public cutover on 147. Earlier 100 RUB purchases were private controls.
+const publicSalesStart = Date.parse('2026-12-16T14:32:47Z');
 const registry = require('./gift-registry.cjs');
 const pilot = require('./gift-pilot-view.cjs');
 const { createServer } = require('node:http');
@@ -197,7 +199,8 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
       const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
       if (config.salesTenant && (isRegistry || summary)) {
         const view = salesFeed.combine({items:[]}, await readSales(), config.salesTenant);
-        const items = view.items.filter(row => row.amount >= 500000);
+        const items = view.items.filter(row => row.amount >= 500000 ||
+          (row.amount === 10000 && Date.parse(row.created) >= publicSalesStart));
         const again = await fetchRequest(cupAccessURL, {
           headers:{ Accept:'application/json', Cookie:cookie }, redirect:'error', signal:AbortSignal.timeout(3000)
         });
