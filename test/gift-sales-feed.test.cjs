@@ -65,3 +65,22 @@ test('bridge checks permission before reading and again before returning the com
   assert.ok(!JSON.stringify(data).includes('not-for-cup'));
   assert.equal((await get('/'+orderId+'/receipt')).status,404);
 });
+
+test('the sale card distinguishes the reservation, successful credit and rejected replay', () => {
+  const raw = fixture(), row = raw.items[0];
+  row.current.redemptionReserved = true;
+  row.activations = [];
+  row.actions = [{at, kind:'BIND_PHONE', result:'SUCCESS', client:'private'}];
+  const card = () => combine({items:[]},raw,tenant).items[0];
+  assert.equal(card().reserved,true);
+  row.actions.push({at, kind:'ACTIVATE', result:'SUCCESS'});
+  assert.throws(card);
+  row.activations.push(at);
+  row.actions.push({at, kind:'ACTIVATE', result:'REJECTED'});
+  assert.equal(card().reserved,false);
+  assert.deepEqual(card().activations,[at]);
+  assert.match(card().events.at(-1).label,/отказ/);
+  assert.doesNotMatch(JSON.stringify(card()),/private/);
+  row.activations.push(at);
+  assert.throws(card);
+});
