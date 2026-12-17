@@ -149,6 +149,9 @@
       getCatalog: function () {
         return request('/gift-certificate-catalog', 'GET');
       },
+      records: function (action, input) {
+        return request('/registry/' + action, 'POST', 'application/json', JSON.stringify(input));
+      },
       history: function (before) {
         return request('/registry/operator-actions', 'POST', 'application/json', JSON.stringify(before ? {before:before} : {}));
       },
@@ -292,9 +295,10 @@
       if (!visible && state.view === 'lookup' && !section.classList.contains('phab-admin-hidden')) {
         renderLookup();
       }
-      if (!visible && state.view === 'registry') section.replaceChildren();
+      if (!visible && ['registry','issued'].includes(state.view)) section.replaceChildren();
       section.className = visible ? 'phab-gift-section' : 'phab-admin-hidden';
       if (visible && state.view === 'registry' && !section.firstChild && state.loaded) void renderRegistry();
+      if (visible && state.view === 'issued' && !section.firstChild && state.loaded) void renderIssued([null]);
       tab.classList.toggle('phab-admin-tab-active', visible);
     }
 
@@ -443,6 +447,89 @@
         '<button class="phab-gift-btn secondary" type="button" data-gift-remove-denomination="' + index + '">Удалить</button></div></article>';
     }
 
+    function recordField(label, value) {
+      return '<div><dt>' + label + '</dt><dd>' + escapeHtml(value || '—') + '</dd></div>';
+    }
+
+    function contactFields(row) {
+      var delivery = { SENT:'Отправлено', UNKNOWN:'Отправка не подтверждена', PENDING:'Ожидает отправки' };
+      return recordField('Покупатель', row.buyer) + recordField('Получатель', row.recipient) +
+        recordField('Телефон покупателя', row.buyerPhone) +
+        row.targets.map(function (target) { return recordField((target.address === row.targets[0].address ? 'Покупатель' : 'Получатель') + ' · ' + delivery[target.status], target.address); }).join('') +
+        recordField('Телефон активации', row.phone) + recordField('Активировал · ID сотрудника', row.actor) +
+        recordField('Дата активации, МСК', journalDate(row.activated)) +
+        recordField('Действует до, МСК', journalDate(row.validUntil));
+    }
+
+    function attachDetails(container) {
+      container.querySelectorAll('[data-record]').forEach(function (panel) {
+        var card = panel.closest('details');
+        card.ontoggle = async function () {
+          var body = document.createElement('div');
+          panel.replaceChildren(body);
+          if (!card.open) return;
+          body.textContent = 'Загружаем данные заказа…';
+          try {
+            var result = await api.records('detail', {order:panel.dataset.record});
+            if (!body.isConnected) return;
+            var row = result.items[0];
+            if (!row) throw new Error();
+            body.innerHTML = '<dl>' + (panel.closest('[data-issued]') ? '' : contactFields(row)) + recordField('Код сертификата', row.code) + '</dl>' +
+              (row.copy ? '<button type="button" class="phab-gift-btn secondary">Скачать отправленный PDF</button>' :
+                '<p>' + (row.blocked ? 'Выдача заблокирована.' : 'Нет подтверждённой копии для скачивания.') + '</p>');
+            if (row.copy) body.querySelector('button').onclick = function () {
+              var pdf = Uint8Array.from(atob(row.copy), function (c) { return c.charCodeAt(0); });
+              var url = URL.createObjectURL(new Blob([pdf], {type:'application/pdf'}));
+              var link = document.createElement('a');
+              link.href = url;
+              link.download = 'PadlHub.pdf';
+              link.click();
+              global.setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+            };
+          } catch (error) {
+            body.textContent = 'Не удалось получить данные. Проверьте права и откройте карточку заново.';
+          }
+        };
+      });
+    }
+
+    async function renderIssued(cursors) {
+      if (!access.salesRead || !access.salesCopy || section.classList.contains('phab-admin-hidden')) return;
+      section.innerHTML = '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div>' +
+        '<h2>Выпущенные сертификаты</h2><p>Продажи PadlHub · время московское</p></div>' +
+        '<button type="button" class="phab-gift-btn secondary" data-refresh>Обновить</button></header>' +
+        '<section class="phab-gift-card phab-gift-manager">' + renderTabs() +
+        '<div data-issued role="status">Загружаем сертификаты…</div></section></div>';
+      bindViewButtons();
+      section.querySelector('[data-refresh]').onclick = function () { void renderIssued([null]); };
+      var list = section.querySelector('[data-issued]');
+      var before = cursors[cursors.length - 1];
+      try {
+        var page = await api.records('issued', before ? {before:before} : {});
+        if (!list.isConnected) return;
+        list.innerHTML = (page.items.length ? page.items.map(function (row) {
+          var status = row.blocked ? 'Выдача заблокирована' : row.activated ? 'Активирован' :
+            row.reserved ? 'В резерве' : Date.parse(row.validUntil) <= Date.now() ? 'Срок истёк' : 'Не активирован';
+          return '<article class="phab-reg-order phab-reg-body"><h3>' + escapeHtml(journalAmountFormat.format(row.amount / 100)) +
+            ' · ' + status + '</h3><dl>' + recordField('Сертификат', row.certificate) +
+            recordField('Дата продажи', journalDate(row.paid)) + recordField('Дата выпуска', journalDate(row.issued)) +
+            contactFields(row) + '</dl><details><summary>Заказ …' + escapeHtml(row.order.slice(-8)) +
+            ' · код и копия</summary><div data-record="' + escapeHtml(row.order) + '"></div></details></article>';
+        }).join('') : '<p>Выпущенных сертификатов пока нет.</p>') +
+          '<div class="phab-gift-actions"><button class="phab-gift-btn secondary" data-prev>Назад</button>' +
+          '<span>Страница ' + cursors.length + '</span><button class="phab-gift-btn secondary" data-next>Далее</button></div>';
+        attachDetails(list);
+        var prev = list.querySelector('[data-prev]');
+        var next = list.querySelector('[data-next]');
+        prev.disabled = cursors.length < 2;
+        next.disabled = !page.next;
+        prev.onclick = function () { void renderIssued(cursors.slice(0,-1)); };
+        next.onclick = function () { void renderIssued(cursors.concat(page.next)); };
+      } catch (error) {
+        list.textContent = 'Не удалось загрузить сертификаты. Проверьте права и нажмите «Обновить».';
+      }
+    }
+
     function registryCard(row) {
       function money(value) { return journalAmountFormat.format(value / 100); }
       function field(title, value) {
@@ -477,9 +564,9 @@
         receipt + '</small></span><span>' + certificate + '</span></summary>' +
         '<div class="phab-reg-body"><h3>Карточка заказа</h3>' +
         (links ? '<div class="phab-reg-docs">' + links + '</div>' : '') +
-        (row.source === 'GIFT04' ? '<p>Просмотр документов для новых продаж пока не подключён.</p>' : row.issued && (!row.canPdf || !row.canReceipt) ? '<p>Часть документов недоступна. Для просмотра нужны права и привязка оператора. При возврате выдача PDF заблокирована.</p>' : '') +
+        (row.source === 'GIFT04' ? (access.salesCopy && access.localService ? '<div role="status" data-record="' + escapeHtml(row.order) + '"></div>' : '<p>Для просмотра контактов и копии нужны права.</p>') : row.issued && (!row.canPdf || !row.canReceipt) ? '<p>Часть документов недоступна. Для просмотра нужны права и привязка оператора. При возврате выдача PDF заблокирована.</p>' : '') +
         '<dl>' +
-        field('Покупатель', row.buyer) + field('Получатель', row.recipient) +
+        (row.source === 'GIFT04' ? '' : field('Покупатель', row.buyer) + field('Получатель', row.recipient)) +
         field('Сумма покупки', money(row.amount)) + field('Номинал', money(row.nominal)) +
         field('Заказ', row.order) + field('Попытка', row.attempt) + field('ID платежа · Альфа-Банк', row.payment) +
         field('Оплата подтверждена, МСК', journalDate(row.confirmed) || 'Нет подтверждения') +
@@ -566,6 +653,7 @@
               ' · Возвраты ' + journalAmountFormat.format(rows.reduce(function (sum, row) { return sum + row.refund; }, 0) / 100);
           }
           content.querySelector('[data-orders]').innerHTML = rows.map(registryCard).join('');
+          attachDetails(content);
         }
         form.onsubmit = function (event) { event.preventDefault(); };
         form.oninput = filter;
@@ -609,6 +697,7 @@
       if (previewBridge && access.analytics) views.push(['analytics', 'Аналитика']);
       if (previewBridge && access.check) views.push(['lookup', 'Проверка сертификата']);
       if (previewBridge && access.salesRead) views.push(['registry', 'Реестр продаж']);
+      if (previewBridge && access.salesRead && access.salesCopy && access.localService) views.push(['issued', 'Выпущенные сертификаты']);
       if (previewBridge && access.salesRead) views.push(['operator-history', 'Реестр обслуживания']);
       return views;
     }
@@ -625,7 +714,7 @@
 
     function operatorPanelHtml(item) {
       if (item.source !== 'GIFT04') return '';
-      var labels = { BIND_PHONE: 'Привязка телефона', RESERVE: 'Резерв для пополнения', ACTIVATE: 'Подтверждение пополнения' };
+      var labels = { BIND_PHONE: 'Привязка телефона', RESERVE: 'Резерв', ACTIVATE: 'Активация' };
       var history = (item.operatorActions || []).map(function (action) {
         return '<li>' + escapeHtml([journalDate(action.occurredAt), labels[action.kind],
           action.result === 'SUCCESS' ? 'Успешно' : 'Отказ', action.actorRef].join(' · ')) + '</li>';
@@ -633,25 +722,17 @@
       var panel = history ? '<h4>История обслуживания</h4><ol>' + history + '</ol>' : '';
       if (item.serviceMessage) panel += '<p role="alert">' + escapeHtml(item.serviceMessage) + '</p>';
       var step = item.serviceStep;
-      if (access.activate === true && item.paymentStatus === 'PAID' && item.issuedAt &&
+      if (access.localService && access.activate === true && item.paymentStatus === 'PAID' && item.issuedAt &&
           item.activationStatus === 'NOT_ACTIVATED' && item.refundStatus === 'NONE' &&
           item.source === 'GIFT04' && item.amountMinor >= 1000 && item.currency === 'RUB' && item.certificateNumber &&
-          ['bind-phone', 'reserve', 'resume', 'activate'].includes(step)) {
-        var title = step === 'bind-phone' ? 'Привязать телефон' : step === 'reserve' ? 'Взять в работу' : step === 'resume' ? 'Сверить телефон' : 'Подтвердить пополнение';
-        var amount = journalAmountFormat.format(item.amountMinor / 100);
-        panel += '<form class="phab-gift-operation" data-gift-operation="' + step + '">' +
-          '<h4>' + title + '</h4><p>' + (step === 'bind-phone'
-            ? 'Сверьте номер с клиентом. После привязки изменить его здесь нельзя. Деньги не зачисляются.'
-            : step === 'resume' ? 'За вами уже закреплён резерв. Не повторяйте пополнение. Сверьте номер клиента и историю Viva.'
-            : step === 'reserve' ? 'Повторите привязанный номер. Дождитесь резерва перед ручным пополнением в Viva.'
-            : 'Сертификат в вашей работе. Сначала проверьте историю Viva. Если пополнение уже есть, не повторяйте его. Сверьте номер клиента и сумму ' + escapeHtml(amount) + '.') + '</p>' +
+          ['bind-phone', 'reserve'].includes(step)) {
+        panel += '<form class="phab-gift-operation" data-gift-operation="activate-local" method="post" autocomplete="off">' +
+          '<h4>Активация сертификата</h4><p>Сверьте номер с клиентом. После активации повторно использовать код нельзя. Баланс клиента не изменится.</p>' +
           '<label class="phab-gift-field">Телефон клиента<input type="tel" name="phone" required maxlength="24" autocomplete="off" placeholder="+7 (___) ___-__-__"></label>' +
-          (step === 'activate' ? '<label class="phab-gift-field">Номер выполненной операции Viva<input name="reference" required maxlength="96" autocomplete="off"></label>' +
-            '<label><input type="checkbox" name="confirmed" required> Подтверждаю, что ' + escapeHtml(amount) + ' зачислено в Viva на счёт этого клиента</label>' : '') +
           '<p class="phab-gift-lookup-summary error" role="alert"></p>' +
-          '<div class="phab-gift-actions"><button class="phab-gift-btn" type="submit">' + title + '</button></div></form>';
-      } else if (item.serviceStep === 'busy') {
-        panel += '<p>Сертификат уже в работе у другого сотрудника. Не пополняйте счёт.</p>';
+          '<div class="phab-gift-actions"><button class="phab-gift-btn" type="submit">Активировать</button></div></form>';
+      } else if (['busy','resume','activate'].includes(step)) {
+        panel += '<p>Номинал уже в резерве. Проверьте историю обслуживания.</p>';
       }
       return panel ? '<section class="phab-gift-operator">' + panel + '</section>' : '';
     }
@@ -725,12 +806,6 @@
           return;
         }
         var payload = { code: selected.code, certificateId: selected.id, phone: '+7' + phone.slice(-10) };
-        if (step === 'activate') {
-          payload.externalReference = action.elements.reference.value.trim();
-          payload.confirmed = action.elements.confirmed.checked;
-          payload.amountMinor = selected.amountMinor;
-          payload.reservationId = selected.reservationId;
-        }
         mode.disabled = submit.disabled = true;
         input.readOnly = true;
         var button = action.querySelector('button');
@@ -742,15 +817,8 @@
           if (!action.isConnected) return;
           if (saved.result !== 'SUCCESS') throw new Error();
           results.innerHTML = lookupResultHtml(saved.certificate);
-          selected.reservationId = saved.certificate.reservationId;
-          if (selected.reservationId) {
-            var verifiedPhone = results.querySelector('input[name=phone]');
-            verifiedPhone.value = payload.phone;
-            verifiedPhone.readOnly = true;
-          }
-          summary.textContent = step === 'activate' ? 'Пополнение подтверждено. Сертификат использован.'
-            : step === 'resume' ? 'Номер совпадает. Сверьте выполненные операции в Viva.'
-            : step === 'reserve' ? 'Резерв закреплён за вами. Сверьте счёт в Viva.' : 'Телефон привязан. Деньги не зачислялись.';
+          selected = null;
+          summary.textContent = 'Сертификат активирован. Телефон клиента сохранён.';
         } catch (failure) {
           if (!action.isConnected) return;
           summary.textContent = '';
@@ -761,7 +829,7 @@
             results.replaceChildren();
             summary.classList.add('error');
             summary.textContent = (failure.status && failure.status < 500 ? failure.message : 'Результат операции неизвестен.') +
-              ' Проверьте код ещё раз и сверьте историю Viva. Не повторяйте пополнение.';
+              ' Проверьте код ещё раз перед повторной попыткой.';
           }
         } finally {
           mode.disabled = submit.disabled = false;
@@ -807,8 +875,7 @@
           var response = await api.lookupCertificates(byPhone ? { phone: '+7' + value.slice(-10) } : { code: value });
           if (!form.isConnected) return;
           var matches = response.certificates.filter(function (item) { return item.source !== 'LK2_PREVIEW' && item.source !== 'GIFT106'; });
-          selected = !byPhone && matches.length === 1 ? { code: value, id: matches[0].certificateNumber,
-            amountMinor: matches[0].amountMinor, reservationId: matches[0].reservationId } : null;
+          selected = !byPhone && matches.length === 1 ? { code: value, id: matches[0].certificateNumber } : null;
           results.innerHTML = matches.map(function (item) { return lookupResultHtml(item, byPhone); }).join('');
           summary.textContent = matches.length ? 'Найдено: ' + matches.length
             : byPhone ? 'По этому телефону сертификаты не найдены.' : 'По этому коду сертификаты не найдены.';
@@ -831,7 +898,7 @@
       try {
         var page = await api.history(cursors[cursors.length - 1]);
         if (!list.isConnected) return;
-        var kinds = { BIND_PHONE: 'Привязка телефона', RESERVE: 'Резерв', ACTIVATE: 'Подтверждение пополнения' };
+        var kinds = { BIND_PHONE: 'Привязка телефона', RESERVE: 'Резерв', ACTIVATE: 'Активация' };
         list.innerHTML = (page.items.map(function (row) {
           var description = [journalDate(row.occurredAt), journalAmountFormat.format(row.amountMinor / 100),
             row.result === 'SUCCESS' ? 'Успешно' : 'Отказ', row.reason].filter(Boolean).join(' · ');
@@ -854,6 +921,7 @@
     }
 
     function renderEditor() {
+      if (state.view === 'issued') { void renderIssued([null]); return; }
       if (state.view === 'registry') {
         void renderRegistry();
         return;
@@ -899,12 +967,12 @@
           '<label class="phab-gift-field">Доступен с · ISO 8601<input value="' + escapeHtml(catalog.availableFrom || '') + '" placeholder="Без ограничения" data-gift-field="availableFrom"></label>' +
           '<label class="phab-gift-field">Доступен до · ISO 8601<input value="' + escapeHtml(catalog.availableTo || '') + '" placeholder="Без ограничения" data-gift-field="availableTo"></label>' +
           '<label class="phab-gift-check phab-gift-wide"><input type="checkbox" data-gift-field="publicEnabled"' + (catalog.publicEnabled ? ' checked' : '') + '>Открыть продажи после утверждения</label></div></section>' +
-          '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Срок действия и доставка</h3><p>' + (previewBridge ? 'Для продаж на .su действует срок 365 дней с выдачи и доставка PDF на почту.' : 'Правило фиксируется в версии каталога и сертификате.') + '</p></div></div>' +
-          '<div class="phab-gift-grid"><label class="phab-gift-field">Отсчёт срока<select data-policy-field="validityStart"><option value="ISSUE"' + (catalog.policy.validityStart === 'ISSUE' ? ' selected' : '') + '>С момента выдачи</option><option value="ACTIVATION"' + (catalog.policy.validityStart === 'ACTIVATION' ? ' selected' : '') + '>С момента активации</option></select></label>' +
+          '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Срок действия и доставка</h3><p>' + (previewBridge ? 'Для новых заказов срок действия составляет 6 месяцев с выпуска. Покупатель и получатель получают письмо с кодом, инструкцией, изображением и PDF.' : 'Правило фиксируется в версии каталога и сертификате.') + '</p></div></div>' +
+          (previewBridge ? '</section>' : '<div class="phab-gift-grid"><label class="phab-gift-field">Отсчёт срока<select data-policy-field="validityStart"><option value="ISSUE"' + (catalog.policy.validityStart === 'ISSUE' ? ' selected' : '') + '>С момента выдачи</option><option value="ACTIVATION"' + (catalog.policy.validityStart === 'ACTIVATION' ? ' selected' : '') + '>С момента активации</option></select></label>' +
           '<label class="phab-gift-field">Срок действия, дней<input type="number" min="1" max="3650" value="' + Number(catalog.policy.validityDays) + '" data-policy-field="validityDays"></label>' +
           (catalog.policy.validityStart === 'ACTIVATION' ? '<label class="phab-gift-field">Активировать в течение, дней<input type="number" min="1" max="3650" value="' + Number(catalog.policy.activationDeadlineDays || 90) + '" data-policy-field="activationDeadlineDays"></label>' : '') +
           '<label class="phab-gift-check"><input type="checkbox" data-policy-field="scheduledDeliveryEnabled"' + (catalog.policy.scheduledDeliveryEnabled ? ' checked' : '') + '>Разрешить отложенную доставку</label>' +
-          '<label class="phab-gift-check"><input type="checkbox" data-policy-field="emailAttachmentEnabled"' + (catalog.policy.emailAttachmentEnabled ? ' checked' : '') + '>Прикладывать PDF к письму</label></div></section>' +
+          '<label class="phab-gift-check"><input type="checkbox" data-policy-field="emailAttachmentEnabled"' + (catalog.policy.emailAttachmentEnabled ? ' checked' : '') + '>Прикладывать PDF к письму</label></div></section>') +
           '<section class="phab-gift-card"><div class="phab-gift-card-head"><div><h3>Структура оформления</h3><p>' + (previewBridge ? 'Дизайн задан ссылкой. Покупатель выбирает сумму и заполняет форму.' : 'Дизайн, номинал и проверка заказа обязательны.') + '</p></div></div><div class="phab-gift-flow">' +
           FLOW_STEPS.map(function (step) { return '<label class="phab-gift-check"><input type="checkbox" value="' + step[0] + '" data-gift-flow' + (catalog.flowSteps.indexOf(step[0]) >= 0 ? ' checked' : '') + (REQUIRED_STEPS.indexOf(step[0]) >= 0 ? ' disabled' : '') + '>' + step[1] + '</label>'; }).join('') +
           '</div></section></div>';
@@ -1146,6 +1214,7 @@
         if (previewBridge) {
           var session = await api.getPreviewAccess();
           access = Object.assign({}, session.access, {
+            localService: session.localService === true,
             read: session.access?.configure === true,
             manage: session.access?.configure === true,
             publish: session.access?.configure === true

@@ -73,7 +73,7 @@ function combine(pilot, raw, tenant) {
     check(activations === null || (Array.isArray(activations) && activations.length <= 1 &&
       activations.every(at => r.issued && p.redemptionReserved && time(at) && Date.parse(at) >= Date.parse(r.issued))));
     const actions = r.actions ?? [];
-    const kinds = new Map([['BIND_PHONE','Привязка телефона'],['RESERVE','Резерв'],['ACTIVATE','Подтверждение пополнения']]);
+    const kinds = new Map([['BIND_PHONE','Привязка телефона'],['RESERVE','Резерв'],['ACTIVATE','Активация']]);
     check(Array.isArray(actions) && actions.length <= 20);
     for (const action of actions) {
       check(r.issued && time(action.at) && kinds.has(action.kind) && ['SUCCESS','REJECTED'].includes(action.result));
