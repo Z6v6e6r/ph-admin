@@ -683,11 +683,18 @@
         '<label class="phab-gift-field">По<input type="date" name="through" required value="' + analyticsPeriod.through + '"></label>' +
         '<button class="phab-gift-btn" type="submit">Показать</button>' +
         '<button class="phab-gift-btn secondary" type="button" data-today>Сегодня</button></form>' +
+        '<label class="phab-gift-field phab-gift-report-design" hidden>Дизайн<select data-design-filter></select></label>' +
         '<p class="phab-gift-report-context" role="status"></p><div data-summary></div></section></div>';
       bindViewButtons();
       var form = section.querySelector('.phab-gift-report-controls');
       var status = section.querySelector('[role=status]');
       var result = section.querySelector('[data-summary]');
+      var filter = section.querySelector('[data-design-filter]');
+      function resetReport() {
+        filter.parentElement.hidden = true;
+        filter.onchange = null;
+        result.replaceChildren();
+      }
       var revision = 0;
       var percent = new Intl.NumberFormat('ru-RU', { style:'percent', maximumFractionDigits:1 });
       function conversion(row) {
@@ -700,7 +707,7 @@
         var request = ++revision;
         var from = form.elements.from.value;
         var through = form.elements.through.value;
-        result.replaceChildren();
+        resetReport();
         if (!from || !through || from > through || Date.parse(through) - Date.parse(from) >= 366 * 86400000) {
           status.textContent = 'Проверьте даты. Можно выбрать период до 366 дней.';
           return;
@@ -722,24 +729,40 @@
               '</td><td>' + row.purchases + '</td><td>' + conversion(row) + '</td><td>' +
               journalAmountFormat.format(row.revenueMinor / 100) + '</td></tr>';
           }
-          result.innerHTML = '<div class="phab-gift-metrics">' +
-            field('Открытия формы', openings(report)) + field('Покупки', report.purchases) +
-            field('Конверсия', conversion(report)) + field('Сумма покупок', journalAmountFormat.format(report.revenueMinor / 100)) +
-            '</div><p class="phab-gift-report-context">Заказов создано ' + report.orders + ' · Выпущено ' + report.issued +
-            ' · Возвраты по покупкам периода ' + journalAmountFormat.format(report.refunds / 100) + '</p>' +
-            (report.rows.length ? '<div class="phab-gift-report-table" role="region" aria-label="По дизайнам" tabindex="0">' +
-              '<table aria-label="Показатели по дизайнам"><thead><tr><th scope="col">Дизайн</th><th scope="col">Открытия</th>' +
-              '<th scope="col">Покупки</th><th scope="col">Конверсия</th><th scope="col">Сумма</th></tr></thead><tbody>' +
-              report.rows.map(function (row) { return cells(row,row.title); }).join('') +
-              '</tbody><tfoot>' + cells(report,'Итого') + '</tfoot></table></div>' :
-              '<p>За выбранный период данных нет.</p>') +
-            '<p class="phab-gift-report-context">Покупки считаются по дате оплаты без возвратов. Конверсия показывает, какая доля открытий привела к покупке в выбранном периоде. Обе даты включены.</p>';
+          function designTitle(row) {
+            var duplicate = report.rows.some(function (other) { return row !== other && row.title === other.title; });
+            return duplicate ? row.title + ' (' + row.designKey + ')' : row.title;
+          }
+          function showMetrics() {
+            var selected = report.rows.find(function (row) { return row.designKey === filter.value; });
+            var rows = selected ? [selected] : report.rows;
+            var totals = selected || report;
+            result.innerHTML = '<div class="phab-gift-metrics">' +
+              field('Открытия формы', openings(totals)) + field('Покупки', totals.purchases) +
+              field('Конверсия', conversion(totals)) + field('Сумма покупок', journalAmountFormat.format(totals.revenueMinor / 100)) +
+              '</div><p class="phab-gift-report-context">Заказов создано ' + totals.orders + ' · Выпущено ' + totals.issued +
+              ' · Возвраты по покупкам периода ' + journalAmountFormat.format(totals.refunds / 100) + '</p>' +
+              (rows.length ? '<div class="phab-gift-report-table" role="region" aria-label="По дизайнам" tabindex="0">' +
+                '<table aria-label="Показатели по дизайнам"><thead><tr><th scope="col">Дизайн</th><th scope="col">Открытия</th>' +
+                '<th scope="col">Покупки</th><th scope="col">Конверсия</th><th scope="col">Сумма</th></tr></thead><tbody>' +
+                rows.map(function (row) { return cells(row,designTitle(row)); }).join('') +
+                '</tbody><tfoot>' + cells(totals,'Итого') + '</tfoot></table></div>' :
+                '<p>За выбранный период данных нет.</p>') +
+              '<p class="phab-gift-report-context">Покупки считаются по дате оплаты без возвратов. Конверсия показывает, какая доля открытий привела к покупке в выбранном периоде. Обе даты включены.</p>';
+          }
+          var previous = filter.value;
+          filter.replaceChildren(new Option('Все дизайны', ''));
+          report.rows.forEach(function (row) { filter.add(new Option(designTitle(row), row.designKey)); });
+          if (report.rows.some(function (row) { return row.designKey === previous; })) filter.value = previous;
+          filter.parentElement.hidden = !report.rows.length;
+          filter.onchange = showMetrics;
+          showMetrics();
         } catch (_) {
           if (result.isConnected && revision === request) status.textContent = 'Не удалось получить данные. Повторите запрос.';
         }
       }
       form.onsubmit = function (event) { event.preventDefault(); void load(); };
-      form.oninput = function () { revision++; result.replaceChildren(); status.textContent = 'Нажмите «Показать» для обновления.'; };
+      form.oninput = function () { revision++; resetReport(); status.textContent = 'Нажмите «Показать» для обновления.'; };
       form.querySelector('[data-today]').onclick = function () {
         form.elements.from.value = form.elements.through.value = dateFormatter.format(new Date());
         void load();

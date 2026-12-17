@@ -193,3 +193,21 @@ test('paid issuance is independent of the receipt but redemption still requires 
     assert.equal(card().blocked,true);
   }
 });
+
+test('analytics isolates design metrics, rejects stale, duplicate and foreign snapshots', () => {
+  const {analytics} = require('../scripts/gift-records.cjs');
+  const first = {designKey:'snow',title:'Зима',orders:1,issued:1,openings:3,purchases:1,convertedOpenings:1,revenueMinor:500000,refunds:0};
+  const second = {...first,designKey:'night',openings:2,convertedOpenings:0,refunds:1000};
+  const data = {tenant,checked:new Date().toISOString(),firstOpening:at,rows:[first,second]};
+  const result = analytics(data,tenant);
+  assert.deepEqual(result.rows,[first,second]);
+  assert.equal(result.openings,5);
+  assert.equal(result.purchases,2);
+  assert.equal(result.revenueMinor,1000000);
+  assert.equal(result.convertedOpenings,1);
+  assert.equal(result.refunds,1000);
+  for (const patch of [{tenant:randomUUID()},{checked:'2020-01-01T00:00:00.000Z'},
+    {rows:[first,first]},{firstOpening:null},{rows:[{...first,openings:-1}]}]) {
+    assert.throws(() => analytics({...data,...patch},tenant));
+  }
+});
