@@ -1,3 +1,6 @@
+import https = require('node:https');
+import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
 import { runProviderIdentityTests } from './subscriptions-provider-identity.test';
 import { buildResidencyPolicyCandidate, RESIDENCY_BOOKING_COMPATIBILITY, RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { compileSubscriptionRuntimeProjection } from '../src/subscriptions/subscription-runtime-projection';
@@ -463,7 +466,7 @@ async function main(): Promise<void> {
   let repositoryReads = 0;
   let verifiedReads = 0;
   let trusted = true;
-  const originalFetch = globalThis.fetch;
+  const originalGet = https.get;
   const widget = new FixedClockRuntimeContext({
     verifyTrustedBearer: async (authorization: string) => {
       verifiedReads++;
@@ -481,14 +484,14 @@ async function main(): Promise<void> {
     }
   } as any);
   try {
-    globalThis.fetch = async (url, options) => {
+    https.get = ((url: string, options: https.RequestOptions, receive: (r: Readable) => void) => {
       profileReads++;
       assert.equal(url, profileUrl);
-      assert.equal(options?.method, 'GET');
-      assert.equal(options?.redirect, 'error');
-      assert.deepEqual(options?.headers, { Authorization: widgetBearer, Accept: 'application/json' });
-      return { status: 200, url: profileUrl, json: async () => profile } as Response;
-    };
+      assert.deepEqual(options.headers, { Authorization: widgetBearer, Accept: 'application/json' });
+      const response = Readable.from([Buffer.from(JSON.stringify(profile))]);
+      process.nextTick(() => receive(Object.assign(response, { statusCode: 200, complete: true })));
+      return new EventEmitter();
+    }) as unknown as typeof https.get;
     await assert.rejects(widget.resolveResidency(widgetBearer, 'wrong-token', dto), ForbiddenException);
     assert.equal(verifiedReads, 0);
     await assert.rejects(widget.resolve(widgetBearer, TOKEN, dto), UnauthorizedException);
@@ -516,7 +519,7 @@ async function main(): Promise<void> {
     assert.deepEqual(await widget.resolveResidency(widgetBearer, TOKEN, dto), resident);
     assert.deepEqual([profileReads, repositoryReads], [3, 3]);
   } finally {
-    globalThis.fetch = originalFetch;
+    https.get = originalGet;
   }
 
   storedInstance={...storedInstance!,activeFrom:'2026-08-20T09:00:01.000Z'};

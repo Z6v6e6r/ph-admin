@@ -353,7 +353,9 @@ export class TournamentCheckoutService {
 
   private async http(url: string, auth: string | undefined, body?: Row, allowMissing = false): Promise<unknown> {
     const response = await fetch(url, { method: body ? 'POST' : 'GET', redirect: 'error',
-      headers: { Authorization: auth ?? '', Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      headers: { Authorization: auth ?? '', Accept: 'application/json', ...(body
+        ? { 'Content-Type': 'application/json' }
+        : { 'User-Agent': process.env.VIVA_END_USER_USER_AGENT?.trim() || 'PadlHub-LK-Tournament-Refresh/1.0' }) },
       ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(10000) });
     if (allowMissing && response.status === 404) return null;
     if (!response.ok) throw new ServiceUnavailableException({ code: 'TOURNAMENT_PROVIDER_UNAVAILABLE' });

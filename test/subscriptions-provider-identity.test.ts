@@ -1,3 +1,6 @@
+import https = require('node:https');
+import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
 import * as assert from 'node:assert/strict';
 import { resolveResidencyProviderIdentity } from '../src/subscriptions/subscription-provider-identity';
 import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
@@ -5,35 +8,51 @@ const url = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/profile';
 const phone = '79990000000';
 const token = 'synthetic-integration-token-'.repeat(2);
 let reads = 0;
-const response = (body: unknown, status = 200, responseUrl = url) => ({ status, url: responseUrl,
-  json: async () => body }) as Response;
+const response = (body: unknown, statusCode = 200, complete = true) => Object.assign(
+  Readable.from([Buffer.from(JSON.stringify(body))]), { statusCode, complete });
 export async function runProviderIdentityTests() {
-  const originalFetch = globalThis.fetch;
+  const originalGet = https.get;
   const names = ['SUBSCRIPTIONS_RUNTIME_CONTEXT_ENABLED', 'SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED',
     'SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED', 'SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN',
     'SUBSCRIPTIONS_RUNTIME_TENANT_ID', 'SUBSCRIPTIONS_RUNTIME_HASH_PEPPER'];
   const originalEnv = names.map(k => [k, process.env[k]] as const);
   try {
-  globalThis.fetch = async (target, options) => {
+  let reply = () => response({ id: 'provider-client', phone: '+7 (999) 000-00-00' });
+  https.get = ((target: string, options: https.RequestOptions, receive: (r: Readable) => void) => {
     reads++;
-    assert.equal(target, url); assert.equal(options?.redirect, 'error');
-    assert.equal(options?.method, 'GET');
-    assert.deepEqual(options?.headers, { Authorization: 'Bearer synthetic', Accept: 'application/json' });
-    assert(options?.signal);
-    return response({ id: 'provider-client', phone: '+7 (999) 000-00-00' });
-  };
+    assert.equal(target, url);
+    assert.deepEqual(options.headers, { Authorization: 'Bearer synthetic', Accept: 'application/json' });
+    assert(options.signal);
+    const request = new EventEmitter();
+    process.nextTick(() => {
+      try { receive(reply()); }
+      catch (error) { request.emit('error', error); }
+    });
+    return request;
+  }) as unknown as typeof https.get;
   assert.equal(await resolveResidencyProviderIdentity('Bearer synthetic', 'iSkq6G', phone), 'provider-client');
   for (const body of [[], null, { id: 'bad id', phone }, { id: 'client', phone: '79990000001' },
     { id: 'client' }, { id: 'client', phone, mobile: '79990000001' }]) {
-    globalThis.fetch = async () => response(body);
+    reply = () => response(body);
     await assert.rejects(resolveResidencyProviderIdentity('Bearer synthetic', 'iSkq6G', phone));
   }
-  for (const r of [response({}, 401), response({}, 302), response({}, 200, 'https://foreign.invalid/profile')]) {
-    globalThis.fetch = async () => r;
-    await assert.rejects(resolveResidencyProviderIdentity('Bearer synthetic', 'iSkq6G', phone));
+  const unavailable = (e: any) => e.getStatus() === 503 &&
+    e.getResponse().code === 'SUBSCRIPTIONS_RUNTIME_PROFILE_UNAVAILABLE';
+  for (const status of [301, 302, 307, 401, 403, 429, 500]) {
+    const before = reads;
+    reply = () => response({ id: 'provider-client', phone }, status);
+    await assert.rejects(resolveResidencyProviderIdentity('Bearer synthetic', 'iSkq6G', phone), unavailable);
+    assert.equal(reads, before + 1);
   }
-  globalThis.fetch = async () => { throw new Error('synthetic transport/abort'); };
-  await assert.rejects(resolveResidencyProviderIdentity('Bearer synthetic', 'iSkq6G', phone));
+  for (const fake of [
+    () => response({ id: 'provider-client', phone }, 200, false),
+    () => response({ id: 'provider-client', phone, extra: 'x'.repeat(1024 * 1024) }),
+    () => Object.assign(Readable.from([Buffer.from('{')]), { statusCode: 200, complete: true }),
+    () => { throw new Error('synthetic transport/abort'); }
+  ]) {
+    reply = fake;
+    await assert.rejects(resolveResidencyProviderIdentity('Bearer synthetic', 'iSkq6G', phone), unavailable);
+  }
   Object.assign(process.env, { SUBSCRIPTIONS_RUNTIME_CONTEXT_ENABLED: 'true',
     SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED: 'true', SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED: 'true',
     SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN: token, SUBSCRIPTIONS_RUNTIME_TENANT_ID: 'iSkq6G',
@@ -41,7 +60,7 @@ export async function runProviderIdentityTests() {
   let actor: Record<string, unknown> = { tenantKey: 'iSkq6G', phoneNorm: phone };
   const identity = { verifyTrustedBearer: async () => ({ actor }) };
   const service = new SubscriptionRuntimeContextService(identity as never, {} as never);
-  globalThis.fetch = async () => { reads++; return response({ id: 'provider-client', phone }); };
+  reply = () => response({ id: 'provider-client', phone });
   reads = 0;
   const resolved = await service.authorizeResidencyRefresh('Bearer synthetic', token);
   assert.equal(resolved.providerClientId, 'provider-client'); assert.equal(reads, 1);
@@ -63,7 +82,7 @@ export async function runProviderIdentityTests() {
   await assert.rejects(service.authorizeResidencyRefresh('Bearer synthetic', token)); assert.equal(reads, 0);
   console.log('Residency provider identity positive and refusal checks passed');
   } finally {
-  globalThis.fetch = originalFetch;
+  https.get = originalGet;
   for (const [k,v] of originalEnv) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
 }
