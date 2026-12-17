@@ -152,7 +152,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
     const isSession = request.method === 'GET' && path === '/session';
     const pdfOrder = request.method === 'GET' && queryStart === -1 ? journalPdf.exec(path)?.[1] : undefined;
     const isJournal = request.method === 'GET' && journalPages.test(target.slice(basePath.length));
-    const summary = config.salesTenant && request.method === 'GET' && target === basePath + '/sales-summary';
+    const summary = config.salesTenant && request.method === 'GET' && path === '/sales-summary';
     if (config.salesTenant && (isPilot || isJournal || pdfOrder || path === '/gift-certificate-analytics')) {
       return respond(response, 404, { code: 'NOT_FOUND' });
     }
@@ -160,7 +160,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
       : isJournal ? ['salesRead', 'gift_certificates.sales.read']
       : operations.get(request.method + ' ' + path);
     if (!pathname.startsWith(basePath + '/') || (!isSession && !operation) ||
-        (queryStart !== -1 && path !== '/gift-certificate-analytics' && !isJournal)) {
+        (queryStart !== -1 && path !== '/gift-certificate-analytics' && !isJournal && !summary)) {
       return respond(response, 404, { code: 'GIFT_PREVIEW_ROUTE_NOT_FOUND' });
     }
     const write = request.method !== 'GET';
@@ -202,9 +202,22 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
         return refuse(403, { code: 'GIFT_RECEIPT_DENIED' });
       const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
       if (config.salesTenant && (isRegistry || summary)) {
-        const view = salesFeed.combine({items:[]}, await readSales(), config.salesTenant);
-        const items = view.items.filter(row => row.amount >= 500000 ||
-          (row.amount >= 1000 && Date.parse(row.created) >= publicSalesStart));
+        let payload;
+        if (summary) {
+          const period = records.analyticsPeriod(queryStart === -1 ? null : target.slice(queryStart+1));
+          if (!period) return refuse(400, {code:'GIFT_ANALYTICS_PERIOD_INVALID'});
+          const report = await (config.readRecords ?? records.read)({
+            action:'analytics',tenant:config.salesTenant,actorRef,...period
+          });
+          const aggregate = records.analytics(report,config.salesTenant);
+          const {checked,more,orders,paid,amount,refunds,issued} = aggregate;
+          payload = queryStart === -1 ? {checked,more,orders,paid,amount,refunds,issued} : aggregate;
+        } else {
+          const view = salesFeed.combine({items:[]}, await readSales(), config.salesTenant);
+          const items = view.items.filter(row => row.amount >= 500000 ||
+            (row.amount >= 1000 && Date.parse(row.created) >= publicSalesStart));
+          payload = {...view,items};
+        }
         const again = await fetchRequest(cupAccessURL, {
           headers:{ Accept:'application/json', Cookie:cookie }, redirect:'error', signal:AbortSignal.timeout(3000)
         });
@@ -213,13 +226,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
             (!summary && granted.salesCopy && current.access.salesCopy !== true))
           return refuse(403, { code:'GIFT_SESSION_CHANGED' });
         audit({ operation:summary ? 'gift-sales-summary' : 'gift-registry-read', actorRef, correlationId:randomUUID(), status:200 });
-        if (summary) {
-          const paid = items.filter(row => row.confirmed && !row.refund);
-          return respond(response, 200, { checked:view.checked, more:view.more, orders:items.length, paid:paid.length,
-            amount:paid.reduce((sum,row) => sum + row.amount,0), refunds:items.reduce((sum,row) => sum + row.refund,0),
-            issued:items.filter(row => row.issued).length });
-        }
-        return respond(response, 200, { ...view, items });
+        return respond(response,200,payload);
       }
       const raw = registry.validate(await readRegistry());
       if (isRegistry) {

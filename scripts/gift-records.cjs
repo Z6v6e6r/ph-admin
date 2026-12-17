@@ -80,3 +80,42 @@ function clean(page, command) {
   })};
 }
 module.exports = {read,parse,clean};
+
+function analyticsPeriod(query) {
+  if (query === null) return {};
+  const params = new URLSearchParams(query);
+  const from = params.get('from'), through = params.get('through');
+  const valid = day => /^\d{4}-\d{2}-\d{2}$/.test(day) && day >= '0001-01-01' &&
+    Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0,10) === day;
+  if (params.size === 2 && valid(from) && valid(through) && from <= through &&
+      Date.parse(through) - Date.parse(from) < 366 * 86400000) return {from,through};
+}
+
+// Analytics permission never grants access to orders, contacts, opening hashes or codes.
+function analytics(page, tenant) {
+  requireValid(page.tenant === tenant && Array.isArray(page.rows) && page.checked);
+  const checked = date(page.checked), firstOpening = date(page.firstOpening);
+  requireValid(Math.abs(Date.now()-Date.parse(checked)) < 30000);
+  const seen = new Set();
+  const totals = {orders:0, issued:0, purchases:0, openings:0, convertedOpenings:0, revenueMinor:0, refunds:0};
+  const rows = page.rows.map(row => {
+    const {designKey,title} = row;
+    requireValid(typeof designKey === 'string' && /^(?:_legacy|[a-z][a-z0-9-]{1,62})$/.test(designKey) &&
+      !seen.has(designKey) && typeof title === 'string' && title.length > 0 && title.length <= 180);
+    seen.add(designKey);
+    const item = {designKey,title};
+    for (const key of Object.keys(totals)) {
+      requireValid(Number.isSafeInteger(row[key]) && row[key] >= 0);
+      totals[key] += row[key];
+      requireValid(Number.isSafeInteger(totals[key]));
+      item[key] = row[key];
+    }
+    requireValid(item.convertedOpenings <= Math.min(item.openings,item.purchases) &&
+      (!item.openings || firstOpening));
+    return item;
+  });
+  return {checked,firstOpening,more:false,rows,...totals,paid:totals.purchases,amount:totals.revenueMinor};
+}
+
+module.exports.analyticsPeriod = analyticsPeriod;
+module.exports.analytics = analytics;

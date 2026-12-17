@@ -142,7 +142,9 @@
       getPreviewAccess: function () {
         return request('/session', 'GET');
       },
-      getSummary: function () { return request('/sales-summary', 'GET'); },
+      getSummary: function (from,through) {
+        return request('/sales-summary?' + new URLSearchParams({from:from,through:through}), 'GET');
+      },
       getRegistry: function () {
         return request('/registry', 'GET');
       },
@@ -198,6 +200,7 @@
       '.phab-gift-section{height:100%;overflow:auto;padding:24px 18px 96px;background:#f7f7f9;color:#330020}' +
       '.phab-gift-shell{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:16px}' +
       '.phab-gift-page-head{display:flex;justify-content:space-between;align-items:flex-start;gap:24px}.phab-gift-page-head h2{margin:0;font-size:25px}.phab-gift-page-head p{margin:7px 0 0;color:rgba(51,0,32,.6);font-size:13px}' +
+      '.phab-gift-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(185px,100%),1fr));gap:12px}.phab-gift-metrics article{padding:16px}.phab-gift-metrics span{display:block;color:#62535f;font-size:13px}.phab-gift-metrics strong{display:block;margin-top:8px;font-size:24px;overflow-wrap:anywhere}' +
       '.phab-gift-report{padding:18px}.phab-gift-report-controls{display:flex;align-items:end;flex-wrap:wrap;gap:12px}.phab-gift-report-controls .phab-gift-field{min-width:145px}.phab-gift-report-design{margin-top:16px;max-width:320px}.phab-gift-report-design[hidden]{display:none}' +
       '.phab-gift-report-context{margin:12px 0;color:#62535f;font-size:13px;line-height:1.55}.phab-gift-report-table{overflow-x:auto}.phab-gift-report-table:focus-visible{outline:2px solid #65003f;outline-offset:3px}.phab-gift-report table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}' +
       '.phab-gift-report th,.phab-gift-report td{padding:11px 9px;border-bottom:1px solid #ece6eb;text-align:right;white-space:nowrap}.phab-gift-report th:first-child{text-align:left;white-space:normal;min-width:132px}.phab-gift-report thead{color:#62535f;background:#f7f4f6}.phab-gift-report tfoot{background:#f7f4f6;font-weight:700}' +
@@ -666,25 +669,82 @@
       }
     }
 
-    async function renderSummary() {
-      section.innerHTML = '<div class="phab-gift-shell"><header class="phab-gift-page-head"><h2>Аналитика продаж</h2>' +
-        '<button type="button" class="phab-gift-btn secondary" data-refresh>Обновить</button></header>' +
-        '<section class="phab-gift-card phab-gift-manager">' + renderTabs() +
-        '<div role="status" data-summary>Загружаем данные…</div></section></div>';
+    var analyticsPeriod = {
+      from: dateFormatter.format(new Date(Date.now() - 29 * 86400000)),
+      through: dateFormatter.format(new Date())
+    };
+
+    function renderSummary() {
+      section.innerHTML = '<div class="phab-gift-shell"><header class="phab-gift-page-head"><div>' +
+        '<h2>Аналитика сертификатов</h2><p>Публичная витрина PadlHub · время московское</p></div></header>' +
+        '<section class="phab-gift-card phab-gift-report">' + renderTabs() +
+        '<form class="phab-gift-report-controls">' +
+        '<label class="phab-gift-field">С<input type="date" name="from" required value="' + analyticsPeriod.from + '"></label>' +
+        '<label class="phab-gift-field">По<input type="date" name="through" required value="' + analyticsPeriod.through + '"></label>' +
+        '<button class="phab-gift-btn" type="submit">Показать</button>' +
+        '<button class="phab-gift-btn secondary" type="button" data-today>Сегодня</button></form>' +
+        '<p class="phab-gift-report-context" role="status"></p><div data-summary></div></section></div>';
       bindViewButtons();
-      section.querySelector('[data-refresh]').onclick = renderSummary;
+      var form = section.querySelector('.phab-gift-report-controls');
+      var status = section.querySelector('[role=status]');
       var result = section.querySelector('[data-summary]');
-      try {
-        var summary = await api.getSummary();
-        if (!result.isConnected) return;
-        result.textContent = (summary.more ? 'Последние изменения · ' : '') +
-          'Заказы ' + summary.orders + ' · Оплачено без возвратов ' + summary.paid +
-          ' на ' + journalAmountFormat.format(summary.amount / 100) +
-          ' · Возвраты ' + journalAmountFormat.format(summary.refunds / 100) +
-          ' · Выпущено ' + summary.issued + ' · Обновлено ' + journalDate(summary.checked);
-      } catch (_) {
-        result.textContent = 'Не удалось получить данные продаж.';
+      var revision = 0;
+      var percent = new Intl.NumberFormat('ru-RU', { style:'percent', maximumFractionDigits:1 });
+      function conversion(row) {
+        return row.openings ? percent.format(row.convertedOpenings / row.openings) : '—';
       }
+      function field(label, value) {
+        return '<article class="phab-gift-card"><span>' + label + '</span><strong>' + escapeHtml(value) + '</strong></article>';
+      }
+      async function load() {
+        var request = ++revision;
+        var from = form.elements.from.value;
+        var through = form.elements.through.value;
+        result.replaceChildren();
+        if (!from || !through || from > through || Date.parse(through) - Date.parse(from) >= 366 * 86400000) {
+          status.textContent = 'Проверьте даты. Можно выбрать период до 366 дней.';
+          return;
+        }
+        analyticsPeriod = {from:from,through:through};
+        status.textContent = 'Загружаем данные…';
+        try {
+          var report = await api.getSummary(from, through);
+          if (!result.isConnected || revision !== request) return;
+          var first = report.firstOpening && dateFormatter.format(new Date(report.firstOpening));
+          var tracked = first && through >= first;
+          status.textContent = (first ? 'Открытия учитываются с ' + journalDate(report.firstOpening) + '. ' :
+            'Данных об открытиях пока нет. ') + 'Обновлено ' + journalDate(report.checked) + '.';
+          function openings(row) {
+            return tracked && row.designKey !== '_legacy' ? row.openings : '—';
+          }
+          function cells(row, title) {
+            return '<tr><th scope="row">' + escapeHtml(title) + '</th><td>' + openings(row) +
+              '</td><td>' + row.purchases + '</td><td>' + conversion(row) + '</td><td>' +
+              journalAmountFormat.format(row.revenueMinor / 100) + '</td></tr>';
+          }
+          result.innerHTML = '<div class="phab-gift-metrics">' +
+            field('Открытия формы', openings(report)) + field('Покупки', report.purchases) +
+            field('Конверсия', conversion(report)) + field('Сумма покупок', journalAmountFormat.format(report.revenueMinor / 100)) +
+            '</div><p class="phab-gift-report-context">Заказов создано ' + report.orders + ' · Выпущено ' + report.issued +
+            ' · Возвраты по покупкам периода ' + journalAmountFormat.format(report.refunds / 100) + '</p>' +
+            (report.rows.length ? '<div class="phab-gift-report-table" role="region" aria-label="По дизайнам" tabindex="0">' +
+              '<table aria-label="Показатели по дизайнам"><thead><tr><th scope="col">Дизайн</th><th scope="col">Открытия</th>' +
+              '<th scope="col">Покупки</th><th scope="col">Конверсия</th><th scope="col">Сумма</th></tr></thead><tbody>' +
+              report.rows.map(function (row) { return cells(row,row.title); }).join('') +
+              '</tbody><tfoot>' + cells(report,'Итого') + '</tfoot></table></div>' :
+              '<p>За выбранный период данных нет.</p>') +
+            '<p class="phab-gift-report-context">Покупки считаются по дате оплаты без возвратов. Конверсия показывает, какая доля открытий привела к покупке в выбранном периоде. Обе даты включены.</p>';
+        } catch (_) {
+          if (result.isConnected && revision === request) status.textContent = 'Не удалось получить данные. Повторите запрос.';
+        }
+      }
+      form.onsubmit = function (event) { event.preventDefault(); void load(); };
+      form.oninput = function () { revision++; result.replaceChildren(); status.textContent = 'Нажмите «Показать» для обновления.'; };
+      form.querySelector('[data-today]').onclick = function () {
+        form.elements.from.value = form.elements.through.value = dateFormatter.format(new Date());
+        void load();
+      };
+      void load();
     }
 
     function availableViews() {
@@ -694,7 +754,7 @@
         ['denominations', 'Номиналы', state.catalog.denominations.length],
         ['settings', 'Настройки']
       );
-      if (previewBridge && access.analytics) views.push(['analytics', 'Аналитика']);
+      if (previewBridge && access.analytics && access.localService) views.push(['analytics', 'Аналитика']);
       if (previewBridge && access.check) views.push(['lookup', 'Проверка сертификата']);
       if (previewBridge && access.salesRead) views.push(['registry', 'Реестр продаж']);
       if (previewBridge && access.salesRead && access.salesCopy && access.localService) views.push(['issued', 'Выпущенные сертификаты']);
