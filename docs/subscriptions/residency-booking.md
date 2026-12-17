@@ -212,12 +212,12 @@ fail closed.
 
 A provider-issued replacement at 0 RUB can be imported for one verified
 instance. Confirm the superseded issuance is reversed and the replacement is
-owned by the same client, currently active, fully discounted and marked
+owned by the same client, fully discounted and marked
 `PAID` / `NO_PAYMENT` by Viva. Preserve the replacement's issuance time and
 expiry. In the two-slot setting replace the reversed digest with the exact
 replacement digest. Keep any unrelated approved digest.
 
-The operator can then authorize the initial import by supplying a root-owned
+For an ACTIVE replacement the operator can authorize preview import with a root-owned
 0600 file at the commercial control path with suffix `.legacy-zero-replacement`.
 Use `version: 1`, `mode: "legacy-zero-replacement"`, the current `tenantId`
 and `policyDigest`, and `purchases` containing the single replacement digest.
@@ -231,6 +231,31 @@ and that the group quote uses the published percentage. Remove the temporary
 grant after verified import. Removing the grant or setting the primary control
 to STOP closes initial import. Subsequent reads of an imported right still
 require exact binding and fresh eligible provider evidence.
+
+For automatic import, use the same root-owned 0600 file and single approved
+digest with `version: 2` and `mode: "autoactivate-zero-replacement"`. Retain
+`tenantId`, `policyDigest`, `purchases`, `issuedAt` and `expiresAt` (maximum
+15 minutes). Add exactly `providerClientId`, `clientSubscriptionId` and
+`previousClientSubscriptionId`. Keep these identifiers private. Confirm
+the primary tenant authorization is current, the exact payment check is
+enabled and the scan mode is `activate`. A v1 grant never starts a worker import.
+
+Each activation slice checks the grant independently of paid sales. The worker
+reads both owned records from Viva. The previously recorded zero-price issuance
+must be REFUNDED with a REFUND transaction. Its later replacement must be NEW or
+ACTIVE, fully discounted from 790 RUB with no funding, and within its original
+30-day term. A conflicting active right blocks import. The worker checks the
+grant and primary control again before writing. It leaves Viva and the visit
+counter unchanged. Tournament reads still require ACTIVE.
+
+Check the `residency_zero_replacement` event for `VERIFIED` and verify the
+original term and a single observation on repeat booking preview. On
+`UNVERIFIED` inspect ownership, reversal, payment evidence and both grants.
+The next slice can retry within the window. An absent, expired or malformed
+grant schedules no import. Remove the file after verification or to stop
+further attempts. Rolling back to the prior runtime also disables v2 imports.
+Existing observations remain subject to fresh checks and the digest list.
+Do not reissue the subscription after an uncertain result.
 
 The agreed PURCHASE rule grants monetary discounts immediately for 30 days from
 confirmed issuance. Its authority is the linked PAID transaction's `paymentDate`,

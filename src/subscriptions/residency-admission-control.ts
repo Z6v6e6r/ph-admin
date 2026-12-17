@@ -60,8 +60,8 @@ function isAutoactivationAdmitted(
   return proof.policyDigest === control.policyDigest && paidFrom <= paidAt && paidAt <= now;
 }
 
-function isRecoveryAdmitted(control: { [key: string]: unknown }, fingerprint: string): boolean {
-  if (control.version !== 1
+function isRecoveryAdmitted(control: { [key: string]: unknown }, fingerprint: string, version: 1 | 2 = 1): boolean {
+  if (control.version !== version
     || !Array.isArray(control.purchases) || control.purchases.length < 1
     || control.purchases.length > maxRecoveryPurchases
     || !control.purchases.every((value: unknown) => typeof value === 'string' && fingerprintPattern.test(value))
@@ -146,14 +146,48 @@ export function legacyZeroBindingDigest(
     acquisitionInstantNs, activeTo, binding });
 }
 
+export type ZeroReplacementTarget = {
+  providerClientId: string;
+  clientSubscriptionId: string;
+  previousClientSubscriptionId: string;
+  grantDigest: string;
+};
+
+/** A v1 preview grant never authorizes a worker or a NEW subscription. */
+export async function pendingZeroReplacement(): Promise<ZeroReplacementTarget | null> {
+  const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+  if (!filename || process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate'
+    || process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT !== 'true'
+    || !approvedLegacyZeroBindings().length) return null;
+  const file = await readTrustedControl(filename + '.legacy-zero-replacement');
+  if (!file?.rootOnly) return null;
+  try {
+    const grant = JSON.parse(file.contents);
+    if (grant?.version !== 2 || grant.mode !== 'autoactivate-zero-replacement'
+      || Object.keys(grant).length !== 10 || grant.tenantId !== process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID
+      || typeof grant.policyDigest !== 'string' || !fingerprintPattern.test(grant.policyDigest)
+      || grant.purchases?.length !== 1 || !approvedLegacyZeroBindings().includes(grant.purchases[0])
+      || !isRecoveryAdmitted(grant, grant.purchases[0], 2)) return null;
+    const { providerClientId, clientSubscriptionId, previousClientSubscriptionId } = grant;
+    if (clientSubscriptionId === previousClientSubscriptionId
+      || ![providerClientId, clientSubscriptionId, previousClientSubscriptionId].every(value =>
+        typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(value))) return null;
+    return { providerClientId, clientSubscriptionId, previousClientSubscriptionId, grantDigest: residencyDigest(grant) };
+  } catch {
+    return null;
+  }
+}
+
 /** Adopt a single confirmed replacement without opening commercial admission. */
 export async function residencyLegacyZeroReplacementAdmitted(
-  observation: Pick<StoredResidencyObservation, 'tenantId' | 'providerClientId' | 'facts' | 'binding'>
+  observation: Pick<StoredResidencyObservation, 'tenantId' | 'providerClientId' | 'facts' | 'binding'>,
+  auto?: ZeroReplacementTarget
 ): Promise<boolean> {
   const { facts, binding } = observation;
   if (process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT !== 'true'
     || !facts.eligible || facts.denialReason !== null || facts.paymentStatus !== 'PAID'
-    || facts.providerStatus !== 'ACTIVE' || facts.purchaseAmountMinor !== 0
+    || (facts.providerStatus !== 'ACTIVE' && !(auto && facts.providerStatus === 'NEW'))
+    || facts.purchaseAmountMinor !== 0
     || !(Date.now() < utcTimestamp(facts.activeTo))) return false;
   const fingerprint = legacyZeroBindingDigest(observation, facts, binding);
   const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
@@ -162,19 +196,25 @@ export async function residencyLegacyZeroReplacementAdmitted(
   if (!grantFile?.rootOnly) return false;
   try {
     const grant = JSON.parse(grantFile.contents);
-    if (grant?.mode !== 'legacy-zero-replacement' || Object.keys(grant).length !== 7
-      || grant.tenantId !== observation.tenantId || grant.policyDigest !== binding.policyDigest
-      || grant.purchases?.length !== 1 || !isRecoveryAdmitted(grant, fingerprint)) return false;
+    const version = auto ? 2 : 1;
+    if (auto) {
+      if (process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate'
+        || grant?.mode !== 'autoactivate-zero-replacement' || residencyDigest(grant) !== auto.grantDigest
+        || grant.previousClientSubscriptionId !== auto.previousClientSubscriptionId
+        || grant.providerClientId !== observation.providerClientId
+        || grant.clientSubscriptionId !== facts.clientSubscriptionId) return false;
+    } else if (grant?.mode !== 'legacy-zero-replacement' || Object.keys(grant).length !== 7) return false;
+    if (grant.tenantId !== observation.tenantId || grant.policyDigest !== binding.policyDigest
+      || grant.purchases?.length !== 1 || !isRecoveryAdmitted(grant, fingerprint, version)) return false;
     const control = await readTrustedControl(filename);
     if (!control?.rootOnly) return false;
     const current = JSON.parse(control.contents);
-    // The operator's one-instance grant has its own expiry. The tenant-wide
-    // payment window remains governed by its existing cutoff and expiry.
+    // Only the original manual preview may outlive the paid window.
     return current?.mode === 'autoactivate-paid' && current.scope === 'tenant' && current.policyDigest === binding.policyDigest
       && isAutoactivationAdmitted(current, { tenantId: observation.tenantId,
         providerClientId: observation.providerClientId, providerTransactionId: facts.transactionId,
-        clientSubscriptionId: facts.clientSubscriptionId }, { phase: 'preflight' }, true)
-      && isRecoveryAdmitted(grant, fingerprint);
+        clientSubscriptionId: facts.clientSubscriptionId }, { phase: 'preflight' }, version === 1)
+      && isRecoveryAdmitted(grant, fingerprint, version);
   } catch {
     return false;
   }

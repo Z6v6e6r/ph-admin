@@ -1,7 +1,7 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { MongoClient, Db } from 'mongodb';
 import { isDeepStrictEqual } from 'node:util';
-import { residencyAdmissionOpen, residencyLegacyZeroReplacementAdmitted, residencyPublicPaymentAdmitted } from './residency-admission-control';
+import { residencyAdmissionOpen, residencyLegacyZeroReplacementAdmitted, residencyPublicPaymentAdmitted, ZeroReplacementTarget } from './residency-admission-control';
 import { RESIDENCY_PRODUCT_ID, residencyBookingPolicyBlockers } from './residency-booking-policy';
 import { validateStoredSubscriptionPolicyPublication, validateStoredSubscriptionProviderMapping,
   validateStoredSubscriptionProjectionFence } from './subscription-runtime-contracts';
@@ -133,10 +133,12 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
   async persist(
     snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
     deadline = Date.now() + 5000, paidOrder = false,
-    paymentAdmission: false | { funding: 'card' | 'deposit' | null } | 'deposit-readback' | 'legacy-zero-replacement' = false
+    paymentAdmission: false | ZeroReplacementTarget | { funding: 'card' | 'deposit' | null }
+      | 'deposit-readback' | 'legacy-zero-replacement' = false
   ): Promise<StoredResidencyObservation> {
-    const publicPayment = typeof paymentAdmission === 'object' ? paymentAdmission : false;
-    const zeroReplacement = paymentAdmission === 'legacy-zero-replacement';
+    const publicPayment = typeof paymentAdmission === 'object' && 'funding' in paymentAdmission ? paymentAdmission : false;
+    const auto = typeof paymentAdmission === 'object' && 'grantDigest' in paymentAdmission ? paymentAdmission : undefined;
+    const zeroReplacement = paymentAdmission === 'legacy-zero-replacement' || auto !== undefined;
     const times = [observation.evidence.productObservedAt, observation.evidence.instanceObservedAt, observation.updatedAt].map(Date.parse);
     if (observation.schemaVersion !== 1 || observation.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
       || times.some(t => !Number.isFinite(t) || t > Date.now()) || Date.now() - Math.min(...times) >= 30000
@@ -217,6 +219,11 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
             tenantId: identity.tenantId, clientSubscriptionId: identity.clientSubscriptionId
           }, { session, projection: { _id: 1 } });
           if (existing || projected) residencyFailure('OBSERVATION_CHANGED');
+          if (auto && await observations.findOne({
+            tenantId: identity.tenantId, providerClientId: observation.providerClientId,
+            clientSubscriptionId: { $ne: auto.previousClientSubscriptionId },
+            'facts.eligible': true, 'facts.activeTo': { $gt: new Date().toISOString() }
+          }, { session, projection: { _id: 1 } })) residencyFailure('OBSERVATION_CHANGED');
         }
         const resolution = resolveSubscriptionSalePeriod({ purchasedAt: observation.facts.purchasedAt,
           publications: snapshot.publications });
@@ -261,7 +268,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
         if ((zeroReplacement || !existing || observation.facts.eligible)
           && !await withinResidencyDeadline(() => zeroReplacement
-            ? residencyLegacyZeroReplacementAdmitted(observation) : newPublicPayment
+            ? residencyLegacyZeroReplacementAdmitted(observation, auto) : newPublicPayment
             ? residencyPublicPaymentAdmitted({
               tenantId: observation.tenantId, providerClientId: observation.providerClientId,
               providerTransactionId: observation.facts.transactionId, clientSubscriptionId: observation.clientSubscriptionId
