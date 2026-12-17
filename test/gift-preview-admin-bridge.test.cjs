@@ -390,3 +390,93 @@ test('legacy punctuation is literal and cannot broaden new codes or inject queri
   for (const invalid of ['PhuL02-ABC!23','OLD-*/12','OLD-?id=1','OLD-<tag>','OLD-123\nabc'])
     assert.equal(parse(invalid), undefined);
 });
+
+test('private issued pages and order copies require both current grants, bound tenant and order', async t => {
+  const at = new Date().toISOString();
+  const pdf = Buffer.from('%PDF-example').toString('base64');
+  const item = {order:config.session,certificate:config.actor,amount:500000,paid:at,issued:at,activated:null,
+    validUntil:at,reserved:false,blocked:false,buyer:'Sender',recipient:'Recipient',buyerPhone:'+70000000000',
+    phone:null,actor:null,targets:[{address:'sender@example.test',status:'SENT',other:'omit'}],
+    code:'PhuL02-ABC123',copy:pdf,other:'omit'};
+  let access = {salesRead:true}, revoke = false, foreign = false;
+  const calls = [], audits = [];
+  const server = createBridge({...config,salesTenant:config.tenant,readRecords:async command => {
+    calls.push(command);
+    if (revoke) access = {};
+    return {tenant:foreign ? config.actor : config.tenant,items:[item],next:null};
+  }},async () => Response.json({actorId:operator.actorId,access}),e => audits.push(e));
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const send = (action,payload) => fetch('http://127.0.0.1:' + server.address().port + prefix + '/registry/' + action,
+    {method:'POST',headers:{cookie,origin,'content-type':'application/json','idempotency-key':config.session},body:JSON.stringify(payload)});
+  const detail = () => send('detail',{order:item.order});
+  assert.equal((await detail()).status,403);
+  access = {salesCopy:true};
+  assert.equal((await send('issued',{})).status,403);
+  access = allAccess;
+  assert.equal((await send('issued',{tenant:config.actor})).status,400);
+  assert.equal((await send('detail',{order:[item.order]})).status,400);
+  assert.equal(calls.length,0);
+  revoke = true;
+  assert.equal((await detail()).status,403);
+  access = allAccess;
+  revoke = false;
+  foreign = true;
+  assert.equal((await detail()).status,502);
+  foreign = false;
+  assert.equal((await send('detail',{order:config.actor})).status,502);
+  const list = await send('issued',{before:config.actor});
+  assert.equal(calls.at(-1).before,config.actor);
+  assert.match(list.headers.get('cache-control'),/no-store/);
+  const page = await list.json();
+  assert.equal(page.items[0].targets[0].address,'sender@example.test');
+  assert.doesNotMatch(JSON.stringify(page),/ABC123|copy|omit/);
+  const result = await (await detail()).json();
+  assert.equal(result.items[0].code,item.code);
+  assert.equal(result.items[0].copy,pdf);
+  item.blocked = true;
+  assert.doesNotMatch(await (await detail()).text(),/ABC123|copy/);
+  assert.doesNotMatch(JSON.stringify(audits),/ABC123|70000000000|example.test|Sender/);
+});
+
+test('local activation accepts only code, phone and certificate, and takes actor from CUP', async t => {
+  const operator = {actorId:'staff-local',access:allAccess};
+  const item = {source:'GIFT04',certificateNumber:config.actor,amountMinor:500000,currency:'RUB',
+    paymentStatus:'PAID',activationStatus:'NOT_ACTIVATED',status:'NOT_ACTIVATED',refundStatus:'NONE',
+    bindingStatus:'UNBOUND',issuedAt:new Date().toISOString()};
+  let current = operator, matches = [item], revoke = false;
+  const writes = [];
+  const server = createBridge({...config,salesTenant:config.tenant,
+    privateLookup:async () => {
+      if (revoke) current = {actorId:operator.actorId,access:{check:true}};
+      return {certificates:matches};
+    },
+    privateService:async cmd => {
+      writes.push(cmd);
+      return {result:'SUCCESS',certificate:{...item,activationStatus:'ACTIVATED',bindingStatus:'BOUND',
+        serviceStep:null,operatorActions:[],actorId:cmd.actorId,phone:cmd.phone}};
+    }
+  }, async () => Response.json(current));
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const input = {code:'PhuL02-ABC123',phone:'+70000000000',certificateId:item.certificateNumber};
+  const send = (extra={}) => fetch('http://127.0.0.1:' + server.address().port + prefix + '/gift-certificates/activate-local',
+    {method:'POST',headers:{cookie,origin,'content-type':'application/json','idempotency-key':config.session},
+      body:JSON.stringify({...input,...extra})});
+  assert.equal((await send({actorId:'spoof'})).status,400);
+  matches = [item,item];
+  assert.equal((await send()).status,409);
+  matches = [item];
+  revoke = true;
+  assert.equal((await send()).status,403);
+  assert.equal(writes.length,0);
+  current = operator;
+  revoke = false;
+  const result = await send();
+  assert.equal(result.status,200);
+  assert.equal(writes[0].actorId,operator.actorId);
+  assert.equal(writes[0].tenant,config.tenant);
+  assert.equal(writes[0].action,'activate-local');
+  assert.equal(writes[0].key,config.session);
+  assert.doesNotMatch(await result.text(),/70000000000|test-operator|ABC123/);
+});

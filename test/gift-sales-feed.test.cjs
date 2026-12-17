@@ -117,7 +117,14 @@ test('sales mode isolates real sales and aggregate permissions from retired jour
   Object.assign(sale.current, {orderId:randomUUID(), amountMinor:1000, receiptStatus:'PENDING'});
   Object.assign(sale, {created:'2026-12-16T14:32:47Z', queued:null, verified:null});
   raw.items.push(prior, sale);
-  const server = createBridge({secret:randomUUID(),salesTenant:tenant}, async () =>
+  const requests=[];
+  const metrics={designKey:'snow',title:'Пример',orders:102,issued:2,openings:4,purchases:2,convertedOpenings:1,revenueMinor:513345,refunds:0,phone:'private'};
+  let revoke=false;
+  const server = createBridge({secret:randomUUID(),salesTenant:tenant,readRecords:async command=>{
+    requests.push(command);
+    if(revoke) access={};
+    return {checked:raw.checked,firstOpening:raw.checked,tenant,rows:[metrics],contacts:'private'};
+  }}, async () =>
     Response.json({actorId:'staff',access}), () => {}, undefined, undefined,
     async () => { throw Error('retired'); }, async () => raw);
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -128,8 +135,34 @@ test('sales mode isolates real sales and aggregate permissions from retired jour
     assert.equal((await get(path)).status,404);
   }
   assert.equal((await get('registry')).status,403);
-  assert.deepEqual(await (await get('sales-summary')).json(),
-    { checked:raw.checked,more:false,orders:2,paid:2,amount:513345,refunds:0,issued:2 });
+  const all=await get('sales-summary');
+  assert.match(all.headers.get('cache-control'),/no-store/);
+  const report=await all.json();
+  assert.equal(report.orders,102);
+  assert.equal(report.paid,2);
+  assert.equal(report.rows,undefined);
+  assert.equal(report.amount,513345);
+
+  assert.doesNotMatch(JSON.stringify(report),/private|phone|tenant|contacts/);
+  for(const period of ['?from=2026-02-31&through=2026-03-01','?from=2026-01-01','?from=2026-01-02&through=2026-01-01','?from=2024-01-01&through=2026-01-01','?tenant=other']){
+    assert.equal((await get('sales-summary'+period)).status,400);
+  }
+  assert.equal(requests.length,1);
+  const range='sales-summary?from=2026-12-16&through=2026-12-17';
+  const periodResponse=await get(range);
+  assert.equal(periodResponse.status,200);
+  const stats=await periodResponse.json();
+  assert.equal(stats.openings,4);
+  assert.equal(stats.rows[0].convertedOpenings,1);
+  assert.doesNotMatch(JSON.stringify(stats),/private|phone|tenant|contacts/);
+  assert.equal(requests[1].action,'analytics');
+  assert.equal(requests[1].tenant,tenant);
+  assert.equal(requests[1].through,'2026-12-17');
+  metrics.convertedOpenings=9;
+  assert.equal((await get(range)).status,502);
+  metrics.convertedOpenings=1;
+  revoke=true;
+  assert.equal((await get(range)).status,403);
   access = {salesRead:true};
   assert.equal((await get('sales-summary')).status,403);
   const data = await (await get('registry')).json();
@@ -158,5 +191,23 @@ test('paid issuance is independent of the receipt but redemption still requires 
     assert.throws(card);
     row.paid = at;
     assert.equal(card().blocked,true);
+  }
+});
+
+test('analytics isolates design metrics, rejects stale, duplicate and foreign snapshots', () => {
+  const {analytics} = require('../scripts/gift-records.cjs');
+  const first = {designKey:'snow',title:'Зима',orders:1,issued:1,openings:3,purchases:1,convertedOpenings:1,revenueMinor:500000,refunds:0};
+  const second = {...first,designKey:'night',openings:2,convertedOpenings:0,refunds:1000};
+  const data = {tenant,checked:new Date().toISOString(),firstOpening:at,rows:[first,second]};
+  const result = analytics(data,tenant);
+  assert.deepEqual(result.rows,[first,second]);
+  assert.equal(result.openings,5);
+  assert.equal(result.purchases,2);
+  assert.equal(result.revenueMinor,1000000);
+  assert.equal(result.convertedOpenings,1);
+  assert.equal(result.refunds,1000);
+  for (const patch of [{tenant:randomUUID()},{checked:'2020-01-01T00:00:00.000Z'},
+    {rows:[first,first]},{firstOpening:null},{rows:[{...first,openings:-1}]}]) {
+    assert.throws(() => analytics({...data,...patch},tenant));
   }
 });

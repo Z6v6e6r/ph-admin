@@ -8,6 +8,7 @@ const registry = require('./gift-registry.cjs');
 const pilot = require('./gift-pilot-view.cjs');
 const { createServer } = require('node:http');
 
+const records = require('./gift-records.cjs');
 const operator = require('./gift-operator.cjs');
 const verification = require('./gift-verification.cjs');
 const allowed = verification.limiter();
@@ -25,6 +26,9 @@ const operations = new Map([
   ['POST /gift-certificates/resume', ['activate']],
   ['POST /gift-certificates/reserve', ['activate']],
   ['POST /gift-certificates/activate', ['activate']],
+  ['POST /gift-certificates/activate-local', ['activate']],
+  ['POST /registry/issued', ['salesRead']],
+  ['POST /registry/detail', ['salesRead']],
   ['POST /registry/operator-actions', ['salesRead']],
   ['GET /gift-certificate-analytics', ['analytics', 'gift_certificates.analytics.read']]
 ]);
@@ -148,7 +152,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
     const isSession = request.method === 'GET' && path === '/session';
     const pdfOrder = request.method === 'GET' && queryStart === -1 ? journalPdf.exec(path)?.[1] : undefined;
     const isJournal = request.method === 'GET' && journalPages.test(target.slice(basePath.length));
-    const summary = config.salesTenant && request.method === 'GET' && target === basePath + '/sales-summary';
+    const summary = config.salesTenant && request.method === 'GET' && path === '/sales-summary';
     if (config.salesTenant && (isPilot || isJournal || pdfOrder || path === '/gift-certificate-analytics')) {
       return respond(response, 404, { code: 'NOT_FOUND' });
     }
@@ -156,7 +160,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
       : isJournal ? ['salesRead', 'gift_certificates.sales.read']
       : operations.get(request.method + ' ' + path);
     if (!pathname.startsWith(basePath + '/') || (!isSession && !operation) ||
-        (queryStart !== -1 && path !== '/gift-certificate-analytics' && !isJournal)) {
+        (queryStart !== -1 && path !== '/gift-certificate-analytics' && !isJournal && !summary)) {
       return respond(response, 404, { code: 'GIFT_PREVIEW_ROUTE_NOT_FOUND' });
     }
     const write = request.method !== 'GET';
@@ -186,7 +190,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
       salesRead: access?.salesRead === true,
       salesCopy: access?.salesCopy === true
     };
-    if (isSession && Object.values(granted).some(Boolean)) return respond(response, 200, { ok: true, access: granted });
+    if (isSession && Object.values(granted).some(Boolean)) return respond(response, 200, { ok: true, access: granted, ...(config.salesTenant ? {localService:true} : {}) });
     if (!operation || !granted[operation[0]]) {
       return refuse(403, {
         code: 'GIFT_PREVIEW_PERMISSION_REQUIRED',
@@ -198,9 +202,22 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
         return refuse(403, { code: 'GIFT_RECEIPT_DENIED' });
       const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
       if (config.salesTenant && (isRegistry || summary)) {
-        const view = salesFeed.combine({items:[]}, await readSales(), config.salesTenant);
-        const items = view.items.filter(row => row.amount >= 500000 ||
-          (row.amount >= 1000 && Date.parse(row.created) >= publicSalesStart));
+        let payload;
+        if (summary) {
+          const period = records.analyticsPeriod(queryStart === -1 ? null : target.slice(queryStart+1));
+          if (!period) return refuse(400, {code:'GIFT_ANALYTICS_PERIOD_INVALID'});
+          const report = await (config.readRecords ?? records.read)({
+            action:'analytics',tenant:config.salesTenant,actorRef,...period
+          });
+          const aggregate = records.analytics(report,config.salesTenant);
+          const {checked,more,orders,paid,amount,refunds,issued} = aggregate;
+          payload = queryStart === -1 ? {checked,more,orders,paid,amount,refunds,issued} : aggregate;
+        } else {
+          const view = salesFeed.combine({items:[]}, await readSales(), config.salesTenant);
+          const items = view.items.filter(row => row.amount >= 500000 ||
+            (row.amount >= 1000 && Date.parse(row.created) >= publicSalesStart));
+          payload = {...view,items};
+        }
         const again = await fetchRequest(cupAccessURL, {
           headers:{ Accept:'application/json', Cookie:cookie }, redirect:'error', signal:AbortSignal.timeout(3000)
         });
@@ -209,13 +226,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
             (!summary && granted.salesCopy && current.access.salesCopy !== true))
           return refuse(403, { code:'GIFT_SESSION_CHANGED' });
         audit({ operation:summary ? 'gift-sales-summary' : 'gift-registry-read', actorRef, correlationId:randomUUID(), status:200 });
-        if (summary) {
-          const paid = items.filter(row => row.confirmed && !row.refund);
-          return respond(response, 200, { checked:view.checked, more:view.more, orders:items.length, paid:paid.length,
-            amount:paid.reduce((sum,row) => sum + row.amount,0), refunds:items.reduce((sum,row) => sum + row.refund,0),
-            issued:items.filter(row => row.issued).length });
-        }
-        return respond(response, 200, { ...view, items });
+        return respond(response,200,payload);
       }
       const raw = registry.validate(await readRegistry());
       if (isRegistry) {
@@ -281,6 +292,13 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
     }
     const [, upstreamPermission] = operation;
     const service = operation[0] === 'activate';
+    const record = path === '/registry/issued' || path === '/registry/detail';
+    if (record && (!config.salesTenant || !granted.salesCopy))
+      return refuse(403, {code:'GIFT_RECORD_ACCESS'});
+    if (service && config.salesTenant && path !== '/gift-certificates/activate-local')
+      return refuse(409, {code:'GIFT_REFRESH_REQUIRED',message:'Обновите страницу для активации по телефону.'});
+    if (path === '/gift-certificates/activate-local' && !config.salesTenant)
+      return refuse(403, {code:'GIFT_SALES_REQUIRED'});
     if (service && !granted.check) {
       return respond(response, 403, { code: 'GIFT_CHECK_REQUIRED', message: 'Нужно право проверки сертификата.' });
     }
@@ -313,11 +331,27 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
       if (typeof idempotency !== 'string' || !/^[a-zA-Z0-9._-]{8,128}$/.test(idempotency)) {
         return respond(response, 400, { code: 'IDEMPOTENCY_KEY_REQUIRED' });
       }
-      const maximum = path === '/gift-certificates/lookup' || path === '/registry/operator-actions' ? 1024 : service ? 2048 : upload ? 8 * 1024 * 1024 : 256 * 1024;
+      const maximum = record || path === '/gift-certificates/lookup' || path === '/registry/operator-actions' ? 1024 : service ? 2048 : upload ? 8 * 1024 * 1024 : 256 * 1024;
       body = await bodyWithLimit(request, maximum);
       if (!body) return respond(response, 413, { code: 'GIFT_PREVIEW_BODY_TOO_LARGE', message: 'Файл превышает допустимый размер.' });
       headers['Content-Type'] = contentType;
       headers['Idempotency-Key'] = idempotency;
+    }
+    if (record) {
+      const input = records.parse(body, path.split('/').pop());
+      if (!input) return refuse(400, {code:'GIFT_RECORD_INPUT'});
+      const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
+      const command = {...input,tenant:config.salesTenant,actorRef};
+      const data = await (config.readRecords ?? records.read)(command);
+      const again = await fetchRequest(cupAccessURL, {
+        headers:{Accept:'application/json',Cookie:cookie},redirect:'error',signal:AbortSignal.timeout(3000)
+      });
+      const current = again.ok && await again.json();
+      if (current.actorId !== actorId || current.access?.salesRead !== true || current.access.salesCopy !== true)
+        return refuse(403, {code:'GIFT_SESSION_CHANGED'});
+      const page = records.clean(data,command);
+      audit({operation:path,actorRef,correlationId,status:200,...(input.order ? {orderId:input.order} : {})});
+      return respond(response,200,page);
     }
     if (path === '/registry/operator-actions') {
       const actorRef = createHmac('sha256', config.secret).update('cup-gift-audit-v1\n' + actorId).digest('hex');
@@ -383,12 +417,12 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
             : item.activationStatus === 'ACTIVATED' ? 'USED'
             : item.status !== 'NOT_ACTIVATED' ? 'INELIGIBLE' : null;
           if (reason) return finish(409, {code:'GIFT_' + reason, message:operator.errors[reason]});
-          const saved = await run({ ...input, action, actorRef, key:headers['Idempotency-Key'] });
+          const saved = await run({ ...input, action, actorRef, ...(action === 'activate-local' ? {actorId,tenant:config.salesTenant} : {}), key:headers['Idempotency-Key'] });
           if (Object.hasOwn(operator.errors, saved.error)) {
             return finish(saved.error === 'INPUT' ? 400 : 409,
               {code:'GIFT_' + saved.error, message:operator.errors[saved.error]});
           }
-          if (saved.result !== 'SUCCESS') throw new Error('Unknown outcome');
+          if (saved.result !== 'SUCCESS' || (action === 'activate-local' && saved.certificate?.activationStatus !== 'ACTIVATED')) throw new Error('Unknown outcome');
           return finish(200, {result:'SUCCESS',certificate:operator.decorate(item, saved.certificate)});
         }
         if (sales && current.access.activate === true) {
@@ -396,7 +430,7 @@ function createBridge(config, fetchRequest = fetch, audit = () => {}, readPilot 
             const state = await run({action:'lookup',actorRef,code:query.code});
             result.certificates = [operator.decorate(item,state.certificate)];
           } catch {
-            item.serviceMessage = 'Не удалось проверить операции. До сверки пополнение запрещено.';
+            item.serviceMessage = 'Не удалось проверить операции. Повторите проверку позже.';
           }
         }
         if (config.salesTenant) result.certificates = result.certificates.filter(row => row.source !== 'GIFT106');

@@ -3,10 +3,10 @@
 const { request } = require('node:http');
 
 const errors = {
-  INPUT: 'Проверьте телефон, номер операции Viva и подтверждение пополнения.',
+  INPUT: 'Проверьте код и номер телефона клиента.',
   NOT_FOUND: 'Сертификат не найден. Проверьте код целиком.',
   INELIGIBLE: 'Этот сертификат доступен только для проверки.',
-  REFUND: 'Оформлен или начат возврат. Пополнение запрещено.',
+  REFUND: 'Оформлен или начат возврат. Активация запрещена.',
   UNPAID: 'Оплата не подтверждена.',
   UNVERIFIED: 'Выпуск сертификата или чек не подтверждены.',
   STALE: 'Нет свежей сверки с банком. Дождитесь обновления статуса.',
@@ -16,6 +16,8 @@ const errors = {
   RESERVATION: 'Подтвердить пополнение может только сотрудник, взявший сертификат в работу.',
   AMOUNT: 'Сумма отличается от номинала сертификата.',
   REFERENCE: 'Этот номер операции Viva уже указан для другого сертификата.',
+  DELIVERY: 'Письма ещё отправляются. Повторите проверку позже.',
+  EXPIRED: 'Срок действия сертификата истёк.',
   USED: 'Сертификат уже использован.',
   CONFLICT: 'Эта операция уже зарегистрирована. Обновите проверку.'
 };
@@ -72,6 +74,8 @@ function decorate(verified, state) {
   });
   return { ...verified, activationStatus:state.activationStatus, status:state.activationStatus,
     bindingStatus:state.bindingStatus, operatorActions:actions,
+    ...(state.validUntil ? {validUntil:new Date(state.validUntil).toISOString()} : {}),
+    ...(state.serviceBlock === 'EXPIRED' && state.activationStatus !== 'ACTIVATED' ? {status:'EXPIRED'} : {}),
     serviceStep:ready ? state.serviceStep : null,
     ...(Object.hasOwn(errors,state.serviceBlock) ? {serviceMessage:errors[state.serviceBlock]} : {}),
     ...(ready && state.serviceStep === 'activate' && /^[a-f0-9-]{36}$/.test(state.reservationId)
