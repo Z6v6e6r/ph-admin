@@ -8,6 +8,7 @@ import {
   ServiceUnavailableException
 } from '@nestjs/common';
 import { createHash } from 'crypto';
+import { playerAccount, readPlayerCard, type CardResult } from './viva-player-card';
 import { Collection, Db, MongoClient } from 'mongodb';
 import { DEFAULT_DIALOGS_MONGODB_DB } from '../../common/constants/dialogs-mongo.constants';
 import { ensureMongoIndex, isMongoIndexReadinessError } from '../../common/mongo-index.guard';
@@ -282,6 +283,7 @@ interface VivaLookupCacheEntry {
 }
 
 interface VivaAccessTokenCacheEntry {
+  playerAccount?: string;
   value: string;
   expiresAt: number;
 }
@@ -481,6 +483,17 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
     this.inflight.set(normalizedPhone, request);
     return request;
+  }
+
+  async lookupVerifiedPlayer(phone: string, account: string, organization: string, signal: AbortSignal): Promise<CardResult> {
+    const { config } = await this.getResolvedSettings();
+    if (signal.aborted || !account || playerAccount(config) !== account) throw Error('PLAYER_CARD_ACCOUNT');
+    // Use the normal CUP login (including its single-flight refresh), rechecking
+    // the issuing account before issuing either client GET.
+    const token = await this.resolveAccessToken();
+    if (!token || this.tokenCache?.value !== token || this.tokenCache.playerAccount !== account ||
+        playerAccount((await this.getResolvedSettings()).config) !== account) throw Error('PLAYER_CARD_ACCOUNT');
+    return readPlayerCard(token, organization, phone, signal);
   }
 
   async searchClients(query?: string): Promise<VivaAdminClientSearchResult[]> {
@@ -3122,6 +3135,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async fetchAccessToken(config: VivaAdminSettingsRecord): Promise<string | null> {
+    const account = process.env.CUP_PLAYER_LOOKUP_SECRET ? playerAccount(config) : undefined;
     const body = new URLSearchParams();
     body.set('grant_type', 'password');
     body.set('client_id', config.clientId);
@@ -3130,6 +3144,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
     const response = await fetch(config.tokenUrl, {
       method: 'POST',
+      ...(account ? { redirect: 'error' as const } : {}),
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json'
@@ -3154,6 +3169,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
     const expiresInSeconds = this.parseExpiresInSeconds(payload?.expires_in);
     this.tokenCache = {
+      playerAccount: account,
       value: accessToken,
       expiresAt: Date.now() + expiresInSeconds * 1000
     };
