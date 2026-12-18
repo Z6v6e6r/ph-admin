@@ -331,6 +331,39 @@ Join-flow внутри виджета делает следующее:
 curl "http://localhost:3000/api/tournaments/public/pervyy-turnir/join?format=json"
 ```
 
+## Расписание ЦУП (нативный блок)
+
+В админ-панели появился раздел `Расписание` (диспетчерская дня). Он работает с собственным API ЦУП и не обращается к Viva/Lunda. Доступ определяется правами:
+
+- `schedule:read` — просмотр дня, истории и сводки;
+- `schedule:write` — создание, изменение и перенос событий;
+- `schedule:cancel` — отмена событий.
+
+Права уже включены в каталог ролей. Для существующих ролей, сохранённых в MongoDB, выдайте их через редактор ролей; `SUPER_ADMIN` получает доступ автоматически.
+
+API (префикс `/api`):
+
+- `GET /admin/scheduling/day?date=YYYY-MM-DD&stationId=...` — корты, события, сводка и доступные действия;
+- `POST /admin/scheduling/occurrences` — создать событие (требуется заголовок `Idempotency-Key`);
+- `PATCH /admin/scheduling/occurrences/:id` — изменить/перенести событие (нужен `expectedVersion` и `Idempotency-Key`);
+- `POST /admin/scheduling/occurrences/:id/cancel` — отменить событие;
+- `GET /admin/scheduling/occurrences/:id/events` — история изменений.
+
+Конфликты по корту и времени проверяются на сервере (`409 SCHEDULE_RESOURCE_CONFLICT`), устаревшая версия — `409 SCHEDULE_VERSION_CONFLICT`. События и история хранятся в MongoDB-коллекциях `cup_schedule_occurrences`, `cup_schedule_events`, `cup_schedule_idempotency` (имена переопределяются переменными ниже). Разовый перенос схемы не требуется: коллекции создаются при первой записи, уникальность обеспечивается `_id`; для пилота дополнительных индексов нет.
+
+Переменные окружения:
+
+- `SCHEDULING_MONGODB_URI` / `SCHEDULING_MONGODB_DB` — отдельные URI/БД (по умолчанию `MONGODB_URI` / `MONGODB_DB` или `dialog`);
+- `SCHEDULING_MEMORY_STORE=true` — локальный in-memory режим для разработки/предпросмотра без MongoDB;
+- `SCHEDULING_MONGODB_URI` и `MONGODB_URI` не заданы в production — API расписания отвечает `503`;
+- `SCHEDULING_COURTS_JSON` — JSON-массив кортов `[{ "id": "court-1", "name": "Корт №1", "number": 1 }]`;
+- `SCHEDULING_COURTS_BY_STATION_JSON` — JSON-объект `{ "Lyubertsy": [...] }` для кортов конкретной станции;
+- `SCHEDULING_STATIONS_JSON` — JSON-массив станций `[{ "id": "Lyubertsy", "name": "Люберцы" }]`;
+- `SCHEDULING_DEFAULT_STATION` — станция по умолчанию для пользователя без ограничения по станциям (по умолчанию `Terehovo`);
+- `SCHEDULING_WORKDAY_START_HOUR`, `SCHEDULING_WORKDAY_END_HOUR` — границы рабочего дня для сетки (по умолчанию 8 и 23).
+
+Локальная проверка: `npm run test:scheduling`.
+
 ## Аутентификация в MVP
 
 Поддерживаются два режима:

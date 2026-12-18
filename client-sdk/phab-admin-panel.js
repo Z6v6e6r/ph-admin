@@ -218,6 +218,9 @@
     ['training-restrictions:write', 'Ограничения тренировок — изменение'],
     ['game-restrictions:read', 'Ограничения игр — просмотр'],
     ['game-restrictions:write', 'Ограничения игр — изменение'],
+    ['schedule:read', 'Расписание — просмотр'],
+    ['schedule:write', 'Расписание — создание и изменение событий'],
+    ['schedule:cancel', 'Расписание — отмена событий'],
     ['advertising:read', 'Реклама — просмотр'],
     ['advertising:write', 'Реклама — изменение'],
     ['qr:read', 'QR-коды — просмотр, статистика и выгрузка изображения'],
@@ -10372,6 +10375,13 @@
     tabGames.textContent = 'Игры';
     tabs.appendChild(tabGames);
 
+    var tabSchedule = document.createElement('button');
+    tabSchedule.className =
+      'phab-admin-tab' + (canAccessSchedule(cfg) ? '' : ' phab-admin-hidden');
+    tabSchedule.type = 'button';
+    tabSchedule.textContent = 'Расписание';
+    tabs.appendChild(tabSchedule);
+
     var tabNotifications = document.createElement('button');
     tabNotifications.className =
       'phab-admin-tab' + (cfg.notificationApiBaseUrl ? '' : ' phab-admin-hidden');
@@ -10455,6 +10465,11 @@
     var gamesSection = document.createElement('div');
     gamesSection.className = 'phab-admin-hidden';
     content.appendChild(gamesSection);
+
+    var scheduleSection = document.createElement('div');
+    scheduleSection.id = 'phab-schedule-section';
+    scheduleSection.className = 'phab-admin-hidden';
+    content.appendChild(scheduleSection);
 
     var notificationsSection = document.createElement('div');
     notificationsSection.className = 'phab-admin-hidden';
@@ -14358,6 +14373,7 @@
       mobileTabSelect: mobileTabSelect,
       tabMessages: tabMessages,
       tabGames: tabGames,
+      tabSchedule: tabSchedule,
       tabNotifications: tabNotifications,
       tabPlayerRatings: tabPlayerRatings,
       tabTraffic: tabTraffic,
@@ -14376,6 +14392,7 @@
       advertisingBlock4TabBtn: advertisingBlock4TabBtn,
       messagesSection: messagesSection,
       gamesSection: gamesSection,
+      scheduleSection: scheduleSection,
       notificationsSection: notificationsSection,
       notificationAuth: notificationAuth,
       notificationWorkspace: notificationWorkspace,
@@ -15025,6 +15042,9 @@
       'audit:read': ['SUPER_ADMIN', 'MANAGER'],
       'player-ratings:read': ['SUPER_ADMIN', 'MANAGER', 'SUPPORT', 'GAME_MANAGER', 'TOURNAMENT_MANAGER', 'STATION_ADMIN'],
       'player-ratings:write': ['SUPER_ADMIN', 'MANAGER', 'STATION_ADMIN'],
+      'schedule:read': ['SUPER_ADMIN', 'MANAGER', 'STATION_ADMIN', 'SUPPORT', 'GAME_MANAGER', 'TOURNAMENT_MANAGER'],
+      'schedule:write': ['SUPER_ADMIN', 'MANAGER', 'STATION_ADMIN'],
+      'schedule:cancel': ['SUPER_ADMIN', 'MANAGER', 'STATION_ADMIN'],
       'advertising:read': ['SUPER_ADMIN', 'MANAGER'],
       'advertising:write': ['SUPER_ADMIN', 'MANAGER'],
       'subscriptions:read': ['SUPER_ADMIN'],
@@ -15206,6 +15226,10 @@
 
   function canAccessGames(cfg) {
     return hasPermission(cfg, 'games:read');
+  }
+
+  function canAccessSchedule(cfg) {
+    return hasPermission(cfg, 'schedule:read');
   }
 
   function canRequestGamePlayerRemoval(cfg) {
@@ -18194,6 +18218,7 @@
       [
         { value: 'messages', label: 'Диалоги', hidden: !canAccessDialogs(cfg) },
         { value: 'games', label: 'Игры', hidden: !canAccessGames(cfg) },
+        { value: 'schedule', label: 'Расписание', hidden: !canAccessSchedule(cfg) },
         {
           value: 'notifications',
           label: 'Уведомления',
@@ -42471,6 +42496,9 @@
       if (!canAccessTournaments(cfg) && nextTab === 'tournaments') {
         nextTab = canAccessDialogs(cfg) ? 'messages' : 'games';
       }
+      if (!canAccessSchedule(cfg) && nextTab === 'schedule') {
+        nextTab = canAccessDialogs(cfg) ? 'messages' : canAccessGames(cfg) ? 'games' : 'tournaments';
+      }
       if (!canAccessSettings(cfg) && nextTab === 'settings') {
         nextTab = canAccessDialogs(cfg) ? 'messages' : 'games';
       }
@@ -42501,6 +42529,7 @@
       trafficPane.setActive(nextTab === 'traffic');
       var isMessages = nextTab === 'messages';
       var isGames = nextTab === 'games';
+      var isSchedule = nextTab === 'schedule';
       var isNotifications = nextTab === 'notifications';
       var isPlayerRatings = nextTab === 'playerRatings';
       var isLogs = nextTab === 'logs';
@@ -42514,6 +42543,7 @@
       var hideLogsTab = isRestrictedStationAdmin;
       var hideMessagesTab = !canAccessDialogs(cfg);
       var hideGamesTab = !canAccessGames(cfg);
+      var hideScheduleTab = !canAccessSchedule(cfg);
       var hideTournamentsTab = !canAccessTournaments(cfg);
       var hideCommunitiesTab = !canAccessCommunities(cfg);
       var hideLaboratoryTab = !canAccessLaboratory(cfg);
@@ -42528,6 +42558,8 @@
         'phab-admin-tab' + (isMessages ? ' phab-admin-tab-active' : '') + (hideMessagesTab ? ' phab-admin-hidden' : '');
       dom.tabGames.className =
         'phab-admin-tab' + (isGames ? ' phab-admin-tab-active' : '') + (hideGamesTab ? ' phab-admin-hidden' : '');
+      dom.tabSchedule.className =
+        'phab-admin-tab' + (isSchedule ? ' phab-admin-tab-active' : '') + (hideScheduleTab ? ' phab-admin-hidden' : '');
       dom.tabNotifications.className =
         'phab-admin-tab' +
         (isNotifications ? ' phab-admin-tab-active' : '') +
@@ -42569,6 +42601,7 @@
       dom.mobileTabSelect.value = nextTab;
       dom.messagesSection.className = isMessages ? '' : 'phab-admin-hidden';
       dom.gamesSection.className = isGames ? '' : 'phab-admin-hidden';
+      dom.scheduleSection.className = isSchedule ? '' : 'phab-admin-hidden';
       dom.notificationsSection.className = isNotifications ? '' : 'phab-admin-hidden';
       dom.playerRatingsSection.className = isPlayerRatings ? '' : 'phab-admin-hidden';
       dom.logsSection.className = isLogs ? '' : 'phab-admin-hidden';
@@ -42655,6 +42688,10 @@
           return;
         } else if (state.activeTab === 'tournaments') {
           await openTournamentsSchedule();
+      } else if (state.activeTab === 'schedule') {
+        if (window.PHABScheduleAdmin && typeof window.PHABScheduleAdmin.reload === 'function') {
+          await window.PHABScheduleAdmin.reload();
+        }
       } else if (state.activeTab === 'advertising') {
         await loadAdvertising();
       } else if (state.activeTab === 'subscriptions') {
@@ -42692,6 +42729,9 @@
         }
         if (nextTab === 'games') {
           loadGames().catch(handleError);
+          return;
+        }
+        if (nextTab === 'schedule') {
           return;
         }
         if (nextTab === 'notifications') {
@@ -42739,6 +42779,9 @@
       dom.tabGames.addEventListener('click', function () {
         switchTab('games');
         loadGames().catch(handleError);
+      });
+      dom.tabSchedule.addEventListener('click', function () {
+        switchTab('schedule');
       });
       dom.tabNotifications.addEventListener('click', function () {
         switchTab('notifications');

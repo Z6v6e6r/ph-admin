@@ -29,6 +29,9 @@ export const ADMIN_PERMISSION_CATALOG = [
   { key: 'training-restrictions:write', label: 'Ограничения тренировок: изменение' },
   { key: 'game-restrictions:read', label: 'Ограничения игр: просмотр' },
   { key: 'game-restrictions:write', label: 'Ограничения игр: изменение' },
+  { key: 'schedule:read', label: 'Расписание: просмотр' },
+  { key: 'schedule:write', label: 'Расписание: создание и изменение событий' },
+  { key: 'schedule:cancel', label: 'Расписание: отмена событий' },
   { key: 'advertising:read', label: 'Реклама: просмотр' },
   { key: 'advertising:write', label: 'Реклама: изменение' },
   { key: 'qr:read', label: 'QR-коды: просмотр, статистика и выгрузка изображения' },
@@ -54,15 +57,18 @@ export const ADMIN_PERMISSION_KEYS = ADMIN_PERMISSION_CATALOG.map((item) => item
 
 export const DEFAULT_ROLE_PERMISSIONS: Record<Role, string[]> = {
   [Role.SUPER_ADMIN]: ['*'],
-  [Role.TOURNAMENT_MANAGER]: ['tournaments:read', 'tournaments:write', 'games:read', 'dialogs:read'],
-  [Role.GAME_MANAGER]: ['games:read', 'games:write', 'tournaments:read', 'dialogs:read'],
+  [Role.TOURNAMENT_MANAGER]: ['tournaments:read', 'tournaments:write', 'games:read', 'dialogs:read', 'schedule:read'],
+  [Role.GAME_MANAGER]: ['games:read', 'games:write', 'tournaments:read', 'dialogs:read', 'schedule:read'],
   [Role.STATION_ADMIN]: [
     'dialogs:read',
     'dialogs:write',
     'games:read',
     'tournaments:read',
     'player-ratings:read',
-    'player-ratings:write'
+    'player-ratings:write',
+    'schedule:read',
+    'schedule:write',
+    'schedule:cancel'
   ],
   [Role.MANAGER]: [
     'dialogs:read',
@@ -78,10 +84,13 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<Role, string[]> = {
     'player-ratings:read',
     'player-ratings:write',
     'training-restrictions:read',
+    'schedule:read',
+    'schedule:write',
+    'schedule:cancel',
     'advertising:read',
     'advertising:write'
   ],
-  [Role.SUPPORT]: ['dialogs:read', 'dialogs:write', 'games:read', 'tournaments:read'],
+  [Role.SUPPORT]: ['dialogs:read', 'dialogs:write', 'games:read', 'tournaments:read', 'schedule:read'],
   [Role.CLIENT]: []
 };
 

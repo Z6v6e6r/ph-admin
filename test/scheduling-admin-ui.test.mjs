@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+const ui = readFileSync(new URL('../client-sdk/phab-scheduling-admin.js', import.meta.url), 'utf8');
+const panel = readFileSync(new URL('../client-sdk/phab-admin-panel.js', import.meta.url), 'utf8');
+const controller = readFileSync(new URL('../src/scheduling/scheduling.controller.ts', import.meta.url), 'utf8');
+const service = readFileSync(new URL('../src/scheduling/scheduling.service.ts', import.meta.url), 'utf8');
+const permissions = readFileSync(new URL('../src/common/rbac/permissions.ts', import.meta.url), 'utf8');
+const uiController = readFileSync(new URL('../src/ui/ui.controller.ts', import.meta.url), 'utf8');
+const clientScript = readFileSync(new URL('../src/client-script/client-script.controller.ts', import.meta.url), 'utf8');
+const copyScript = readFileSync(new URL('../scripts/copy-client-sdk.mjs', import.meta.url), 'utf8');
+
+test('CUP mounts the schedule tab and hides it without schedule:read', () => {
+  assert.match(panel, /tabSchedule\.textContent = 'Расписание'/);
+  assert.match(panel, /function canAccessSchedule\(cfg\)/);
+  assert.match(panel, /!canAccessSchedule\(cfg\) && nextTab === 'schedule'/);
+  assert.match(panel, /scheduleSection\.id = 'phab-schedule-section'/);
+  assert.match(panel, /dom\.tabSchedule\.addEventListener\('click'/);
+  assert.match(uiController, /client-script\/scheduling-admin\.js/);
+  assert.match(clientScript, /streamSchedulingAdmin/);
+  assert.match(clientScript, /'scheduling-admin\.js'/);
+  assert.match(copyScript, /'phab-scheduling-admin\.js'/);
+});
+
+test('new permissions exist in the server catalog and the role editor options', () => {
+  for (const key of ['schedule:read', 'schedule:write', 'schedule:cancel']) {
+    assert.ok(permissions.includes(key), 'server catalog missing ' + key);
+    assert.ok(panel.includes("['" + key + "'"), 'panel role editor missing ' + key);
+  }
+  assert.match(permissions, /\[Role\.STATION_ADMIN\]: \[[\s\S]*?'schedule:write'/);
+});
+
+test('UI uses real CUP scheduling endpoints and idempotency keys', () => {
+  for (const marker of [
+    "'/admin/scheduling/day?'",
+    "'/admin/scheduling/occurrences'",
+    "'/admin/scheduling/occurrences/' + encodeURIComponent(id) + '/cancel'",
+    "'/admin/scheduling/occurrences/' + encodeURIComponent(id) + '/events'",
+    "headers['Idempotency-Key'] = opts.idempotencyKey",
+    "method: 'POST'",
+    "method: 'PATCH'"
+  ]) assert.ok(ui.includes(marker), marker);
+  assert.match(controller, /@Get\('day'\)/);
+  assert.match(controller, /@Post\('occurrences'\)/);
+  assert.match(controller, /@Patch\('occurrences\/:id'\)/);
+  assert.match(controller, /@Post\('occurrences\/:id\/cancel'\)/);
+  assert.match(controller, /@Get\('occurrences\/:id\/events'\)/);
+  assert.match(controller, /@Permissions\('schedule:read'\)/);
+  assert.match(controller, /@Permissions\('schedule:write'\)/);
+  assert.match(controller, /@Permissions\('schedule:cancel'\)/);
+  assert.match(controller, /@Headers\('idempotency-key'\)/);
+  assert.match(service, /SCHEDULE_RESOURCE_CONFLICT/);
+  assert.match(service, /SCHEDULE_VERSION_CONFLICT/);
+  assert.match(service, /IDEMPOTENCY_KEY_REUSED/);
+  assert.match(service, /IDEMPOTENCY_KEY_REQUIRED/);
+  assert.match(service, /SCHEDULE_STATION_FORBIDDEN/);
+});
+
+test('UI exposes loading, empty, error, conflict and read-only states', () => {
+  for (const marker of [
+    'Загружаем расписание…',
+    'На этот день событий нет',
+    'Не удалось загрузить данные',
+    'Только просмотр',
+    'Событие уже изменено другим сотрудником',
+    'Слот уже занят',
+    'Найти слот',
+    'data-sch-form="create"',
+    'data-sch-form="edit"',
+    'data-sch-form="move"',
+    'data-sch-form="cancel"'
+  ]) {
+    assert.ok(ui.includes(marker) || service.includes(marker), marker);
+  }
+  assert.match(ui, /if \(!hasPermission\('schedule:read'\)\) return;/);
+  assert.match(ui, /credentials: 'same-origin'/);
+  assert.doesNotMatch(ui, /localStorage\.setItem\([^\n]*(?:phone|token)/i);
+});
+
+test('UI syntax is valid JavaScript', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  execFileSync(process.execPath, ['--check', fileURLToPath(new URL('../client-sdk/phab-scheduling-admin.js', import.meta.url))]);
+});
+
