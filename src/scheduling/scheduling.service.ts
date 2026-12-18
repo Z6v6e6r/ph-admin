@@ -10,7 +10,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { hasAdminPermission, getStationScopeForPermission } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
-import { SCHEDULING_STORE, SchedulingStore } from './scheduling.store';
+import { SCHEDULING_STORE, ScheduleCommitResult, SchedulingStore } from './scheduling.store';
 import {
   SCHEDULE_OCCURRENCE_TYPES,
   SCHEDULE_PAYMENT_STATUSES,
@@ -372,30 +372,40 @@ export class SchedulingService implements OnModuleDestroy {
     return { hash, key };
   }
 
-  private async saveIdempotency(
-    user: RequestUser,
+  private idempotencyReplay(existing: ScheduleIdempotencyRecord, hash: string): unknown {
+    if (existing.requestHash !== hash) {
+      throw new ConflictException({
+        code: 'IDEMPOTENCY_KEY_REUSED',
+        message: 'Idempotency-Key уже использован для другой команды'
+      });
+    }
+    return existing.result;
+  }
+
+  private buildIdempotencyRecord(
+    actorId: string,
     key: string,
     hash: string,
-    result: unknown
-  ): Promise<unknown> {
-    const record: ScheduleIdempotencyRecord = {
-      actorId: user.id,
-      key,
-      requestHash: hash,
-      result,
-      createdAt: new Date().toISOString()
-    };
-    const saved = await this.store.saveIdempotency(record);
-    if (!saved.inserted && saved.existing) {
-      if (saved.existing.requestHash !== hash) {
-        throw new ConflictException({
-          code: 'IDEMPOTENCY_KEY_REUSED',
-          message: 'Idempotency-Key уже использован для другой команды'
-        });
-      }
-      return saved.existing.result;
+    result: unknown,
+    createdAt: string
+  ): ScheduleIdempotencyRecord {
+    return { actorId, key, requestHash: hash, result, createdAt };
+  }
+
+  private async finishCommit(
+    outcome: ScheduleCommitResult,
+    hash: string
+  ): Promise<ScheduleOccurrenceView> {
+    if (outcome.status === 'version_conflict') {
+      throw new ConflictException({
+        code: 'SCHEDULE_VERSION_CONFLICT',
+        message: 'Событие уже изменено другим сотрудником'
+      });
     }
-    return result;
+    if (outcome.status === 'replayed') {
+      return this.idempotencyReplay(outcome.existing, hash) as ScheduleOccurrenceView;
+    }
+    return outcome.result as ScheduleOccurrenceView;
   }
 
   private normalizeOccurrence(
@@ -540,30 +550,49 @@ export class SchedulingService implements OnModuleDestroy {
       }
       this.assertStationPermission(user, stationId, 'schedule:write');
       const normalized = this.normalizeOccurrence(stationId, input, null);
-      await this.assertNoConflict(
-        stationId,
-        normalized.date,
-        normalized.courtId,
-        normalized.startMinute,
-        normalized.durationMinutes
-      );
-      const now = new Date().toISOString();
-      const occurrence: ScheduleOccurrence = {
-        ...normalized,
-        id: randomUUID(),
-        status: 'CONFIRMED',
-        cancellationReason: null,
-        source: 'CUP',
-        version: 1,
-        createdAt: now,
-        updatedAt: now,
-        createdBy: user.id,
-        updatedBy: user.id
-      };
-      await this.store.insert(occurrence);
-      await this.store.appendEvent(this.buildEvent(occurrence, 'CREATED', user.id, now, 'Создано событие', null, occurrence));
-      const view = toView(occurrence);
-      return (await this.saveIdempotency(user, idem.key, idem.hash, view)) as ScheduleOccurrenceView;
+      return this.store.withDayLocks([stationId + ':' + normalized.date], async () => {
+        const existing = await this.store.findIdempotency(user.id, idem.key);
+        if (existing) return this.idempotencyReplay(existing, idem.hash) as ScheduleOccurrenceView;
+        await this.assertNoConflict(
+          stationId,
+          normalized.date,
+          normalized.courtId,
+          normalized.startMinute,
+          normalized.durationMinutes
+        );
+        const now = new Date().toISOString();
+        const occurrence: ScheduleOccurrence = {
+          ...normalized,
+          id: randomUUID(),
+          status: 'CONFIRMED',
+          cancellationReason: null,
+          source: 'CUP',
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+          createdBy: user.id,
+          updatedBy: user.id
+        };
+        const view = toView(occurrence);
+        const event = this.buildEvent(
+          occurrence,
+          'CREATED',
+          user.id,
+          now,
+          'Создано событие',
+          null,
+          occurrence
+        );
+        const outcome = await this.store.commit({
+          actorId: user.id,
+          key: idem.key,
+          requestHash: idem.hash,
+          write: { kind: 'insert', occurrence },
+          event,
+          idempotency: this.buildIdempotencyRecord(user.id, idem.key, idem.hash, view, now)
+        });
+        return this.finishCommit(outcome, idem.hash);
+      });
     });
   }
 
@@ -577,55 +606,79 @@ export class SchedulingService implements OnModuleDestroy {
     return this.exclusive(async () => {
       const idem = await this.requireIdempotency(user, idempotencyKey, 'update:' + id, { id, input });
       if ('replay' in idem) return idem.replay as ScheduleOccurrenceView;
-      const current = await this.store.getById(id);
-      if (!current) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
-      this.assertStationPermission(user, current.stationId, 'schedule:write');
-      if (current.status === 'CANCELLED') {
+      const initial = await this.store.getById(id);
+      if (!initial) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
+      this.assertStationPermission(user, initial.stationId, 'schedule:write');
+      if (initial.status === 'CANCELLED') {
         throw new ConflictException({ code: 'SCHEDULE_OCCURRENCE_CANCELLED', message: 'Отменённое событие нельзя изменить' });
       }
-      if (!Number.isInteger(input.expectedVersion) || input.expectedVersion !== current.version) {
-        throw new ConflictException({
-          code: 'SCHEDULE_VERSION_CONFLICT',
-          message: 'Событие уже изменено другим сотрудником',
-          currentVersion: current.version
+      const targetDate = input.date !== undefined ? assertDate(String(input.date)) : initial.date;
+      const lockKeys = [initial.stationId + ':' + initial.date];
+      if (targetDate !== initial.date) lockKeys.push(initial.stationId + ':' + targetDate);
+      return this.store.withDayLocks(lockKeys, async () => {
+        const existing = await this.store.findIdempotency(user.id, idem.key);
+        if (existing) return this.idempotencyReplay(existing, idem.hash) as ScheduleOccurrenceView;
+        const current = await this.store.getById(id);
+        if (!current) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
+        this.assertStationPermission(user, current.stationId, 'schedule:write');
+        if (current.status === 'CANCELLED') {
+          throw new ConflictException({ code: 'SCHEDULE_OCCURRENCE_CANCELLED', message: 'Отменённое событие нельзя изменить' });
+        }
+        if (!Number.isInteger(input.expectedVersion) || input.expectedVersion !== current.version) {
+          throw new ConflictException({
+            code: 'SCHEDULE_VERSION_CONFLICT',
+            message: 'Событие уже изменено другим сотрудником',
+            currentVersion: current.version
+          });
+        }
+        const normalized = this.normalizeOccurrence(current.stationId, input, current);
+        await this.assertNoConflict(
+          current.stationId,
+          normalized.date,
+          normalized.courtId,
+          normalized.startMinute,
+          normalized.durationMinutes,
+          current.id
+        );
+        const now = new Date().toISOString();
+        const next: ScheduleOccurrence = {
+          ...current,
+          ...normalized,
+          version: current.version + 1,
+          updatedAt: now,
+          updatedBy: user.id
+        };
+        const moved =
+          current.date !== next.date ||
+          current.courtId !== next.courtId ||
+          current.startMinute !== next.startMinute ||
+          current.durationMinutes !== next.durationMinutes;
+        const eventType: ScheduleEventType = moved ? 'MOVED' : 'UPDATED';
+        const view = toView(next);
+        const event = this.buildEvent(
+          next,
+          eventType,
+          user.id,
+          now,
+          moved ? 'Событие перенесено' : 'Событие изменено',
+          current,
+          next
+        );
+        const outcome = await this.store.commit({
+          actorId: user.id,
+          key: idem.key,
+          requestHash: idem.hash,
+          write: {
+            kind: 'replace',
+            id: current.id,
+            expectedVersion: current.version,
+            next
+          },
+          event,
+          idempotency: this.buildIdempotencyRecord(user.id, idem.key, idem.hash, view, now)
         });
-      }
-      const normalized = this.normalizeOccurrence(current.stationId, input, current);
-      await this.assertNoConflict(
-        current.stationId,
-        normalized.date,
-        normalized.courtId,
-        normalized.startMinute,
-        normalized.durationMinutes,
-        current.id
-      );
-      const now = new Date().toISOString();
-      const next: ScheduleOccurrence = {
-        ...current,
-        ...normalized,
-        version: current.version + 1,
-        updatedAt: now,
-        updatedBy: user.id
-      };
-      const replaced = await this.store.replaceWithVersion(current.id, current.version, next);
-      if (!replaced) {
-        throw new ConflictException({
-          code: 'SCHEDULE_VERSION_CONFLICT',
-          message: 'Событие уже изменено другим сотрудником',
-          currentVersion: current.version
-        });
-      }
-      const moved =
-        current.date !== next.date ||
-        current.courtId !== next.courtId ||
-        current.startMinute !== next.startMinute ||
-        current.durationMinutes !== next.durationMinutes;
-      const eventType: ScheduleEventType = moved ? 'MOVED' : 'UPDATED';
-      await this.store.appendEvent(
-        this.buildEvent(next, eventType, user.id, now, moved ? 'Событие перенесено' : 'Событие изменено', current, next)
-      );
-      const view = toView(next);
-      return (await this.saveIdempotency(user, idem.key, idem.hash, view)) as ScheduleOccurrenceView;
+        return this.finishCommit(outcome, idem.hash);
+      });
     });
   }
 
@@ -639,41 +692,69 @@ export class SchedulingService implements OnModuleDestroy {
     return this.exclusive(async () => {
       const idem = await this.requireIdempotency(user, idempotencyKey, 'cancel:' + id, { id, input });
       if ('replay' in idem) return idem.replay as ScheduleOccurrenceView;
-      const current = await this.store.getById(id);
-      if (!current) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
-      this.assertStationPermission(user, current.stationId, 'schedule:cancel');
-      if (!Number.isInteger(input.expectedVersion) || input.expectedVersion !== current.version) {
-        throw new ConflictException({
-          code: 'SCHEDULE_VERSION_CONFLICT',
-          message: 'Событие уже изменено другим сотрудником',
-          currentVersion: current.version
+      const initial = await this.store.getById(id);
+      if (!initial) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
+      this.assertStationPermission(user, initial.stationId, 'schedule:cancel');
+      return this.store.withDayLocks([initial.stationId + ':' + initial.date], async () => {
+        const existing = await this.store.findIdempotency(user.id, idem.key);
+        if (existing) return this.idempotencyReplay(existing, idem.hash) as ScheduleOccurrenceView;
+        const current = await this.store.getById(id);
+        if (!current) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
+        this.assertStationPermission(user, current.stationId, 'schedule:cancel');
+        if (!Number.isInteger(input.expectedVersion) || input.expectedVersion !== current.version) {
+          throw new ConflictException({
+            code: 'SCHEDULE_VERSION_CONFLICT',
+            message: 'Событие уже изменено другим сотрудником',
+            currentVersion: current.version
+          });
+        }
+        const now = new Date().toISOString();
+        if (current.status === 'CANCELLED') {
+          const view = toView(current);
+          const outcome = await this.store.commit({
+            actorId: user.id,
+            key: idem.key,
+            requestHash: idem.hash,
+            write: { kind: 'none' },
+            event: null,
+            idempotency: this.buildIdempotencyRecord(user.id, idem.key, idem.hash, view, now)
+          });
+          return this.finishCommit(outcome, idem.hash);
+        }
+        const reason = String(input.reason ?? '').trim();
+        const next: ScheduleOccurrence = {
+          ...current,
+          status: 'CANCELLED',
+          cancellationReason: reason ? reason.slice(0, 500) : null,
+          version: current.version + 1,
+          updatedAt: now,
+          updatedBy: user.id
+        };
+        const view = toView(next);
+        const event = this.buildEvent(
+          next,
+          'CANCELLED',
+          user.id,
+          now,
+          'Событие отменено',
+          current,
+          next
+        );
+        const outcome = await this.store.commit({
+          actorId: user.id,
+          key: idem.key,
+          requestHash: idem.hash,
+          write: {
+            kind: 'replace',
+            id: current.id,
+            expectedVersion: current.version,
+            next
+          },
+          event,
+          idempotency: this.buildIdempotencyRecord(user.id, idem.key, idem.hash, view, now)
         });
-      }
-      if (current.status === 'CANCELLED') {
-        const view = toView(current);
-        return (await this.saveIdempotency(user, idem.key, idem.hash, view)) as ScheduleOccurrenceView;
-      }
-      const now = new Date().toISOString();
-      const reason = String(input.reason ?? '').trim();
-      const next: ScheduleOccurrence = {
-        ...current,
-        status: 'CANCELLED',
-        cancellationReason: reason ? reason.slice(0, 500) : null,
-        version: current.version + 1,
-        updatedAt: now,
-        updatedBy: user.id
-      };
-      const replaced = await this.store.replaceWithVersion(current.id, current.version, next);
-      if (!replaced) {
-        throw new ConflictException({
-          code: 'SCHEDULE_VERSION_CONFLICT',
-          message: 'Событие уже изменено другим сотрудником',
-          currentVersion: current.version
-        });
-      }
-      await this.store.appendEvent(this.buildEvent(next, 'CANCELLED', user.id, now, 'Событие отменено', current, next));
-      const view = toView(next);
-      return (await this.saveIdempotency(user, idem.key, idem.hash, view)) as ScheduleOccurrenceView;
+        return this.finishCommit(outcome, idem.hash);
+      });
     });
   }
 

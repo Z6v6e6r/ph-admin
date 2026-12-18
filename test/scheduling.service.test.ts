@@ -1,5 +1,5 @@
 import * as assert from 'node:assert/strict';
-import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import { ServiceUnavailableException } from '@nestjs/common';
 import { SchedulingService } from '../src/scheduling/scheduling.service';
 import { MemorySchedulingStore } from '../src/scheduling/scheduling.store';
 import { RequestUser } from '../src/common/rbac/request-user.interface';
@@ -195,13 +195,94 @@ async function main(): Promise<void> {
     'SCHEDULE_TITLE_INVALID'
   );
 
-  // Sanity: valid exceptions carry HTTP statuses expected by the admin panel.
-  await assert.rejects(
-    () => service.create(createInput({ courtId: 'court-5' }), stationAdmin, 'station-forbidden-2'),
-    (error: unknown) => error instanceof ForbiddenException || error instanceof Error
+  const adminScopedOccurrence = await service.create(
+    createInput({ courtId: 'court-5', startMinute: 900, title: 'Scope check' }),
+    admin,
+    'scope-create'
   );
-  assert.ok(new ConflictException({ code: 'x', message: 'x' }));
-  assert.ok(new BadRequestException({ code: 'x', message: 'x' }));
+  await expectCode(
+    () => service.update(adminScopedOccurrence.id, { expectedVersion: 1, title: 'Нет доступа' }, stationAdmin, 'scope-update'),
+    'SCHEDULE_STATION_FORBIDDEN'
+  );
+  await expectCode(
+    () => service.cancel(adminScopedOccurrence.id, { expectedVersion: 1 }, stationAdmin, 'scope-cancel'),
+    'SCHEDULE_STATION_FORBIDDEN'
+  );
+  await expectCode(
+    () => service.listEvents(adminScopedOccurrence.id, stationAdmin),
+    'SCHEDULE_STATION_FORBIDDEN'
+  );
+
+  const idemOccurrence = await service.create(
+    createInput({ courtId: 'court-6', startMinute: 960, title: 'Idem base' }),
+    admin,
+    'idem-base'
+  );
+  const updatedOnce = await service.update(
+    idemOccurrence.id,
+    { expectedVersion: 1, title: 'Idem update' },
+    admin,
+    'idem-update-key'
+  );
+  const updatedReplay = await service.update(
+    idemOccurrence.id,
+    { expectedVersion: 1, title: 'Idem update' },
+    admin,
+    'idem-update-key'
+  );
+  assert.equal(updatedReplay.version, updatedOnce.version);
+  assert.equal(updatedOnce.version, 2);
+  const cancelledOnce = await service.cancel(
+    idemOccurrence.id,
+    { expectedVersion: 2, reason: 'Idem cancel' },
+    admin,
+    'idem-cancel-key'
+  );
+  const cancelledReplay = await service.cancel(
+    idemOccurrence.id,
+    { expectedVersion: 2, reason: 'Idem cancel' },
+    admin,
+    'idem-cancel-key'
+  );
+  assert.equal(cancelledReplay.version, cancelledOnce.version);
+  assert.equal(cancelledOnce.status, 'CANCELLED');
+
+  // Two service instances sharing the same store must still serialize the same station/day.
+  const sharedStore = new MemorySchedulingStore();
+  const serviceA = new SchedulingService(sharedStore);
+  const serviceB = new SchedulingService(sharedStore);
+  const crossInstanceRace = await Promise.allSettled([
+    serviceA.create(createInput({ courtId: 'court-6', startMinute: 1080, title: 'Инстанс A' }), admin, 'cross-a'),
+    serviceB.create(createInput({ courtId: 'court-6', startMinute: 1080, title: 'Инстанс B' }), admin, 'cross-b')
+  ]);
+  assert.equal(crossInstanceRace.filter((item) => item.status === 'fulfilled').length, 1);
+  const crossRejected = crossInstanceRace.find((item) => item.status === 'rejected') as PromiseRejectedResult;
+  assert.equal(
+    (crossRejected.reason as { getResponse?: () => { code?: string } }).getResponse?.().code,
+    'SCHEDULE_RESOURCE_CONFLICT'
+  );
+
+  // A failed atomic commit must not leave an occurrence behind; the same key is retryable.
+  const failingStore = new MemorySchedulingStore();
+  const originalCommit = failingStore.commit.bind(failingStore);
+  let failCommit = true;
+  failingStore.commit = async (input) => {
+    if (failCommit) {
+      failCommit = false;
+      throw new ServiceUnavailableException({
+        code: 'SCHEDULING_PERSISTENCE_UNAVAILABLE',
+        message: 'storage down'
+      });
+    }
+    return originalCommit(input);
+  };
+  const failingService = new SchedulingService(failingStore);
+  const failedInput = createInput({ courtId: 'court-5', startMinute: 1080, title: 'Сбой записи' });
+  await expectCode(() => failingService.create(failedInput, admin, 'fail-key'), 'SCHEDULING_PERSISTENCE_UNAVAILABLE');
+  const afterFailure = await failingService.getDay(admin, 'Terehovo', '2026-12-19');
+  assert.equal(afterFailure.occurrences.some((item) => item.title === 'Сбой записи'), false);
+  const retried = await failingService.create(failedInput, admin, 'fail-key');
+  assert.equal(retried.title, 'Сбой записи');
 
   console.log('scheduling.service: ok');
 }

@@ -1,5 +1,6 @@
 import { ServiceUnavailableException } from '@nestjs/common';
-import { Collection, Db, MongoClient, MongoServerError } from 'mongodb';
+import { randomUUID } from 'node:crypto';
+import { Collection, Db, MongoClient, MongoServerError, TransactionOptions } from 'mongodb';
 import {
   ScheduleEvent,
   ScheduleIdempotencyRecord,
@@ -8,17 +9,32 @@ import {
 
 export const SCHEDULING_STORE = Symbol('SCHEDULING_STORE');
 
+export type ScheduleOccurrenceWrite =
+  | { kind: 'insert'; occurrence: ScheduleOccurrence }
+  | { kind: 'replace'; id: string; expectedVersion: number; next: ScheduleOccurrence }
+  | { kind: 'none' };
+
+export interface ScheduleCommitInput {
+  actorId: string;
+  key: string;
+  requestHash: string;
+  write: ScheduleOccurrenceWrite;
+  event: ScheduleEvent | null;
+  idempotency: ScheduleIdempotencyRecord;
+}
+
+export type ScheduleCommitResult =
+  | { status: 'committed'; result: unknown }
+  | { status: 'replayed'; existing: ScheduleIdempotencyRecord }
+  | { status: 'version_conflict' };
+
 export interface SchedulingStore {
   listByDay(stationId: string, date: string): Promise<ScheduleOccurrence[]>;
   getById(id: string): Promise<ScheduleOccurrence | null>;
-  insert(occurrence: ScheduleOccurrence): Promise<void>;
-  replaceWithVersion(id: string, expectedVersion: number, next: ScheduleOccurrence): Promise<boolean>;
-  appendEvent(event: ScheduleEvent): Promise<void>;
   listEvents(occurrenceId: string): Promise<ScheduleEvent[]>;
   findIdempotency(actorId: string, key: string): Promise<ScheduleIdempotencyRecord | null>;
-  saveIdempotency(
-    record: ScheduleIdempotencyRecord
-  ): Promise<{ inserted: boolean; existing?: ScheduleIdempotencyRecord }>;
+  commit(input: ScheduleCommitInput): Promise<ScheduleCommitResult>;
+  withDayLocks<T>(keys: string[], fn: () => Promise<T>): Promise<T>;
   close?(): Promise<void>;
 }
 
@@ -26,10 +42,18 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function stripId<T extends Record<string, unknown>>(value: T | null): ScheduleIdempotencyRecord | null {
+  if (!value) return null;
+  const copy = { ...value } as Record<string, unknown>;
+  delete copy._id;
+  return copy as unknown as ScheduleIdempotencyRecord;
+}
+
 export class MemorySchedulingStore implements SchedulingStore {
   private readonly occurrences = new Map<string, ScheduleOccurrence>();
   private readonly events = new Map<string, ScheduleEvent[]>();
   private readonly idempotency = new Map<string, ScheduleIdempotencyRecord>();
+  private lockQueue: Promise<void> = Promise.resolve();
 
   async listByDay(stationId: string, date: string): Promise<ScheduleOccurrence[]> {
     return Array.from(this.occurrences.values())
@@ -43,28 +67,6 @@ export class MemorySchedulingStore implements SchedulingStore {
     return found ? clone(found) : null;
   }
 
-  async insert(occurrence: ScheduleOccurrence): Promise<void> {
-    if (this.occurrences.has(occurrence.id)) throw new Error('SCHEDULE_OCCURRENCE_DUPLICATE');
-    this.occurrences.set(occurrence.id, clone(occurrence));
-  }
-
-  async replaceWithVersion(
-    id: string,
-    expectedVersion: number,
-    next: ScheduleOccurrence
-  ): Promise<boolean> {
-    const current = this.occurrences.get(id);
-    if (!current || current.version !== expectedVersion) return false;
-    this.occurrences.set(id, clone(next));
-    return true;
-  }
-
-  async appendEvent(event: ScheduleEvent): Promise<void> {
-    const list = this.events.get(event.occurrenceId) ?? [];
-    list.push(clone(event));
-    this.events.set(event.occurrenceId, list);
-  }
-
   async listEvents(occurrenceId: string): Promise<ScheduleEvent[]> {
     return (this.events.get(occurrenceId) ?? []).slice().sort((a, b) => a.at.localeCompare(b.at));
   }
@@ -74,14 +76,47 @@ export class MemorySchedulingStore implements SchedulingStore {
     return found ? clone(found) : null;
   }
 
-  async saveIdempotency(
-    record: ScheduleIdempotencyRecord
-  ): Promise<{ inserted: boolean; existing?: ScheduleIdempotencyRecord }> {
-    const key = record.actorId + ':' + record.key;
+  async commit(input: ScheduleCommitInput): Promise<ScheduleCommitResult> {
+    const key = input.actorId + ':' + input.key;
     const existing = this.idempotency.get(key);
-    if (existing) return { inserted: false, existing: clone(existing) };
-    this.idempotency.set(key, clone(record));
-    return { inserted: true };
+    if (existing) return { status: 'replayed', existing: clone(existing) };
+    if (input.write.kind === 'insert') {
+      if (this.occurrences.has(input.write.occurrence.id)) {
+        throw new Error('SCHEDULE_OCCURRENCE_DUPLICATE');
+      }
+    }
+    if (input.write.kind === 'replace') {
+      const current = this.occurrences.get(input.write.id);
+      if (!current || current.version !== input.write.expectedVersion) {
+        return { status: 'version_conflict' };
+      }
+    }
+    if (input.write.kind === 'insert') {
+      this.occurrences.set(input.write.occurrence.id, clone(input.write.occurrence));
+    } else if (input.write.kind === 'replace') {
+      this.occurrences.set(input.write.id, clone(input.write.next));
+    }
+    if (input.event) {
+      const list = this.events.get(input.event.occurrenceId) ?? [];
+      list.push(clone(input.event));
+      this.events.set(input.event.occurrenceId, list);
+    }
+    this.idempotency.set(key, clone(input.idempotency));
+    return { status: 'committed', result: input.idempotency.result };
+  }
+
+  async withDayLocks<T>(_keys: string[], fn: () => Promise<T>): Promise<T> {
+    const previous = this.lockQueue;
+    let release!: () => void;
+    this.lockQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
   }
 }
 
@@ -101,18 +136,6 @@ export class UnavailableSchedulingStore implements SchedulingStore {
     return this.unavailable();
   }
 
-  async insert(): Promise<void> {
-    return this.unavailable();
-  }
-
-  async replaceWithVersion(): Promise<boolean> {
-    return this.unavailable();
-  }
-
-  async appendEvent(): Promise<void> {
-    return this.unavailable();
-  }
-
   async listEvents(): Promise<ScheduleEvent[]> {
     return this.unavailable();
   }
@@ -121,7 +144,11 @@ export class UnavailableSchedulingStore implements SchedulingStore {
     return this.unavailable();
   }
 
-  async saveIdempotency(): Promise<{ inserted: boolean; existing?: ScheduleIdempotencyRecord }> {
+  async commit(): Promise<ScheduleCommitResult> {
+    return this.unavailable();
+  }
+
+  async withDayLocks<T>(): Promise<T> {
     return this.unavailable();
   }
 }
@@ -145,6 +172,22 @@ export class MongoSchedulingStore implements SchedulingStore {
     return String(process.env[envName] ?? fallback).trim() || fallback;
   }
 
+  private storageError(): ServiceUnavailableException {
+    return new ServiceUnavailableException({
+      code: 'SCHEDULING_PERSISTENCE_UNAVAILABLE',
+      message: 'Хранилище расписания временно недоступно'
+    });
+  }
+
+  private async guard<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw this.storageError();
+    }
+  }
+
   private async getDb(): Promise<Db> {
     if (this.db) return this.db;
     if (!this.uri) {
@@ -162,10 +205,7 @@ export class MongoSchedulingStore implements SchedulingStore {
     } catch (error) {
       this.connecting = undefined;
       if (error instanceof ServiceUnavailableException) throw error;
-      throw new ServiceUnavailableException({
-        code: 'SCHEDULING_PERSISTENCE_UNAVAILABLE',
-        message: 'Не удалось подключиться к хранилищу расписания'
-      });
+      throw this.storageError();
     }
   }
 
@@ -179,97 +219,198 @@ export class MongoSchedulingStore implements SchedulingStore {
     return client.db(this.dbName);
   }
 
-  private occurrences(): Promise<Collection<Record<string, unknown>>> {
-    return this.getDb().then((db) =>
-      db.collection<Record<string, unknown>>(
-        this.collectionName('SCHEDULING_OCCURRENCES_COLLECTION', 'cup_schedule_occurrences')
-      )
+  private async requireClient(): Promise<MongoClient> {
+    await this.getDb();
+    if (!this.client) throw this.storageError();
+    return this.client;
+  }
+
+  private async occurrences(): Promise<Collection<Record<string, unknown>>> {
+    const db = await this.getDb();
+    return db.collection<Record<string, unknown>>(
+      this.collectionName('SCHEDULING_OCCURRENCES_COLLECTION', 'cup_schedule_occurrences')
     );
   }
 
-  private events(): Promise<Collection<Record<string, unknown>>> {
-    return this.getDb().then((db) =>
-      db.collection<Record<string, unknown>>(
-        this.collectionName('SCHEDULING_EVENTS_COLLECTION', 'cup_schedule_events')
-      )
+  private async events(): Promise<Collection<Record<string, unknown>>> {
+    const db = await this.getDb();
+    return db.collection<Record<string, unknown>>(
+      this.collectionName('SCHEDULING_EVENTS_COLLECTION', 'cup_schedule_events')
     );
   }
 
-  private idempotency(): Promise<Collection<Record<string, unknown>>> {
-    return this.getDb().then((db) =>
-      db.collection<Record<string, unknown>>(
-        this.collectionName('SCHEDULING_IDEMPOTENCY_COLLECTION', 'cup_schedule_idempotency')
-      )
+  private async idempotency(): Promise<Collection<Record<string, unknown>>> {
+    const db = await this.getDb();
+    return db.collection<Record<string, unknown>>(
+      this.collectionName('SCHEDULING_IDEMPOTENCY_COLLECTION', 'cup_schedule_idempotency')
+    );
+  }
+
+  private async locks(): Promise<Collection<Record<string, unknown>>> {
+    const db = await this.getDb();
+    return db.collection<Record<string, unknown>>(
+      this.collectionName('SCHEDULING_LOCKS_COLLECTION', 'cup_schedule_locks')
     );
   }
 
   async listByDay(stationId: string, date: string): Promise<ScheduleOccurrence[]> {
-    const collection = await this.occurrences();
-    const rows = await collection
-      .find({ stationId, date }, { projection: { _id: 0 } })
-      .sort({ courtId: 1, startMinute: 1 })
-      .toArray();
-    return rows as unknown as ScheduleOccurrence[];
+    return this.guard(async () => {
+      const collection = await this.occurrences();
+      const rows = await collection
+        .find({ stationId, date }, { projection: { _id: 0 } })
+        .sort({ courtId: 1, startMinute: 1 })
+        .toArray();
+      return rows as unknown as ScheduleOccurrence[];
+    });
   }
 
   async getById(id: string): Promise<ScheduleOccurrence | null> {
-    const collection = await this.occurrences();
-    const row = await collection.findOne({ _id: id as never }, { projection: { _id: 0 } });
-    return (row as unknown as ScheduleOccurrence) ?? null;
-  }
-
-  async insert(occurrence: ScheduleOccurrence): Promise<void> {
-    const collection = await this.occurrences();
-    await collection.insertOne({ ...occurrence, _id: occurrence.id as never });
-  }
-
-  async replaceWithVersion(
-    id: string,
-    expectedVersion: number,
-    next: ScheduleOccurrence
-  ): Promise<boolean> {
-    const collection = await this.occurrences();
-    const result = await collection.updateOne(
-      { _id: id as never, version: expectedVersion },
-      { $set: { ...next } }
-    );
-    return result.modifiedCount === 1;
-  }
-
-  async appendEvent(event: ScheduleEvent): Promise<void> {
-    const collection = await this.events();
-    await collection.insertOne({ ...event, _id: event.id as never });
+    return this.guard(async () => {
+      const collection = await this.occurrences();
+      const row = await collection.findOne({ _id: id as never }, { projection: { _id: 0 } });
+      return (row as unknown as ScheduleOccurrence) ?? null;
+    });
   }
 
   async listEvents(occurrenceId: string): Promise<ScheduleEvent[]> {
-    const collection = await this.events();
-    const rows = await collection
-      .find({ occurrenceId }, { projection: { _id: 0 } })
-      .sort({ at: 1, id: 1 })
-      .toArray();
-    return rows as unknown as ScheduleEvent[];
+    return this.guard(async () => {
+      const collection = await this.events();
+      const rows = await collection
+        .find({ occurrenceId }, { projection: { _id: 0 } })
+        .sort({ at: 1, id: 1 })
+        .toArray();
+      return rows as unknown as ScheduleEvent[];
+    });
   }
 
   async findIdempotency(actorId: string, key: string): Promise<ScheduleIdempotencyRecord | null> {
-    const collection = await this.idempotency();
-    const row = await collection.findOne(
-      { actorId, key },
-      { projection: { _id: 0 } }
-    );
-    return (row as unknown as ScheduleIdempotencyRecord) ?? null;
+    return this.guard(async () => {
+      const collection = await this.idempotency();
+      const row = await collection.findOne(
+        { _id: (actorId + ':' + key) as never },
+        { projection: { _id: 0 } }
+      );
+      return (row as unknown as ScheduleIdempotencyRecord) ?? null;
+    });
   }
 
-  async saveIdempotency(
-    record: ScheduleIdempotencyRecord
-  ): Promise<{ inserted: boolean; existing?: ScheduleIdempotencyRecord }> {
-    const collection = await this.idempotency();
+  async commit(input: ScheduleCommitInput): Promise<ScheduleCommitResult> {
+    return this.guard(async () => {
+      const client = await this.requireClient();
+      const session = client.startSession();
+      const options: TransactionOptions = {
+        readConcern: { level: 'snapshot' },
+        writeConcern: { w: 'majority' }
+      };
+      try {
+        const outcome = await session.withTransaction(async (): Promise<ScheduleCommitResult> => {
+          const idempotencyCollection = await this.idempotency();
+          const idempotencyId = (input.actorId + ':' + input.key) as never;
+          const existing = await idempotencyCollection.findOne(
+            { _id: idempotencyId },
+            { session }
+          );
+          if (existing) {
+            return { status: 'replayed', existing: stripId(existing) as ScheduleIdempotencyRecord };
+          }
+          const occurrencesCollection = await this.occurrences();
+          if (input.write.kind === 'insert') {
+            await occurrencesCollection.insertOne(
+              { ...input.write.occurrence, _id: input.write.occurrence.id as never },
+              { session }
+            );
+          } else if (input.write.kind === 'replace') {
+            const result = await occurrencesCollection.updateOne(
+              {
+                _id: input.write.id as never,
+                version: input.write.expectedVersion
+              },
+              { $set: { ...input.write.next } },
+              { session }
+            );
+            if (result.modifiedCount !== 1) return { status: 'version_conflict' };
+          }
+          if (input.event) {
+            const eventsCollection = await this.events();
+            await eventsCollection.insertOne(
+              { ...input.event, _id: input.event.id as never },
+              { session }
+            );
+          }
+          await idempotencyCollection.insertOne(
+            { ...input.idempotency, _id: idempotencyId },
+            { session }
+          );
+          return { status: 'committed', result: input.idempotency.result };
+        }, options);
+        return outcome;
+      } catch (error) {
+        if (error instanceof MongoServerError && error.code === 11000) {
+          const existing = await this.findIdempotency(input.actorId, input.key).catch(() => null);
+          if (existing) return { status: 'replayed', existing };
+        }
+        throw error;
+      } finally {
+        await session.endSession().catch(() => undefined);
+      }
+    });
+  }
+
+  async withDayLocks<T>(keys: string[], fn: () => Promise<T>): Promise<T> {
+    const uniqueKeys = Array.from(new Set(keys.filter(Boolean))).sort();
+    let lockCollection: Collection<Record<string, unknown>>;
     try {
-      await collection.insertOne({ ...record, _id: (record.actorId + ':' + record.key) as never });
-      return { inserted: true };
+      lockCollection = await this.locks();
     } catch (error) {
-      if (!(error instanceof MongoServerError) || error.code !== 11000) throw error;
-      const existing = await this.findIdempotency(record.actorId, record.key);
-      return { inserted: false, existing: existing ?? undefined };
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw this.storageError();
+    }
+    const owner = randomUUID();
+    const acquired: string[] = [];
+    const deadline = Date.now() + 5000;
+    try {
+      for (const key of uniqueKeys) {
+        let acquiredKey = false;
+        while (!acquiredKey) {
+          const now = new Date();
+          try {
+            const result = await lockCollection.findOneAndUpdate(
+              {
+                _id: key as never,
+                $or: [{ expiresAt: { $lte: now } }, { owner }]
+              },
+              {
+                $set: {
+                  owner,
+                  expiresAt: new Date(now.getTime() + 15000)
+                }
+              },
+              { upsert: true, returnDocument: 'after' }
+            );
+            if (result) acquiredKey = true;
+          } catch (error) {
+            if (!(error instanceof MongoServerError) || error.code !== 11000) {
+              if (error instanceof ServiceUnavailableException) throw error;
+              throw this.storageError();
+            }
+          }
+          if (!acquiredKey) {
+            if (Date.now() > deadline) {
+              throw new ServiceUnavailableException({
+                code: 'SCHEDULE_STORAGE_BUSY',
+                message: 'Расписание занято другой операцией, повторите позже'
+              });
+            }
+            await new Promise<void>((resolve) => setTimeout(resolve, 20));
+          }
+        }
+        acquired.push(key);
+      }
+      return await fn();
+    } finally {
+      for (const key of acquired) {
+        await lockCollection.deleteOne({ _id: key as never, owner }).catch(() => undefined);
+      }
     }
   }
 
@@ -284,12 +425,13 @@ export class MongoSchedulingStore implements SchedulingStore {
 
 export function createSchedulingStore(): SchedulingStore {
   const uri = String(process.env.SCHEDULING_MONGODB_URI ?? process.env.MONGODB_URI ?? '').trim();
+  const production = String(process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production';
   const forceMemory = ['1', 'true', 'yes'].includes(
     String(process.env.SCHEDULING_MEMORY_STORE ?? '').trim().toLowerCase()
   );
+  if (production) {
+    return uri ? new MongoSchedulingStore() : new UnavailableSchedulingStore();
+  }
   if (forceMemory) return new MemorySchedulingStore();
-  if (uri) return new MongoSchedulingStore();
-  const production = String(process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production';
-  return production ? new UnavailableSchedulingStore() : new MemorySchedulingStore();
+  return uri ? new MongoSchedulingStore() : new MemorySchedulingStore();
 }
-

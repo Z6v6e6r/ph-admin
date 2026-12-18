@@ -365,6 +365,8 @@
       historyError: '',
       pending: null,
       lastLoadedAt: 0,
+      loadToken: 0,
+      reloadQueued: false,
       toastTimer: null,
       observer: null,
       pollTimer: null,
@@ -905,6 +907,11 @@
       renderKpis();
     }
 
+    function isDefinitiveFailure(error) {
+      var status = Number(error && error.status);
+      return status >= 400 && status < 500 && status !== 408 && status !== 429;
+    }
+
     async function loadDay(options) {
       var opts = options || {};
       if (state.loading) {
@@ -912,13 +919,22 @@
         return;
       }
       state.loading = true;
+      state.reloadQueued = false;
+      var loadToken = ++state.loadToken;
+      var requestedDate = state.date;
+      var requestedStation = state.stationId;
       if (!opts.silent) state.error = '';
       renderStatusOnly();
       try {
         var params = new URLSearchParams();
-        if (state.date) params.set('date', state.date);
-        if (state.stationId) params.set('stationId', state.stationId);
+        if (requestedDate) params.set('date', requestedDate);
+        if (requestedStation) params.set('stationId', requestedStation);
         var data = await apiRequest('/admin/scheduling/day?' + params.toString(), { method: 'GET' });
+        if (loadToken !== state.loadToken) return;
+        if (state.date !== requestedDate || state.stationId !== requestedStation) {
+          state.reloadQueued = true;
+          return;
+        }
         state.loaded = true;
         state.error = '';
         state.stationId = data.stationId;
@@ -939,6 +955,11 @@
         }
         renderAll({ keepDrawer: state.drawer && ['create', 'edit', 'move', 'cancel'].indexOf(state.drawer.kind) >= 0 });
       } catch (error) {
+        if (loadToken !== state.loadToken) return;
+        if (state.date !== requestedDate || state.stationId !== requestedStation) {
+          state.reloadQueued = true;
+          return;
+        }
         state.error = error && error.message ? error.message : 'Ошибка загрузки расписания';
         renderStatusOnly();
         if (!state.loaded) {
@@ -1085,7 +1106,7 @@
         await loadDay({ silent: true });
       } catch (error) {
         state.saving = false;
-        if (error && error.status) clearPending();
+        if (isDefinitiveFailure(error)) clearPending();
         setFormError(form, error && error.message ? error.message : 'Не удалось создать событие');
         if (submit) { submit.disabled = false; submit.textContent = 'Создать' + (state.pending ? ' (повтор)' : ''); }
         if (error && (error.status === 409 || error.status === 400)) {
@@ -1139,7 +1160,7 @@
         await loadDay({ silent: true });
       } catch (error) {
         state.saving = false;
-        if (error && error.status) clearPending();
+        if (isDefinitiveFailure(error)) clearPending();
         setFormError(form, error && error.message ? error.message : 'Не удалось сохранить событие');
         if (submit) { submit.disabled = false; submit.textContent = 'Сохранить' + (state.pending ? ' (повтор)' : ''); }
         if (error && (error.status === 409 || error.status === 400)) {
@@ -1193,7 +1214,7 @@
         await loadDay({ silent: true });
       } catch (error) {
         state.saving = false;
-        if (error && error.status) clearPending();
+        if (isDefinitiveFailure(error)) clearPending();
         setFormError(form, error && error.message ? error.message : 'Не удалось перенести событие');
         if (submit) { submit.disabled = false; submit.textContent = 'Перенести' + (state.pending ? ' (повтор)' : ''); }
         if (error && (error.status === 409 || error.status === 400)) {
@@ -1235,7 +1256,7 @@
         await loadDay({ silent: true });
       } catch (error) {
         state.saving = false;
-        if (error && error.status) clearPending();
+        if (isDefinitiveFailure(error)) clearPending();
         setFormError(form, error && error.message ? error.message : 'Не удалось отменить событие');
         if (submit) { submit.disabled = false; submit.textContent = 'Подтвердить отмену' + (state.pending ? ' (повтор)' : ''); }
         if (error && (error.status === 409 || error.status === 400)) {
