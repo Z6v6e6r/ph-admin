@@ -17,6 +17,9 @@ import { exactProviderId, normalizeResidencyProviderFacts, providerObject, resid
 import type { TournamentMechanicsParticipant } from '../../tournaments/tournaments.types';
 import { VIVA_RESIDENT_DAY_SERVICE } from '../../tournaments/residency-7291-viva-evidence';
 
+// Identify server-side widget traffic consistently, including preview and the single dispatch.
+export const STOREFRONT_USER_AGENT = 'PadlHub-LK-Subscription-Checkout/1.0';
+
 type ResidencyAdminReader = (path: string) => Promise<Record<string, unknown>>;
 
 export type VivaClientCabinetStatus = 'FOUND' | 'NOT_FOUND' | 'DISABLED';
@@ -1291,7 +1294,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       redirect: 'error',
       cache: 'no-store',
       signal: AbortSignal.timeout(5500),
-      headers: { Authorization: auth, 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: { 'User-Agent': STOREFRONT_USER_AGENT, Authorization: auth, 'Content-Type': 'application/json', Accept: 'application/json' },
       ...(promoCode
         ? {
             body: JSON.stringify({
@@ -1364,7 +1367,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       redirect: 'error',
       cache: 'no-store',
       signal: AbortSignal.timeout(12000),
-      headers: { Authorization: auth, 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: { 'User-Agent': STOREFRONT_USER_AGENT, Authorization: auth, 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({
         clientPhone: '+' + phone,
         paymentMethod: 'WIDGET',
@@ -1387,6 +1390,15 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       throw Object.assign(new Error('STOREFRONT_WIDGET_UNAVAILABLE'), { status: response.status });
     if (response.url !== url || ![200, 201].includes(response.status)) return null;
     return (await response.json()) as { id?: unknown; transactionId?: unknown; uuid?: unknown };
+  }
+
+  /** Complete client-scoped evidence for a missing browser reference. Never infer a payable ID. */
+  async residencyInvoiceHistory(clientId: string, deadline: number) {
+    const read = await this.residencyAdminReader(deadline);
+    const transactions = await this.residencyPages(read, '/api/v1/clients/' + encodeURIComponent(clientId) + '/transactions',
+      { sort: 'createDate,desc' }, 100, 25, row => exactProviderId([row.id, row.uuid, row.transactionId, row.transactionUuid]));
+    const rights = await this.residencyOwnedSubscriptions(read, clientId);
+    return { transactions, rights };
   }
 
   async checkoutEvidence(id: string, deadline: number, actorId?: string) {

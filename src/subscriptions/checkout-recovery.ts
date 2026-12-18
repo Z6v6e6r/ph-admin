@@ -1,5 +1,5 @@
 import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
-import { directIntent, directInvoice, InvoiceJournal, unavailable } from './direct-invoice';
+import { directIntent, directInvoice, InvoiceJournal, MissingResidencyChecks, unavailable } from './direct-invoice';
 import { monthlyCheckout } from './monthly-checkout';
 import {
   Body,
@@ -26,7 +26,7 @@ import { getStationScopeForPermission } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
 import { SkipAdminMutationAudit } from '../common/observability/admin-audit.decorator';
 import { AuthPersistenceService } from '../auth/auth-persistence.service';
-import { VivaAdminService } from '../integrations/viva/viva-admin.service';
+import { STOREFRONT_USER_AGENT, VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { counter, evaluate, identify, Lookup, phone, products, uuid, validBody } from './checkout-policy';
 
 import { legacyRelease } from './legacy-checkout';
@@ -81,6 +81,7 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
   private discoveryCursor?: number;
   private loadedHistory = false;
   private readonly invoiceGovernor = new VivaRequestGovernorService();
+  private readonly missingChecks = new MissingResidencyChecks();
   private invoiceInflight = 0;
   private inflight = 0;
   private remaining = 0;
@@ -121,16 +122,20 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
   private async profile(authorization: string) {
     const url = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/profile';
     const response = await fetch(url, {
-      headers: { Authorization: authorization, Accept: 'application/json' },
+      headers: { Authorization: authorization, Accept: 'application/json', 'User-Agent': STOREFRONT_USER_AGENT },
       cache: 'no-store',
       redirect: 'error',
       signal: AbortSignal.timeout(4500),
     });
-    if (response.status !== 200 || response.url !== url) throw new UnauthorizedException();
-    const p = (await response.json()) as { id?: string; clientId?: string; phone?: string };
+    if (response.status !== 200 || response.url !== url) {
+      this.logger.warn('STOREFRONT_PROFILE_UNAVAILABLE HTTP ' + response.status);
+      throw new UnauthorizedException();
+    }
+    const p = (await response.json()) as { id?: string; clientId?: string; phone?: string; phoneNumber?: string; mobile?: string };
     const id = p.id ?? p.clientId,
       number = phone(p.phone);
-    if (!number || !uuid(id) || (p.clientId != null && p.clientId !== id)) throw new UnauthorizedException();
+    if (!number || !uuid(id) || (p.clientId != null && p.clientId !== id) ||
+        [p.phoneNumber, p.mobile].some(value => value != null && phone(value) !== number)) throw new UnauthorizedException();
     return { id, phone: number };
   }
 
@@ -148,14 +153,16 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     try {
       const actor = await this.profile(auth);
       const journal = this.db().collection<InvoiceJournal>('lk_storefront_invoice_v1');
-      if (input.action === 'lookup') return await directInvoice(journal, this.viva, actor, auth, input);
-      return await this.invoiceGovernor.run({
-        bucket: 'storefront-widget',
+      if (input.action === 'lookup' && !input.verifyMissing) return await directInvoice(journal, this.viva, actor, auth, input);
+      const result = await this.invoiceGovernor.run({
+        bucket: input.verifyMissing ? 'storefront-history' : 'storefront-widget',
         key: createHash('sha256').update(JSON.stringify([actor.id, input])).digest('hex'),
         priority: 'command',
         timeoutMs: 45000,
-        execute: () => directInvoice(journal, this.viva, actor, auth, input),
+        execute: () => directInvoice(journal, this.viva, actor, auth, input, this.missingChecks),
       });
+      if (input.verifyMissing && 'state' in result) this.logger.log('RESIDENCY_INVOICE_CHECK ' + result.state);
+      return result;
     } catch {
       this.logger.warn('STOREFRONT_INVOICE_UNAVAILABLE');
       return unavailable;
