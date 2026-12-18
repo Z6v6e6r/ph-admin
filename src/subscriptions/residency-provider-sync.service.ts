@@ -160,7 +160,8 @@ export class ResidencyProviderSyncService {
     // Resident Day also grants an included visit and still requires an active counter.
     const pendingFpr = purpose === 'FPR_DISCOUNT' && facts.providerStatus === 'NEW';
     if (!facts.eligible || (facts.providerStatus !== 'ACTIVE' && !pendingFpr) || !facts.activeFrom || !facts.activeTo
-      || typeof visits !== 'number' || !Number.isSafeInteger(visits) || visits < 0 || visits > 30) {
+      || (!(pendingFpr && visits == null)
+        && (typeof visits !== 'number' || !Number.isSafeInteger(visits) || visits < 0 || visits > 30))) {
       throw new ConflictException({ code: 'RESIDENCY_7291_INSTANCE_UNVERIFIED' });
     }
     if (facts.purchaseAmountMinor === 0) {
@@ -181,7 +182,8 @@ export class ResidencyProviderSyncService {
       this.bindPurchase(snapshot, facts);
     }
     if (Date.now() >= deadline) residencyFailure('DEADLINE');
-    return { activeFrom: Date.parse(facts.activeFrom), activeTo: Date.parse(facts.activeTo), visits, purchasedAt: Date.parse(facts.purchasedAt) };
+    return { activeFrom: Date.parse(facts.activeFrom), activeTo: Date.parse(facts.activeTo),
+      visits: visits ?? undefined, purchasedAt: Date.parse(facts.purchasedAt) };
   }
 
   async activatePaidOrder(

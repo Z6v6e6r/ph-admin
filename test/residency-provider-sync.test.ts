@@ -151,6 +151,12 @@ async function testImmediateFprDiscount() {
   assert.equal(reads, 0);
   assert.deepEqual(await read(), term);
   await assert.rejects(service.readTournamentRight('Bearer fixture', expected), /Conflict/);
+  delete subscription.visitsLeft;
+  assert.equal((await read()).activeFrom, start);
+  subscription.visitsLeft = null;
+  assert.equal((await read()).activeTo, term.activeTo);
+  await assert.rejects(service.readTournamentRight('Bearer fixture', expected), /Conflict/);
+  subscription.visitsLeft = 30;
   transaction.paymentMethod = 'WIDGET';
   assert.deepEqual(await read(), term);
   const invalid = [

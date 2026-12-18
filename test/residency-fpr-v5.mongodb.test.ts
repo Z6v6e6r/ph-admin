@@ -591,7 +591,17 @@ test('FPR quotes before provider activation and rechecks payment before reservin
         readResidencySubscriptionEvidence: async () => ({ ...structuredClone(source),
           instanceObservedAt: new Date().toISOString(), productObservedAt: new Date().toISOString() })
       } as never);
-      const service = makeService(persistence, undefined, undefined, sync.readFprV5TournamentRight.bind(sync));
+      let bookingPosts = 0, paymentPosts = 0;
+      const bookingId = 'fresh-booking';
+      const service = makeService(persistence, {
+        createExerciseBooking: async () => {
+          bookingPosts++;
+          return { outcome: 'CREATED', bookingId };
+        },
+        readClientBookingHistory: async () => new Map([[bookingId, { id: bookingId, clientId: 'client-a',
+          exerciseId: event.exerciseId, studioId: event.studioId, isCancelled: false }]]),
+        createBookingPaymentCheckout: async () => { paymentPosts++; throw Error('payment not expected'); }
+      }, undefined, sync.readFprV5TournamentRight.bind(sync));
       const key = { operationId: 'fresh-purchase', clientSubscriptionId: source.subscription.subscriptionId };
       const quote = await service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
         FPR_V5_COMPATIBILITY_DIGEST, key, false, true);
@@ -608,6 +618,18 @@ test('FPR quotes before provider activation and rechecks payment before reservin
       assert.equal(held.admission?.priceMinor, quote.priceMinor);
       assert.deepEqual(await reserve(), held);
       assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments(), 1);
+      const dispatch = (phase: string) => service.dispatchFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, { ...key, phase, quoteDigest: quote.quoteDigest });
+      source.transaction.transactionRefunds = [{ status: 'PENDING' }];
+      await dispatch('BOOKING');
+      assert.equal(bookingPosts, 0);
+      source.transaction.transactionRefunds = [];
+      assert.equal((await dispatch('BOOKING')).state, 'BOOKING_ACKNOWLEDGED');
+      assert.equal(bookingPosts, 1);
+      source.subscription.status = 'REFUNDED';
+      await dispatch('PAYMENT');
+      assert.equal(paymentPosts, 0);
+      assert.equal(bookingPosts, 1);
     } finally {
       config.forEach((key, i) => { if (prior[i] === undefined) delete process.env[key]; else process.env[key] = prior[i]; });
     }

@@ -1135,6 +1135,21 @@ export class TournamentCheckoutService {
         .policyDigest === saved.admission.policyDigest;
     };
 
+    // Reuse the original subscription, never a different purchase found at dispatch.
+    // Only new sends reach this point. Recovery above continues on the saved operation.
+    const rightStillCoversEvent = async () => {
+      const { clientSubscriptionId, fprEndsAt } = operation.ownerCommand;
+      if (!this.residencySync || !id(clientSubscriptionId) || !Number.isSafeInteger(fprStartsAt)
+        || !Number.isSafeInteger(fprEndsAt) || fprEndsAt <= fprStartsAt) return false;
+      const right = await this.residencySync.readFprV5TournamentRight(auth, {
+        tenantId: event.tenantKey, clientId: actor.clientId, clientSubscriptionId
+      }).catch(() => null);
+      const now = Date.now();
+      return !!right && [right.purchasedAt, right.activeFrom, right.activeTo].every(Number.isFinite)
+        && right.purchasedAt <= now && right.activeFrom <= now && right.activeFrom <= fprStartsAt
+        && fprEndsAt <= right.activeTo && now < cutoffAt;
+    };
+
     if (bookingPhase) {
       let claimed = false;
       const claimBeforePost = async () => {
@@ -1157,7 +1172,7 @@ export class TournamentCheckoutService {
         if (current.mappingDigest !== saved.admission.mappingDigest || tariff.id !== saved.admission.tariffId
           || tariff.amounts.baseMinor !== saved.admission.baseMinor || tariff.amounts.priceMinor !== saved.admission.priceMinor
           || tariff.amounts.availableMinor !== saved.admission.availableMinor
-          || Date.now() >= dictionary.validUntil || !await guard()) return false;
+          || !await rightStillCoversEvent() || Date.now() >= dictionary.validUntil || !await guard()) return false;
         const mappingChecks = [...ctx.mappingChecks, ...(ctx.fprRegistration?.checks ?? []),
           { $lt: ['$$NOW', new Date(cutoffAt)] }, { $eq: [
           { $ifNull: ['$residencyFprV5Exception.revision', 0] }, saved.admission.exceptionRevision
@@ -1190,7 +1205,9 @@ export class TournamentCheckoutService {
         || tariff.amounts.priceMinor !== saved.admission.priceMinor
         || tariff.amounts.availableMinor !== saved.admission.availableMinor) return fprUnverified;
     }
-    if (!await guard() || !await this.persistence.updateFprDispatch(event.tournamentId, operation, {
+    // Decide eligibility before the single-use payment claim. A transient right-read
+    // failure after claiming would otherwise consume the only permitted attempt.
+    if (!await rightStillCoversEvent() || !await guard() || !await this.persistence.updateFprDispatch(event.tournamentId, operation, {
       phase: 'PAYMENT_CLAIM', bookingId: operation.fprBookingId, at: new Date().toISOString(),
       mappingChecks: [...ctx.mappingChecks, ...(ctx.fprRegistration?.checks ?? []),
         { $lt: ['$$NOW', new Date(cutoffAt)] },
