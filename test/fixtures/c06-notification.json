@@ -1,0 +1,109 @@
+[
+  {
+    "id": "f3401174c0600100",
+    "type": "tab",
+    "label": "Viva C06 support consumer",
+    "disabled": false,
+    "info": "Internal custody worker only. This consumer covers CUP support/MAX. It requires authenticated custody of the original /vivatest wire bytes. See docs/support/c06-viva-cutover-ack.md."
+  },
+  {
+    "id": "f3401174c0600101",
+    "type": "http in",
+    "z": "f3401174c0600100",
+    "name": "C06 custody drain: CUP branch",
+    "url": "/_internal/viva/c06/support",
+    "method": "post",
+    "upload": false,
+    "swaggerDoc": "",
+    "x": 180,
+    "y": 100,
+    "wires": [
+      [
+        "f3401174c0600102"
+      ]
+    ]
+  },
+  {
+    "id": "f3401174c0600102",
+    "type": "function",
+    "z": "f3401174c0600100",
+    "name": "Bind original and project to CUP",
+    "func": "const crypto = global.get(\"c06Crypto\");\nconst custodyToken = env.get(\"VIVA_C06_CUSTODY_TOKEN\");\nconst integrationToken = env.get(\"SUPPORT_INTEGRATION_TOKEN\");\nconst relayToken = env.get(\"SUPPORT_C06_VIVA_RELAY_TOKEN\");\nconst issuer = env.get(\"SUPPORT_C06_VIVA_ISSUER\");\nconst base = env.get(\"PHAB_API_BASE\");\nconst headers = msg.req?.headers ?? {};\nfunction reject(status) {\n  return [null, {res: msg.res, statusCode: status, headers: {\"Cache-Control\": \"no-store\"}, payload: {ok: false}}];\n}\nif (!crypto || !issuer || !base || !/^[\\x21-\\x7e]+$/.test(issuer) ||\n    ![custodyToken, integrationToken, relayToken].every(value => typeof value === \"string\" && value.trim() === value && value) ||\n    new Set([custodyToken, integrationToken, relayToken]).size !== 3) {\n  return reject(503);\n}\nconst presented = Buffer.from(headers[\"x-viva-custody-token\"] || \"\");\nconst expected = Buffer.from(custodyToken);\nif (presented.length !== expected.length || !crypto.timingSafeEqual(presented, expected)) return reject(403);\n\nconst key = headers[\"idempotency-key\"];\nif (headers[\"x-viva-original-issuer\"] !== issuer || typeof key !== \"string\" || !/^[!-~]{1,256}$/.test(key) ||\n    headers[\"content-type\"] !== \"application/octet-stream\" ||\n    (headers[\"content-encoding\"] !== undefined && headers[\"content-encoding\"] !== \"identity\") ||\n    !Buffer.isBuffer(msg.payload) ||\n    msg.payload.length === 0 || msg.payload.length > 65536) return reject(400);\nconst bytes = msg.payload;\nconst text = bytes.toString(\"utf8\");\nif (!Buffer.from(text, \"utf8\").equals(bytes)) return reject(400);\nlet envelope;\ntry { envelope = JSON.parse(text); } catch { return reject(400); }\nconst isObject = value => value !== null && typeof value === \"object\" && !Array.isArray(value);\nif (!isObject(envelope)) return reject(400);\nconst raw = isObject(envelope.payload) && envelope.phone === undefined && envelope.content === undefined\n  ? envelope.payload : envelope;\nfunction field(value) {\n  const clean = typeof value === \"string\" || typeof value === \"number\" ? String(value).trim() : \"\";\n  return clean && ![\"null\", \"undefined\"].includes(clean.toLowerCase()) ? clean : undefined;\n}\nconst phone = field(raw.phone);\nconst email = field(raw.email)?.toLowerCase();\nconst externalUserId = field(raw.externalUserId);\nconst externalChatId = field(raw.externalChatId);\nif (!phone && !email && !externalUserId && !externalChatId) return reject(422);\nconst content = field(raw.content);\nconst notificationType = field(raw.notificationType) || \"VIVA\";\nconst type = notificationType.toUpperCase();\nconst deliver = type === \"OTP\" || type === \"LINK\";\nlet message = content || notificationType;\nif (type === \"OTP\") message = content ? \"⬇️ код для входа в личный кабинет: \" + content : \"⬇️ код для входа в личный кабинет\";\nif (type === \"LINK\") message = \"⬇️ ссылка на оплату\\n\" + (content ? content + \"\\n\" : \"\") + \"действует в течение 20 минут\";\n\nconst wireSha256 = crypto.createHash(\"sha256\").update(bytes).digest(\"hex\");\nconst receiptId = crypto.createHash(\"sha256\").update(JSON.stringify([issuer, \"POST\", \"/vivatest\", key])).digest(\"hex\");\nreturn [{\n  res: msg.res,\n  c06: {receiptId, wireSha256, deliver},\n  method: \"POST\",\n  url: base.replace(/\\/+$/, \"\") + (headers[\"x-viva-read-only\"] === \"true\" ? \"/support/viva-c06/receipt\" : \"/support/viva-c06/events\"),\n  requestTimeout: 10000,\n  followRedirects: false,\n  headers: {\n    \"Content-Type\": \"application/json\",\n    \"x-integration-token\": integrationToken,\n    \"x-viva-relay-token\": relayToken,\n    \"x-viva-original-issuer\": issuer,\n    \"idempotency-key\": key,\n    \"x-viva-original-wire-sha256\": wireSha256\n  },\n  payload: {\n    connector: \"MAX_BOT\", phone, email, externalUserId, externalChatId, displayName: \"Viva CRM\",\n    direction: \"SYSTEM\", kind: \"SYSTEM\", deliverToClient: deliver, text: message,\n    meta: {source: \"viva_crm\", notificationType, deliveryChannel: deliver ? \"support_outbox\" : \"legacy_relay\"}\n  }\n}, null];",
+    "outputs": 2,
+    "x": 490,
+    "y": 100,
+    "wires": [
+      [
+        "f3401174c0600103"
+      ],
+      [
+        "f3401174c0600106"
+      ]
+    ]
+  },
+  {
+    "id": "f3401174c0600103",
+    "type": "http request",
+    "z": "f3401174c0600100",
+    "name": "CUP #229 transactional ingest",
+    "method": "use",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "",
+    "persist": false,
+    "followRedirects": false,
+    "senderr": true,
+    "headers": [],
+    "x": 780,
+    "y": 100,
+    "wires": [
+      [
+        "f3401174c0600104"
+      ]
+    ]
+  },
+  {
+    "id": "f3401174c0600104",
+    "type": "function",
+    "z": "f3401174c0600100",
+    "name": "Require bound STORED receipt",
+    "func": "const result = msg.payload;\nconst receipt = result?.durableReceipt;\nconst expected = msg.c06;\nconst outboxId = result?.outboxId;\nconst stored = expected && [200, 201].includes(msg.statusCode) && receipt?.state === \"STORED\" &&\n  receipt.id === expected.receiptId && typeof result.messageId === \"string\" && result.messageId &&\n  (expected.deliver ? [\"QUEUED\",\"HELD\",\"UNKNOWN\",\"SENT_REPORTED\"].includes(receipt.delivery) && typeof outboxId === \"string\" && outboxId\n    : receipt.delivery === \"NOT_REQUESTED\" && outboxId === undefined);\nconst conflict = msg.statusCode === 409 && result?.code === \"C06_ORIGINAL_BINDING_MISMATCH\";\nreturn {\n  res: msg.res,\n  statusCode: stored ? 200 : (conflict ? 409 : 503),\n  headers: {\"Cache-Control\": \"no-store\"},\n  payload: stored ? {\n    state: \"STORED\", receiptId: receipt.id, wireSha256: expected.wireSha256, messageId: result.messageId,\n    delivery: receipt.delivery, ...(expected.deliver ? {outboxId} : {})\n  } : {ok: false}\n};",
+    "outputs": 1,
+    "x": 1070,
+    "y": 100,
+    "wires": [
+      [
+        "f3401174c0600106"
+      ]
+    ]
+  },
+  {
+    "id": "f3401174c0600105",
+    "type": "catch",
+    "z": "f3401174c0600100",
+    "name": "Failed consumer attempt",
+    "scope": [
+      "f3401174c0600102",
+      "f3401174c0600103"
+    ],
+    "uncaught": false,
+    "x": 795,
+    "y": 200,
+    "wires": [
+      [
+        "f3401174c0600104"
+      ]
+    ]
+  },
+  {
+    "id": "f3401174c0600106",
+    "type": "http response",
+    "z": "f3401174c0600100",
+    "name": "Custody worker response",
+    "statusCode": "",
+    "headers": {},
+    "x": 1320,
+    "y": 160,
+    "wires": []
+  }
+]

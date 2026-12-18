@@ -28,6 +28,7 @@ import { Permissions } from '../common/rbac/permissions.decorator';
 import { IngestSupportEventDto } from './dto/ingest-support-event.dto';
 import { ConfirmMaxStationContactDto } from './dto/confirm-max-station-contact.dto';
 import { ReplySupportDialogDto } from './dto/reply-support-dialog.dto';
+import { vivaCallbackBinding } from './support-viva-callback';
 import { SupportService } from './support.service';
 import {
   SupportConnectorRoute,
@@ -71,11 +72,57 @@ export class SupportController {
   async ingestEvent(
     @Headers('x-integration-token') token: string | undefined,
     @Body() dto: IngestSupportEventDto,
-    @Headers('x-support-media-token') mediaToken?: string
+    @Headers('x-support-media-token') mediaToken?: string,
+    @Headers('x-viva-original-issuer') issuer?: string,
+    @Headers('idempotency-key') originalKey?: string,
+    @Headers('x-viva-original-wire-sha256') wireSha256?: string,
+    @Headers('x-viva-relay-token') relayToken?: string
   ): Promise<SupportIngestEventResult> {
     this.assertIntegrationToken(token);
     if (dto.attachments?.length) this.supportService.authorizeMediaIngest(dto, mediaToken ?? token);
+    const viva = [dto.meta?.source, dto.metadata?.source].some(
+      source => typeof source === 'string' && source.trim().toLowerCase() === 'viva_crm');
+    if (issuer !== undefined || wireSha256 !== undefined || relayToken !== undefined
+      || (viva && process.env.SUPPORT_C06_VIVA_DURABLE_ACK === 'true')) {
+      throw new ServiceUnavailableException({ code: 'C06_STRICT_ROUTE_REQUIRED' });
+    }
     return this.supportService.ingestEvent(dto);
+  }
+
+  // A prior release has neither endpoint. Never fall back to dialogs/events.
+  @Post('viva-c06/events')
+  async ingestStrictVivaEvent(
+    @Headers('x-integration-token') token: string | undefined,
+    @Body() dto: IngestSupportEventDto,
+    @Headers('x-viva-original-issuer') issuer?: string,
+    @Headers('idempotency-key') originalKey?: string,
+    @Headers('x-viva-original-wire-sha256') wireSha256?: string,
+    @Headers('x-viva-relay-token') relayToken?: string
+  ) {
+    return this.vivaReceipt(false, token, dto, issuer, originalKey, wireSha256, relayToken);
+  }
+
+  @Post('viva-c06/receipt')
+  async readStrictVivaReceipt(
+    @Headers('x-integration-token') token: string | undefined,
+    @Body() dto: IngestSupportEventDto,
+    @Headers('x-viva-original-issuer') issuer?: string,
+    @Headers('idempotency-key') originalKey?: string,
+    @Headers('x-viva-original-wire-sha256') wireSha256?: string,
+    @Headers('x-viva-relay-token') relayToken?: string
+  ) {
+    return this.vivaReceipt(true, token, dto, issuer, originalKey, wireSha256, relayToken);
+  }
+
+  private async vivaReceipt(readOnly: boolean, token: string | undefined, dto: IngestSupportEventDto,
+    issuer?: string, originalKey?: string, wireSha256?: string, relayToken?: string) {
+    this.assertIntegrationToken(token);
+    if (process.env.SUPPORT_C06_VIVA_DURABLE_ACK !== 'true') {
+      throw new ServiceUnavailableException({ code: 'C06_DURABLE_INGRESS_DISABLED' });
+    }
+    const binding = vivaCallbackBinding(dto, issuer, originalKey, wireSha256, relayToken);
+    const stored = await this.supportService.ingestVivaCallback(dto, binding, readOnly);
+    return { durableReceipt: stored.durableReceipt, messageId: stored.message?.id, outboxId: stored.outbox?.id };
   }
 
   @Post('max/station-contact')

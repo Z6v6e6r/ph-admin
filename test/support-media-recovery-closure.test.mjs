@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { MEDIA_RECOVERY_SOURCES, verifyMediaRecoverySources, verifyMediaRecoveryCompilation, restoreEquivalentRecoveryDeclarations, verifyMediaRecoveryCandidateHash, MEDIA_RECOVERY_SDK_SHA256, MEDIA_FPR_CANDIDATE_SDK_SHA256, MEDIA_FPR_V5_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_STATION_CANDIDATE_SDK_SHA256, MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256, MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256, MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256, MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256, MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
-test('actual recovery patch derives 22 reviewed sources with the pinned historical photo SDK', t => {
-  assert.equal(MEDIA_RECOVERY_SOURCES.length, 22);
+test('actual recovery patch derives 24 reviewed sources with the pinned historical photo SDK', t => {
+  assert.equal(MEDIA_RECOVERY_SOURCES.length, 24);
   const root = path.resolve(import.meta.dirname, '..'), derived = fs.mkdtempSync(path.join(os.tmpdir(), 'media-recovery-source-'));
   t.after(() => fs.rmSync(derived, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', args, { cwd: derived, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -56,16 +56,17 @@ test('SDK compatibility permits only the exact historical, FPR, CUP level and ra
 test('media-aware recovery requires the explicit reader, custody and SDK closure and forbids unrelated changes', () => {
   const row = (path, sha256) => ({ path, bytes: 1, sha256 });
   const modules = MEDIA_RECOVERY_SOURCES.filter(p => p.startsWith('src/')).map(p => p.slice(4, -3));
-  const executables = modules.filter(p => p !== 'common/messages/message-attachment.types').map(p => p + '.js')
+  const executables = modules.filter(p => p !== 'common/messages/message-attachment.types' && p !== 'support/support.types').map(p => p + '.js')
     .concat('phab-admin-panel.js', 'client-sdk/phab-admin-panel.js');
   const before = [row('unrelated/payment.js', 'unchanged')];
   const after = before.concat(executables.map(p => row(p, 'new')));
-  assert.equal(verifyMediaRecoveryCompilation(before, after).length, 20);
+  assert.equal(verifyMediaRecoveryCompilation(before, after).length, 21);
   assert.throws(() => verifyMediaRecoveryCompilation(before,
     after.filter(p => p.path !== 'support/dto/confirm-max-station-contact.dto.js')), /incomplete/);
   for (const name of ['viva-request-governor.service', 'viva-tournaments.service']) {
     assert.throws(() => verifyMediaRecoveryCompilation(before, after.filter(p => p.path !== `integrations/viva/${name}.js`)), /incomplete/);
   }
+  assert.throws(() => verifyMediaRecoveryCompilation(before, after.filter(p => p.path !== 'support/support-viva-callback.js')), /incomplete/);
   assert.throws(() => verifyMediaRecoveryCompilation(before, after.filter(p => p.path !== 'support/support-media.service.js')), /incomplete/);
   assert.throws(() => verifyMediaRecoveryCompilation(before, after.concat(row('unrelated/payment.js', 'changed'))), /expanded/);
   assert.throws(() => verifyMediaRecoveryCompilation(before, after.filter(p => p.path !== 'unrelated/payment.js')), /removed/);
