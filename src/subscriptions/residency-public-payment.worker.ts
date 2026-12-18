@@ -1,3 +1,4 @@
+import { residencyDigest } from './residency-provider-observation';
 import { freeResidencyScope } from './residency-admission-control';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
@@ -15,6 +16,7 @@ type PaymentScan = {
   references: Awaited<ReturnType<VivaAdminService['scanResidencyTransactions']>>;
   next: number;
   additions: number;
+  freeScopeDigest?: string;
   verified: Set<string>;
   metrics: ReturnType<typeof emptyMetrics>;
   windows: Map<string, { paidAt: number; until: number }[]>;
@@ -106,12 +108,15 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       }
     }
     const { references, metrics, windows } = scan;
-    const includeFree = settings.activate
-      && (await freeResidencyScope(process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? ''))?.writable === true;
-    if (scan.next && metrics.freeEnabled !== includeFree) {
+    const readScope = () => freeResidencyScope(process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? '');
+    const scope = settings.activate ? await readScope() : null;
+    const includeFree = scope?.writable === true;
+    const scopeDigest = residencyDigest(scope);
+    if (scan.freeScopeDigest && scan.freeScopeDigest !== scopeDigest) {
       this.pendingScan = undefined;
       return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: metrics.unverified + 1, sliceFailed: true };
     }
+    scan.freeScopeDigest = scopeDigest;
     metrics.freeEnabled = includeFree;
     while (scan.next < references.length) {
       if (this.stopped || Date.now() + 32_000 > deadline
@@ -167,6 +172,10 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       } catch {
         metrics.unverified += 1;
       }
+    }
+    if (settings.activate && residencyDigest(await readScope()) !== scopeDigest) {
+      this.pendingScan = undefined;
+      return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: metrics.unverified + 1, sliceFailed: true };
     }
     this.previousTransactions = scan.verified;
     this.pendingScan = undefined;
