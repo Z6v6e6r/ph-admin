@@ -12,7 +12,7 @@ import { Collection, Db, MongoClient } from 'mongodb';
 import { DEFAULT_DIALOGS_MONGODB_DB } from '../../common/constants/dialogs-mongo.constants';
 import { ensureMongoIndex, isMongoIndexReadinessError } from '../../common/mongo-index.guard';
 import { RESIDENCY_PRODUCT_ID } from '../../subscriptions/residency-booking-policy';
-import { exactProviderId, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
+import { confirmedFreeResidency, exactProviderId, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
   residencyFailure, residencyTransactionAliases, validateResidencyPublicPayment } from '../../subscriptions/residency-provider-observation';
 import type { TournamentMechanicsParticipant } from '../../tournaments/tournaments.types';
 import { VIVA_RESIDENT_DAY_SERVICE } from '../../tournaments/residency-7291-viva-evidence';
@@ -1257,18 +1257,19 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       .map(([transactionId, { clientId }]) => ({ transactionId, clientId }));
   }
 
-  async readResidencyPaymentCandidate(input: { clientId: string; transactionId: string }, deadline: number) {
+  async readResidencyPaymentCandidate(input: { clientId: string; transactionId: string }, deadline: number, includeFree = false) {
     const read = await this.residencyAdminReader(Math.min(deadline, Date.now() + 8000));
     const transaction = await read(`/api/v1/transactions/${encodeURIComponent(input.transactionId)}`);
     const tx = providerObject(transaction);
     exactProviderId([tx.id, tx.uuid, tx.transactionId], input.transactionId);
     exactProviderId(residencyClientAliases(tx), input.clientId);
     const payment = validateResidencyPublicPayment(tx, Date.now());
-    if (!payment) return null;
+    if (!payment && !(includeFree && confirmedFreeResidency(tx, Date.now()))) return null;
     const subscriptions = await this.residencyOwnedSubscriptions(read, input.clientId);
     const matches = this.residencyTransactionMatches(subscriptions, input.transactionId);
     if (matches.length > 1) residencyFailure('PAYMENT_INSTANCE_AMBIGUOUS');
     const match = matches[0];
+    if (!payment) return { freeIssue: true as const, clientSubscriptionId: match?.[0] ?? null };
     if (!match) return { ...payment, clientSubscriptionId: null, eligible: false, reversed: false };
     const [clientSubscriptionId, subscription] = match;
     const facts = normalizeResidencyProviderFacts({ providerClientId: input.clientId, clientSubscriptionId,

@@ -146,6 +146,50 @@ export function legacyZeroBindingDigest(
     acquisitionInstantNs, activeTo, binding });
 }
 
+// Separate operator authority for previously enumerated gifts and future issues.
+export async function freeResidencyScope(tenantId: string) {
+  const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+  if (!filename || process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT !== 'true') return null;
+  const control = await readTrustedControl(filename + '.issued-free');
+  if (!control?.rootOnly) return null;
+  try {
+    const grant = JSON.parse(control.contents);
+    if (grant?.version !== 1 || !['bind-issued-free', 'read-issued-free'].includes(grant.mode) || grant.tenantId !== tenantId
+      || Object.keys(grant).length !== 5 || !(utcTimestamp(grant.from) <= Date.now())
+      || !Array.isArray(grant.purchases) || grant.purchases.length !== maxRecoveryPurchases
+      || new Set(grant.purchases).size !== grant.purchases.length
+      || !grant.purchases.every((id: unknown) => typeof id === 'string' && fingerprintPattern.test(id))) return null;
+    return { writable: grant.mode === 'bind-issued-free', from: utcTimestamp(grant.from), purchases: grant.purchases as string[] };
+  } catch { return null; }
+}
+
+export async function freeResidencyAdmitted(
+  observation: Pick<StoredResidencyObservation, 'tenantId' | 'providerClientId' | 'facts' | 'binding'>,
+  write: boolean
+): Promise<boolean> {
+  const { tenantId, providerClientId, facts, binding } = observation;
+  const scope = await freeResidencyScope(tenantId);
+  if (!scope || !facts.eligible || facts.denialReason !== null || facts.paymentStatus !== 'PAID'
+    || facts.purchaseAmountMinor !== 0 || !['NEW', 'ACTIVE'].includes(facts.providerStatus)
+    || !(utcTimestamp(facts.activeFrom) <= Date.now() && Date.now() < utcTimestamp(facts.activeTo))
+    || !(utcTimestamp(facts.activeFrom) >= scope.from
+      || scope.purchases.includes(legacyZeroBindingDigest(observation, facts, binding)))) return false;
+  if (!write) return true;
+  if (!scope.writable) return false;
+  const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+  if (!filename || process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate') return false;
+  const primary = await readTrustedControl(filename);
+  if (!primary?.rootOnly) return false;
+  try {
+    const current = JSON.parse(primary.contents);
+    return current?.mode === 'autoactivate-paid' && current.scope === 'tenant'
+      && current.policyDigest === binding.policyDigest && isAutoactivationAdmitted(current, {
+        tenantId, providerClientId, providerTransactionId: facts.transactionId,
+        clientSubscriptionId: facts.clientSubscriptionId
+      }, { phase: 'preflight' });
+  } catch { return false; }
+}
+
 /** Adopt a single confirmed replacement without opening commercial admission. */
 export async function residencyLegacyZeroReplacementAdmitted(
   observation: Pick<StoredResidencyObservation, 'tenantId' | 'providerClientId' | 'facts' | 'binding'>

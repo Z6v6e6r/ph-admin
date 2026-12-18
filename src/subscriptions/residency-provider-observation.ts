@@ -138,6 +138,24 @@ export function hasResidencyDepositFunding(transaction: ProviderObject): boolean
       .every(currency => currency == null || currency === 'RUB'));
 }
 
+// An issued complimentary pass is not a payment. Never infer it from a zero balance alone.
+export function confirmedFreeResidency(t: ProviderObject, now: number): boolean {
+  const amount = PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
+  if (t.status !== 'PAID' || t.paymentMethod !== 'NO_PAYMENT' || t.sum !== amount || t.discount !== amount
+    || t.toPay !== 0 || (t.deposit != null && t.deposit !== 0) || !Array.isArray(t.products) || t.products.length !== 1
+    || !Array.isArray(t.paymentLegs) || t.paymentLegs.length || t.cardPaymentInfo != null
+    || t.acquiringAuthCode != null || t.acquiringRrnCode != null || t.possibleDoublePayment || t.promoUsageOverLimit
+    || (t.organization != null && (typeof t.organization !== 'object' || Array.isArray(t.organization)))) return false;
+  const line = providerObject(t.products[0]);
+  if (line.type !== 'SUBSCRIPTION' || line.count !== 1 || line.cost !== amount || line.discount !== amount
+    || [t.currency, line.currency, t.organization?.currency].some(c => c != null && c !== 'RUB')
+    || [t, line].some(row => residencyCancelled(row) || residencyRefunded(row))) return false;
+  exactProviderId([line.id, line.uuid, line.productId, line.product?.id, t.productId], RESIDENCY_PRODUCT_ID);
+  const issued = providerPaymentInstant(t.paymentDate);
+  return issued.ceilMs <= now && now < issued.floorMs + 30 * 86400000
+    && BigInt(issued.exactNs) >= BigInt(providerPaymentInstant(t.createDate).exactNs);
+}
+
 /** Admission for the exact paid public offer, including Viva deposit settlement. */
 export function validateResidencyPublicPayment(transaction: ProviderObject, now: number) {
   const status = exactProviderId([transaction.status, transaction.state, transaction.paymentStatus]);
