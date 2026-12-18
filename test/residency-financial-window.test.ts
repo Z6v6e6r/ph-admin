@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
-import { normalizeResidencyProviderFacts, providerPaymentInstant, StoredResidencyObservation } from '../src/subscriptions/residency-provider-observation';
+import { confirmedFreeResidency, normalizeResidencyProviderFacts, providerPaymentInstant, StoredResidencyObservation } from '../src/subscriptions/residency-provider-observation';
 import { ResidencyProviderSyncService } from '../src/subscriptions/residency-provider-sync.service';
 import { actor, bindingFixture, NOW, providerFixture } from './residency-provider-sync.test';
 
@@ -18,6 +18,17 @@ const facts = (f = issuedFixture(), observedAt = NOW) => normalizeResidencyProvi
 
 async function main() {
   let cases = 0;
+  const free = issuedFixture().transaction;
+  Object.assign(free, { createDate: free.paymentDate, paymentLegs: [], deposit: 0 });
+  free.products[0].type = 'SUBSCRIPTION';
+  assert.equal(confirmedFreeResidency(free, Date.parse(NOW)), true);
+  for (const invalid of [{ status: 'UNPAID' }, { paymentMethod: 'SMS' }, { paymentLegs: [{}] },
+    { cardPaymentInfo: {} }, { deposit: 79000 }, { discount: 78999 }, { toPay: 1 }, { possibleDoublePayment: true },
+    { currency: 'USD' }, { createDate: NOW }, { refundSum: 1 }, { transactionRefunds: [{ status: 'PENDING' }] },
+    { products: [{ ...free.products[0], count: 2 }] }, { products: [{ ...free.products[0], discount: 0 }] }]) {
+    assert.equal(confirmedFreeResidency({ ...free, ...invalid }, Date.parse(NOW)), false);
+  }
+  assert.equal(confirmedFreeResidency(free, Date.parse(NOW) + 30 * 86400000), false);
   const granted = facts();
   assert.equal(granted.eligible, true); assert.equal(granted.providerStatus, 'NEW');
   assert.equal(granted.paymentStatus, 'PAID'); assert.equal(granted.purchaseAmountMinor, 0);

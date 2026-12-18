@@ -867,6 +867,93 @@ async function main() {
     await assert.rejects(refreshZero(), httpError('RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND'));
     assert.equal((await read(zero))?.facts.eligible, false);
 
+    // Isolate the worker's complimentary cohort from the preceding paid recovery cases.
+    const issue = (at: number) => {
+      const item = fixturePayment(at);
+      Object.assign(item.transaction, { paymentMethod: 'NO_PAYMENT', toPay: 0, discount: 79000,
+        paymentLegs: [], cardPaymentInfo: null });
+      item.transaction.products[0].discount = 79000;
+      return item;
+    };
+    const gifts = Array.from({ length: 7 }, () => issue(Date.now() - 90_000));
+    const excluded = issue(Date.now() - 90_000);
+    const fresh = issue(Date.now() - 1000);
+    Object.assign(fresh.subscription, { status: 'NEW', activationDate: null, expirationDate: null });
+    const purchases = gifts.map(item => legacyZeroBindingDigest({ ...item.ids, tenantId: actor.tenantId },
+      normalizeResidencyProviderFacts({ ...item, ...item.ids, observedAt: new Date().toISOString() }), zeroSaved.binding));
+    const freeFile = control + '.issued-free';
+    const enable = (overrides = {}) => writeFile(freeFile, JSON.stringify({ version: 1, mode: 'bind-issued-free',
+      tenantId: actor.tenantId, from: new Date(Date.now() - 45_000).toISOString(), purchases, ...overrides }), { mode: 0o600 });
+    fixtures.splice(0, fixtures.length, ...gifts, fresh, excluded);
+    const beforeFree = await revisions();
+    await setAuto(continuous);
+    const runFree = () => new ResidencyPublicPaymentWorker(viva, service)
+      .runCycle({ studios: 1, studioId: fixtureStudio, graceMinutes: 5, activate: true });
+    await runFree();
+    await enable({ tenantId: randomUUID() });
+    await runFree();
+    await enable({ purchases: purchases.slice(1) });
+    await runFree();
+    await enable({ from: new Date(Date.now() + 60_000).toISOString() });
+    await runFree();
+    await enable({ purchases: [...purchases, purchases[0]] });
+    await runFree();
+    await enable();
+    await chmod(freeFile, 0o644);
+    await runFree();
+    await chmod(freeFile, 0o600);
+    await publishControl('stop\n');
+    const stoppedFree = await runFree();
+    assert.equal(stoppedFree.state, 'INCOMPLETE');
+    assert.equal(stoppedFree.freeUnverified, 8);
+    await setAuto({ ...continuous, policyDigest: 'sha256:' + '0'.repeat(64) });
+    await runFree();
+    assert.deepEqual(await revisions(), beforeFree);
+    await setAuto(continuous);
+    const giftBuyer = 'Bearer synthetic-gift';
+    buyerByBearer.set(giftBuyer, fresh.ids.providerClientId);
+    await assert.rejects(buyerRefresh(giftBuyer, fresh), exactAmountError);
+    notYetIssued.add(fresh.ids.clientSubscriptionId);
+    const delayed = await runFree();
+    assert.equal(delayed.freeUnverified, 1);
+    assert.equal(delayed.freeBound, 7);
+    assert.equal(delayed.state, 'INCOMPLETE');
+    notYetIssued.delete(fresh.ids.clientSubscriptionId);
+    const originalPersist = repo.persist.bind(repo);
+    let lostAck = false;
+    repo.persist = async (...args) => {
+      const result = await originalPersist(...args);
+      lostAck = true;
+      throw Error('simulated lost response after commit ' + result.revision);
+    };
+    const observed = await runFree();
+    repo.persist = originalPersist;
+    assert.equal(lostAck, true);
+    assert.equal(observed.freeVerified, 8);
+    assert.equal(observed.freeBound, 1);
+    assert.equal(observed.freeExcluded, 1);
+    assert.equal(observed.confirmedPayments, 0);
+    assert.equal(observed.activated, 0);
+    for (const item of [...gifts, fresh]) {
+      const saved = await read(item);
+      assert.equal(saved?.revision, 1);
+      assert.equal(saved?.facts.activeFrom, item.transaction.paymentDate);
+      assert.deepEqual(saved?.binding, zeroSaved.binding);
+    }
+    assert.equal(await read(excluded), null);
+    assert.equal((await runFree()).freeBound, 0);
+    assert.deepEqual(await revisions(), { mapping: beforeFree.mapping + 8, count: beforeFree.count + 8 });
+    await publishControl('stop\n');
+    await rm(freeFile);
+    await assert.rejects(buyerRefresh(giftBuyer, fresh), exactAmountError);
+    await enable({ mode: 'read-issued-free' });
+    const giftRules = (await buyerRefresh(giftBuyer, fresh)).context.policy.benefitRules;
+    assert.equal(giftRules.find(rule => rule.category === 'GAME')?.percentage, 30);
+    assert.equal(giftRules.find(rule => rule.category === 'GROUP_TRAINING')?.percentage, 50);
+    fresh.transaction.refundSum = 1;
+    await assert.rejects(buyerRefresh(giftBuyer, fresh), httpError('RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND'));
+    await rm(freeFile);
+
     const newPayment = fixturePayment(Date.now() - 1000);
     fixtures.push(newPayment);
     const newOrder = () => service.reconcilePublicPayment(newPayment.ids, true);

@@ -4,13 +4,13 @@ import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
-import { approvedLegacyZeroBindings, legacyZeroBindingDigest, residencyLegacyZeroReplacementAdmitted,
+import { freeResidencyAdmitted, approvedLegacyZeroBindings, legacyZeroBindingDigest, residencyLegacyZeroReplacementAdmitted,
   residencyPublicPaymentAdmitted } from './residency-admission-control';
 import { RESIDENCY_FPR_EVENT_TYPES, RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
 import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import { ResidencyBindingSnapshot, ResidencyObservationRepository } from './residency-observation.repository';
-import { hasResidencyDepositFunding, normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
+import { confirmedFreeResidency, hasResidencyDepositFunding, normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
   PAID_RESIDENCY_ORDER_AMOUNT_MINOR, ResidencyProviderFacts, StoredResidencyObservation, validateResidencyPublicPayment } from './residency-provider-observation';
 import { resolveSubscriptionSalePeriod } from './subscription-sale-period-resolver';
 import { subscriptionProjectionFenceBinding, subscriptionProjectionFenceBindingDigest,
@@ -200,6 +200,35 @@ export class ResidencyProviderSyncService {
     if (!readback) return this.activateExact(actor, dto);
     const exists = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, dto.clientSubscriptionId);
     return this.activationProof(actor, dto, exists);
+  }
+
+  /** Worker only. A buyer cannot cause a new complimentary issue to be imported. */
+  async reconcileFreeIssue(dto: ResidencyWorkerActivationDto) {
+    const actor = this.identity.residencyBackgroundIdentity(dto.providerClientId);
+    const { clientSubscriptionId, providerTransactionId } = dto;
+    const deadline = Date.now() + 8000;
+    const evidence = await this.readEvidence(actor, clientSubscriptionId, this.readConfig().studioId, deadline, false, true);
+    const { facts, source } = evidence;
+    if (facts.transactionId !== providerTransactionId) residencyFailure('FREE_ISSUE_UNVERIFIED');
+    if (!facts.eligible) return 'INELIGIBLE';
+    if (facts.purchaseAmountMinor !== 0
+      || !confirmedFreeResidency(source.transaction, Date.now())) residencyFailure('FREE_ISSUE_UNVERIFIED');
+    const snapshot = await this.repository.binding(actor.tenantId, deadline);
+    const { binding } = this.bindPurchase(snapshot, facts);
+    if (!await freeResidencyAdmitted({ ...actor, facts, binding }, false)) return 'OUT_OF_SCOPE';
+    const projected = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, clientSubscriptionId);
+    if (await withinResidencyDeadline(projected, deadline)) residencyFailure('PUBLIC_PROJECTED_INSTANCE');
+    const existing = await this.repository.read(actor.tenantId, clientSubscriptionId, deadline);
+    if (!existing) {
+      const observation = this.buildObservation(actor, evidence, snapshot, binding);
+      try { await this.repository.persist(snapshot, observation, deadline, false, 'issued-free'); }
+      catch (error) {
+        // A lost commit response is not permission to insert twice.
+        if (!await this.repository.read(actor.tenantId, clientSubscriptionId, deadline)) throw error;
+      }
+    }
+    await this.readLegacyZeroProof(actor, evidence, deadline);
+    return existing ? 'VERIFIED' : 'BOUND';
   }
 
   async reconcilePublicPayment(dto: ResidencyWorkerActivationDto, activate: boolean) {
@@ -449,16 +478,18 @@ export class ResidencyProviderSyncService {
     const { source, facts } = evidence;
     const reject = () => new ConflictException({ code: 'RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH' });
     const allowed = approvedLegacyZeroBindings();
-    if (source.transaction.paymentMethod !== 'NO_PAYMENT' || !allowed.length) throw reject();
+    if (source.transaction.paymentMethod !== 'NO_PAYMENT') throw reject();
     let snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
     const { publication, binding } = this.bindPurchase(snapshot, facts);
     const { tenantId, providerClientId, clientRefHash } = actor;
     const { clientSubscriptionId } = facts;
-    if (!allowed.includes(legacyZeroBindingDigest(actor, facts, binding))) throw reject();
+    const legacy = allowed.includes(legacyZeroBindingDigest(actor, facts, binding));
+    if (!legacy && (!confirmedFreeResidency(source.transaction, Date.now())
+      || !await freeResidencyAdmitted({ ...actor, facts, binding }, false))) throw reject();
 
     const readStored = () => this.repository.read(tenantId, clientSubscriptionId, deadline);
     let stored = await withinResidencyDeadline(readStored, deadline);
-    if (!stored && allowReplacement && hasConfirmedZeroReplacementEvidence(source.transaction)) {
+    if (!stored && legacy && allowReplacement && hasConfirmedZeroReplacementEvidence(source.transaction)) {
       const observation = this.buildObservation(actor, evidence, snapshot, binding);
       if (await withinResidencyDeadline(() => residencyLegacyZeroReplacementAdmitted(observation), deadline)) {
         await this.repository.persist(snapshot, observation, deadline, false, 'legacy-zero-replacement');

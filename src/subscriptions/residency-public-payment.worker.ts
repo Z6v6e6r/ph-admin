@@ -1,3 +1,4 @@
+import { freeResidencyScope } from './residency-admission-control';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
@@ -7,6 +8,7 @@ const ACTIVE_SLICE_MS = 90_000;
 const MAX_ADDITIONS_PER_SCAN = 16;
 
 const emptyMetrics = () => ({ state: 'CLEAR', confirmedPayments: 0, activeRights: 0, activated: 0,
+  freeEnabled: false, freeCandidates: 0, freeVerified: 0, freeBound: 0, freeExcluded: 0, freeUnverified: 0,
   paidWithoutRights: 0, withinGrace: 0, noIssuedInstance: 0, unverified: 0, competingClients: 0, remainingPayments: 0 });
 
 type PaymentScan = {
@@ -104,6 +106,13 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       }
     }
     const { references, metrics, windows } = scan;
+    const includeFree = settings.activate
+      && (await freeResidencyScope(process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? ''))?.writable === true;
+    if (scan.next && metrics.freeEnabled !== includeFree) {
+      this.pendingScan = undefined;
+      return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: metrics.unverified + 1, sliceFailed: true };
+    }
+    metrics.freeEnabled = includeFree;
     while (scan.next < references.length) {
       if (this.stopped || Date.now() + 32_000 > deadline
         || (settings.activate && Date.now() >= started + ACTIVE_SLICE_MS)) {
@@ -112,7 +121,28 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       }
       const reference = references[scan.next++];
       try {
-        const candidate = await this.viva.readResidencyPaymentCandidate(reference, deadline);
+        const candidate = await this.viva.readResidencyPaymentCandidate(reference, deadline, includeFree);
+        // Gifts are not sales. Errors still invalidate the completed coverage check.
+        if (candidate?.freeIssue) {
+          if (includeFree && !this.stopped) {
+            metrics.freeCandidates += 1;
+            try {
+              if (!candidate.clientSubscriptionId) throw Error('FREE_INSTANCE_MISSING');
+              const state = await this.owner.reconcileFreeIssue({ providerClientId: reference.clientId,
+                providerTransactionId: reference.transactionId, clientSubscriptionId: candidate.clientSubscriptionId });
+              if (state === 'OUT_OF_SCOPE' || state === 'INELIGIBLE') metrics.freeExcluded += 1;
+              else {
+                metrics.freeVerified += 1;
+                if (state === 'BOUND') metrics.freeBound += 1;
+              }
+            } catch {
+              metrics.freeUnverified += 1;
+              metrics.unverified += 1;
+              this.logger.warn(JSON.stringify({ type: 'residency_free_issue', state: 'UNVERIFIED' }));
+            }
+          }
+          continue;
+        }
         if (!candidate || candidate.reversed) continue;
         metrics.confirmedPayments += 1;
         const own = windows.get(reference.clientId) ?? [];
