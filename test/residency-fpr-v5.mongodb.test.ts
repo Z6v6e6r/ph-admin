@@ -5,6 +5,8 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { NotFoundException } from '@nestjs/common';
 import { MongoClient, type ClientSession } from 'mongodb';
+import { ResidencyProviderSyncService } from '../src/subscriptions/residency-provider-sync.service';
+import { bindingFixture, newTournamentPurchase } from './residency-provider-sync.test';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { TournamentServerBookingService } from '../src/tournaments/tournament-server-booking.service';
 import type { TournamentServerBookingAttempt } from '../src/tournaments/tournament-server-booking';
@@ -423,7 +425,7 @@ async function withFprFixture(run: (fixtureContext: {
   persistence: TournamentsPersistenceService;
   effective: ReturnType<ReturnType<MongoClient['db']>['collection']>;
   makeService: (storage: TournamentsPersistenceService, provider?: Partial<VivaAdminService>,
-    canonical?: TournamentsService) => TournamentCheckoutService;
+    canonical?: TournamentsService, rightReader?: ResidencyProviderSyncService['readFprV5TournamentRight']) => TournamentCheckoutService;
   call: (service: TournamentCheckoutService, operationId: string,
     options?: { exerciseId?: string; right?: string; abort?: boolean }) => ReturnType<TournamentCheckoutService['residencyFprV5']>;
   setPromo: (value: typeof promoFixture) => void;
@@ -495,7 +497,7 @@ async function withFprFixture(run: (fixtureContext: {
     }
   };
   const makeService = (storage: TournamentsPersistenceService, provider?: Partial<VivaAdminService>,
-    canonical?: TournamentsService) => {
+    canonical?: TournamentsService, rightReader?: ResidencyProviderSyncService['readFprV5TournamentRight']) => {
     const readCatalog = async (studioScope: unknown) => {
       assert.deepEqual(studioScope, { studioId: event.studioId, organizationId });
       providerReads++;
@@ -512,10 +514,10 @@ async function withFprFixture(run: (fixtureContext: {
       }),
       listExerciseTypes: async (options: { studioScope: unknown }) => readCatalog(options.studioScope)
     } as never, {
-      readFprV5TournamentRight: async (_auth: string, expected: { clientId: string }) => {
+      readFprV5TournamentRight: rightReader ?? (async (_auth: string, expected: { clientId: string }) => {
         if (rightOwner !== expected.clientId) throw new Error('fixture right belongs to a different holder');
         return { activeFrom: Date.parse(at(-2)), activeTo: rightEnd, purchasedAt };
-      },
+      }),
       readFprV5TournamentCatalog: readCatalog
     } as never);
     (service as any).http = async (path: string, _auth: string, body?: unknown) => {
@@ -567,6 +569,72 @@ async function withFprFixture(run: (fixtureContext: {
     await driver.close();
   }
 }
+
+test('FPR quotes before provider activation and rechecks payment before reserving', { skip: !fixture }, async () => {
+  await withFprFixture(async ({ db, persistence, makeService, setPublication }) => {
+    setPublication(true);
+    const source = newTournamentPurchase();
+    const paidAt = at(-0.5);
+    Object.assign(source.transaction, { client: { id: 'client-a' }, createDate: paidAt, paymentDate: paidAt });
+    source.subscription.purchaseDate = paidAt;
+    const snapshot = bindingFixture();
+    snapshot.mapping.tenantId = event.tenantKey;
+    snapshot.publications[0].effectiveAt = at(-1);
+    const config = ['SUBSCRIPTIONS_RESIDENCY_SYNC_STUDIO_ID', 'SUBSCRIPTIONS_RUNTIME_CONTEXT_MAX_STALENESS_SECONDS'];
+    const prior = config.map(key => process.env[key]);
+    process.env[config[0]] = event.studioId;
+    process.env[config[1]] = '60';
+    try {
+      const sync = new ResidencyProviderSyncService({
+        authorizeResidencyTournamentRead: async () => ({ tenantId: event.tenantKey, providerClientId: 'client-a' })
+      } as never, { binding: async () => snapshot } as never, {
+        readResidencySubscriptionEvidence: async () => ({ ...structuredClone(source),
+          instanceObservedAt: new Date().toISOString(), productObservedAt: new Date().toISOString() })
+      } as never);
+      let bookingPosts = 0, paymentPosts = 0;
+      const bookingId = 'fresh-booking';
+      const service = makeService(persistence, {
+        createExerciseBooking: async () => {
+          bookingPosts++;
+          return { outcome: 'CREATED', bookingId };
+        },
+        readClientBookingHistory: async () => new Map([[bookingId, { id: bookingId, clientId: 'client-a',
+          exerciseId: event.exerciseId, studioId: event.studioId, isCancelled: false }]]),
+        createBookingPaymentCheckout: async () => { paymentPosts++; throw Error('payment not expected'); }
+      }, undefined, sync.readFprV5TournamentRight.bind(sync));
+      const key = { operationId: 'fresh-purchase', clientSubscriptionId: source.subscription.subscriptionId };
+      const quote = await service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, key, false, true);
+      assert.ok('quoteDigest' in quote && quote.state === 'QUOTED');
+      assert.equal(quote.priceMinor, 5500);
+      const reserve = () => service.residencyFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, { ...key, quoteDigest: quote.quoteDigest });
+      source.transaction.transactionRefunds = [{ status: 'PENDING' }];
+      await assert.rejects(reserve(), (e: any) => e.getResponse?.().code === 'RESIDENCY_7291_INSTANCE_UNVERIFIED');
+      assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments(), 0);
+      source.transaction.transactionRefunds = [];
+      const held = await reserve();
+      assert.ok('admission' in held && held.state === 'RESERVED');
+      assert.equal(held.admission?.priceMinor, quote.priceMinor);
+      assert.deepEqual(await reserve(), held);
+      assert.equal(await db.collection('tournament_fpr_v5_operations').countDocuments(), 1);
+      const dispatch = (phase: string) => service.dispatchFprV5(event.exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, { ...key, phase, quoteDigest: quote.quoteDigest });
+      source.transaction.transactionRefunds = [{ status: 'PENDING' }];
+      await dispatch('BOOKING');
+      assert.equal(bookingPosts, 0);
+      source.transaction.transactionRefunds = [];
+      assert.equal((await dispatch('BOOKING')).state, 'BOOKING_ACKNOWLEDGED');
+      assert.equal(bookingPosts, 1);
+      source.subscription.status = 'REFUNDED';
+      await dispatch('PAYMENT');
+      assert.equal(paymentPosts, 0);
+      assert.equal(bookingPosts, 1);
+    } finally {
+      config.forEach((key, i) => { if (prior[i] === undefined) delete process.env[key]; else process.env[key] = prior[i]; });
+    }
+  });
+});
 
 test('verified FPR admission uses seat ledger and survives restart and inverse', { skip: !fixture }, async () => {
   await withFprFixture(async ({ db, persistence, effective, makeService, call, setPublication, changeRightOwner,

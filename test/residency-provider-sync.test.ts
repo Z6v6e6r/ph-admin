@@ -118,6 +118,73 @@ export function bindingFixture(tournaments=false, groupTrainingEventTypeIds = ['
   return { mapping, publications: [publication], fence: buildSubscriptionProjectionFence({ mapping, publication, previous: null }) };
 }
 
+export function newTournamentPurchase() {
+  const source = providerFixture();
+  Object.assign(source.subscription, { status: 'NEW', visitsLeft: 30, activationDate: null, expirationDate: null });
+  Object.assign(source.transaction, { paymentMethod: 'SMS', createDate: source.transaction.paymentDate,
+    paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79000 }], cardPaymentInfo: { status: 'CONFIRMED' } });
+  source.transaction.products[0].type = 'SUBSCRIPTION';
+  return source;
+}
+
+async function testImmediateFprDiscount() {
+  const evidence = newTournamentPurchase();
+  const { subscription, transaction } = evidence;
+  const expected = { tenantId: actor.tenantId, clientId: actor.providerClientId,
+    clientSubscriptionId: subscription.subscriptionId };
+  let reads = 0;
+  class Service extends ResidencyProviderSyncService { protected now() { return new Date(NOW); } }
+  const service = new Service({ authorizeResidencyTournamentRead: async () => actor } as never,
+    { binding: async () => bindingFixture(), read: async () => null,
+      persist: async () => assert.fail('tournament quote cannot import a right') } as never,
+    { readResidencySubscriptionEvidence: async (input: Record<string, unknown>) => {
+      reads++;
+      assert.equal(input.requireUniqueTransaction, true);
+      assert.equal(input.clientId, expected.clientId);
+      return structuredClone(evidence);
+    } } as never);
+  const read = () => service.readFprV5TournamentRight('Bearer fixture', expected);
+  const start = Date.parse(transaction.paymentDate);
+  const term = { purchasedAt: start, activeFrom: start, activeTo: start + 30 * 86400000, visits: 30 };
+  await assert.rejects(service.readFprV5TournamentRight('Bearer fixture', { ...expected, clientId: 'other' }));
+  await assert.rejects(service.readFprV5TournamentRight('Bearer fixture', { ...expected, tenantId: 'other' }));
+  assert.equal(reads, 0);
+  assert.deepEqual(await read(), term);
+  await assert.rejects(service.readTournamentRight('Bearer fixture', expected), /Conflict/);
+  delete subscription.visitsLeft;
+  assert.equal((await read()).activeFrom, start);
+  subscription.visitsLeft = null;
+  assert.equal((await read()).activeTo, term.activeTo);
+  await assert.rejects(service.readTournamentRight('Bearer fixture', expected), /Conflict/);
+  subscription.visitsLeft = 30;
+  transaction.paymentMethod = 'WIDGET';
+  assert.deepEqual(await read(), term);
+  const invalid = [
+    { status: 'WAITING' }, { status: 'UNPAID' }, { refundSum: 1 },
+    { transactionRefunds: [{ status: 'PENDING' }] }, { paymentDate: '2026-11-11T12:00:00.000Z' },
+    { paymentMethod: 'NO_PAYMENT', toPay: 0, discount: 79000, paymentLegs: [], cardPaymentInfo: null,
+      products: [{ ...transaction.products[0], discount: 79000 }] },
+    { paymentLegs: [] }, { cardPaymentInfo: { status: 'PENDING' } },
+    { paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 78999 }] },
+    { paymentMethod: 'NO_PAYMENT', toPay: 0, deposit: 79000, cardPaymentInfo: null,
+      paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 79000 }] },
+    { client: { id: 'another-owner' } }, { id: 'other-payment' }, { currency: 'USD' },
+    { products: [{ ...transaction.products[0], id: 'wrong-product' }] }
+  ];
+  for (const patch of invalid) {
+    evidence.transaction = { ...transaction, ...patch };
+    await assert.rejects(read);
+  }
+  evidence.transaction = transaction;
+  for (const patch of [{ status: 'HOLD' }, { status: 'EXPIRED' }, { status: 'REFUNDED' },
+    { status: 'FINISHED' }, { status: 'NO_VISITS' }, { frozenAt: NOW }, { visitsLeft: -1 }]) {
+    evidence.subscription = { ...subscription, ...patch };
+    await assert.rejects(read);
+  }
+  evidence.subscription = { ...subscription, status: 'ACTIVE', activationDate: NOW };
+  assert.deepEqual(await read(), term, 'provider activation never restarts the paid period');
+}
+
 async function testFirstPaidActivation() {
   const clientSubscriptionId = 'subscription:residency-test';
   const providerTransactionId = 'transaction:residency-test';
@@ -676,6 +743,7 @@ async function main() {
     process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN = 'synthetic-integration-token-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER = 'synthetic-client-hash-pepper-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = actor.tenantId;
+    await testImmediateFprDiscount();
     await testFirstPaidActivation();
     await testObservationPreview();
     cases += await testExactPublicPaymentGuard();

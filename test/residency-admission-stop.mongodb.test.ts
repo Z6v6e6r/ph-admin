@@ -704,6 +704,13 @@ async function main() {
     assert.deepEqual(await readDayRight(), {
       activeFrom: Date.parse(depositRight.facts.activeFrom!), activeTo: Date.parse(depositRight.facts.activeTo!), visits: 30
     });
+    deposited.subscription.status = 'NEW';
+    const depositSelector = { tenantId: actor.tenantId, clientId: deposited.ids.providerClientId,
+      clientSubscriptionId: deposited.ids.clientSubscriptionId };
+    assert.equal((await service.readFprV5TournamentRight(depositBuyer, depositSelector)).purchasedAt,
+      Date.parse(deposited.transaction.paymentDate));
+    await assert.rejects(readDayRight(), httpError('RESIDENCY_7291_INSTANCE_UNVERIFIED'));
+    deposited.subscription.status = 'ACTIVE';
     if (consumer) assert.equal((await consumer.quote(controller, deposited, false, depositBuyer)).amount, 86_420);
     assert.deepEqual(await read(deposited), depositRight);
     assert.deepEqual(await revisions(), { mapping: 13, count: 11 });
@@ -950,7 +957,15 @@ async function main() {
     const giftRules = (await buyerRefresh(giftBuyer, fresh)).context.policy.benefitRules;
     assert.equal(giftRules.find(rule => rule.category === 'GAME')?.percentage, 30);
     assert.equal(giftRules.find(rule => rule.category === 'GROUP_TRAINING')?.percentage, 50);
+    identity.authorizeResidencyTournamentRead = async () => identity.residencyBackgroundIdentity(fresh.ids.providerClientId);
+    fresh.subscription.visitsLeft = 30;
+    const giftSelector = { tenantId: actor.tenantId, clientId: fresh.ids.providerClientId,
+      clientSubscriptionId: fresh.ids.clientSubscriptionId };
+    assert.equal((await service.readFprV5TournamentRight(giftBuyer, giftSelector)).purchasedAt,
+      Date.parse(fresh.transaction.paymentDate));
     fresh.transaction.refundSum = 1;
+    await assert.rejects(service.readFprV5TournamentRight(giftBuyer, giftSelector),
+      httpError('RESIDENCY_7291_INSTANCE_UNVERIFIED'));
     await assert.rejects(buyerRefresh(giftBuyer, fresh), httpError('RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND'));
     await rm(freeFile);
 

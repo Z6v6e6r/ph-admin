@@ -129,14 +129,14 @@ export class ResidencyProviderSyncService {
   async readTournamentRight(authorization: string | undefined, expected: {
     tenantId: string; clientId: string; clientSubscriptionId: string;
   }) {
-    const { purchasedAt, ...right } = await this.readOwnedTournamentTerm(authorization, expected);
+    const { purchasedAt, ...right } = await this.readOwnedTournamentTerm(authorization, expected, 'RESIDENT_DAY');
     return right;
   }
 
   async readFprV5TournamentRight(authorization: string | undefined, expected: {
     tenantId: string; clientId: string; clientSubscriptionId: string;
   }) {
-    return this.readOwnedTournamentTerm(authorization, expected);
+    return this.readOwnedTournamentTerm(authorization, expected, 'FPR_DISCOUNT');
   }
 
   /** Reuse the Viva authorization established by the buyer's residency read. */
@@ -146,7 +146,7 @@ export class ResidencyProviderSyncService {
 
   private async readOwnedTournamentTerm(authorization: string | undefined, expected: {
     tenantId: string; clientId: string; clientSubscriptionId: string;
-  }) {
+  }, purpose: 'RESIDENT_DAY' | 'FPR_DISCOUNT') {
     const actor = await this.identity.authorizeResidencyTournamentRead(authorization);
     if (actor.tenantId !== expected.tenantId || actor.providerClientId !== expected.clientId) {
       throw new ForbiddenException({ code: 'RESIDENCY_7291_IDENTITY_MISMATCH' });
@@ -156,8 +156,12 @@ export class ResidencyProviderSyncService {
     const evidence = await this.readEvidence(actor, expected.clientSubscriptionId, studioId, deadline, false, true);
     const { facts, source } = evidence;
     const visits = source.subscription.visitsLeft;
-    if (!facts.eligible || facts.providerStatus !== 'ACTIVE' || !facts.activeFrom || !facts.activeTo
-      || typeof visits !== 'number' || !Number.isSafeInteger(visits) || visits < 0 || visits > 30) {
+    // FPR prices use the paid period even before Viva activates the visit counter.
+    // Resident Day also grants an included visit and still requires an active counter.
+    const pendingFpr = purpose === 'FPR_DISCOUNT' && facts.providerStatus === 'NEW';
+    if (!facts.eligible || (facts.providerStatus !== 'ACTIVE' && !pendingFpr) || !facts.activeFrom || !facts.activeTo
+      || (!(pendingFpr && visits == null)
+        && (typeof visits !== 'number' || !Number.isSafeInteger(visits) || visits < 0 || visits > 30))) {
       throw new ConflictException({ code: 'RESIDENCY_7291_INSTANCE_UNVERIFIED' });
     }
     if (facts.purchaseAmountMinor === 0) {
@@ -170,6 +174,7 @@ export class ResidencyProviderSyncService {
       }
     } else {
       if (facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+        || (pendingFpr && !hasConfirmedResidencyCard(source.transaction))
         || !validateResidencyPublicPayment(source.transaction, this.now().getTime())) {
         throw new ConflictException({ code: 'RESIDENCY_7291_INSTANCE_UNVERIFIED' });
       }
@@ -177,7 +182,8 @@ export class ResidencyProviderSyncService {
       this.bindPurchase(snapshot, facts);
     }
     if (Date.now() >= deadline) residencyFailure('DEADLINE');
-    return { activeFrom: Date.parse(facts.activeFrom), activeTo: Date.parse(facts.activeTo), visits, purchasedAt: Date.parse(facts.purchasedAt) };
+    return { activeFrom: Date.parse(facts.activeFrom), activeTo: Date.parse(facts.activeTo),
+      visits: visits ?? undefined, purchasedAt: Date.parse(facts.purchasedAt) };
   }
 
   async activatePaidOrder(
