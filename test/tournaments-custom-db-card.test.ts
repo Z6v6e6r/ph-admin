@@ -211,6 +211,7 @@ function createService(options: {
   customById?: CustomTournament;
   customBySlug?: CustomTournament;
   vivaAdminService?: unknown;
+  playerRatingsService?: unknown;
 }): TournamentsService {
   const sourceTournaments = options.sourceTournaments ?? [];
   const customById = options.customById;
@@ -252,7 +253,11 @@ function createService(options: {
     } as never,
     { generateSchedule: () => { throw new Error('Not used in test'); } } as never,
     { simulateRating: () => { throw new Error('Not used in test'); } } as never,
-    options.vivaAdminService as never
+    options.vivaAdminService as never,
+    undefined,
+    undefined,
+    undefined,
+    options.playerRatingsService as never
   );
 }
 
@@ -297,7 +302,7 @@ async function main(): Promise<void> {
   const hydrated = await hydrationService.findCustomById(hydrationCustomTournament.id);
   assert.equal(hydrated.participants.length, 1);
   assert.equal(hydrated.participants[0]?.name, 'Игрок из Viva');
-  assert.equal(hydrated.participants[0]?.levelLabel, '2.904');
+  assert.equal(hydrated.participants[0]?.levelLabel, undefined);
   assert.equal(hydrated.participantsCount, 1);
   assert.equal(hydrated.trainerName, 'Тренер из Viva');
   assert.equal(hydrated.trainerAvatarUrl, 'https://example.com/trainer-viva.jpg');
@@ -310,11 +315,93 @@ async function main(): Promise<void> {
   const publicView = await hydrationService.getPublicBySlug(hydrationCustomTournament.slug);
   assert.ok(publicView, 'Public view should be returned for custom tournament');
   assert.equal(publicView.participants?.[0]?.name, 'Игрок из Viva');
-  assert.equal(publicView.participants?.[0]?.levelLabel, '2.904');
+  assert.equal(
+    publicView.participants?.[0]?.levelLabel,
+    undefined,
+    'Viva profile lookup must not populate the canonical tournament level'
+  );
   assert.equal(publicView.participants?.length, 1);
   assert.equal(
     Object.prototype.hasOwnProperty.call(publicView.participants?.[0] ?? {}, 'phone'),
     false
+  );
+
+  const canonicalCalls: Array<{ clientId?: string; phone: string }> = [];
+  const canonicalTournament: CustomTournament = {
+    ...createHydrationCustomTournament(),
+    id: 'custom-canonical-levels-1',
+    slug: 'canonical-levels',
+    publicUrl: '/api/tournaments/public/canonical-levels',
+    sourceTournamentId: undefined,
+    details: {},
+    participants: [
+      {
+        id: 'owner:tournament-owner:11111111-1111-4111-8111-111111111111',
+        name: 'Локальная запись',
+        phone: '79990007777',
+        levelLabel: 'D',
+        status: 'REGISTERED'
+      },
+      {
+        id: '1d55b9d9-9894-4369-a0f9-d9830b764222',
+        name: 'Клиент из Viva',
+        phone: '79990008888',
+        status: 'REGISTERED'
+      },
+      {
+        id: 'booking-without-canonical',
+        name: 'Некорректный рейтинг',
+        phone: '79990009999',
+        levelLabel: 'C',
+        status: 'REGISTERED'
+      }
+    ],
+    participantsCount: 3
+  };
+  const canonicalService = createService({
+    customBySlug: canonicalTournament,
+    playerRatingsService: {
+      resolveCanonicalLevelByIdentity: async (identity: { clientId?: string; phone: string }) => {
+        canonicalCalls.push(identity);
+        if (identity.phone === '79990007777') {
+          return { playerKey: 'p1', levelLabel: '3.2', ratingNumeric: 3.2 };
+        }
+        if (identity.clientId === '1d55b9d9-9894-4369-a0f9-d9830b764222') {
+          return {
+            playerKey: 'p2',
+            clientId: '1d55b9d9-9894-4369-a0f9-d9830b764222',
+            levelLabel: '4.5',
+            ratingNumeric: 4.5
+          };
+        }
+        if (identity.phone === '79990009999') {
+          throw new Error('RATING_STATE_NOT_CANONICAL');
+        }
+        return null;
+      }
+    }
+  });
+  const canonicalPublicView = await canonicalService.getPublicBySlug(canonicalTournament.slug);
+  assert.equal(
+    canonicalPublicView.participants?.find((participant) => participant.id === 'owner:tournament-owner:11111111-1111-4111-8111-111111111111')?.levelLabel,
+    '3.2'
+  );
+  assert.equal(
+    canonicalPublicView.participants?.find((participant) => participant.id === '1d55b9d9-9894-4369-a0f9-d9830b764222')?.levelLabel,
+    '4.5'
+  );
+  assert.equal(
+    canonicalPublicView.participants?.find((participant) => participant.id === 'booking-without-canonical')?.levelLabel,
+    'C'
+  );
+  assert.deepEqual(
+    canonicalCalls.find((identity) => identity.phone === '79990007777'),
+    { phone: '79990007777' },
+    'synthetic owner participant id must not be sent as a Viva client id'
+  );
+  assert.deepEqual(
+    canonicalCalls.find((identity) => identity.clientId === '1d55b9d9-9894-4369-a0f9-d9830b764222'),
+    { clientId: '1d55b9d9-9894-4369-a0f9-d9830b764222', phone: '79990008888' }
   );
 
   const staleCustomTournament = createHydrationCustomTournament();
@@ -352,7 +439,11 @@ async function main(): Promise<void> {
   assert.equal(staleHydrated.participants[0]?.id, 'client-atemasova');
   assert.equal(staleHydrated.participants[0]?.name, 'Атемасова Татьяна');
   assert.equal(staleHydrated.participants[0]?.avatarUrl, 'https://example.com/atemasova.jpg');
-  assert.equal(staleHydrated.participants[0]?.levelLabel, 'D+');
+  assert.equal(
+    staleHydrated.participants[0]?.levelLabel,
+    'D',
+    'stale Viva snapshot level must not override the stored CUP participant level'
+  );
 
   const waitlistTournament = createWaitlistTournament();
   const waitlistService = withCanonicalTournamentActor(createService({ customBySlug: waitlistTournament }));

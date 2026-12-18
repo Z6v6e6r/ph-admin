@@ -1484,7 +1484,9 @@ export class TournamentsService {
 
   async getPublicBySlug(slug: string): Promise<TournamentPublicView> {
     this.ensurePersistenceEnabled();
-    const tournament = await this.enrichTournamentVivaProfiles(await this.requireCustomBySlug(slug));
+    const tournament = await this.enrichTournamentCanonicalLevels(
+      await this.enrichTournamentVivaProfiles(await this.requireCustomBySlug(slug))
+    );
     return this.toPublicView(tournament);
   }
 
@@ -8909,6 +8911,64 @@ export class TournamentsService {
       waitlist,
       waitlistCount: waitlist.length
     };
+  }
+
+  private async enrichTournamentCanonicalLevels(
+    tournament: CustomTournament
+  ): Promise<CustomTournament> {
+    if (!this.playerRatingsService) {
+      return tournament;
+    }
+    const [participants, waitlist] = await Promise.all([
+      Promise.all(
+        tournament.participants.map((participant) =>
+          this.enrichTournamentParticipantWithCanonicalLevel(participant)
+        )
+      ),
+      Promise.all(
+        tournament.waitlist.map((participant) =>
+          this.enrichTournamentParticipantWithCanonicalLevel(participant)
+        )
+      )
+    ]);
+
+    return {
+      ...tournament,
+      participants,
+      waitlist
+    };
+  }
+
+  private async enrichTournamentParticipantWithCanonicalLevel(
+    participant: TournamentParticipant
+  ): Promise<TournamentParticipant> {
+    const phone = this.normalizePhone(participant.phone) ?? undefined;
+    // Public participant ids for local PadlHub registrations are synthetic
+    // (`owner:tournament-owner:...`) and must never be sent to rating identity lookup as Viva client ids.
+    const clientId = uuid(participant.id) ? participant.id : undefined;
+    if (!this.playerRatingsService || (!phone && !clientId)) {
+      return participant;
+    }
+
+    try {
+      const canonical = await this.playerRatingsService.resolveCanonicalLevelByIdentity({
+        ...(clientId ? { clientId } : {}),
+        phone: phone ?? ''
+      });
+      if (!canonical?.levelLabel) {
+        return participant;
+      }
+
+      return {
+        ...participant,
+        levelLabel: canonical.levelLabel
+      };
+    } catch (error) {
+      this.logger.warn(
+        `Failed to resolve canonical level for tournament participant ${phone ? this.maskPhoneForLog(phone) : clientId || 'unknown'}: ${this.summarizeLogError(error)}`
+      );
+      return participant;
+    }
   }
 
   private mergePendingJoinPaymentsIntoDetails(
