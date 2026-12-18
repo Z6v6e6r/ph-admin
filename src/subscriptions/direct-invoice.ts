@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import type { Collection } from 'mongodb';
 import { evaluate, Lookup, products, uuid } from './checkout-policy';
+import { exactProviderId, providerObject, residencyClientAliases, residencyTransactionAliases } from './residency-provider-observation';
 import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 
 const offers = ['residency', 'ra', 'energy5', 'friendship-two-hours'] as const;
@@ -9,6 +11,7 @@ type Actor = { id: string; phone: string };
 type Intent = {
   version: 1;
   action: 'create' | 'lookup';
+  verifyMissing?: true;
   offer: Offer;
   amountMinor: number;
   paymentRef: string;
@@ -58,10 +61,12 @@ export function directIntent(body: unknown, key: string, origin: string): Intent
     b.amountMinor < 0 ||
     Object.keys(b).some(
       (k) =>
-        !['version', 'offer', 'action', 'amountMinor', 'paymentRef', 'promoCode', 'returnUrl'].includes(k)
+        !['version', 'offer', 'action', 'amountMinor', 'paymentRef', 'promoCode', 'returnUrl', 'verifyMissing'].includes(k)
     )
   )
     return null;
+  if (b.verifyMissing !== undefined &&
+      (b.action !== 'lookup' || b.verifyMissing !== true || b.offer !== 'residency' || b.amountMinor <= 0)) return null;
   if (b.action === 'lookup') return b.returnUrl === undefined && b.promoCode === undefined ? b : null;
   if (
     b.promoCode !== undefined &&
@@ -102,7 +107,97 @@ export function directIntent(body: unknown, key: string, origin: string): Intent
   return b;
 }
 
-type Provider = Pick<VivaAdminService, 'checkoutEvidence' | 'createStorefrontWidget' | 'storefrontQuote'>;
+type Provider = Pick<VivaAdminService, 'checkoutEvidence' | 'residencyInvoiceHistory' | 'createStorefrontWidget' | 'storefrontQuote'>;
+
+const isResidency = (v: unknown) => typeof v === 'string' && v.toLowerCase() === products.residency;
+function referencesResidency(aliases: unknown[]) {
+  if (!aliases.some(x => (typeof x === 'string' && x.trim()) || Number.isSafeInteger(x))) {
+    throw new Error('Missing product identity');
+  }
+  return aliases.some(isResidency);
+}
+
+// Pre-journal clients used the same local marker. Absence in Mongo alone cannot release it.
+async function residencyClear(viva: Provider, actor: Actor, prior: Attempt[], deadline: number) {
+  const { transactions, rights } = await viva.residencyInvoiceHistory(actor.id, deadline);
+  const expired = new Map<string, Record<string, unknown>>();
+  for (const value of rights.values()) {
+    const right = providerObject(value);
+    const aliases = [right.productId, right.subscriptionProductId, right.product?.id, right.product?.uuid];
+    if (!referencesResidency(aliases)) continue;
+    exactProviderId(aliases, products.residency);
+    const id = exactProviderId([...residencyTransactionAliases(right), right.purchaseTransactionId]);
+    if (expired.has(id) || exactProviderId([right.status, right.state, right.subscriptionStatus]) !== 'EXPIRED')
+      return false;
+    expired.set(id, right);
+  }
+  const confirmed = new Set<string>();
+  for (const [id, value] of transactions) {
+    const transaction = providerObject(value);
+    if (!Array.isArray(transaction.products) || !transaction.products.length) return false;
+    const included = transaction.products.map(item => {
+      const line = providerObject(item);
+      return referencesResidency([line.id, line.uuid, line.productId, line.product?.id, line.product?.uuid]);
+    });
+    const top = [transaction.productId, transaction.subscriptionProductId, transaction.product?.id, transaction.product?.uuid];
+    if (!included.some(Boolean)) {
+      if (top.some(isResidency)) return false;
+      continue;
+    }
+    const line = providerObject(transaction.products[0]);
+    exactProviderId([line.id, line.uuid, line.productId, line.product?.id, line.product?.uuid, ...top], products.residency);
+    exactProviderId(residencyClientAliases(transaction), actor.id);
+    const right = expired.get(id);
+    const decision = evaluate({
+      input: { version: 1, offer: 'residency', transactionId: id, resume: false },
+      actor, transaction, rights: right ? [right] : [],
+    });
+    if (decision?.state !== (right ? 'paid' : 'closed')) return false;
+    expired.delete(id);
+    confirmed.add(id);
+  }
+  return !expired.size && prior.every(a => uuid(a.transactionId) && confirmed.has(a.transactionId));
+}
+
+// One observation per tenant, buyer and SKU. Never use a client timestamp or a TTL as payment proof.
+// Restart/eviction loses the first read. The next request must then start a new observation.
+const observationMs = 25 * 60_000;
+type Observation = { next: number; key: string; first?: number; busy: boolean };
+export class MissingResidencyChecks {
+  private readonly slots = new Map<string, Observation>();
+  private busy = 0;
+
+  constructor(private readonly clock = () => performance.now()) {}
+
+  async verify(owner: string, key: string, check: () => Promise<boolean>) {
+    const now = this.clock();
+    let slot = this.slots.get(owner);
+    if (slot?.busy || this.busy >= 2) return null;
+    if (slot && now < slot.next) {
+      return slot.key === key && slot.first !== undefined ? Math.ceil(slot.next - now) : null;
+    }
+    if (!slot && this.slots.size >= 2048) {
+      for (const [id, value] of this.slots) {
+        if (!value.busy && value.next <= now) this.slots.delete(id);
+      }
+      if (this.slots.size >= 2048) return null;
+    }
+    const previous = slot?.key === key ? slot.first : undefined;
+    slot = { key, next: now + 30000, busy: true };
+    this.slots.set(owner, slot);
+    this.busy++;
+    try {
+      if (!await check()) return null;
+      if (previous !== undefined && now - previous >= observationMs) return 0;
+      slot.first = this.clock();
+      slot.next = slot.first + observationMs;
+      return observationMs;
+    } finally {
+      slot.busy = false;
+      this.busy--;
+    }
+  }
+}
 
 // One majority-committed CAS per actor/product authorizes one end-user POST.
 // Retain old refs for replay protection. An ambiguous dispatch has no TTL unlock.
@@ -111,7 +206,8 @@ export async function directInvoice(
   viva: Provider,
   actor: Actor,
   auth: string,
-  input: Intent
+  input: Intent,
+  checks?: MissingResidencyChecks
 ) {
   const { offer, amountMinor, paymentRef } = input;
   const productId = products[offer];
@@ -147,6 +243,20 @@ export async function directInvoice(
     )
       return unavailable;
     return response(known.transactionId);
+  }
+  if (input.action === 'lookup' && input.verifyMissing && offer === 'residency' && amountMinor > 0) {
+    if (!checks) return unavailable;
+    const wait = await checks.verify(_id, sha(JSON.stringify([ref, amountMinor, snapshot?.revision])), async () => {
+      const until = Date.now() + 12000;
+      if (!await residencyClear(viva, actor, snapshot?.attempts ?? [], until)) return false;
+      const latest = await journal.findOne({ _id }, read);
+      return Date.now() < until && latest?.revision === snapshot?.revision &&
+        (!latest || (latest.offer === offer && latest.tenant_id === tenant));
+    });
+    if (wait === null) return unavailable;
+    if (wait > 0) return { version: 1, offer, productId, paymentRef, amountMinor,
+      state: 'recheck', retryAfterSeconds: Math.ceil(wait / 1000) } as const;
+    return { version: 1, offer, productId, paymentRef, amountMinor, state: 'no-open-invoice', checkedAt: new Date().toISOString() } as const;
   }
   if (input.action !== 'create' || !input.returnUrl) return unavailable;
 
