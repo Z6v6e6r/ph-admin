@@ -464,6 +464,13 @@
         recordField('Действует до, МСК', journalDate(row.validUntil));
     }
 
+    function paymentFields(alfa) {
+      var id = recordField('ID платежа · Альфа-Банк', alfa ? alfa.id : 'Нет данных');
+      if (!alfa || !alfa.declined) return id;
+      return id + recordField('Код отказа · Альфа-Банк', alfa.code === null ? 'Недоступен' : alfa.code) +
+        recordField('Причина отказа', alfa.reason);
+    }
+
     function attachDetails(container) {
       container.querySelectorAll('[data-record]').forEach(function (panel) {
         var card = panel.closest('details');
@@ -476,8 +483,8 @@
             var result = await api.records('detail', {order:panel.dataset.record});
             if (!body.isConnected) return;
             var row = result.items[0];
-            if (!row) throw new Error();
-            body.innerHTML = '<dl>' + (panel.closest('[data-issued]') ? '' : contactFields(row)) + recordField('Код сертификата', row.code) + '</dl>' +
+            if (!row || row.order !== panel.dataset.record) throw new Error();
+            body.innerHTML = '<dl>' + paymentFields(row.alfa) + (panel.closest('[data-issued]') ? '' : contactFields(row)) + recordField('Код сертификата', row.code) + '</dl>' +
               (row.copy ? '<button type="button" class="phab-gift-btn secondary">Скачать отправленный PDF</button>' :
                 '<p>' + (row.blocked ? 'Выдача заблокирована.' : 'Нет подтверждённой копии для скачивания.') + '</p>');
             if (row.copy) body.querySelector('button').onclick = function () {
@@ -567,11 +574,12 @@
         receipt + '</small></span><span>' + certificate + '</span></summary>' +
         '<div class="phab-reg-body"><h3>Карточка заказа</h3>' +
         (links ? '<div class="phab-reg-docs">' + links + '</div>' : '') +
-        (row.source === 'GIFT04' ? (access.salesCopy && access.localService ? '<div role="status" data-record="' + escapeHtml(row.order) + '"></div>' : '<p>Для просмотра контактов и копии нужны права.</p>') : row.issued && (!row.canPdf || !row.canReceipt) ? '<p>Часть документов недоступна. Для просмотра нужны права и привязка оператора. При возврате выдача PDF заблокирована.</p>' : '') +
+        (row.source === 'GIFT04' ? (access.salesCopy && access.localService ? '<div role="status" data-record="' + escapeHtml(row.order) + '"></div>' : '<p>Для просмотра платежа, контактов и копии нужны права.</p>') : row.issued && (!row.canPdf || !row.canReceipt) ? '<p>Часть документов недоступна. Для просмотра нужны права и привязка оператора. При возврате выдача PDF заблокирована.</p>' : '') +
         '<dl>' +
         (row.source === 'GIFT04' ? '' : field('Покупатель', row.buyer) + field('Получатель', row.recipient)) +
         field('Сумма покупки', money(row.amount)) + field('Номинал', money(row.nominal)) +
-        field('Заказ', row.order) + field('Попытка', row.attempt) + field('ID платежа · Альфа-Банк', row.payment) +
+        field('Заказ', row.order) +
+        (row.source === 'GIFT04' ? '' : field('Попытка', row.attempt) + field('ID платежа · Альфа-Банк', row.payment)) +
         field('Оплата подтверждена, МСК', journalDate(row.confirmed) || 'Нет подтверждения') +
         field('Чек прихода · CloudKassir', receipt) + field('ID сертификата', row.certificate) +
         field('Возвращено', money(row.refund)) + field('Активации', row.activations === null ?

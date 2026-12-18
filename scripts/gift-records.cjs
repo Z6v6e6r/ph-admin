@@ -45,6 +45,36 @@ function date(value) {
   if (value !== null) requireValid(typeof value === 'string' && new Date(value).toISOString() === value);
   return value;
 }
+// https://alfabank.ru/sme/payservice/internet-acquiring/docs/connection-options/api/action-code/
+// Only curated labels reach the card. The bank's free text can be generic or contain private data.
+const declineReasons = new Map([
+  [-2007, 'Истекло время ввода данных карты.'],
+  [-2009, 'После перехода на страницу банка не завершилось подтверждение оплаты (3-D Secure).'],
+  [-2006, 'Банк отклонил платёж при проверке 3-D Secure.'],
+  [-2014, 'Покупатель перешёл на страницу оплаты, но не завершил платёж.'],
+  [-2013, 'Исчерпаны попытки оплаты или платёж уже открыт в другой вкладке.'],
+  [-1, 'Истекло время ожидания ответа платёжной системы.'],
+  [100, 'Превышен доступный остаток или лимит по карте.'],
+  [111, 'Неверный номер карты.'],
+  [116, 'На карте недостаточно средств.'],
+  [120, 'Банк, выпустивший карту, не разрешил операцию.'],
+  [121, 'Превышен лимит суммы операций по карте.'],
+  [123, 'Превышен лимит количества операций по карте.'],
+  [151017, 'Ошибка связи при проверке 3-D Secure.'],
+  [151019, 'Банк не ответил вовремя.']
+]);
+
+function paymentDetails(alfa, item) {
+  const {id, declined, code} = alfa;
+  requireValid((id === null || isId(id)) && typeof declined === 'boolean');
+  requireValid(!declined || (id && item.blocked && !item.paid && !item.certificate));
+  requireValid(code === null || (declined && Number.isSafeInteger(code) && code !== 0 &&
+    code !== -100 && Math.abs(code) <= 999999));
+  const reason = !declined ? null : code === null ? 'Не удалось уточнить причину в Альфа-Банке. Откройте заказ позже.' :
+    declineReasons.get(code) || 'Банк отклонил платёж. Уточните причину в Альфа-Банке по ID платежа и коду отказа.';
+  return {id,declined,code,reason};
+}
+
 function clean(page, command) {
   const detail = command.action === 'detail';
   requireValid(page.tenant === command.tenant && Array.isArray(page.items) &&
@@ -66,6 +96,7 @@ function clean(page, command) {
     });
     const item = {order,certificate,amount,blocked,reserved,buyer,recipient,buyerPhone,phone,actor,targets,
       paid:date(row.paid),issued:date(row.issued),activated:date(row.activated),validUntil:date(row.validUntil)};
+    if (detail && row.alfa !== undefined) item.alfa = paymentDetails(row.alfa, item);
     if (detail && !blocked && certificate && item.paid && row.code && targets.some(t => t.status === 'SENT')) {
       requireValid(typeof row.code === 'string' && /^PhuL02-[A-Z0-9]{6}$/.test(row.code));
       item.code = row.code;
