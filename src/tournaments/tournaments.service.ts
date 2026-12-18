@@ -5204,7 +5204,7 @@ export class TournamentsService {
     tournament: CustomTournament
   ): Promise<UpdateCustomTournamentMutation> {
     const exerciseId = this.resolveTournamentExerciseId(tournament);
-    const hadPersistedSnapshot = this.hasPersistedPricingSnapshot(tournament);
+    const hadPersistedSnapshot = this.hasPersistedPricingSnapshot(this.withCurrentPricing(tournament));
 
     try {
       const snapshot = await this.buildTournamentPricingSnapshot(tournament, exerciseId);
@@ -5241,6 +5241,8 @@ export class TournamentsService {
             ? {}
             : {
                 pricePopover: null,
+                pricingSnapshotUpdatedAt: null,
+                pricingSnapshotVersion: null,
                 hasFriendlySubscriptionTag: false,
                 summerSubscriptionOffer: null
               }
@@ -5271,6 +5273,7 @@ export class TournamentsService {
     if (exerciseId && (localOptions.length === 0 || hasCustomPricing)) {
       try {
         liveOptions = await this.fetchVivaJoinPurchaseOptions(tournament, {
+          snapshot: true,
           throwOnError: true
         });
         if (liveOptions.length > 0) {
@@ -5370,7 +5373,7 @@ export class TournamentsService {
     const cheapest = options
       .map((option) => ({
         option,
-        amount: this.parseMoneyAmount(option.priceLabel)
+        amount: this.parseMoneyAmount(option.priceLabel, false)
       }))
       .filter((entry): entry is { option: TournamentPurchaseOption; amount: number } =>
         typeof entry.amount === 'number'
@@ -5390,7 +5393,7 @@ export class TournamentsService {
       return false;
     }
 
-    return Boolean(this.parseMoneyAmount(option.priceLabel));
+    return Boolean(this.parseMoneyAmount(option.priceLabel, false));
   }
 
   private isSummerPromoOnlyPurchaseOption(
@@ -5447,6 +5450,24 @@ export class TournamentsService {
 
     const parsed = Number(match[1]);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
+
+  // A fallback row describes only the manual price that created it. An
+  // unavailable catalog must never resurrect a removed override on read.
+  private withCurrentPricing(tournament: CustomTournament): CustomTournament {
+    if (this.parseMoneyAmount(tournament.skin?.priceLabel)
+      || !tournament.pricePopover?.rows.some(row => row.id === 'custom-energy-fallback')) {
+      return tournament;
+    }
+    return {
+      ...tournament,
+      pricePopover: undefined,
+      hasFriendlySubscriptionTag: false,
+      summerSubscriptionOffer: undefined,
+      pricingSnapshotStatus: 'MISSING',
+      pricingSnapshotUpdatedAt: undefined,
+      pricingSnapshotVersion: undefined
+    };
   }
 
   private hasPersistedPricingSnapshot(tournament: Pick<
@@ -5779,7 +5800,7 @@ export class TournamentsService {
     const waitlist = Array.isArray(tournament.waitlist) ? tournament.waitlist : [];
 
     return {
-      ...tournament,
+      ...this.withCurrentPricing(tournament),
       exerciseId:
         this.resolveTournamentExerciseId(sourceTournament)
         ?? this.pickString(sourceTournamentSnapshot.exerciseId)
@@ -5823,7 +5844,7 @@ export class TournamentsService {
 
   private ensureTournamentDefaults(tournament: CustomTournament): CustomTournament {
     return {
-      ...tournament,
+      ...this.withCurrentPricing(tournament),
       mechanics: this.buildDefaultTournamentMechanics({
         existing: tournament.mechanics,
         tournamentType: tournament.tournamentType,
@@ -6770,7 +6791,8 @@ export class TournamentsService {
 
   private normalizeVivaProductCatalog(
     value: unknown,
-    productType: 'SUBSCRIPTION' | 'ONE_TIME'
+    productType: 'SUBSCRIPTION' | 'ONE_TIME',
+    snapshot = false
   ): TournamentPurchaseOption[] {
     if (!Array.isArray(value)) {
       return [];
@@ -6800,7 +6822,9 @@ export class TournamentsService {
         ?? this.pickString(record.amount)
         ?? this.pickString(record.costLabel)
         ?? this.pickString(record.cost)
-        ?? '—';
+        ?? (snapshot && typeof record.cost === 'number' && Number.isSafeInteger(record.cost) && record.cost > 0
+          ? `${(record.cost / 100).toLocaleString('ru-RU').replace(/\u00a0/g, ' ')} ₽`
+          : '—');
       items.push({
         id,
         label,
@@ -8201,6 +8225,7 @@ export class TournamentsService {
     tournament: CustomTournament,
     options?: {
       throwOnError?: boolean;
+      snapshot?: boolean;
     }
   ): Promise<TournamentPurchaseOption[]> {
     const booking = this.resolveBookingConfig(tournament);
@@ -8238,7 +8263,7 @@ export class TournamentsService {
         const list =
           (record && (record.items ?? record.products ?? record.result ?? record.data))
           ?? payload;
-        const normalized = this.normalizeVivaProductCatalog(list, productType);
+        const normalized = this.normalizeVivaProductCatalog(list, productType, options?.snapshot);
         if (options?.throwOnError && (!Array.isArray(list) || normalized.length !== list.length)) {
           throw new Error(`Viva product catalog ${path} returned incomplete data`);
         }
@@ -9480,7 +9505,7 @@ export class TournamentsService {
     return Number.isFinite(parsed) ? Math.trunc(parsed) : undefined;
   }
 
-  private parseMoneyAmount(value: unknown): number | undefined {
+  private parseMoneyAmount(value: unknown, round = true): number | undefined {
     const normalized = this.pickString(value);
     if (!normalized) {
       return undefined;
@@ -9491,7 +9516,7 @@ export class TournamentsService {
     if (!Number.isFinite(parsed) || parsed <= 0) {
       return undefined;
     }
-    return Math.round(parsed);
+    return round ? Math.round(parsed) : parsed;
   }
 
   private formatMoneyAmount(value: number): string {
