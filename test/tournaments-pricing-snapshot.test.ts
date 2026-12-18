@@ -702,7 +702,62 @@ async function testSoftFailAndBackfill(): Promise<void> {
   }
 }
 
+async function testRemovedManualPriceDuringCatalogOutage(): Promise<void> {
+  const persistence = new MemoryTournamentPersistence();
+  const source = createSourceTournament();
+  const service = createService({ persistence, sourceTournaments: [source] });
+  const originalFetch = globalThis.fetch;
+  let down = true;
+  let calls = 0;
+  try {
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      calls++;
+      const passes = String(url).includes('/products/subscriptions');
+      if (down && passes) return new Response(null, { status: 403 });
+      return Response.json(passes
+        ? [{ id: 'pass', name: 'Энергия 5', cost: 1980001 }]
+        : [{ id: 'ordinary', name: 'Разовая', cost: 550000 }]);
+    }) as typeof fetch;
+    const created = await service.createCustomFromSource(source.id, {});
+    const manual = await service.updateCustom(created.id, {
+      skin: { title: source.name, priceLabel: '2 500 ₽' }
+    }, { rebuildPricingSnapshot: true });
+    assert.equal(manual.pricePopover?.rows[0].id, 'custom-energy-fallback');
+    const skin = { title: source.name };
+    const old = { ...manual, skin, pricingSnapshotStatus: 'STALE' as const };
+    persistence.records.set(created.id, old);
+    calls = 0;
+    const [listed] = await service.findAll({ date: '2026-06-07' });
+    assert.equal(calls, 0);
+    assert.equal(listed.pricingSnapshotStatus, 'MISSING');
+    assert.equal(listed.pricePopover, undefined);
+    assert.equal(old.pricePopover?.triggerLabel, '2 500 ₽');
+
+    persistence.records.set(created.id, manual);
+    const cleared = await service.updateCustom(created.id, { skin }, { rebuildPricingSnapshot: true });
+    assert.equal(cleared.pricingSnapshotStatus, 'MISSING');
+    const saved = await persistence.findCustomTournamentById(created.id);
+    assert.equal(saved?.pricePopover, undefined);
+    assert.equal(saved?.pricingSnapshotUpdatedAt, undefined);
+    assert.equal(saved?.pricingSnapshotVersion, undefined);
+
+    down = false;
+    const restored = await service.updateCustom(created.id, { skin }, { rebuildPricingSnapshot: true });
+    assert.equal(restored.pricingSnapshotStatus, 'READY');
+    assert.equal(restored.pricePopover?.triggerLabel, '5 500 ₽');
+    assert.match(restored.pricePopover?.rows.find(row => row.id === 'pass')?.value ?? '', /19 800,01 ₽/);
+    assert.deepEqual(restored.pricePopover?.rows.map(row => row.id).sort(), ['ordinary', 'pass']);
+    down = true;
+    const stale = await service.updateCustom(created.id, { skin }, { rebuildPricingSnapshot: true });
+    assert.equal(stale.pricingSnapshotStatus, 'STALE');
+    assert.deepEqual(stale.pricePopover, restored.pricePopover);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
 async function main(): Promise<void> {
+  await testRemovedManualPriceDuringCatalogOutage();
   await testCanonicalExerciseIdFromSource();
   await testSnapshotSeparatesPromoAndCalculatesMinPrice();
   await testCustomPricingBuildsWithoutLiveCatalog();
