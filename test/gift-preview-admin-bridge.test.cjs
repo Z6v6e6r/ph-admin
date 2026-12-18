@@ -425,6 +425,7 @@ test('private issued pages and order copies require both current grants, bound t
   assert.equal((await detail()).status,502);
   foreign = false;
   assert.equal((await send('detail',{order:config.actor})).status,502);
+  item.alfa = {id:config.session,declined:false,code:null};
   const list = await send('issued',{before:config.actor});
   assert.equal(calls.at(-1).before,config.actor);
   assert.match(list.headers.get('cache-control'),/no-store/);
@@ -432,11 +433,34 @@ test('private issued pages and order copies require both current grants, bound t
   assert.equal(page.items[0].targets[0].address,'sender@example.test');
   assert.doesNotMatch(JSON.stringify(page),/ABC123|copy|omit/);
   const result = await (await detail()).json();
+  assert.equal(page.items[0].alfa,undefined);
+  assert.deepEqual(result.items[0].alfa,{...item.alfa,reason:null});
   assert.equal(result.items[0].code,item.code);
   assert.equal(result.items[0].copy,pdf);
   item.blocked = true;
   assert.doesNotMatch(await (await detail()).text(),/ABC123|copy/);
-  assert.doesNotMatch(JSON.stringify(audits),/ABC123|70000000000|example.test|Sender/);
+  item.alfa = {id:config.actor,declined:true,code:-2009,reason:'private-text'};
+  assert.equal((await detail()).status,502); // A paid order cannot carry a decline.
+  Object.assign(item,{paid:null,issued:null,certificate:null});
+  for (const [code,label] of [[-2009,/3-D Secure/],[-2007,/время ввода/],[116,/недостаточно/],
+    [98765,/Уточните причину/],[null,/Не удалось уточнить/]]) {
+    item.alfa.code = code;
+    const response = await (await detail()).json();
+    const bank = response.items[0].alfa;
+    assert.equal(bank.id,config.actor);
+    assert.equal(bank.code,code);
+    assert.match(bank.reason,label);
+    assert.doesNotMatch(JSON.stringify(response),/private-text|ABC123|copy/);
+  }
+  for (const code of ['-2007',0,-100,1000000,-0.5]) {
+    item.alfa.code = code;
+    assert.equal((await detail()).status,502);
+  }
+  item.alfa = {id:'<script>',declined:false,code:null};
+  assert.equal((await detail()).status,502);
+  delete item.alfa;
+  assert.equal((await detail()).status,200);
+  assert.doesNotMatch(JSON.stringify(audits),/ABC123|70000000000|example.test|Sender|private-text|"code":-2009/);
 });
 
 test('local activation accepts only code, phone and certificate, and takes actor from CUP', async t => {
