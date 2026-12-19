@@ -12,6 +12,7 @@
   var REQUIRED_STEPS = ['DESIGN', 'DENOMINATION', 'REVIEW'];
   var mounted = false;
   var previewBridge = global.__PHAB_GIFT_PREVIEW_EDITOR__ === true;
+  var giftBridge = previewBridge;
   var previewAdminRoot = '/api/ui/gift-preview-admin';
   var previewMediaBase = '/giftcard-preview';
 
@@ -114,7 +115,7 @@
   }
 
   function createApi(tenantKey) {
-    var adminRoot = previewBridge ? previewAdminRoot : '/api/ui/padlhub-admin/' + encodeURIComponent(tenantKey);
+    var adminRoot = giftBridge ? previewAdminRoot : '/api/ui/padlhub-admin/' + encodeURIComponent(tenantKey);
 
     async function request(path, method, contentType, body) {
       var headers = { Accept: 'application/json' };
@@ -242,7 +243,6 @@
     if (mounted) return;
     var config = global.__PHAB_ADMIN_CONFIG__ || {};
     var access = previewBridge ? {} : config.giftCertificateAdmin;
-    if (!previewBridge && (!access || !access.read)) return;
     var root = document.querySelector(config.mountSelector || '#phab-admin-root');
     var tabs = root && root.querySelector('.phab-admin-tabs');
     var content = root && root.querySelector('.phab-admin-content');
@@ -254,11 +254,13 @@
     var marketingPanel = content.querySelector('[data-marketing-panel="gift-certificates"]');
     var marketingTab = root.querySelector('[data-marketing-tab="gift-certificates"]');
     var grouped = Boolean(marketingPanel && marketingTab);
+    giftBridge = previewBridge || Boolean(grouped && access && access.bridge === true);
+    if (!giftBridge && (!access || !access.read)) return;
     mounted = true;
     ensureStyles();
 
     var api = createApi(access.tenantKey);
-    var mediaBaseUrl = previewBridge ? previewMediaBase : String(access.mediaBaseUrl || '').replace(/\/+$/, '');
+    var mediaBaseUrl = giftBridge ? previewMediaBase : String(access.mediaBaseUrl || '').replace(/\/+$/, '');
     var dateFormatter = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Moscow' });
     var state = {
       catalog: defaultCatalog(),
@@ -815,11 +817,11 @@
         ['denominations', 'Номиналы', state.catalog.denominations.length],
         ['settings', 'Настройки']
       );
-      if (previewBridge && access.analytics && access.localService) views.push(['analytics', 'Аналитика']);
-      if (previewBridge && access.check) views.push(['lookup', 'Проверка сертификата']);
-      if (previewBridge && access.salesRead) views.push(['registry', 'Реестр продаж']);
-      if (previewBridge && access.salesRead && access.salesCopy && access.localService) views.push(['issued', 'Выпущенные сертификаты']);
-      if (previewBridge && access.salesRead) views.push(['operator-history', 'Реестр обслуживания']);
+      if (giftBridge && access.analytics && access.localService) views.push(['analytics', 'Аналитика']);
+      if (giftBridge && access.check) views.push(['lookup', 'Проверка сертификата']);
+      if (giftBridge && access.salesRead) views.push(['registry', 'Реестр продаж']);
+      if (giftBridge && access.salesRead && access.salesCopy && access.localService) views.push(['issued', 'Выпущенные сертификаты']);
+      if (giftBridge && access.salesRead) views.push(['operator-history', 'Реестр обслуживания']);
       return views;
     }
 
@@ -1332,15 +1334,16 @@
       state.error = '';
       section.innerHTML = '<div class="phab-gift-shell"><div class="phab-gift-note" role="status">Загружаем каталог сертификатов…</div></div>';
       try {
-        if (previewBridge) {
+        if (giftBridge) {
           var session = await api.getPreviewAccess();
-          access = Object.assign({}, session.access, {
+          var sessionAccess = session && session.access ? session.access : {};
+          access = Object.assign({}, access, sessionAccess, {
             localService: session.localService === true,
-            read: session.access?.configure === true,
-            manage: session.access?.configure === true,
-            publish: session.access?.configure === true
+            read: (access && access.read === true) || sessionAccess.configure === true,
+            manage: (access && access.manage === true) || sessionAccess.configure === true,
+            publish: (access && access.publish === true) || sessionAccess.configure === true
           });
-          if (access.salesRead && !state.catalogRequested) {
+          if (previewBridge && access.salesRead && !state.catalogRequested) {
             state.view = 'registry';
             state.loaded = true;
             void renderRegistry();

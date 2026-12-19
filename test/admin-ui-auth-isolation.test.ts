@@ -127,7 +127,9 @@ async function main(): Promise<void> {
       notificationApiBaseUrl: 'https://other.test', notificationTenantKey: 'other-tenant'
     });
     assert.deepEqual(parseAdminConfig(giftCapture.getHtml()).giftCertificateAdmin, {
-      tenantKey: 'local-padel', mediaBaseUrl: 'https://catalog.test', read: true, manage: true, publish: false
+      tenantKey: 'local-padel', mediaBaseUrl: 'https://catalog.test', read: true, manage: true, publish: false,
+      check: false, activate: false, configure: false, analytics: false, salesRead: false, salesCopy: false,
+      bridge: true
     });
     assert.doesNotMatch(giftCapture.getHtml(), /separate-gift-delegation-fixture-credential/);
     giftAccessUnavailable = true;
@@ -135,6 +137,21 @@ async function main(): Promise<void> {
     await controller.adminPanel(createRequest(), unavailableGiftCapture.response, {});
     assert.equal(unavailableGiftCapture.getRedirect(), null);
     assert.equal(parseAdminConfig(unavailableGiftCapture.getHtml()).giftCertificateAdmin, undefined);
+    giftAccessUnavailable = false;
+    resolvedUser = {
+      ...piterAdmin,
+      roles: [],
+      permissions: ['gift-certificates:analytics:read'],
+      permissionStationScopes: { 'gift-certificates:analytics:read': null }
+    };
+    const analyticsCapture = createResponseCapture();
+    await controller.adminPanel(createRequest(), analyticsCapture.response, {});
+    assert.deepEqual(parseAdminConfig(analyticsCapture.getHtml()).giftCertificateAdmin, {
+      tenantKey: 'local-padel', mediaBaseUrl: 'https://catalog.test',
+      read: false, manage: false, publish: false,
+      check: false, activate: false, configure: false, analytics: true, salesRead: false, salesCopy: false,
+      bridge: true
+    });
   } finally {
     delete process.env.PADLHUB_NOTIFICATION_API_BASE_URL;
     delete process.env.PADLHUB_NOTIFICATION_TENANT_KEY;

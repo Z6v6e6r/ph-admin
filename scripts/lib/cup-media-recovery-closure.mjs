@@ -55,8 +55,8 @@ export const MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256 = 'b42e553738b9b9fefce
 export const MEDIA_CUP_LEVEL_DIRECTION_CANDIDATE_SDK_SHA256 = 'e91a58064bfaf743321ea7ab5a270686e1d2069d16ae440ab16cf629bd8678b0';
 // Checkout monitoring adds a read-only analytics view. The media rollback SDK is unchanged.
 const MEDIA_CUP_CHECKOUT_PANEL_SHA256 = 'c93814098818efc66ea9f41291e77c3333a415451c9fcd638b94c33f90c32d18';
-// The native CUP schedule dispatcher and Marketing grouping update the reviewed candidate SDK only.
-export const MEDIA_SCHEDULE_MARKETING_CANDIDATE_SDK_SHA256 = 'd61242cfbe6e1b437e4cc9ffb07cb7454f72320abaf8ac0d79d65cf36a3a361b';
+// The native CUP schedule dispatcher, Marketing grouping and certificate bridge restore update the reviewed candidate SDK only.
+export const MEDIA_SCHEDULE_MARKETING_CANDIDATE_SDK_SHA256 = '7cd41f7c16fe29dcdcc9464ac2269460c9891a95f16821ce7f30aad25b839303';
 const digest = body => createHash('sha256').update(body).digest('hex');
 
 export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recoverySha256) {
