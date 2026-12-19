@@ -26,6 +26,8 @@ const safelyRefused = (operation: Row) => operation.state === 'FAILED' && operat
 const permitsFreshAttempt = (operation: Row) => safelyRefused(operation) || operation.state === 'OWNER_CANCELLED';
 const pending = (operation: Row) => ({ operationId: operation.transactionId, state: 'PENDING_CONFIRMATION',
   code: 'TOURNAMENT_CHECKOUT_OUTCOME_UNRESOLVED', message: 'Результат записи уточняется. Повторная оплата заблокирована.' });
+const PUBLIC_ROSTER_COPAY_RECONCILE_COOLDOWN_MS = 15_000;
+const PUBLIC_ROSTER_COPAY_RECONCILE_MAX_TOURNAMENTS = 500;
 
 async function residency7291AdmissionDeadline(
   context: CheckoutContext, clientSubscriptionId: string, basePriceMinor?: number
@@ -228,6 +230,8 @@ export class TournamentCheckoutService {
   private readonly logger = new Logger(TournamentCheckoutService.name);
   private copayReconciliationOffset = 0;
   private fprReconciliationOffset = 0;
+  private readonly publicRosterCopayReconcileAt = new Map<string, number>();
+  private readonly publicRosterCopayReconcileInFlight = new Map<string, Promise<{ checked: number; completed: number; cancelled: number }>>();
 
   constructor(
     private readonly tournaments: TournamentsService,
@@ -278,6 +282,54 @@ export class TournamentCheckoutService {
     return { checked: rows.length, completed, cancelled };
   }
 
+  /** Reconcile this tournament's pending verified subscription copays for a public roster read. No provider writes. */
+  async reconcilePublicRosterSubscriptionCopaysBySlug(slug: string) {
+    const empty = { checked: 0, completed: 0, cancelled: 0 };
+    const normalizedSlug = typeof slug === 'string' ? slug.trim() : '';
+    if (!normalizedSlug || !this.vivaAdmin || !this.persistence.isEnabled()) return empty;
+    const existing = this.publicRosterCopayReconcileInFlight.get(normalizedSlug);
+    if (existing) return existing;
+    const now = Date.now();
+    const last = this.publicRosterCopayReconcileAt.get(normalizedSlug) ?? 0;
+    if (now - last < PUBLIC_ROSTER_COPAY_RECONCILE_COOLDOWN_MS) return empty;
+    this.publicRosterCopayReconcileAt.set(normalizedSlug, now);
+    if (this.publicRosterCopayReconcileAt.size > PUBLIC_ROSTER_COPAY_RECONCILE_MAX_TOURNAMENTS) {
+      const oldest = this.publicRosterCopayReconcileAt.keys().next().value;
+      if (typeof oldest === 'string' && oldest !== normalizedSlug) this.publicRosterCopayReconcileAt.delete(oldest);
+    }
+    const run = (async () => {
+      try {
+        const tournament = await this.persistence.findCustomTournamentBySlug(normalizedSlug);
+        if (!tournament) return empty;
+        const rows = await this.persistence.listPendingSubscriptionCopaysForTournament(tournament.id, 20);
+        let completed = 0;
+        let cancelled = 0;
+        for (const { tournamentId, operation } of rows) {
+          if (tournamentId !== tournament.id) continue;
+          try {
+            const outcome = await this.reconcileBoundSubscriptionCopay(tournamentId, operation);
+            if (outcome === 'COMPLETED') completed += 1;
+            if (outcome === 'CANCELLED') cancelled += 1;
+          } catch {
+            this.logger.warn('Public roster copay reconciliation could not verify or store a candidate');
+          }
+        }
+        return { checked: rows.length, completed, cancelled };
+      } catch {
+        this.logger.warn('Public roster copay reconciliation could not read pending candidates');
+        return empty;
+      }
+    })();
+    this.publicRosterCopayReconcileInFlight.set(normalizedSlug, run);
+    try {
+      return await run;
+    } finally {
+      if (this.publicRosterCopayReconcileInFlight.get(normalizedSlug) === run) {
+        this.publicRosterCopayReconcileInFlight.delete(normalizedSlug);
+      }
+    }
+  }
+
   private async reconcileBoundSubscriptionCopay(tournamentId: string, operation: Row) {
     const receipt = operation.ownerReceipt;
     if (!this.vivaAdmin || operation.state !== 'PROVIDER_CREATE_PENDING' || operation.ownerCommand?.kind !== 'SUBSCRIPTION'
@@ -305,8 +357,9 @@ export class TournamentCheckoutService {
         || !agree([old.exerciseId, this.rowId(old.exercise)], operation.exerciseId, true)
         || !agree([old.transactionId, (record(old.transactionStatus) ? old.transactionStatus.transactionId : undefined)],
           receipt.transactionId, true)) return undefined;
-      return await this.persistence.cancelTournamentCheckout(tournamentId, operation, receipt.bookingId, target.mappingChecks)
-        ? 'CANCELLED' : undefined;
+      const cancelled = await this.persistence.cancelTournamentCheckout(tournamentId, operation, receipt.bookingId, target.mappingChecks);
+      if (cancelled) this.tournaments.invalidatePublicDirectoryCache();
+      return cancelled ? 'CANCELLED' : undefined;
     }
 
     if (matches.length !== 1 || matches[0].isCancelled !== false
@@ -314,8 +367,10 @@ export class TournamentCheckoutService {
       || !agree([matches[0].transactionId, record(matches[0].transactionStatus)
         ? matches[0].transactionStatus.transactionId : undefined], receipt.transactionId)) return undefined;
 
-    return await this.persistence.completeTournamentCheckout(tournamentId, operation, receipt.bookingId, true,
-      undefined, target.mappingChecks) ? 'COMPLETED' : undefined;
+    const completed = await this.persistence.completeTournamentCheckout(tournamentId, operation, receipt.bookingId, true,
+      undefined, target.mappingChecks);
+    if (completed) this.tournaments.invalidatePublicDirectoryCache();
+    return completed ? 'COMPLETED' : undefined;
   }
 
   private async reconcileSubscriptionPayment(context: CheckoutContext, operation: Row, auth?: string): Promise<Row> {

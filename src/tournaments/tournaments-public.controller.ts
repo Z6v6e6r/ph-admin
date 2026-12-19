@@ -1,5 +1,5 @@
 import { TRUSTED_TOURNAMENT_CLIENT } from './tournaments.types';
-import { Body, Controller, Get, NotFoundException, Param, Post, Query, Req, Res } from '@nestjs/common';
+import { Body, Controller, Get, NotFoundException, Optional, Param, Post, Query, Req, Res } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { RequestUser } from '../common/rbac/request-user.interface';
@@ -17,6 +17,7 @@ import {
   TournamentRegistrationResponse
 } from './tournaments.types';
 import { TournamentsService } from './tournaments.service';
+import { TournamentCheckoutService } from './tournament-checkout.service';
 
 const TOURNAMENT_BASE_LEVEL_OPTIONS = ['D', 'D+', 'C', 'C+', 'B', 'B+', 'A'] as const;
 const TOURNAMENT_LEVEL_DIVISION_COUNT = 4;
@@ -117,7 +118,8 @@ export class TournamentsPublicController {
 
   constructor(
     private readonly tournamentsService: TournamentsService,
-    private readonly tournamentsPublicSessionService: TournamentsPublicSessionService
+    private readonly tournamentsPublicSessionService: TournamentsPublicSessionService,
+    @Optional() private readonly tournamentCheckoutService?: TournamentCheckoutService
   ) {}
 
   @Get()
@@ -486,6 +488,11 @@ export class TournamentsPublicController {
     @Query('format') format?: string
   ): Promise<void> {
     const normalizedSlug = this.pickString(slug) ?? '';
+    if (normalizedSlug) {
+      await this.tournamentCheckoutService
+        ?.reconcilePublicRosterSubscriptionCopaysBySlug(normalizedSlug)
+        .catch(() => undefined);
+    }
     if (this.wantsHtml(request, format)) {
       let redirectTournament: TournamentPublicView | undefined;
       if (normalizedSlug) {
