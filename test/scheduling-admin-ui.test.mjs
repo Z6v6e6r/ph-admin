@@ -83,4 +83,3 @@ test('UI syntax is valid JavaScript', async () => {
   const { fileURLToPath } = await import('node:url');
   execFileSync(process.execPath, ['--check', fileURLToPath(new URL('../client-sdk/phab-scheduling-admin.js', import.meta.url))]);
 });
-

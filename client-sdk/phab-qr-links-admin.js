@@ -227,6 +227,9 @@
     if (!root || !tabs || !content || !mobileSelect) { global.setTimeout(mount, 50); return; }
     mounted = true;
     ensureStyles();
+    var marketingPanel = content.querySelector('[data-marketing-panel="qr-links"]');
+    var marketingTab = root.querySelector('[data-marketing-tab="qr-links"]');
+    var grouped = Boolean(marketingPanel && marketingTab);
 
     var hasPermissions = Object.prototype.hasOwnProperty.call(config, 'permissions');
     var permissions = Array.isArray(config.permissions) ? config.permissions : [];
@@ -272,25 +275,31 @@
     };
     var searchTimer = null;
 
-    var tab = document.createElement('button');
-    tab.type = 'button';
-    tab.className = 'phab-admin-tab';
-    tab.textContent = 'QR-коды';
-    tabs.appendChild(tab);
-
-    var option = document.createElement('option');
-    option.value = 'qr-links';
-    option.textContent = 'QR-коды';
-    mobileSelect.appendChild(option);
-
+    var tab = null;
+    var option = null;
     var section = document.createElement('div');
     section.className = QUIET;
-    content.appendChild(section);
+    if (grouped) {
+      marketingPanel.appendChild(section);
+    } else {
+      tab = document.createElement('button');
+      tab.type = 'button';
+      tab.className = 'phab-admin-tab';
+      tab.textContent = 'QR-коды';
+      tabs.appendChild(tab);
+
+      option = document.createElement('option');
+      option.value = 'qr-links';
+      option.textContent = 'QR-коды';
+      mobileSelect.appendChild(option);
+
+      content.appendChild(section);
+    }
 
     function setPageVisible(visible) {
       state.visible = visible;
       section.className = visible ? 'phab-qr-page' : QUIET;
-      tab.classList.toggle('phab-admin-tab-active', visible);
+      if (tab) tab.classList.toggle('phab-admin-tab-active', visible);
     }
 
     function syncUrl(qrId) {
@@ -314,7 +323,7 @@
 
     function activate() {
       setPageVisible(true);
-      if (mobileSelect.value !== 'qr-links') {
+      if (!grouped && mobileSelect.value !== 'qr-links') {
         mobileSelect.value = 'qr-links';
         mobileSelect.dispatchEvent(new Event('change', { bubbles: true }));
       }
@@ -322,17 +331,19 @@
       ensureLoad();
     }
 
-    tabs.addEventListener('click', function (event) {
-      if (event.target !== tab) setPageVisible(false);
-    });
-    mobileSelect.addEventListener('change', function () {
-      var active = mobileSelect.value === 'qr-links';
-      if (!active) { setPageVisible(false); return; }
-      setPageVisible(true);
-      render();
-      ensureLoad();
-    });
-    tab.addEventListener('click', activate);
+    if (!grouped) {
+      tabs.addEventListener('click', function (event) {
+        if (event.target !== tab) setPageVisible(false);
+      });
+      mobileSelect.addEventListener('change', function () {
+        var active = mobileSelect.value === 'qr-links';
+        if (!active) { setPageVisible(false); return; }
+        setPageVisible(true);
+        render();
+        ensureLoad();
+      });
+      tab.addEventListener('click', activate);
+    }
 
     // ---------------------------------------------------------------------
     // Shared delegated events. A single listener per section keeps the markup
@@ -1086,7 +1097,36 @@
     }
 
     render();
-    if (config.qrSection === 'qr-links') {
+    if (grouped) {
+      global.addEventListener('phab:marketing-tab', function (event) {
+        var detail = event && event.detail ? event.detail : {};
+        var active = Boolean(detail.active && detail.tab === 'qr-links');
+        if (active) {
+          if (!state.visible) {
+            activate();
+            if (config.qrId && !state.selectedId) void openCard(String(config.qrId));
+          }
+        } else if (state.visible) {
+          setPageVisible(false);
+        }
+      });
+      global.addEventListener('phab:marketing-refresh', function (event) {
+        if (!event || !event.detail || event.detail.tab !== 'qr-links' || !state.visible) return;
+        if (state.selectedId) void loadCard(state.selectedId);
+        else void loadList();
+      });
+      var initialActive = Boolean(
+        marketingTab &&
+        marketingTab.classList.contains('is-active') &&
+        marketingPanel &&
+        !marketingPanel.classList.contains('phab-admin-hidden')
+      );
+      if (initialActive) {
+        activate();
+        if (config.qrId) void openCard(String(config.qrId));
+        else syncUrl('');
+      }
+    } else if (config.qrSection === 'qr-links') {
       activate();
       if (config.qrId) void openCard(String(config.qrId));
       else syncUrl('');

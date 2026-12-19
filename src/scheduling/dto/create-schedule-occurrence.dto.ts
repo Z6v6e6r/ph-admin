@@ -60,4 +60,3 @@ export class CreateScheduleOccurrenceDto {
   @MaxLength(2000)
   notes?: string | null;
 }
-

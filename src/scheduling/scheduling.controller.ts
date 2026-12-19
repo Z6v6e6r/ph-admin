@@ -75,4 +75,3 @@ export class SchedulingController {
     return this.service.listEvents(id, user);
   }
 }
-

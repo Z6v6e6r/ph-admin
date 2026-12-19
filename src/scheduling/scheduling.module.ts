@@ -15,4 +15,3 @@ import { SCHEDULING_STORE, createSchedulingStore } from './scheduling.store';
   exports: [SchedulingService]
 })
 export class SchedulingModule {}
-

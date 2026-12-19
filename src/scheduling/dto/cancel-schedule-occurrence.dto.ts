@@ -10,4 +10,3 @@ export class CancelScheduleOccurrenceDto {
   @MaxLength(500)
   reason?: string | null;
 }
-

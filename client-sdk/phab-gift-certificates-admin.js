@@ -251,6 +251,9 @@
       global.setTimeout(mount, 50);
       return;
     }
+    var marketingPanel = content.querySelector('[data-marketing-panel="gift-certificates"]');
+    var marketingTab = root.querySelector('[data-marketing-tab="gift-certificates"]');
+    var grouped = Boolean(marketingPanel && marketingTab);
     mounted = true;
     ensureStyles();
 
@@ -275,20 +278,26 @@
       previewOpen: false
     };
 
-    var tab = document.createElement('button');
-    tab.type = 'button';
-    tab.className = 'phab-admin-tab';
-    tab.textContent = 'Сертификаты';
-    tabs.insertBefore(tab, tabs.children[3] || null);
-
-    var option = document.createElement('option');
-    option.value = 'gift-certificates';
-    option.textContent = 'Сертификаты';
-    mobileSelect.insertBefore(option, mobileSelect.options[3] || null);
-
+    var tab = null;
+    var option = null;
     var section = document.createElement('div');
     section.className = 'phab-admin-hidden';
-    content.appendChild(section);
+    if (grouped) {
+      marketingPanel.appendChild(section);
+    } else {
+      tab = document.createElement('button');
+      tab.type = 'button';
+      tab.className = 'phab-admin-tab';
+      tab.textContent = 'Сертификаты';
+      tabs.insertBefore(tab, tabs.children[3] || null);
+
+      option = document.createElement('option');
+      option.value = 'gift-certificates';
+      option.textContent = 'Сертификаты';
+      mobileSelect.insertBefore(option, mobileSelect.options[3] || null);
+
+      content.appendChild(section);
+    }
 
     function setSectionVisible(visible) {
       if (!visible && state.view === 'analytics') section.replaceChildren();
@@ -302,25 +311,46 @@
       section.className = visible ? 'phab-gift-section' : 'phab-admin-hidden';
       if (visible && state.view === 'registry' && !section.firstChild && state.loaded) void renderRegistry();
       if (visible && state.view === 'issued' && !section.firstChild && state.loaded) void renderIssued([null]);
-      tab.classList.toggle('phab-admin-tab-active', visible);
+      if (tab) tab.classList.toggle('phab-admin-tab-active', visible);
     }
 
     function activate() {
-      mobileSelect.value = 'gift-certificates';
-      mobileSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      if (!grouped) {
+        mobileSelect.value = 'gift-certificates';
+        mobileSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      }
       setSectionVisible(true);
       void ensureLoaded();
     }
 
-    tabs.addEventListener('click', function (event) {
-      if (event.target !== tab) setSectionVisible(false);
-    });
-    mobileSelect.addEventListener('change', function () {
-      var active = mobileSelect.value === 'gift-certificates';
-      setSectionVisible(active);
-      if (active) void ensureLoaded();
-    });
-    tab.addEventListener('click', activate);
+    if (grouped) {
+      global.addEventListener('phab:marketing-tab', function (event) {
+        var detail = event && event.detail ? event.detail : {};
+        var active = Boolean(detail.active && detail.tab === 'gift-certificates');
+        if (active) activate();
+        else setSectionVisible(false);
+      });
+      global.addEventListener('phab:marketing-refresh', function (event) {
+        if (event && event.detail && event.detail.tab === 'gift-certificates') void ensureLoaded();
+      });
+      var initialActive = Boolean(
+        marketingTab &&
+        marketingTab.classList.contains('is-active') &&
+        marketingPanel &&
+        !marketingPanel.classList.contains('phab-admin-hidden')
+      );
+      if (initialActive) activate();
+    } else {
+      tabs.addEventListener('click', function (event) {
+        if (event.target !== tab) setSectionVisible(false);
+      });
+      mobileSelect.addEventListener('change', function () {
+        var active = mobileSelect.value === 'gift-certificates';
+        setSectionVisible(active);
+        if (active) void ensureLoaded();
+      });
+      tab.addEventListener('click', activate);
+    }
 
     function validationIssues() {
       var catalog = state.catalog;
