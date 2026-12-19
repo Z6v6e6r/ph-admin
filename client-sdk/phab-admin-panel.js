@@ -4347,6 +4347,7 @@
       }
       .phab-admin-settings-tabs{
         margin-bottom:10px;
+        flex-wrap:wrap;
       }
       .phab-admin-settings-pane{
         min-width:0;
@@ -10452,6 +10453,13 @@
     tabSubscriptions.textContent = 'Подписки';
     tabs.appendChild(tabSubscriptions);
 
+    [tabTraffic, tabLogs, tabLaboratory, tabAnalytics, tabSubscriptions].forEach(function (button) {
+      if (button.parentNode) button.parentNode.removeChild(button);
+    });
+    [tabMessages, tabSchedule, tabGames, tabTournaments, tabCommunities, tabPlayerRatings, tabMarketing, tabSettings].forEach(function (button) {
+      tabs.appendChild(button);
+    });
+
     var content = document.createElement('div');
     content.className = 'phab-admin-content';
     root.appendChild(content);
@@ -12183,6 +12191,22 @@
     settingsSplitPromoTabBtn.textContent = 'Станции';
     settingsTabs.appendChild(settingsSplitPromoTabBtn);
 
+    function createSettingsModuleTab(label, key) {
+      var button = document.createElement('button');
+      button.className = 'phab-admin-community-tab';
+      button.type = 'button';
+      button.textContent = label;
+      button.setAttribute('data-settings-tab', key);
+      settingsTabs.appendChild(button);
+      return button;
+    }
+
+    var settingsTrafficTabBtn = createSettingsModuleTab('Трафик и карантин', 'traffic');
+    var settingsLogsTabBtn = createSettingsModuleTab('Логи', 'logs');
+    var settingsLaboratoryTabBtn = createSettingsModuleTab('Лаборатория', 'laboratory');
+    var settingsAnalyticsTabBtn = createSettingsModuleTab('Аналитика', 'analytics');
+    var settingsSubscriptionsTabBtn = createSettingsModuleTab('Подписки', 'subscriptions');
+
     var settingsGeneralPane = document.createElement('div');
     settingsGeneralPane.className = 'phab-admin-settings-pane';
     settingsSection.appendChild(settingsGeneralPane);
@@ -12194,6 +12218,12 @@
     var settingsSplitPromoPane = document.createElement('div');
     settingsSplitPromoPane.className = 'phab-admin-settings-pane phab-admin-hidden';
     settingsSection.appendChild(settingsSplitPromoPane);
+
+    settingsSection.appendChild(trafficSection);
+    settingsSection.appendChild(logsSection);
+    settingsSection.appendChild(laboratorySection);
+    settingsSection.appendChild(analyticsSection);
+    settingsSection.appendChild(subscriptionsSection);
 
     var locationAdminRoot = document.createElement('div');
     locationAdminRoot.className = 'phab-location-admin-root';
@@ -14713,6 +14743,11 @@
       settingsGeneralTabBtn: settingsGeneralTabBtn,
       settingsQuickRepliesTabBtn: settingsQuickRepliesTabBtn,
       settingsSplitPromoTabBtn: settingsSplitPromoTabBtn,
+      settingsTrafficTabBtn: settingsTrafficTabBtn,
+      settingsLogsTabBtn: settingsLogsTabBtn,
+      settingsLaboratoryTabBtn: settingsLaboratoryTabBtn,
+      settingsAnalyticsTabBtn: settingsAnalyticsTabBtn,
+      settingsSubscriptionsTabBtn: settingsSubscriptionsTabBtn,
       settingsGeneralPane: settingsGeneralPane,
       settingsQuickRepliesPane: settingsQuickRepliesPane,
       settingsSplitPromoPane: settingsSplitPromoPane,
@@ -15240,6 +15275,11 @@
 
   function canAccessSettings(cfg) {
     return hasPermission(cfg, 'settings:read') || hasPermission(cfg, 'admin-users:read');
+  }
+
+  function canAccessSettingsRoot(cfg) {
+    if (!isRestrictedStationAdminConfig(cfg)) return true;
+    return canAccessSettings(cfg) || canAccessTraffic(cfg) || canAccessLaboratory(cfg) || canOpenSubscriptionsTab(cfg);
   }
 
   function canAccessDialogs(cfg) {
@@ -16597,40 +16637,100 @@
       renderPendingMessageAttachments();
     }
 
+    function settingsAvailableSubtabs() {
+      var available = [];
+      var canCore = canAccessSettings(cfg) && !isRestrictedStationAdmin;
+      if (canCore) available.push('general', 'quickReplies', 'stations');
+      if (canAccessTraffic(cfg)) available.push('traffic');
+      if (!isRestrictedStationAdmin) available.push('logs');
+      if (canAccessLaboratory(cfg)) available.push('laboratory');
+      if (!isRestrictedStationAdmin) available.push('analytics');
+      if (canOpenSubscriptionsTab(cfg)) available.push('subscriptions');
+      return available;
+    }
+
+    function ensureSettingsSubtab() {
+      var available = settingsAvailableSubtabs();
+      if (available.indexOf(state.settingsSubtab) < 0) state.settingsSubtab = available[0] || 'general';
+      return state.settingsSubtab;
+    }
+
     function setSettingsSubtab(nextSubtab) {
-      state.settingsSubtab =
-        nextSubtab === 'quickReplies'
-          ? 'quickReplies'
-          : nextSubtab === 'stations'
-            ? 'stations'
-            : 'general';
-      dom.settingsGeneralTabBtn.className =
-        'phab-admin-community-tab' +
-        (state.settingsSubtab === 'general'
-          ? ' phab-admin-community-tab-active'
-          : '');
-      dom.settingsQuickRepliesTabBtn.className =
-        'phab-admin-community-tab' +
-        (state.settingsSubtab === 'quickReplies'
-          ? ' phab-admin-community-tab-active'
-          : '');
-      dom.settingsSplitPromoTabBtn.className =
-        'phab-admin-community-tab' +
-        (state.settingsSubtab === 'stations'
-          ? ' phab-admin-community-tab-active'
-          : '');
-      dom.settingsGeneralPane.className =
-        state.settingsSubtab === 'general'
-          ? 'phab-admin-settings-pane'
-          : 'phab-admin-settings-pane phab-admin-hidden';
-      dom.settingsQuickRepliesPane.className =
-        state.settingsSubtab === 'quickReplies'
-          ? 'phab-admin-settings-pane'
-          : 'phab-admin-settings-pane phab-admin-hidden';
-      dom.settingsSplitPromoPane.className =
-        state.settingsSubtab === 'stations'
-          ? 'phab-admin-settings-pane'
-          : 'phab-admin-settings-pane phab-admin-hidden';
+      if (nextSubtab) state.settingsSubtab = nextSubtab;
+      var available = settingsAvailableSubtabs();
+      var selected = ensureSettingsSubtab();
+      [
+        ['general', dom.settingsGeneralTabBtn],
+        ['quickReplies', dom.settingsQuickRepliesTabBtn],
+        ['stations', dom.settingsSplitPromoTabBtn],
+        ['traffic', dom.settingsTrafficTabBtn],
+        ['logs', dom.settingsLogsTabBtn],
+        ['laboratory', dom.settingsLaboratoryTabBtn],
+        ['analytics', dom.settingsAnalyticsTabBtn],
+        ['subscriptions', dom.settingsSubscriptionsTabBtn]
+      ].forEach(function (entry) {
+        var button = entry[1];
+        if (!button) return;
+        var allowed = available.indexOf(entry[0]) >= 0;
+        button.className = 'phab-admin-community-tab' +
+          (selected === entry[0] ? ' phab-admin-community-tab-active' : '') +
+          (allowed ? '' : ' phab-admin-hidden');
+      });
+      dom.settingsGeneralPane.className = selected === 'general'
+        ? 'phab-admin-settings-pane'
+        : 'phab-admin-settings-pane phab-admin-hidden';
+      dom.settingsQuickRepliesPane.className = selected === 'quickReplies'
+        ? 'phab-admin-settings-pane'
+        : 'phab-admin-settings-pane phab-admin-hidden';
+      dom.settingsSplitPromoPane.className = selected === 'stations'
+        ? 'phab-admin-settings-pane'
+        : 'phab-admin-settings-pane phab-admin-hidden';
+      dom.trafficSection.className = selected === 'traffic' ? '' : 'phab-admin-hidden';
+      dom.logsSection.className = selected === 'logs' ? '' : 'phab-admin-hidden';
+      dom.laboratorySection.className = selected === 'laboratory' ? '' : 'phab-admin-hidden';
+      dom.analyticsSection.className = selected === 'analytics' ? '' : 'phab-admin-hidden';
+      dom.subscriptionsSection.className = selected === 'subscriptions'
+        ? 'phab-subscriptions'
+        : 'phab-subscriptions phab-admin-hidden';
+      trafficPane.setActive(state.activeTab === 'settings' && selected === 'traffic');
+      if (selected === 'analytics') setAnalyticsSubtab(state.analyticsSubtab);
+    }
+
+    function showSettingsSubtab(nextSubtab) {
+      setSettingsSubtab(nextSubtab);
+      if (state.activeTab !== 'settings') return;
+      var selected = state.settingsSubtab;
+      if (selected === 'traffic') {
+        trafficPane.load().catch(handleError);
+      } else if (selected === 'logs') {
+        loadGameEvents().catch(handleError);
+      } else if (selected === 'laboratory') {
+        setStatus('Готово', false);
+      } else if (selected === 'analytics') {
+        if (state.analyticsSubtab === 'games') loadGameAnalytics().catch(handleError);
+        else setAnalyticsSubtab(state.analyticsSubtab);
+      } else if (selected === 'subscriptions') {
+        loadSubscriptionsTab().catch(handleError);
+      } else {
+        loadSettings().catch(handleError);
+        if (selected === 'stations') loadLocationAdmin(locationAdminState.selectedId).catch(handleError);
+      }
+    }
+
+    async function refreshSettingsCurrent() {
+      var selected = ensureSettingsSubtab();
+      setSettingsSubtab(selected);
+      if (selected === 'traffic') await trafficPane.load();
+      else if (selected === 'logs') await loadGameEvents();
+      else if (selected === 'laboratory') setStatus('Готово', false);
+      else if (selected === 'analytics') {
+        if (state.analyticsSubtab === 'games') await loadGameAnalytics();
+        else setAnalyticsSubtab(state.analyticsSubtab);
+      } else if (selected === 'subscriptions') await loadSubscriptionsTab();
+      else {
+        await loadSettings();
+        if (selected === 'stations') await loadLocationAdmin(locationAdminState.selectedId);
+      }
     }
 
     function selectedLocationAdminItem() {
@@ -18261,18 +18361,13 @@
         !hasPlayerRatingPermission(cfg, 'audit:read') || !hasPlayerRatingPermission(cfg, 'player-ratings:read'));
       [
         { value: 'messages', label: 'Диалоги', hidden: !canAccessDialogs(cfg) },
-        { value: 'games', label: 'Игры', hidden: !canAccessGames(cfg) },
         { value: 'schedule', label: 'Расписание', hidden: !canAccessSchedule(cfg) },
-        { value: 'playerRatings', label: 'Уровни', hidden: hidePlayerRatingsTab },
-        { value: 'traffic', label: 'Трафик и карантин', hidden: !canAccessTraffic(cfg) },
-        { value: 'logs', label: 'Логи', hidden: isRestrictedStationAdmin },
+        { value: 'games', label: 'Игры', hidden: !canAccessGames(cfg) },
         { value: 'tournaments', label: 'Турниры', hidden: !canAccessTournaments(cfg) },
         { value: 'communities', label: 'Сообщества', hidden: hideCommunitiesTab },
-        { value: 'laboratory', label: 'Лаборатория', hidden: hideLaboratoryTab },
-        { value: 'analytics', label: 'Аналитика', hidden: isRestrictedStationAdmin },
-        { value: 'settings', label: 'Настройки', hidden: isRestrictedStationAdmin || !canAccessSettings(cfg) },
+        { value: 'playerRatings', label: 'Уровни', hidden: hidePlayerRatingsTab },
         { value: 'marketing', label: 'Маркетинг', hidden: !canAccessMarketing(cfg) },
-        { value: 'subscriptions', label: 'Подписки', hidden: !canOpenSubscriptionsTab(cfg) }
+        { value: 'settings', label: 'Настройки', hidden: !canAccessSettingsRoot(cfg) }
       ]
         .filter(function (item) {
           return item.hidden !== true;
@@ -41246,7 +41341,7 @@
       dom.subscriptionSectionPanels.forEach(function (panel) {
         panel.classList.toggle('phab-admin-hidden', panel.dataset.subscriptionsPanel !== nextSection);
       });
-      if (nextSection === 'resident' && state.activeTab === 'subscriptions') {
+      if (nextSection === 'resident' && state.activeTab === 'settings' && state.settingsSubtab === 'subscriptions') {
         loadResidentBenefitRules().catch(handleError);
       }
     }
@@ -42601,9 +42696,13 @@
         state.marketingTab = 'notifications';
         nextTab = 'marketing';
       }
-      if (nextTab === 'traffic' && !canAccessTraffic(cfg)) nextTab = 'messages';
+      var settingsAlias = { traffic: 'traffic', logs: 'logs', laboratory: 'laboratory', analytics: 'analytics', subscriptions: 'subscriptions' };
+      if (settingsAlias[nextTab]) {
+        state.settingsSubtab = settingsAlias[nextTab];
+        nextTab = 'settings';
+      }
       if (!canAccessDialogs(cfg) && nextTab === 'messages') {
-        nextTab = canAccessGames(cfg) ? 'games' : canAccessTournaments(cfg) ? 'tournaments' : canAccessSettings(cfg) ? 'settings' : canAccessTraffic(cfg) ? 'traffic' : 'messages';
+        nextTab = canAccessGames(cfg) ? 'games' : canAccessTournaments(cfg) ? 'tournaments' : canAccessSettingsRoot(cfg) ? 'settings' : canAccessMarketing(cfg) ? 'marketing' : 'messages';
       }
       if (!canAccessGames(cfg) && nextTab === 'games') {
         nextTab = canAccessDialogs(cfg) ? 'messages' : 'tournaments';
@@ -42614,14 +42713,8 @@
       if (!canAccessSchedule(cfg) && nextTab === 'schedule') {
         nextTab = canAccessDialogs(cfg) ? 'messages' : canAccessGames(cfg) ? 'games' : 'tournaments';
       }
-      if (!canAccessSettings(cfg) && nextTab === 'settings') {
+      if (!canAccessSettingsRoot(cfg) && nextTab === 'settings') {
         nextTab = canAccessDialogs(cfg) ? 'messages' : 'games';
-      }
-      if (
-        isRestrictedStationAdmin &&
-        ['logs', 'analytics', 'settings'].indexOf(nextTab) >= 0
-      ) {
-        nextTab = 'messages';
       }
       if (!canAccessMarketing(cfg) && nextTab === 'marketing') {
         nextTab = canAccessDialogs(cfg) ? 'messages' : canAccessGames(cfg) ? 'games' : 'settings';
@@ -42640,8 +42733,6 @@
       }
       state.activeTab = nextTab;
       dom.tabTraffic.className = 'phab-admin-tab' + (nextTab === 'traffic' ? ' phab-admin-tab-active' : '') + (canAccessTraffic(cfg) ? '' : ' phab-admin-hidden');
-      dom.trafficSection.className = nextTab === 'traffic' ? '' : 'phab-admin-hidden';
-      trafficPane.setActive(nextTab === 'traffic');
       var isMessages = nextTab === 'messages';
       var isGames = nextTab === 'games';
       var isSchedule = nextTab === 'schedule';
@@ -42662,8 +42753,7 @@
       var hideCommunitiesTab = !canAccessCommunities(cfg);
       var hideLaboratoryTab = !canAccessLaboratory(cfg);
       var hideAnalyticsTab = isRestrictedStationAdmin;
-      var hideSettingsTab = isRestrictedStationAdmin;
-      hideSettingsTab = hideSettingsTab || !canAccessSettings(cfg);
+      var hideSettingsTab = !canAccessSettingsRoot(cfg);
       var hideMarketingTab = !canAccessMarketing(cfg);
       var hideSubscriptionsTab = !canOpenSubscriptionsTab(cfg);
 
@@ -42712,20 +42802,16 @@
       dom.gamesSection.className = isGames ? '' : 'phab-admin-hidden';
       dom.scheduleSection.className = isSchedule ? '' : 'phab-admin-hidden';
       dom.playerRatingsSection.className = isPlayerRatings ? '' : 'phab-admin-hidden';
-      dom.logsSection.className = isLogs ? '' : 'phab-admin-hidden';
       dom.tournamentsSection.className = isTournaments ? '' : 'phab-admin-hidden';
       dom.communitiesSection.className = isCommunities ? '' : 'phab-admin-hidden';
-      dom.laboratorySection.className = isLaboratory ? '' : 'phab-admin-hidden';
-      dom.analyticsSection.className = isAnalytics ? '' : 'phab-admin-hidden';
       dom.settingsSection.className = isSettings ? '' : 'phab-admin-hidden';
       dom.marketingSection.className = isMarketing
         ? 'phab-marketing-section'
         : 'phab-marketing-section phab-admin-hidden';
-      dom.subscriptionsSection.className = isSubscriptions
-        ? 'phab-subscriptions'
-        : 'phab-subscriptions phab-admin-hidden';
-      if (isAnalytics) {
-        setAnalyticsSubtab(state.analyticsSubtab);
+      if (isSettings) {
+        showSettingsSubtab(state.settingsSubtab);
+      } else {
+        trafficPane.setActive(false);
       }
       if (isMarketing) {
         activateMarketingTab();
@@ -42781,19 +42867,8 @@
           await loadGames();
         } else if (state.activeTab === 'playerRatings') {
           await searchPlayerRatings(false);
-        } else if (state.activeTab === 'traffic') {
-          await trafficPane.load();
-        } else if (state.activeTab === 'logs') {
-          await loadGameEvents();
-        } else if (state.activeTab === 'analytics') {
-          if (state.analyticsSubtab === 'games') {
-            await loadGameAnalytics();
-          }
         } else if (state.activeTab === 'communities') {
           await loadCommunities();
-        } else if (state.activeTab === 'laboratory') {
-          setStatus('Готово', false);
-          return;
         } else if (state.activeTab === 'tournaments') {
           await openTournamentsSchedule();
       } else if (state.activeTab === 'schedule') {
@@ -42812,8 +42887,8 @@
             // custom events are optional in old browsers
           }
         }
-      } else if (state.activeTab === 'subscriptions') {
-        await loadSubscriptionsTab();
+      } else if (state.activeTab === 'settings') {
+        await refreshSettingsCurrent();
       } else {
         await loadSettings();
         if (state.settingsSubtab === 'stations') {
@@ -42828,11 +42903,6 @@
 
     function bindEvents() {
       bindIncomingSoundUnlock();
-      if (isRestrictedStationAdmin) {
-        dom.tabLogs.classList.add('phab-admin-hidden');
-        dom.tabAnalytics.classList.add('phab-admin-hidden');
-        dom.tabSettings.classList.add('phab-admin-hidden');
-      }
       dom.tabMessages.addEventListener('click', function () {
         switchTab('messages');
         refreshDialogsView().catch(handleError);
@@ -42855,35 +42925,15 @@
           searchPlayerRatings(false).catch(handleError);
           return;
         }
-        if (nextTab === 'logs') {
-          loadGameEvents().catch(handleError);
-          return;
-        }
         if (nextTab === 'communities') {
           loadCommunities().catch(handleError);
-          return;
-        }
-        if (nextTab === 'laboratory') {
-          setStatus('Готово', false);
-          return;
-        }
-        if (nextTab === 'analytics') {
-          if (state.analyticsSubtab === 'games') {
-            loadGameAnalytics().catch(handleError);
-          } else {
-            setAnalyticsSubtab(state.analyticsSubtab);
-          }
           return;
         }
         if (nextTab === 'tournaments') {
           openTournamentsSchedule().catch(handleError);
           return;
         }
-        if (nextTab === 'marketing') {
-          return;
-        }
-        if (nextTab === 'subscriptions') {
-          loadSubscriptionsTab().catch(handleError);
+        if (nextTab === 'marketing' || nextTab === 'settings') {
           return;
         }
         loadSettings().catch(handleError);
@@ -43003,7 +43053,7 @@
       });
       dom.analyticsGamesTabBtn.addEventListener('click', function () {
         setAnalyticsSubtab('games');
-        if (state.activeTab === 'analytics') {
+        if (state.activeTab === 'settings' && state.settingsSubtab === 'analytics') {
           loadGameAnalytics().catch(handleError);
         }
       });
@@ -43024,7 +43074,6 @@
       });
       dom.tabSettings.addEventListener('click', function () {
         switchTab('settings');
-        loadSettings().catch(handleError);
       });
       dom.tabMarketing.addEventListener('click', function () {
         switchTab('marketing');
@@ -43167,6 +43216,21 @@
       dom.settingsSplitPromoTabBtn.addEventListener('click', function () {
         setSettingsSubtab('stations');
         loadLocationAdmin(locationAdminState.selectedId).catch(handleError);
+      });
+      dom.settingsTrafficTabBtn.addEventListener('click', function () {
+        showSettingsSubtab('traffic');
+      });
+      dom.settingsLogsTabBtn.addEventListener('click', function () {
+        showSettingsSubtab('logs');
+      });
+      dom.settingsLaboratoryTabBtn.addEventListener('click', function () {
+        showSettingsSubtab('laboratory');
+      });
+      dom.settingsAnalyticsTabBtn.addEventListener('click', function () {
+        showSettingsSubtab('analytics');
+      });
+      dom.settingsSubscriptionsTabBtn.addEventListener('click', function () {
+        showSettingsSubtab('subscriptions');
       });
       dom.messageModeToggle.addEventListener('change', function () {
         setIncludeServiceMessages(dom.messageModeToggle.checked).catch(handleError);
