@@ -3,7 +3,7 @@ import { Request, Response } from 'express';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { AuthService } from '../auth/auth.service';
-import { giftCatalogAccess } from '../common/rbac/permissions';
+import { giftCatalogAccess, giftCertificateAccess } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
 import { Role } from '../common/rbac/role.enum';
 import { releaseCapabilities } from '../common/release-capabilities';
@@ -404,6 +404,9 @@ export class UiController {
         })
       : undefined;
     const giftAccess = giftCatalogAccess(giftUser);
+    const giftOperations = giftUser ? giftCertificateAccess(giftUser) : undefined;
+    const hasGiftAccess =
+      giftAccess.read || Boolean(giftOperations && Object.values(giftOperations).some(Boolean));
     const config = {
       ...releaseCapabilities(),
       mountSelector: '#phab-admin-root',
@@ -465,8 +468,18 @@ export class UiController {
       ...(padlhubAdminProxyEnabled()
         ? { padlhubAdminProxyBaseUrl: PADLHUB_ADMIN_PROXY_PREFIX }
         : {}),
-      ...(giftAccess.read && giftTenantKey && giftMediaBaseUrl
-        ? { giftCertificateAdmin: { tenantKey: giftTenantKey, mediaBaseUrl: giftMediaBaseUrl, ...giftAccess } }
+      ...(hasGiftAccess && giftTenantKey && giftMediaBaseUrl
+        ? {
+            giftCertificateAdmin: {
+              tenantKey: giftTenantKey,
+              mediaBaseUrl: giftMediaBaseUrl,
+              ...giftAccess,
+              ...(giftOperations ?? {}),
+              // The CUP gift workspace reads the approved catalog, analytics and sales registry
+              // through the same deployed bridge that the storefront publisher uses.
+              bridge: true
+            }
+          }
         : {}),
       cookieAuthOnly: Boolean(authContext.user),
       authToken: authContext.user ? undefined : authToken || undefined

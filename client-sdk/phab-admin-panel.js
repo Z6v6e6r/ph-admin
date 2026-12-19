@@ -15295,7 +15295,9 @@
   }
 
   function canAccessGiftCertificates(cfg) {
-    return Boolean(cfg && cfg.giftCertificateAdmin && cfg.giftCertificateAdmin.read);
+    var access = cfg && cfg.giftCertificateAdmin;
+    return Boolean(access && (access.read || access.check || access.activate || access.configure ||
+      access.analytics || access.salesRead || access.salesCopy));
   }
 
   function canAccessQrLinks(cfg) {
