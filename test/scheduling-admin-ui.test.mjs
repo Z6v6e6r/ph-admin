@@ -57,10 +57,9 @@ test('UI uses real CUP scheduling endpoints and idempotency keys', () => {
   assert.match(service, /SCHEDULE_STATION_FORBIDDEN/);
 });
 
-test('UI exposes loading, empty, error, conflict and read-only states', () => {
+test('UI exposes loading, error, conflict and read-only states', () => {
   for (const marker of [
     'Загружаем расписание…',
-    'На этот день событий нет',
     'Не удалось загрузить данные',
     'Только просмотр',
     'Событие уже изменено другим сотрудником',
@@ -73,6 +72,8 @@ test('UI exposes loading, empty, error, conflict and read-only states', () => {
   ]) {
     assert.ok(ui.includes(marker) || service.includes(marker), marker);
   }
+  assert.ok(!ui.includes('На этот день событий нет'), 'empty-day block must stay removed');
+  assert.ok(!ui.includes('Создать событие'), 'empty-day CTA must stay removed');
   assert.match(ui, /if \(!hasPermission\('schedule:read'\)\) return;/);
   assert.match(ui, /credentials: 'same-origin'/);
   assert.doesNotMatch(ui, /localStorage\.setItem\([^\n]*(?:phone|token)/i);

@@ -8,15 +8,22 @@ const panel = readFileSync(new URL('../client-sdk/phab-admin-panel.js', import.m
 const gift = readFileSync(new URL('../client-sdk/phab-gift-certificates-admin.js', import.meta.url), 'utf8');
 const qr = readFileSync(new URL('../client-sdk/phab-qr-links-admin.js', import.meta.url), 'utf8');
 
-test('CUP has a single Marketing tab with certificates, advertising and QR sub-tabs', () => {
+test('CUP has a single Marketing tab with certificates, advertising, QR and notifications sub-tabs', () => {
   assert.ok(panel.includes("tabMarketing.textContent = 'Маркетинг'"));
   assert.ok(panel.includes('data-marketing-tab="gift-certificates"'));
   assert.ok(panel.includes('data-marketing-tab="advertising"'));
   assert.ok(panel.includes('data-marketing-tab="qr-links"'));
+  assert.ok(panel.includes('data-marketing-tab="notifications"'));
   assert.ok(panel.includes('data-marketing-panel="gift-certificates"'));
   assert.ok(panel.includes('data-marketing-panel="advertising"'));
   assert.ok(panel.includes('data-marketing-panel="qr-links"'));
+  assert.ok(panel.includes('data-marketing-panel="notifications"'));
+  assert.ok(panel.includes("marketingSection.querySelector('[data-marketing-panel=\"notifications\"]').appendChild(notificationsSection)"));
   assert.match(panel, /function canAccessMarketing\(cfg\)/);
+  assert.match(panel, /function canAccessNotifications\(cfg\)/);
+  assert.ok(panel.includes("available.push('notifications')"));
+  assert.doesNotMatch(panel, /tabNotifications/);
+  assert.doesNotMatch(panel, /tabs\.appendChild\(tabNotifications\)/);
   assert.ok(panel.includes("new CustomEvent('phab:marketing-tab'"));
   assert.doesNotMatch(panel, /tabAdvertising/);
   assert.doesNotMatch(panel, /textContent = 'Реклама';\s*\n\s*tabs\.appendChild/);

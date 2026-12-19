@@ -572,7 +572,6 @@
     }
 
     function renderEmptyState() {
-      var canWrite = state.permissions && state.permissions.write;
       var visible = visibleOccurrences();
       if (state.mode === 'attention' && visible.length === 0) {
         els.empty.innerHTML = '<div>Событий, требующих внимания, нет.</div>';
@@ -588,12 +587,7 @@
         }
         return;
       }
-      if (state.occurrences.length === 0) {
-        els.empty.innerHTML = '<div>На этот день событий нет. Нажмите на свободную ячейку или создайте событие.</div>' +
-          (canWrite ? '<button type="button" class="phab-sch-btn is-primary" data-sch-action="create">＋ Создать событие</button>' : '');
-        els.empty.style.display = '';
-        return;
-      }
+      els.empty.innerHTML = '';
       els.empty.style.display = 'none';
     }
 
