@@ -17,6 +17,7 @@ import { QrLinksModule } from './qr-links/qr-links.module';
 import { ReferralLinksModule } from './referral-links/referral-links.module';
 import { ResidencyCheckModule } from './residency-check/residency-check.module';
 import { ResidentServicesModule } from './resident-services/resident-services.module';
+import { SchedulingModule } from './scheduling/scheduling.module';
 import { SupportModule } from './support/support.module';
 import { SubscriptionsModule } from './subscriptions/subscriptions.module';
 import { RolesGuard } from './common/rbac/roles.guard';
@@ -46,6 +47,7 @@ import { TrafficModule } from './traffic/traffic.module';
     ReferralLinksModule,
     ResidencyCheckModule,
     ResidentServicesModule,
+    SchedulingModule,
     SubscriptionsModule,
     SupportModule,
     TelegramConnectorModule,

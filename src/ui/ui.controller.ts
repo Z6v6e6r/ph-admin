@@ -529,6 +529,7 @@ export class UiController {
       window.__PHAB_ADMIN_CONFIG__ = ${configJson};
     </script>
     <script src="/api/client-script/admin-panel.js"></script>
+    <script src="/api/client-script/scheduling-admin.js"></script>
     <script src="/api/client-script/gift-certificates-admin.js"></script>
     <script src="/api/client-script/referral-links-admin.js"></script>
     <script src="/api/client-script/qr-links-admin.js"></script>

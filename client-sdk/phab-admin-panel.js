@@ -218,6 +218,9 @@
     ['training-restrictions:write', 'Ограничения тренировок — изменение'],
     ['game-restrictions:read', 'Ограничения игр — просмотр'],
     ['game-restrictions:write', 'Ограничения игр — изменение'],
+    ['schedule:read', 'Расписание — просмотр'],
+    ['schedule:write', 'Расписание — создание и изменение событий'],
+    ['schedule:cancel', 'Расписание — отмена событий'],
     ['advertising:read', 'Реклама — просмотр'],
     ['advertising:write', 'Реклама — изменение'],
     ['qr:read', 'QR-коды — просмотр, статистика и выгрузка изображения'],
@@ -715,6 +718,13 @@
         color:var(--cup-white);
         border-color:var(--cup-wine);
       }
+      .phab-marketing-section{display:flex;flex-direction:column;gap:12px;min-height:0;flex:1 1 auto}
+      .phab-marketing-subnav{display:flex;gap:8px;flex-wrap:wrap;padding:2px 2px 0}
+      .phab-marketing-tab{border:1px solid rgba(51,0,32,.18);background:rgba(255,255,255,.84);color:#330020;border-radius:999px;padding:8px 14px;font-size:11px;font-weight:800;font-family:var(--cup-font-heading);letter-spacing:.03em;text-transform:uppercase;cursor:pointer}
+      .phab-marketing-tab.is-active{background:#330020;color:#fff;border-color:#330020}
+      .phab-marketing-panels{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
+      .phab-marketing-panel{min-height:0;flex:1 1 auto;display:flex;flex-direction:column}
+      .phab-marketing-panel > .phab-advertising-section{flex:1 1 auto;min-height:0}
       .phab-admin-content{
         padding:12px;
         min-height:500px;
@@ -10372,6 +10382,13 @@
     tabGames.textContent = 'Игры';
     tabs.appendChild(tabGames);
 
+    var tabSchedule = document.createElement('button');
+    tabSchedule.className =
+      'phab-admin-tab' + (canAccessSchedule(cfg) ? '' : ' phab-admin-hidden');
+    tabSchedule.type = 'button';
+    tabSchedule.textContent = 'Расписание';
+    tabs.appendChild(tabSchedule);
+
     var tabNotifications = document.createElement('button');
     tabNotifications.className =
       'phab-admin-tab' + (cfg.notificationApiBaseUrl ? '' : ' phab-admin-hidden');
@@ -10428,11 +10445,12 @@
     tabSettings.textContent = 'Настройки';
     tabs.appendChild(tabSettings);
 
-    var tabAdvertising = document.createElement('button');
-    tabAdvertising.className = 'phab-admin-tab';
-    tabAdvertising.type = 'button';
-    tabAdvertising.textContent = 'Реклама';
-    tabs.appendChild(tabAdvertising);
+    var tabMarketing = document.createElement('button');
+    tabMarketing.className =
+      'phab-admin-tab' + (canAccessMarketing(cfg) ? '' : ' phab-admin-hidden');
+    tabMarketing.type = 'button';
+    tabMarketing.textContent = 'Маркетинг';
+    tabs.appendChild(tabMarketing);
 
     var tabSubscriptions = document.createElement('button');
     tabSubscriptions.className =
@@ -10455,6 +10473,11 @@
     var gamesSection = document.createElement('div');
     gamesSection.className = 'phab-admin-hidden';
     content.appendChild(gamesSection);
+
+    var scheduleSection = document.createElement('div');
+    scheduleSection.id = 'phab-schedule-section';
+    scheduleSection.className = 'phab-admin-hidden';
+    content.appendChild(scheduleSection);
 
     var notificationsSection = document.createElement('div');
     notificationsSection.className = 'phab-admin-hidden';
@@ -10737,8 +10760,25 @@
     content.appendChild(settingsSection);
 
     var advertisingSection = document.createElement('div');
-    advertisingSection.className = 'phab-advertising-section phab-admin-hidden';
-    content.appendChild(advertisingSection);
+    advertisingSection.className = 'phab-advertising-section';
+    var marketingSection = document.createElement('div');
+    marketingSection.id = 'phab-marketing-section';
+    marketingSection.className = 'phab-marketing-section phab-admin-hidden';
+    marketingSection.innerHTML =
+      '<nav class="phab-marketing-subnav" aria-label="Разделы маркетинга">' +
+      '<button type="button" class="phab-marketing-tab" data-marketing-tab="gift-certificates">Сертификаты</button>' +
+      '<button type="button" class="phab-marketing-tab" data-marketing-tab="advertising">Реклама</button>' +
+      '<button type="button" class="phab-marketing-tab" data-marketing-tab="qr-links">QR-коды</button>' +
+      '</nav>' +
+      '<div class="phab-marketing-panels">' +
+      '<div class="phab-marketing-panel" data-marketing-panel="gift-certificates"></div>' +
+      '<div class="phab-marketing-panel" data-marketing-panel="advertising"></div>' +
+      '<div class="phab-marketing-panel" data-marketing-panel="qr-links"></div>' +
+      '</div>';
+    var marketingTabs = Array.prototype.slice.call(marketingSection.querySelectorAll('[data-marketing-tab]'));
+    var marketingPanels = Array.prototype.slice.call(marketingSection.querySelectorAll('[data-marketing-panel]'));
+    marketingSection.querySelector('[data-marketing-panel="advertising"]').appendChild(advertisingSection);
+    content.appendChild(marketingSection);
 
     var subscriptionsSection = document.createElement('div');
     subscriptionsSection.className = 'phab-subscriptions phab-admin-hidden';
@@ -14358,6 +14398,7 @@
       mobileTabSelect: mobileTabSelect,
       tabMessages: tabMessages,
       tabGames: tabGames,
+      tabSchedule: tabSchedule,
       tabNotifications: tabNotifications,
       tabPlayerRatings: tabPlayerRatings,
       tabTraffic: tabTraffic,
@@ -14368,14 +14409,18 @@
       tabLaboratory: tabLaboratory,
       tabAnalytics: tabAnalytics,
       tabSettings: tabSettings,
-      tabAdvertising: tabAdvertising,
+      tabMarketing: tabMarketing,
       tabSubscriptions: tabSubscriptions,
+      marketingSection: marketingSection,
+      marketingTabs: marketingTabs,
+      marketingPanels: marketingPanels,
       advertisingBlock1TabBtn: advertisingBlock1TabBtn,
       advertisingBlock2TabBtn: advertisingBlock2TabBtn,
       advertisingBlock3TabBtn: advertisingBlock3TabBtn,
       advertisingBlock4TabBtn: advertisingBlock4TabBtn,
       messagesSection: messagesSection,
       gamesSection: gamesSection,
+      scheduleSection: scheduleSection,
       notificationsSection: notificationsSection,
       notificationAuth: notificationAuth,
       notificationWorkspace: notificationWorkspace,
@@ -15025,6 +15070,9 @@
       'audit:read': ['SUPER_ADMIN', 'MANAGER'],
       'player-ratings:read': ['SUPER_ADMIN', 'MANAGER', 'SUPPORT', 'GAME_MANAGER', 'TOURNAMENT_MANAGER', 'STATION_ADMIN'],
       'player-ratings:write': ['SUPER_ADMIN', 'MANAGER', 'STATION_ADMIN'],
+      'schedule:read': ['SUPER_ADMIN', 'MANAGER', 'STATION_ADMIN', 'SUPPORT', 'GAME_MANAGER', 'TOURNAMENT_MANAGER'],
+      'schedule:write': ['SUPER_ADMIN', 'MANAGER', 'STATION_ADMIN'],
+      'schedule:cancel': ['SUPER_ADMIN', 'MANAGER', 'STATION_ADMIN'],
       'advertising:read': ['SUPER_ADMIN', 'MANAGER'],
       'advertising:write': ['SUPER_ADMIN', 'MANAGER'],
       'subscriptions:read': ['SUPER_ADMIN'],
@@ -15206,6 +15254,27 @@
 
   function canAccessGames(cfg) {
     return hasPermission(cfg, 'games:read');
+  }
+
+  function canAccessSchedule(cfg) {
+    return hasPermission(cfg, 'schedule:read');
+  }
+
+  function canAccessGiftCertificates(cfg) {
+    return Boolean(cfg && cfg.giftCertificateAdmin && cfg.giftCertificateAdmin.read);
+  }
+
+  function canAccessQrLinks(cfg) {
+    return Boolean(cfg && cfg.qrLinksAdminEnabled === true) &&
+      (cfg.permissionsAuthoritative !== true || hasPermission(cfg, 'qr:read'));
+  }
+
+  function canAccessAdvertising(cfg) {
+    return !isRestrictedStationAdminConfig(cfg);
+  }
+
+  function canAccessMarketing(cfg) {
+    return canAccessGiftCertificates(cfg) || canAccessAdvertising(cfg) || canAccessQrLinks(cfg);
   }
 
   function canRequestGamePlayerRemoval(cfg) {
@@ -16251,6 +16320,7 @@
       communityManagingKey: null,
       tournamentsColumnWidths: {},
       settingsSubtab: 'general',
+      marketingTab: '',
       advertisingSubtab: 'cabinetHomeTop',
       advertisingFilter: 'all',
       advertisingSearchQuery: '',
@@ -18194,6 +18264,7 @@
       [
         { value: 'messages', label: 'Диалоги', hidden: !canAccessDialogs(cfg) },
         { value: 'games', label: 'Игры', hidden: !canAccessGames(cfg) },
+        { value: 'schedule', label: 'Расписание', hidden: !canAccessSchedule(cfg) },
         {
           value: 'notifications',
           label: 'Уведомления',
@@ -18207,7 +18278,7 @@
         { value: 'laboratory', label: 'Лаборатория', hidden: hideLaboratoryTab },
         { value: 'analytics', label: 'Аналитика', hidden: isRestrictedStationAdmin },
         { value: 'settings', label: 'Настройки', hidden: isRestrictedStationAdmin || !canAccessSettings(cfg) },
-        { value: 'advertising', label: 'Реклама', hidden: isRestrictedStationAdmin },
+        { value: 'marketing', label: 'Маркетинг', hidden: !canAccessMarketing(cfg) },
         { value: 'subscriptions', label: 'Подписки', hidden: !canOpenSubscriptionsTab(cfg) }
       ]
         .filter(function (item) {
@@ -42460,6 +42531,73 @@
       }
     }
 
+    function marketingAvailableTabs() {
+      var available = [];
+      if (canAccessGiftCertificates(cfg)) available.push('gift-certificates');
+      if (canAccessAdvertising(cfg)) available.push('advertising');
+      if (canAccessQrLinks(cfg)) available.push('qr-links');
+      return available;
+    }
+
+    function ensureMarketingTab() {
+      var available = marketingAvailableTabs();
+      if (!available.length) {
+        state.marketingTab = '';
+        return '';
+      }
+      if (available.indexOf(state.marketingTab) < 0) state.marketingTab = available[0];
+      return state.marketingTab;
+    }
+
+    function renderMarketingTabs() {
+      var available = marketingAvailableTabs();
+      var selected = ensureMarketingTab();
+      dom.marketingTabs.forEach(function (button) {
+        var tab = button.getAttribute('data-marketing-tab');
+        var allowed = available.indexOf(tab) >= 0;
+        button.classList.toggle('phab-admin-hidden', !allowed);
+        button.classList.toggle('is-active', tab === selected);
+        button.setAttribute('aria-pressed', tab === selected ? 'true' : 'false');
+      });
+      dom.marketingPanels.forEach(function (panel) {
+        var tab = panel.getAttribute('data-marketing-panel');
+        panel.classList.toggle('phab-admin-hidden', tab !== selected);
+      });
+    }
+
+    function notifyMarketing(active) {
+      try {
+        window.dispatchEvent(new CustomEvent('phab:marketing-tab', {
+          detail: { tab: state.marketingTab, active: Boolean(active) }
+        }));
+      } catch (_error) {
+        // CustomEvent may be unavailable in very old browsers; panels still switch.
+      }
+    }
+
+    function showMarketingTab(tab) {
+      var available = marketingAvailableTabs();
+      state.marketingTab = available.indexOf(tab) >= 0 ? tab : ensureMarketingTab();
+      renderMarketingTabs();
+      if (state.activeTab === 'marketing') {
+        if (state.marketingTab === 'advertising') {
+          setAdvertisingSubtab(state.advertisingSubtab);
+          loadAdvertising().catch(handleError);
+        }
+        notifyMarketing(true);
+      }
+    }
+
+    function activateMarketingTab() {
+      var selected = ensureMarketingTab();
+      renderMarketingTabs();
+      if (selected === 'advertising') {
+        setAdvertisingSubtab(state.advertisingSubtab);
+        loadAdvertising().catch(handleError);
+      }
+      notifyMarketing(true);
+    }
+
     function switchTab(nextTab) {
       if (nextTab === 'traffic' && !canAccessTraffic(cfg)) nextTab = 'messages';
       if (!canAccessDialogs(cfg) && nextTab === 'messages') {
@@ -42471,14 +42609,20 @@
       if (!canAccessTournaments(cfg) && nextTab === 'tournaments') {
         nextTab = canAccessDialogs(cfg) ? 'messages' : 'games';
       }
+      if (!canAccessSchedule(cfg) && nextTab === 'schedule') {
+        nextTab = canAccessDialogs(cfg) ? 'messages' : canAccessGames(cfg) ? 'games' : 'tournaments';
+      }
       if (!canAccessSettings(cfg) && nextTab === 'settings') {
         nextTab = canAccessDialogs(cfg) ? 'messages' : 'games';
       }
       if (
         isRestrictedStationAdmin &&
-        ['logs', 'analytics', 'settings', 'advertising'].indexOf(nextTab) >= 0
+        ['logs', 'analytics', 'settings'].indexOf(nextTab) >= 0
       ) {
         nextTab = 'messages';
+      }
+      if (!canAccessMarketing(cfg) && nextTab === 'marketing') {
+        nextTab = canAccessDialogs(cfg) ? 'messages' : canAccessGames(cfg) ? 'games' : 'settings';
       }
       if (!canAccessCommunities(cfg) && nextTab === 'communities') {
         nextTab = 'messages';
@@ -42501,6 +42645,7 @@
       trafficPane.setActive(nextTab === 'traffic');
       var isMessages = nextTab === 'messages';
       var isGames = nextTab === 'games';
+      var isSchedule = nextTab === 'schedule';
       var isNotifications = nextTab === 'notifications';
       var isPlayerRatings = nextTab === 'playerRatings';
       var isLogs = nextTab === 'logs';
@@ -42509,18 +42654,19 @@
       var isLaboratory = nextTab === 'laboratory';
       var isAnalytics = nextTab === 'analytics';
       var isSettings = nextTab === 'settings';
-      var isAdvertising = nextTab === 'advertising';
+      var isMarketing = nextTab === 'marketing';
       var isSubscriptions = nextTab === 'subscriptions';
       var hideLogsTab = isRestrictedStationAdmin;
       var hideMessagesTab = !canAccessDialogs(cfg);
       var hideGamesTab = !canAccessGames(cfg);
+      var hideScheduleTab = !canAccessSchedule(cfg);
       var hideTournamentsTab = !canAccessTournaments(cfg);
       var hideCommunitiesTab = !canAccessCommunities(cfg);
       var hideLaboratoryTab = !canAccessLaboratory(cfg);
       var hideAnalyticsTab = isRestrictedStationAdmin;
       var hideSettingsTab = isRestrictedStationAdmin;
       hideSettingsTab = hideSettingsTab || !canAccessSettings(cfg);
-      var hideAdvertisingTab = isRestrictedStationAdmin;
+      var hideMarketingTab = !canAccessMarketing(cfg);
       var hideNotificationsTab = isRestrictedStationAdmin || !cfg.notificationApiBaseUrl;
       var hideSubscriptionsTab = !canOpenSubscriptionsTab(cfg);
 
@@ -42528,6 +42674,8 @@
         'phab-admin-tab' + (isMessages ? ' phab-admin-tab-active' : '') + (hideMessagesTab ? ' phab-admin-hidden' : '');
       dom.tabGames.className =
         'phab-admin-tab' + (isGames ? ' phab-admin-tab-active' : '') + (hideGamesTab ? ' phab-admin-hidden' : '');
+      dom.tabSchedule.className =
+        'phab-admin-tab' + (isSchedule ? ' phab-admin-tab-active' : '') + (hideScheduleTab ? ' phab-admin-hidden' : '');
       dom.tabNotifications.className =
         'phab-admin-tab' +
         (isNotifications ? ' phab-admin-tab-active' : '') +
@@ -42558,10 +42706,10 @@
         'phab-admin-tab' +
         (isSettings ? ' phab-admin-tab-active' : '') +
         (hideSettingsTab ? ' phab-admin-hidden' : '');
-      dom.tabAdvertising.className =
+      dom.tabMarketing.className =
         'phab-admin-tab' +
-        (isAdvertising ? ' phab-admin-tab-active' : '') +
-        (hideAdvertisingTab ? ' phab-admin-hidden' : '');
+        (isMarketing ? ' phab-admin-tab-active' : '') +
+        (hideMarketingTab ? ' phab-admin-hidden' : '');
       dom.tabSubscriptions.className =
         'phab-admin-tab' +
         (isSubscriptions ? ' phab-admin-tab-active' : '') +
@@ -42569,6 +42717,7 @@
       dom.mobileTabSelect.value = nextTab;
       dom.messagesSection.className = isMessages ? '' : 'phab-admin-hidden';
       dom.gamesSection.className = isGames ? '' : 'phab-admin-hidden';
+      dom.scheduleSection.className = isSchedule ? '' : 'phab-admin-hidden';
       dom.notificationsSection.className = isNotifications ? '' : 'phab-admin-hidden';
       dom.playerRatingsSection.className = isPlayerRatings ? '' : 'phab-admin-hidden';
       dom.logsSection.className = isLogs ? '' : 'phab-admin-hidden';
@@ -42577,17 +42726,19 @@
       dom.laboratorySection.className = isLaboratory ? '' : 'phab-admin-hidden';
       dom.analyticsSection.className = isAnalytics ? '' : 'phab-admin-hidden';
       dom.settingsSection.className = isSettings ? '' : 'phab-admin-hidden';
-      dom.advertisingSection.className = isAdvertising
-        ? 'phab-advertising-section'
-        : 'phab-advertising-section phab-admin-hidden';
+      dom.marketingSection.className = isMarketing
+        ? 'phab-marketing-section'
+        : 'phab-marketing-section phab-admin-hidden';
       dom.subscriptionsSection.className = isSubscriptions
         ? 'phab-subscriptions'
         : 'phab-subscriptions phab-admin-hidden';
       if (isAnalytics) {
         setAnalyticsSubtab(state.analyticsSubtab);
       }
-      if (isAdvertising) {
-        setAdvertisingSubtab(state.advertisingSubtab);
+      if (isMarketing) {
+        activateMarketingTab();
+      } else {
+        notifyMarketing(false);
       }
       if (!isMessages) {
         toggleMobileFiltersSheet(false);
@@ -42655,8 +42806,20 @@
           return;
         } else if (state.activeTab === 'tournaments') {
           await openTournamentsSchedule();
-      } else if (state.activeTab === 'advertising') {
-        await loadAdvertising();
+      } else if (state.activeTab === 'schedule') {
+        if (window.PHABScheduleAdmin && typeof window.PHABScheduleAdmin.reload === 'function') {
+          await window.PHABScheduleAdmin.reload();
+        }
+      } else if (state.activeTab === 'marketing') {
+        if (state.marketingTab === 'advertising') {
+          await loadAdvertising();
+        } else {
+          try {
+            window.dispatchEvent(new CustomEvent('phab:marketing-refresh', { detail: { tab: state.marketingTab } }));
+          } catch (_error) {
+            // custom events are optional in old browsers
+          }
+        }
       } else if (state.activeTab === 'subscriptions') {
         await loadSubscriptionsTab();
       } else {
@@ -42677,7 +42840,6 @@
         dom.tabLogs.classList.add('phab-admin-hidden');
         dom.tabAnalytics.classList.add('phab-admin-hidden');
         dom.tabSettings.classList.add('phab-admin-hidden');
-        dom.tabAdvertising.classList.add('phab-admin-hidden');
       }
       dom.tabMessages.addEventListener('click', function () {
         switchTab('messages');
@@ -42692,6 +42854,9 @@
         }
         if (nextTab === 'games') {
           loadGames().catch(handleError);
+          return;
+        }
+        if (nextTab === 'schedule') {
           return;
         }
         if (nextTab === 'notifications') {
@@ -42726,8 +42891,7 @@
           openTournamentsSchedule().catch(handleError);
           return;
         }
-        if (nextTab === 'advertising') {
-          loadAdvertising().catch(handleError);
+        if (nextTab === 'marketing') {
           return;
         }
         if (nextTab === 'subscriptions') {
@@ -42739,6 +42903,9 @@
       dom.tabGames.addEventListener('click', function () {
         switchTab('games');
         loadGames().catch(handleError);
+      });
+      dom.tabSchedule.addEventListener('click', function () {
+        switchTab('schedule');
       });
       dom.tabNotifications.addEventListener('click', function () {
         switchTab('notifications');
@@ -42875,9 +43042,13 @@
         switchTab('settings');
         loadSettings().catch(handleError);
       });
-      dom.tabAdvertising.addEventListener('click', function () {
-        switchTab('advertising');
-        loadAdvertising().catch(handleError);
+      dom.tabMarketing.addEventListener('click', function () {
+        switchTab('marketing');
+      });
+      dom.marketingTabs.forEach(function (button) {
+        button.addEventListener('click', function () {
+          showMarketingTab(button.getAttribute('data-marketing-tab'));
+        });
       });
       dom.tabSubscriptions.addEventListener('click', function () {
         switchTab('subscriptions');
@@ -43999,7 +44170,11 @@
       var ratingParams = new URLSearchParams(window.location.search);
       var ratingPlayer = ratingParams.get('ratingPlayer');
       var ratingResult = ratingParams.get('ratingResult');
-      if (ratingPlayer && canAccessPlayerRatings(cfg)) state.activeTab = 'playerRatings';
+      var initialSection = ratingParams.get('section');
+      if (initialSection === 'qr-links' && canAccessQrLinks(cfg)) {
+        state.activeTab = 'marketing';
+        state.marketingTab = 'qr-links';
+      } else if (ratingPlayer && canAccessPlayerRatings(cfg)) state.activeTab = 'playerRatings';
       else if (initialGameId) state.activeTab = 'games';
       switchTab(state.activeTab);
       setAnalyticsSubtab(state.analyticsSubtab);
