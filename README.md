@@ -363,7 +363,7 @@ API (префикс `/api`):
 - `SCHEDULING_DEFAULT_STATION` — станция по умолчанию для пользователя без ограничения по станциям (по умолчанию `Terehovo`);
 - `SCHEDULING_WORKDAY_START_HOUR`, `SCHEDULING_WORKDAY_END_HOUR` — границы рабочего дня для сетки (по умолчанию 8 и 23).
 
-Локальная проверка: `npm run test:scheduling`.
+Локальная проверка: `npx ts-node test/scheduling.service.test.ts && node --test test/scheduling-admin-ui.test.mjs`.
 
 ## Аутентификация в MVP
 
