@@ -8,8 +8,8 @@ const source = read('client-sdk/phab-customers.js');
 const panel = read('client-sdk/phab-admin-panel.js');
 const window = {};
 // Keep pure protocol helpers private in the served SDK.
-runInNewContext(source.replace('Object.freeze({ enabled, sourceId, mount })',
-  'Object.freeze({ enabled, sourceId, mount, send, record, changeCommand, candidates, denied })'), { window });
+runInNewContext(source.replace('Object.freeze({ enabled, sourceId, mount, objectRef, parseFactLink })',
+  'Object.freeze({ enabled, sourceId, mount, send, record, changeCommand, candidates, denied, objectRef, parseFactLink, directoryFilters, groupEvents, currency })'), { window });
 const sdk = window.PHABCustomers;
 const id = n => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const item = { id: id(1), name: 'Тест', state: 'REVIEW', userId: null, version: 3, provider: 'LUNDA' };
@@ -111,4 +111,45 @@ test('forbidden responses close access and errors do not render untrusted server
   for (const response of [{ ok: false, status: 503 }, { ok: true, json: async () => ({ ok: false, error: 'private' }) }]) {
     await assert.rejects(sdk.send(async () => response, 'north', cmd), /CUSTOMER_RESPONSE_INVALID/);
   }
+});
+
+test('object and event links use restricted references and never encode staff or permissions', () => {
+  const valid = '#cup-event=' + id(1) + '.' + id(2);
+  assert.deepEqual({ ...sdk.parseFactLink(valid) }, { id: id(1), eventId: id(2) });
+  for (const value of [valid + '.extra', valid + '?scope=all', '#cup-event=invalid', null]) {
+    assert.equal(sdk.parseFactLink(value), null);
+  }
+  for (const value of [undefined, [id(1)], 'https://service.test?q=private', '#fragment', 'a'.repeat(97)]) {
+    assert.equal(sdk.objectRef(value), null);
+  }
+  for (const value of ['B-22', 'Z-601', id(2)]) assert.equal(sdk.objectRef(value), value);
+  assert.match(panel, /dom.customerConsole.parseFactLink\(window.location.hash\)/);
+  assert.match(panel, /customerJump\(actions, payment/);
+  assert.match(panel, /customerJump\(actions, booking/);
+  assert.match(panel, /customerJump\(participantsList, model/);
+  assert.match(panel, /customerJump\(row, event/);
+  assert.match(panel, /subscriptions:instances:read/);
+});
+
+test('filter state excludes search, ID, station and contact values', () => {
+  const filters = { activity: 'ACTIVE', kind: 'LINKED', channel: 'IOS', entitlement: 'START', level: 'C+', provider: 'VIVA' };
+  const privateFields = { query: 'private', station: 'another', contact: 'private', id: id(3) };
+  assert.deepEqual({ ...sdk.directoryFilters({ ...privateFields, ...filters }) }, filters);
+  assert.deepEqual({ ...sdk.directoryFilters({ kind: '__proto__', level: 'all', entitlement: 'name@example.invalid' }) }, {});
+  assert.notEqual(sdk.currency(null), sdk.currency(0));
+  assert.equal(sdk.currency(null), 'Неизвестно');
+});
+
+test('group by operation only, never infer a shared operation from redacted rows', () => {
+  const fact = { id: id(1), objectId: id(2), operationId: id(3), objectVersion: 1,
+    objectType: 'BOOKING', eventType: 'DECISION', code: 'BOOKED' };
+  const steps = [fact, { ...fact, id: id(4), eventType: 'SHOWN' },
+    { ...fact, id: id(5), operationId: null }, { ...fact, id: id(6), operationId: null }];
+  assert.deepEqual(Array.from(sdk.groupEvents(steps), group => group.length), [2, 1, 1]);
+  assert.throws(() => sdk.groupEvents([{ ...fact, code: 'private' }]));
+  assert.throws(() => sdk.groupEvents([{ ...fact, operationId: 'private' }]));
+  for (const action of ['diagnostics', 'overview', 'facts', 'incidents', 'events']) {
+    assert.ok(source.includes("actions.has('" + action + "')"));
+  }
+  assert.ok(source.includes("run({ action: 'diagnostics' },"));
 });

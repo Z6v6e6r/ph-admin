@@ -28,6 +28,81 @@
     if (!valid) throw new Error('CUSTOMER_RESPONSE_INVALID');
   }
 
+  const statuses = {
+    CONFIRMED: 'Подтверждено', UNCONFIRMED: 'Не подтверждено', CANCELLED: 'Отменено', WAITLIST: 'Лист ожидания',
+    MOVED: 'Перенесено', ATTENDED: 'Посещение', NO_SHOW: 'Неявка', REVERSED: 'Сторнировано', COMPLETED: 'Завершено',
+    OPEN: 'Открыто', IN_PROGRESS: 'В работе', WAITING_USER: 'Ждём ответ', RESOLVED: 'Решено', CLOSED: 'Закрыто',
+    RECORDED: 'Зафиксировано', ACTIVE: 'Активно', EXPIRED: 'Истекло', FROZEN: 'Заморожено', PENDING: 'В ожидании',
+    PAID: 'Оплачено', PAID_WITHOUT_SERVICE: 'Оплата без услуги', FAILED: 'Отказ', REFUNDED: 'Возврат',
+    READY: 'Вход доступен', SUSPENDED: 'Вход приостановлен'
+  };
+
+  const channels = {
+    LK1: 'ЛК1', WIDGET: 'Виджет', LK2_WEB: 'ЛК2 Web', IOS: 'iOS', ANDROID: 'Android', CUP: 'ЦУП', WORKER: 'Фоновая задача'
+  };
+  const categories = { TECHNICAL: 'Технический сбой', UNKNOWN: 'Неизвестный результат', BANK: 'Отказ банка',
+    LIMIT: 'Ограничение тарифа', INPUT: 'Ошибка ввода', CONFLICT: 'Конфликт' };
+  const owners = { ENGINEERING: 'Разработка', PAYMENTS: 'Платежи', OPERATIONS: 'Операции', SUPPORT: 'Поддержка' };
+  const objects = { QUOTE: 'Расчёт', BOOKING: 'Запись', PAYMENT: 'Оплата' };
+  const factTypes = { BOOKING: 'Запись', VISIT: 'Визит', PAYMENT: 'Оплата', REFUND: 'Возврат',
+    TICKET: 'Обращение', LEVEL: 'Уровень', SUBSCRIPTION: 'Подписка', TOURNAMENT: 'Турнир', LOGIN: 'Вход' };
+  const levels = { D: 'D', 'D+': 'D+', C: 'C', 'C+': 'C+', B: 'B', 'B+': 'B+', A: 'A' };
+  const activities = { ACTIVE: 'Активны за 30 дней', INACTIVE: 'Неактивны 30 дней' };
+  const directoryFields = { kind: states, provider: providers, level: levels, channel: channels, activity: activities };
+  // Only validated categories survive a tab change. No query, contact, UUID or arbitrary filter name.
+  const saved = new Map();
+
+  function directoryFilters(input) {
+    const values = {};
+    for (const [field, labels] of Object.entries(directoryFields)) {
+      if (known(labels, input[field])) values[field] = input[field];
+    }
+    const code = input.entitlement;
+    if (typeof code === 'string' && /^(?!.*\d{10})[A-Z][A-Z0-9_-]{0,31}$/.test(code)) values.entitlement = code;
+    return values;
+  }
+
+  function objectRef(value) {
+    if (typeof value !== 'string') return null;
+    return sourceId(value) || (/^[A-Za-z0-9][A-Za-z0-9_.\/:\-]{0,95}$/.test(value) ? value : null);
+  }
+
+  function parseFactLink(fragment) {
+    if (typeof fragment !== 'string' || !fragment.startsWith('#cup-event=')) return null;
+    const ids = fragment.slice('#cup-event='.length).split('.');
+    return ids.length === 2 && ids.every(sourceId) ? { id: ids[0], eventId: ids[1] } : null;
+  }
+
+  function choice(title, labels) {
+    const field = node('select');
+    field.setAttribute('aria-label', title);
+    field.add(new Option(title, ''));
+    for (const [key, label] of Object.entries(labels)) field.add(new Option(label, key));
+    return field;
+  }
+
+  function currency(minor) {
+    if (!Number.isSafeInteger(minor)) return 'Неизвестно';
+    return (minor / 100).toLocaleString('ru-RU', { maximumFractionDigits: 2 }) + ' ₽';
+  }
+
+  function number(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? String(value) : 'Неизвестно';
+  }
+
+  function groupEvents(items) {
+    const groups = new Map();
+    for (const row of items) {
+      check(sourceId(row.id) && sourceId(row.objectId) && version(row.objectVersion) &&
+        (row.operationId === null || sourceId(row.operationId)) && known(eventTypes, row.eventType) &&
+        known(objects, row.objectType) && known(events, row.code));
+      const key = row.operationId ? 'op:' + row.operationId : 'event:' + row.id;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
+    }
+    return [...groups.values()];
+  }
+
   function record(data) {
     check(sourceId(data.id) && known(states, data.state) && known(providers, data.provider) &&
       version(data.version) && (data.state === 'LINKED' ? sourceId(data.userId) : data.userId === null));
@@ -143,6 +218,22 @@
     fieldset{margin:0;padding:0;border:0}legend{font-weight:650;margin-bottom:8px}
     .back{display:none}.event{border-left:3px solid #c9dafa;padding:5px 12px;display:grid;gap:5px}
     .locked{display:grid;gap:14px;justify-items:start}
+    details{min-width:0}summary{cursor:pointer;color:var(--blue);font-weight:600;padding:4px 0}
+    summary:focus-visible,a:focus-visible{outline:3px solid #3467c8;outline-offset:3px}
+    details[open]>summary{margin-bottom:10px}a{color:var(--blue);text-decoration:underline}
+    .sheet{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:10px}
+    .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr));gap:10px}
+    .metric{text-align:left;font-size:21px;padding:12px;border:1px solid var(--line);border-radius:9px}
+    .metric small{margin-bottom:5px}.metric strong{letter-spacing:-.4px}
+    .group{border:1px solid var(--line);border-radius:10px;padding:14px;display:grid;gap:12px}
+    .group .event+.event{border-top:1px solid var(--line);padding-top:12px}
+    .bar .badge{font-size:13px}.event .detail{padding:4px 0;border:none}
+    .compact{background:#f6f9ff;border-radius:10px;padding:12px}
+    .hot{background:#fff0eb;color:#802e19;border-radius:9px;padding:14px}
+    .hot small{color:#813713}.line>.hint{flex:1}
+    .filters{display:grid;gap:10px}.filters input,.filters select{font-size:14px}
+    .facts{display:grid;gap:10px}.facts>.line{border-bottom:1px solid var(--line);padding:10px 0}
+    .facts>.line>div{flex:1 1 168px}.facts>.line:last-child{border-bottom:none}
     @container(max-width:740px){
       .grid{display:block}.grid.show aside,.grid:not(.show) article{display:none}
       .back{display:inline-block;justify-self:start}aside,article{padding:13px}
@@ -155,9 +246,11 @@
     <aside class="stack">
       <nav class="tabs" aria-label="Режим списка"><button data-search>Реестр</button><button data-queue>На проверке</button></nav>
       <form autocomplete="off">
-        <input aria-label="Поиск клиентов" placeholder="Имя, контакт или ID" type="search" maxlength="120" spellcheck="false">
+        <input aria-label="Поиск клиентов" placeholder="Имя, контакт, ID или номер" type="search" maxlength="120" spellcheck="false">
         <div class="fields"><select aria-label="Статус связи"><option value="">Все статусы</option></select>
         <select aria-label="Источник"><option value="">Все источники</option></select></div>
+        <small>Бронь, заказ, обращение или операция</small>
+        <details><summary>Другие фильтры</summary><div data-extra class="filters"></div></details>
         <div class="fields"><button class="primary">Найти</button><button type="reset">Сбросить</button></div>
       </form>
       <div class="stack" data-results></div>
@@ -190,9 +283,53 @@
     for (const [select, labels] of [[kind, states], [provider, providers]]) {
       for (const [value, label] of Object.entries(labels)) select.add(new Option(label, value));
     }
-    if (typeof onReturn === 'function') get('.bar').append(button('← В диалог', onReturn));
+    const inputs = {
+      kind, provider,
+      level: choice('Все уровни', levels),
+      channel: choice('Все каналы', channels),
+      activity: choice('Любая активность', activities),
+      entitlement: node('input')
+    };
+    const entitlement = inputs.entitlement;
+    entitlement.placeholder = 'Код права, например START';
+    entitlement.setAttribute('aria-label', 'Код права');
+    entitlement.maxLength = 32;
+    entitlement.pattern = '(?!.*\\d{10})[A-Za-z][A-Za-z0-9_\\-]{0,31}';
+    entitlement.autocomplete = 'off';
+    const extra = get('[data-extra]');
+    const status = notice('');
+    const readFilters = () => directoryFilters(Object.fromEntries(
+      Object.entries(inputs).map(([field, input]) => [field, input.value.toUpperCase()])
+    ));
+    const restore = button('Применить', () => {
+      const values = saved.get(station);
+      if (!values) return;
+      query.value = '';
+      for (const [field, input] of Object.entries(inputs)) input.value = values[field] || '';
+      status.textContent = 'Применён сохранённый фильтр';
+      resetPage();
+    });
+    restore.disabled = !saved.has(station);
+    const save = button('Запомнить', () => {
+      if (!entitlement.reportValidity()) return;
+      const values = readFilters();
+      // Never retain an arbitrary numeric string that could be a phone number.
+      if (values.entitlement && (!/[A-Z]/.test(values.entitlement) || /\d{7}/.test(values.entitlement))) {
+        status.textContent = 'Для сохранения нужен буквенный код продукта без длинных номеров.';
+        return;
+      }
+      saved.set(station, values);
+      restore.disabled = false;
+      status.textContent = 'Сохранено в этой вкладке без строки поиска';
+    });
+    const tools = node('div', null, 'fields');
+    tools.append(save, restore);
+    extra.append(inputs.level, inputs.channel, inputs.activity, entitlement, tools, status);
+    if (objectRef(options.initialReference)) query.value = options.initialReference;
+    if (typeof onReturn === 'function') get('.bar').append(button('← ' + (options.returnLabel || 'В диалог'), onReturn));
 
-    let request = null;
+    if (actions.has('diagnostics')) get('.bar').append(button('Диагностика станции', diagnostics));
+    const requests = new Map();
     let destroyed = false;
     let blocked = false;
     let writing = false;
@@ -204,8 +341,8 @@
 
     function clearPending() {
       clearTimeout(searchTimer);
-      request?.abort();
-      request = null;
+      for (const controller of requests.values()) controller.abort();
+      requests.clear();
     }
 
     function lock() {
@@ -221,12 +358,13 @@
     }
 
     // Only the active view may consume a result. Navigation never resubmits a write.
-    async function run(command, success, failure) {
+    async function run(command, success, failure, section) {
       if (destroyed || blocked || writing) return;
-      clearPending();
+      if (!section) clearPending();
+      else requests.get(section)?.abort();
       if (!actions.has(command.action)) return lock();
       const controller = new AbortController();
-      request = controller;
+      requests.set(section, controller);
       const timer = setTimeout(() => controller.abort(), 15000);
       writing = !!command.commandKey;
       grid.inert = writing;
@@ -239,8 +377,8 @@
       } finally {
         clearTimeout(timer);
       }
-      if (destroyed || request !== controller) return;
-      request = null;
+      if (destroyed || blocked || requests.get(section) !== controller) return;
+      requests.delete(section);
       writing = false;
       grid.inert = false;
       if (error === denied) return lock();
@@ -308,8 +446,14 @@
       queue.setAttribute('aria-pressed', String(queueMode));
       search.setAttribute('aria-pressed', String(!queueMode));
       const command = queueMode ? { action: 'queue' } : { action: 'search', query: query.value.trim() };
-      if (!queueMode && kind.value) command.kind = kind.value;
-      if (!queueMode && provider.value) command.provider = provider.value;
+      if (!queueMode) {
+        if (!entitlement.checkValidity()) {
+          clearPending();
+          results.replaceChildren(notice('Начните код права с латинской буквы. Номера телефонов недопустимы.', true));
+          return;
+        }
+        Object.assign(command, readFilters());
+      }
       if (cursors[page]) command.after = cursors[page];
       results.replaceChildren(notice('Загружаем список…'));
       return run(command, showResults, () => failure(results, loadPage));
@@ -434,37 +578,322 @@
       else target.append(notice('Изменение связи сейчас недоступно.'));
     }
 
-    function timeline(target, id, after) {
-      target.replaceChildren(notice('Загружаем ленту…'));
-      const command = { action: 'events', id };
-      if (after) command.after = after;
-      run(command, data => {
-        check(Array.isArray(data.items) && data.items.length <= 100 &&
-          (data.next === null || (typeof data.next === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(data.next))));
-        const list = node('div', null, 'stack');
-        for (const row of data.items) {
-          check(sourceId(row.id) && sourceId(row.objectId) && version(row.objectVersion));
-          const entry = node('div', null, 'event');
-          const code = known(events, row.code) ? events[row.code] : 'Другое событие';
-          const type = known(eventTypes, row.eventType) ? eventTypes[row.eventType] : 'Событие';
-          entry.append(node('small', time(row.occurredAt)), node('strong', type + ' · ' + code));
-          const participant = row.participant === 'REQUESTER' ? 'Инициатор' : roles[row.participant];
-          if (typeof participant === 'string') entry.append(node('small', participant));
-          if (['LK1', 'LK2_WEB', 'IOS', 'ANDROID', 'WIDGET', 'CUP', 'WORKER'].includes(row.channel)) {
-            entry.append(node('small', row.channel));
+    function overview(section, c, receivedAt, level, goOperation) {
+      const identity = node('div', null, 'sheet');
+      identity.append(detail('ID клиента', c.userId || 'Связь не подтверждена'), detail('ID источника', c.id),
+        detail('Изменение связи', time(c.updatedAt)), detail('Карточка получена', receivedAt));
+      section.replaceChildren(identity);
+      if (c.state === 'REVIEW' && actions.has('compare')) section.append(notice('Проверьте кандидатов во вкладке «Связь».', true));
+      if (!c.userId || !(actions.has('overview') || actions.has('facts'))) return;
+
+      const range = node('div', null, 'line');
+      const summary = node('div', null, 'stack');
+      const facts = node('div', null, 'stack');
+      const days = node('select');
+      days.setAttribute('aria-label', 'Период сводки');
+      for (const n of [7, 30, 90]) days.add(new Option('За ' + n + ' дней', String(n)));
+      days.value = '30';
+      range.append(node('h3', 'Показатели на станции'), days);
+      section.replaceChildren(range, summary, identity, facts);
+
+      const selection = choice('Все факты', { ...factTypes, MONEY: 'Поступления PadlHub' });
+      const entries = node('div', null, 'facts');
+      let pageData;
+      function displayFacts() {
+        if (!pageData) return;
+        const { items, truncated } = pageData;
+        const rows = items.filter(row => selection.value === 'MONEY'
+          ? row.seller === 'PADLHUB' && ['PAYMENT', 'REFUND'].includes(row.kind)
+          : !selection.value || row.kind === selection.value);
+        entries.replaceChildren();
+        if (!rows.length) entries.append(notice('В доступной выборке фактов нет.'));
+        for (const row of rows) {
+          check(sourceId(row.id) && known(factTypes, row.kind));
+          const entry = node('div', null, 'line');
+          const body = node('div');
+          body.append(node('strong', factTypes[row.kind] + (objectRef(row.ref) ? ' · ' + row.ref : '')),
+            node('small', time(row.occurredAt) + (known(channels, row.channel) ? ' · ' + channels[row.channel] : '')));
+          if (known(statuses, row.status)) body.append(node('span', statuses[row.status]));
+          if (['LUNDA', 'PADLHUB'].includes(row.seller)) {
+            const seller = row.seller === 'LUNDA' ? 'Лунда' : 'PadlHub';
+            body.append(node('strong', ' · ' + seller + ' · ' + currency(row.amountMinor)));
           }
-          entry.append(detail('Объект · версия ' + row.objectVersion, row.objectId));
-          if (sourceId(row.operationId)) entry.append(detail('Операция', row.operationId));
-          list.append(entry);
+          if (row.kind === 'LEVEL' && known(levels, row.level)) body.append(node('strong', ' · ' + row.level));
+          if (row.kind === 'SUBSCRIPTION') body.append(node('small', 'Остаток · ' + number(row.remaining)));
+          const more = node('details');
+          more.append(node('summary', 'Сведения об источнике'), node('small', 'ID · ' + row.id),
+            node('small', 'Сверка · ' + time(row.checkedAt)));
+          if (['CUP', 'LK2', 'VIVA', 'LUNDA'].includes(row.origin)) more.append(node('small', row.origin));
+          body.append(more);
+          entry.append(body);
+          if (row.kind === 'TICKET' && actions.has('incidents')) {
+            entry.append(button('Разобрать обращение', () => goOperation({ ticketId: row.id })));
+          }
+          entries.append(entry);
         }
-        if (!data.items.length) list.append(notice('На этой странице событий нет.'));
-        if (after) list.append(button('К началу ленты', () => timeline(target, id)));
-        if (data.next) list.append(button('Ранее →', () => timeline(target, id, data.next)));
-        target.replaceChildren(list);
-      }, () => failure(target, () => timeline(target, id, after)));
+        if (truncated) entries.append(notice('Показана часть фактов. Сократите период для сверки.', true));
+      }
+
+      function summaryView(data) {
+        const metrics = node('div', null, 'metrics');
+        const dates = node('div', null, 'sheet');
+        const right = node('div', null, 'sheet compact');
+        level.textContent = known(levels, data.level) ? 'Уровень ' + data.level : 'Уровень неизвестен';
+        level.hidden = false;
+        summary.replaceChildren();
+        if (data.priority === 'PAID_WITHOUT_SERVICE' || data.priority === 'BOOKING_UNCONFIRMED') {
+          const issue = node('div', null, 'hot line');
+          const unpaid = data.priority === 'PAID_WITHOUT_SERVICE';
+          issue.append(node('strong', unpaid ? 'Оплата без услуги' : 'Запись не подтверждена'));
+          if (actions.has('facts')) issue.append(button('Проверить факты', () => jump(unpaid ? 'PAYMENT' : 'BOOKING')));
+          summary.append(issue);
+        }
+        function jump(type) {
+          selection.value = type;
+          displayFacts();
+          const focus = selection.isConnected ? selection : facts;
+          focus.tabIndex = focus === facts ? -1 : 0;
+          focus.focus();
+        }
+        for (const [label, value, type] of [
+          ['Визиты', number(data.visits), 'VISIT'], ['Записи', number(data.bookings), 'BOOKING'],
+          ['PadlHub за вычетом возвратов', currency(data.paidMinor), 'MONEY'],
+          ['Открытые обращения', number(data.openTickets), 'TICKET']
+        ]) {
+          const metric = actions.has('facts') ? button('', () => jump(type), 'metric') : node('div', null, 'metric');
+          metric.append(node('small', label), node('strong', value));
+          metrics.append(metric);
+        }
+        dates.append(detail('Первый визит', time(data.firstVisit)), detail('Последний визит', time(data.lastVisit)),
+          detail('Последний вход', time(data.lastLogin)), detail('Ближайшая запись', time(data.nextBooking)));
+        const access = data.loginReady === true ? 'Доступен' : data.loginReady === false ? 'Недоступен' : 'Неизвестно';
+        right.append(detail('Вход в ЛК', access), detail('Тип права', directoryFilters(data).entitlement || 'Неизвестно'),
+          detail('Остаток визитов', number(data.remaining)));
+        summary.append(metrics, dates, right);
+        if (data.viva !== 'OK') summary.append(notice(data.viva === 'STALE'
+          ? 'Сведения Viva устарели. Перед использованием проверьте остаток.'
+          : 'Актуальные сведения Viva недоступны. Показаны местные данные.', true));
+        summary.append(node('small', 'Последний факт · ' + time(data.asOf) + '　 Сверка · ' + time(data.checkedAt)));
+      }
+      function readSummary() {
+        summary.replaceChildren(notice('Загружаем сводку…'));
+        level.hidden = true;
+        run({ action: 'overview', id: c.userId, days: Number(days.value) }, summaryView,
+          () => failure(summary, readSummary), 'overview');
+      }
+      function readFacts() {
+        pageData = null;
+        facts.replaceChildren(notice('Загружаем факты…'));
+        run({ action: 'facts', id: c.userId, days: Number(days.value) }, data => {
+          check(Array.isArray(data.items) && data.items.length <= 100 && typeof data.truncated === 'boolean');
+          pageData = data;
+          const header = node('div', null, 'line');
+          header.append(node('h3', 'Исходные факты'), selection);
+          facts.replaceChildren(header, entries);
+          displayFacts();
+        }, () => failure(facts, readFacts), 'facts');
+      }
+      selection.addEventListener('change', displayFacts);
+      function load() {
+        if (actions.has('overview')) readSummary();
+        if (actions.has('facts')) readFacts();
+      }
+      days.addEventListener('change', load);
+      load();
     }
 
-    function showCard(c) {
+    function timeline(target, c, initial = {}) {
+      const form = node('form', null, 'compact');
+      form.autocomplete = 'off';
+      const dates = node('div', null, 'fields');
+      const from = node('input');
+      const to = node('input');
+      for (const [input, text] of [[from, 'С даты · МСК'], [to, 'По дату · МСК']]) {
+        input.type = 'date';
+        const label = node('label', text, 'hint');
+        label.append(input);
+        dates.append(label);
+      }
+      const fields = node('div', null, 'fields');
+      const objectType = choice('Все категории', objects);
+      const channel = choice('Все каналы', channels);
+      const code = choice('Все результаты', events);
+      fields.append(objectType, channel, code);
+      const key = node('input');
+      key.placeholder = 'UUID операции';
+      key.maxLength = 36;
+      key.setAttribute('aria-label', 'UUID операции');
+      key.spellcheck = false;
+      key.value = initial.operationId || '';
+      const controls = node('div', null, 'fields');
+      const apply = node('button', 'Обновить ленту', 'primary');
+      apply.type = 'submit';
+      controls.append(apply, button('Без фильтров', () => timeline(target, c)));
+      form.append(dates, fields, key, controls);
+      const body = node('div', null, 'stack');
+      target.replaceChildren(form, body);
+
+      function step(row) {
+        const part = node('div', null, 'event');
+        part.append(node('small', time(row.occurredAt) +
+          (known(channels, row.channel) ? ' · ' + channels[row.channel] : '')),
+          node('strong', eventTypes[row.eventType] + ' · ' + events[row.code]));
+        const tags = [];
+        if (row.retry === true) tags.push('Повтор');
+        if (row.late === true) tags.push('Позднее поступление');
+        if (row.correction === true) tags.push('Исправление');
+        if (row.shown === true) tags.push('Показ подтверждён');
+        if (row.shown === false) tags.push('Показ не подтверждён');
+        if (tags.length) part.append(node('small', tags.join(' · ')));
+        const more = node('details');
+        more.append(node('summary', 'Сведения о факте'), detail('ID факта', row.id),
+          detail(objects[row.objectType] + ' · версия ' + row.objectVersion, row.objectId));
+        if (known(roles, row.participant)) more.append(detail('Роль', roles[row.participant]));
+        if (sourceId(row.requestId)) more.append(detail('Попытка', row.requestId));
+        if (row.receivedAt) more.append(detail('Получено', time(row.receivedAt)));
+        if (['NODE_RED', 'LK2_API', 'CUP', 'WORKER', 'DISPLAY'].includes(row.source)) {
+          more.append(detail('Источник', row.source));
+        }
+        if (typeof row.appVersion === 'string' && /^(UNKNOWN|\d{1,4}(\.\d{1,4}){2})$/.test(row.appVersion)) {
+          more.append(detail('Версия ЛК', row.appVersion));
+        }
+        if (['ru-RU', 'en-US'].includes(row.locale)) more.append(detail('Язык', row.locale));
+        if (sourceId(row.decisionId)) more.append(detail('Решение', row.decisionId));
+        const link = node('a', 'Ссылка на факт');
+        link.href = window.location.pathname + '#cup-event=' + c.id + '.' + row.id;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        part.append(more, link);
+        return part;
+      }
+
+      function load(filters, after) {
+        const command = { action: 'events', id: c.userId };
+        if (Object.keys(filters).length) command.filters = filters;
+        if (after) command.after = after;
+        body.replaceChildren(notice('Загружаем ленту…'));
+        run(command, data => {
+          check(Array.isArray(data.items) && data.items.length <= 50 &&
+            (data.next === null || (typeof data.next === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(data.next))));
+          const groups = groupEvents(data.items);
+          body.replaceChildren(notice(groups.length
+            ? 'Событий на странице · ' + data.items.length + '. Группировка по доступным операциям.'
+            : 'Доступных событий не найдено.'));
+          for (const rows of groups) {
+            const block = node('section', null, 'group');
+            const operation = rows[0].operationId;
+            if (operation) {
+              const header = node('div', null, 'line');
+              header.append(node('h3', objects[rows[0].objectType]));
+              if (filters.operationId !== operation || Object.keys(filters).length > 1) {
+                header.append(button('Вся операция', () => timeline(target, c, { operationId: operation })));
+              }
+              block.append(header, node('small', 'ID операции · ' + operation));
+            }
+            for (const row of rows) block.append(step(row));
+            body.append(block);
+          }
+          if (after) body.append(button('К началу ленты', () => load(filters)));
+          if (data.next) body.append(button('Ранее →', () => load(filters, data.next)));
+        }, () => failure(body, () => load(filters, after)));
+      }
+
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        clearPending();
+        const filters = {};
+        if (channel.value) filters.channel = channel.value;
+        if (objectType.value) filters.objectType = objectType.value;
+        if (code.value) filters.code = code.value;
+        if (key.value.trim()) {
+          const id = sourceId(key.value.trim().toLowerCase());
+          if (!id) return body.replaceChildren(notice('Проверьте UUID операции.', true));
+          filters.operationId = id;
+        }
+        const start = value => Date.parse(value + 'T00:00:00+03:00');
+        if ([from.value, to.value].some(value => value && !Number.isFinite(start(value)))) {
+          return body.replaceChildren(notice('Проверьте даты периода.', true));
+        }
+        if (from.value) filters.from = new Date(start(from.value)).toISOString();
+        if (to.value) filters.to = new Date(start(to.value) + 86400000).toISOString();
+        if (filters.from && filters.to && filters.to <= filters.from) {
+          return body.replaceChildren(notice('Начало периода не может быть позже его окончания.', true));
+        }
+        load(filters);
+      });
+      load(initial);
+    }
+
+    function coverageMetrics(data) {
+      const metrics = node('div', null, 'sheet compact');
+      for (const [key, label] of [['operations', 'Операции'], ['attempts', 'Попытки'], ['decisions', 'Решения'],
+        ['shown', 'Показы'], ['missingDecision', 'Без решения'], ['missingAttempt', 'Без попытки'],
+        ['missingDisplay', 'Без показа']]) metrics.append(detail(label, number(data[key])));
+      return metrics;
+    }
+
+    function diagnostics() {
+      if (!actions.has('diagnostics') || blocked || destroyed || writing) return;
+      selected = { diagnostics: true };
+      grid.classList.add('show');
+      for (const item of results.querySelectorAll('.person')) item.setAttribute('aria-pressed', 'false');
+      const heading = node('h2', 'Диагностика станции · 24 часа');
+      heading.tabIndex = -1;
+      const body = node('div', null, 'stack');
+      article.replaceChildren(button('← К списку', back), heading, body);
+      heading.focus();
+      body.append(notice('Загружаем данные станции…'));
+      return run({ action: 'diagnostics' }, data => {
+        check(Array.isArray(data.items) && data.items.length <= 100);
+        const metrics = coverageMetrics(data);
+        metrics.append(detail('Затронуто клиентов', number(data.affectedCustomers)),
+          detail('Операции со сбоем', number(data.technicalOperations)), detail('Восстановлены', number(data.recovered)));
+        body.replaceChildren(metrics, node('h3', 'Пропуски и ошибки по источникам'));
+        const gaps = { UNBOUND: 'Без привязки', DROPPED: 'Потеряно', TECHNICAL: 'Сбой', OUTCOME_UNKNOWN: 'Неизвестный итог' };
+        if (!data.items.length) body.append(notice('За сутки нет зарегистрированных пропусков.'));
+        for (const row of data.items) {
+          check(known(gaps, row.category) && known(channels, row.channel) &&
+            ['NODE_RED', 'LK2_API', 'CUP', 'WORKER'].includes(row.source) &&
+            typeof row.appVersion === 'string' && /^(UNKNOWN|\d{1,4}(\.\d{1,4}){2})$/.test(row.appVersion));
+          body.append(detail(channels[row.channel] + ' · ' + row.appVersion + ' · ' + row.source,
+            gaps[row.category] + ' · ' + number(row.count)));
+        }
+        body.append(notice('До 100 групп. Отсутствие событий не подтверждает полноту сбора.'));
+      }, () => failure(body, diagnostics));
+    }
+
+    function incidents(target, id, ticketId, go) {
+      target.replaceChildren(notice('Загружаем инциденты…'));
+      run({ action: 'incidents', id }, data => {
+        check(Array.isArray(data.items) && data.items.length <= 50 && Number.isSafeInteger(data.total));
+        const metrics = coverageMetrics(data.coverage);
+        target.replaceChildren(node('h3', 'Полнота данных клиента'), metrics,
+          notice('Операций с инцидентами · ' + number(data.total) + '. Повторы учтены в одной операции.'));
+        if (ticketId) {
+          target.append(detail('Обращение', ticketId), button('Все инциденты', () => incidents(target, id, null, go)));
+        }
+        const rows = data.items.filter(item => !ticketId || item.ticketId === ticketId);
+        if (!rows.length) target.append(notice('В доступной выборке нет инцидентов.'));
+        for (const row of rows) {
+          check(sourceId(row.operationId) && sourceId(row.eventId) && known(categories, row.category) &&
+            known(owners, row.owner) && known(events, row.code));
+          const entry = node('section', null, 'group');
+          const line = node('div', null, 'line');
+          line.append(node('h3', categories[row.category]), node('span',
+            row.recovered ? 'Восстановлено' : 'Нет подтверждения восстановления', row.recovered ? 'badge' : 'badge review'));
+          entry.append(line, node('small', time(row.occurredAt) + ' · ' + events[row.code]),
+            detail('Ответственные', owners[row.owner]), detail('Попытки', number(row.attempts)));
+          if (sourceId(row.ticketId)) entry.append(detail('Обращение', row.ticketId));
+          if (actions.has('events')) {
+            entry.append(button('Разобрать операцию', () => go({ operationId: row.operationId })));
+          }
+          target.append(entry);
+        }
+        if (data.total > data.items.length) target.append(notice('Показаны только последние 50 инцидентов.'));
+      }, () => failure(target, () => incidents(target, id, ticketId, go)));
+    }
+
+    function showCard(c, eventId) {
       const receivedAt = time(new Date().toISOString());
       const intro = node('header', null, 'stack');
       const heading = node('h2', c.name);
@@ -472,7 +901,10 @@
       const badges = node('div', null, 'line');
       badges.append(node('span', providers[c.provider], 'badge'),
         node('span', states[c.state], c.state === 'REVIEW' ? 'badge review' : 'badge'));
-      intro.append(heading, badges, node('small', c.contact + ' · Версия ' + c.version));
+      const level = node('span', null, 'badge');
+      level.hidden = true;
+      badges.append(level);
+      intro.append(heading, badges, node('small', station + ' · ' + c.contact + ' · Версия ' + c.version));
       const section = node('section', null, 'stack');
       const nav = node('nav', null, 'tabs');
       nav.setAttribute('aria-label', 'Разделы карточки');
@@ -487,16 +919,23 @@
         nav.append(entry);
         return entry;
       }
-      const overview = tab('Обзор', () => {
-        section.replaceChildren(detail('ID источника', c.id),
-          detail('ID клиента', c.userId || 'Связь не подтверждена'),
-          detail('Изменение связи', time(c.updatedAt)),
-          detail('Карточка получена', receivedAt),
-          notice('Состояние связи не подтверждает доступ к входу. Остатки визитов и данные об оплате здесь не запрашиваются.'));
-        if (c.state === 'REVIEW' && actions.has('compare')) section.append(notice('Проверьте кандидатов во вкладке «Связь».', true));
-      });
+      let eventTab, incidentTab, jump;
+      const go = target => {
+        jump = target;
+        const entry = target.ticketId ? incidentTab : eventTab;
+        entry?.click();
+        entry?.focus();
+      };
+      const main = tab('Обзор', () => overview(section, c, receivedAt, level, go));
       if (c.userId) {
-        if (actions.has('events')) tab('Лента', () => timeline(section, c.userId));
+        if (actions.has('events')) eventTab = tab('Лента', () => {
+          timeline(section, c, jump || {});
+          jump = null;
+        });
+        if (actions.has('incidents')) incidentTab = tab('Инциденты', () => {
+          incidents(section, c.userId, jump?.ticketId, go);
+          jump = null;
+        });
         const history = () => {
           section.replaceChildren(notice('Загружаем участия…'));
           run({ action: 'history', id: c.userId }, rows => {
@@ -517,13 +956,14 @@
       };
       if (actions.has('compare')) tab('Связь', compare);
       article.replaceChildren(button('← К списку', back, 'back'), intro, nav, section);
-      overview.click();
+      if (eventId && eventTab) go({ eventId });
+      else main.click();
       heading.focus();
     }
 
-    function open(id, compare = false) {
+    function open(id, compare = false, eventId = null) {
       if (!actions.has(compare ? 'compare' : 'card') || !sourceId(id) || writing || blocked || destroyed) return;
-      selected = { id, compare };
+      selected = { id, compare, eventId: sourceId(eventId) };
       grid.classList.add('show');
       for (const item of results.querySelectorAll('.person')) {
         item.setAttribute('aria-pressed', String(item.dataset.id === id));
@@ -542,13 +982,14 @@
         } else {
           const c = record(result);
           check(c.id === id);
-          showCard(c);
+          showCard(c, selected.eventId);
         }
-      }, () => failure(body, () => open(id, compare)));
+      }, () => failure(body, () => open(id, compare, eventId)));
     }
 
     function reload() {
-      if (selected) return open(selected.id, selected.compare);
+      if (selected?.diagnostics) return diagnostics();
+      if (selected) return open(selected.id, selected.compare, selected.eventId);
       return loadPage();
     }
 
@@ -584,10 +1025,10 @@
       }
     });
     window.addEventListener('pagehide', lock, { once: true });
-    if (initialId) open(initialId);
+    if (initialId) open(initialId, false, options.initialEvent);
     else loadPage();
     return { reload, open: id => open(id), destroy };
   }
 
-  window.PHABCustomers = Object.freeze({ enabled, sourceId, mount });
+  window.PHABCustomers = Object.freeze({ enabled, sourceId, mount, objectRef, parseFactLink });
 })();

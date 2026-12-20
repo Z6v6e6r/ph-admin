@@ -3,8 +3,12 @@ import type { Request } from 'express';
 import type { AuthService } from '../auth/auth.service';
 
 export type Command =
-  | { action: 'search'; query: string; after?: string; kind?: 'GUEST' | 'LINKED' | 'REVIEW' | 'REVOKED'; provider?: 'VIVA' | 'LUNDA' }
-  | { action: 'events'; id: string; after?: string }
+  | { action: 'search'; query: string; after?: string; kind?: 'GUEST' | 'LINKED' | 'REVIEW' | 'REVOKED'; provider?: 'VIVA' | 'LUNDA'
+      level?: string; entitlement?: string; channel?: string; activity?: 'ACTIVE' | 'INACTIVE' }
+  | { action: 'overview' | 'facts'; id: string; days: 7 | 30 | 90 }
+  | { action: 'diagnostics' }
+  | { action: 'incidents'; id: string }
+  | { action: 'events'; id: string; after?: string; filters?: Record<string, string> }
   | { action: 'queue'; after?: string }
   | { action: 'compare' | 'history' | 'card'; id: string }
   | { action: 'confirm'; id: string; version: number; candidate: string; proof: string; commandKey: string; reason: 'SOURCE_VERIFIED' }
@@ -23,20 +27,50 @@ export type Binding = {
 };
 
 const isId = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+const channels = ['LK1', 'WIDGET', 'LK2_WEB', 'IOS', 'ANDROID', 'CUP', 'WORKER'];
+function validFilters(filters: Record<string, string>): boolean {
+  if (!filters || typeof filters !== 'object' || Array.isArray(filters)) return false;
+  return Object.entries(filters).every(([key, value]) => {
+    if (typeof value !== 'string') return false;
+    switch (key) {
+      case 'from':
+      case 'to':
+        return /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value) && Number.isFinite(Date.parse(value));
+      case 'eventId':
+      case 'operationId': return isId(value);
+      case 'objectType': return ['QUOTE', 'BOOKING', 'PAYMENT'].includes(value);
+      case 'channel': return channels.includes(value);
+      case 'code': return ['STARTED', 'TECHNICAL', 'OUTCOME_UNKNOWN', 'ACTIVE_SERVICES_LIMIT_REACHED',
+        'DISCOUNT_APPLIED', 'BOOKED', 'CANCELLED', 'SLOT_TAKEN', 'INVALID_INPUT', 'PAID', 'BANK_DECLINED'].includes(value);
+      default: return false;
+    }
+  }) && (!filters.from || !filters.to || Date.parse(filters.from) < Date.parse(filters.to));
+}
 function valid(command: Command): boolean {
   const keys = Object.keys(command).sort().join(',');
   switch (command.action) {
     case 'search':
-      return Object.keys(command).every(key => ['action', 'query', 'after', 'kind', 'provider'].includes(key)) &&
+      return Object.keys(command).every(key => ['action', 'query', 'after', 'kind', 'provider', 'channel', 'activity', 'entitlement', 'level'].includes(key)) &&
         typeof command.query === 'string' && command.query.length <= 120 && !/\p{Cc}/u.test(command.query) &&
         (command.after === undefined || isId(command.after)) &&
         (command.kind === undefined || ['GUEST', 'LINKED', 'REVIEW', 'REVOKED'].includes(command.kind)) &&
+        (command.level === undefined || ['D', 'D+', 'C', 'C+', 'B', 'B+', 'A'].includes(command.level)) &&
+        (command.channel === undefined || channels.includes(command.channel)) &&
+        (command.entitlement === undefined || (typeof command.entitlement === 'string' && /^(?!.*\d{10})[A-Z][A-Z0-9_-]{0,31}$/.test(command.entitlement))) &&
+        (command.activity === undefined || ['ACTIVE', 'INACTIVE'].includes(command.activity)) &&
         (command.provider === undefined || ['VIVA', 'LUNDA'].includes(command.provider));
     case 'events':
-      return isId(command.id) && (keys === 'action,id' || (keys === 'action,after,id' &&
-        typeof command.after === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(command.after)));
+      return isId(command.id) && Object.keys(command).every(key => ['action', 'id', 'after', 'filters'].includes(key)) &&
+        (command.filters === undefined || validFilters(command.filters)) &&
+        (command.after === undefined || (typeof command.after === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(command.after)));
+    case 'overview':
+    case 'facts':
+      return keys === 'action,days,id' && [7, 30, 90].includes(command.days) && isId(command.id);
+    case 'diagnostics':
+      return keys === 'action';
     case 'queue':
       return keys === 'action' || (keys === 'action,after' && isId(command.after ?? ''));
+    case 'incidents':
     case 'compare':
     case 'card':
     case 'history':
@@ -67,6 +101,7 @@ export async function runCustomerOperation<T>(
     const command: Command = Object.freeze(JSON.parse(JSON.stringify(input)));
     if (!valid(command) || !isId(tenant) || !isId(station) ||
         !cupStation.trim() || key.asymmetricKeyType !== 'ed25519') throw new Error();
+    if (command.action === 'events' && command.filters) Object.freeze(command.filters);
     action = command.action;
     current = async () => {
       const user = await auth.resolveCustomerStaff(request);

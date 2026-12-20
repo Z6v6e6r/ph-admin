@@ -18869,6 +18869,45 @@
       applyDialogHeader(dialog);
     }
 
+    // A verified source opens one card. Object references always start a scoped search.
+    function showCustomerFrom(trigger, source, reference, label) {
+      if (!dom.customerConsole || state.activeTab === 'customers') return;
+      var previous = state.activeTab;
+      var modal = [dom.gameModal, dom.tournamentEditorModal].find(function (node) {
+        return node && node.contains(trigger) && !node.classList.contains('phab-admin-hidden');
+      });
+      var scrollParent = dom.customersSection.parentNode;
+      var position = scrollParent.scrollTop;
+      if (modal) modal.classList.add('phab-admin-hidden');
+      switchTab('customers', {
+        id: source, reference: reference, returnLabel: label,
+        onReturn: function () {
+          switchTab(previous, { returning: true });
+          if (state.activeTab !== previous) return;
+          if (modal && trigger.isConnected) modal.classList.remove('phab-admin-hidden');
+          scrollParent.scrollTop = position;
+          if (trigger.isConnected) trigger.focus({ preventScroll: true });
+        }
+      });
+      scrollParent.scrollTop = 0;
+    }
+
+    function customerJump(container, row, reference, label) {
+      if (!dom.customerConsole || !row || (row.stationId && row.stationId !== cfg.customerStation)) return;
+      var source = row.stationId === cfg.customerStation && cfg.customerActions.includes('card')
+        ? dom.customerConsole.sourceId(row.customerSourceId) : null;
+      var object = dom.customerConsole.objectRef(row.customerObjectId) || dom.customerConsole.objectRef(reference);
+      if (!source && !object) return;
+      var trigger = document.createElement('button');
+      trigger.className = 'phab-admin-btn-secondary';
+      trigger.type = 'button';
+      trigger.textContent = source ? 'Карточка клиента' : 'Найти клиента';
+      trigger.addEventListener('click', function () {
+        showCustomerFrom(trigger, source, source ? null : object, label);
+      });
+      container.appendChild(trigger);
+    }
+
     function dialogCustomerId() {
       var selected = getSelectedDialog();
       if (!dom.customerConsole || !selected || selected.dataSource !== 'messenger' ||
@@ -20994,6 +21033,10 @@
       var actions = document.createElement('div');
       actions.className = 'phab-admin-game-card-actions';
       card.body.appendChild(actions);
+      var bookingRefs = normalizeArray(booking.bookingIds);
+      if (!game.stationId || game.stationId === cfg.customerStation) {
+        customerJump(actions, booking, bookingRefs.length === 1 ? bookingRefs[0] : null, 'К брони');
+      }
       if (booking.vivaExerciseId) {
         var viva = document.createElement('a');
         viva.className = 'phab-admin-btn-secondary';
@@ -21030,6 +21073,9 @@
       var actions = document.createElement('div');
       actions.className = 'phab-admin-game-card-actions';
       card.body.appendChild(actions);
+      if (!game.stationId || game.stationId === cfg.customerStation) {
+        customerJump(actions, payment, payment.paymentRef, 'К платежу');
+      }
       if (payment.paymentUrl) {
         var open = document.createElement('a');
         open.className = 'phab-admin-btn-secondary';
@@ -28890,6 +28936,7 @@
         name.className = 'phab-admin-tournament-person-name';
         name.textContent = displayName;
         main.appendChild(name);
+        if (config.customerParticipants) customerJump(main, person, person.bookingId, 'К турниру');
 
         var metaParts = [];
         if (person.phone) {
@@ -29295,11 +29342,13 @@
       appendCommunityFormField(form, 'Публикация в сообщества', publicationControl.root, true);
 
       var participantsList = createTournamentPersonList(buildTournamentEditorParticipants(model), {
+        customerParticipants: true,
         emptyText: 'Записанных участников пока нет.',
         showRegisteredAt: true,
         showNotes: true,
         compactList: true
       });
+      if (dom.customerConsole) customerJump(participantsList, model, model && (model.tournamentId || model.id), 'К турниру');
       var participantsLabel = Array.isArray(model && model.mechanicsParticipants)
         ? 'Участники (' + model.mechanicsParticipants.length + ')'
         : 'Участники';
@@ -39038,6 +39087,7 @@
       history.appendChild(filters);
       var timeline = document.createElement('div');
       timeline.className = 'phab-admin-player-rating-timeline';
+      customerJump(actions, player, null, 'К уровню');
       if (!state.selectedPlayerRatingEvents.length) timeline.textContent = 'История пока пуста.';
       state.selectedPlayerRatingEvents.forEach(function (event) {
         var row = document.createElement('div');
@@ -39057,6 +39107,7 @@
           reason.textContent = source.reason;
           row.appendChild(reason);
         }
+        customerJump(row, event, event.id, 'К уровню');
         if (source.resultRef && hasPlayerRatingPermission(cfg, 'player-ratings:read')) {
           var link = document.createElement('a');
           var url = new URL(window.location.pathname, window.location.origin);
@@ -42866,6 +42917,9 @@
             station: cfg.customerStation,
             actions: cfg.customerActions,
             onReturn: customerOrigin && customerOrigin.onReturn,
+            returnLabel: customerOrigin && customerOrigin.returnLabel,
+            initialReference: customerOrigin && customerOrigin.reference,
+            initialEvent: customerOrigin && customerOrigin.eventId,
             initialId: customerOrigin && customerOrigin.id
           });
         } else if (isCustomers && !dom.customerConsole && !customersPreview) {
@@ -42880,7 +42934,8 @@
         ? 'phab-marketing-section'
         : 'phab-marketing-section phab-admin-hidden';
       if (isSettings) {
-        showSettingsSubtab(state.settingsSubtab);
+        if (customerOrigin && customerOrigin.returning) setSettingsSubtab(state.settingsSubtab);
+        else showSettingsSubtab(state.settingsSubtab);
       } else {
         trafficPane.setActive(false);
       }
@@ -43019,6 +43074,28 @@
       dom.tabSchedule.addEventListener('click', function () {
         switchTab('schedule');
       });
+      if (dom.customerConsole && canAccessSubscriptions(cfg) && hasPermission(cfg, 'subscriptions:instances:read')) {
+        var customerLookup = document.createElement('form');
+        customerLookup.autocomplete = 'off';
+        var reference = document.createElement('input');
+        reference.className = 'phab-admin-input';
+        reference.maxLength = 96;
+        reference.placeholder = 'Номер или ID подписки';
+        reference.setAttribute('aria-label', 'Номер или ID подписки');
+        reference.required = true;
+        var findCustomer = document.createElement('button');
+        findCustomer.type = 'submit';
+        findCustomer.className = 'phab-admin-btn-secondary';
+        findCustomer.textContent = 'Найти клиента по подписке';
+        customerLookup.append(reference, findCustomer);
+        customerLookup.addEventListener('submit', function (event) {
+          event.preventDefault();
+          var ref = dom.customerConsole.objectRef(reference.value.trim());
+          if (!ref) return setStatus('Проверьте номер подписки', true);
+          showCustomerFrom(findCustomer, null, ref, 'К подпискам');
+        });
+        dom.subscriptionsSection.querySelector('[data-subscriptions-panel="instances"] section').appendChild(customerLookup);
+      }
       if (dom.customerLink) {
         dom.customerLink.addEventListener('click', function () {
           var id = dialogCustomerId();
@@ -44314,7 +44391,13 @@
       var ratingPlayer = ratingParams.get('ratingPlayer');
       var ratingResult = ratingParams.get('ratingResult');
       var initialSection = ratingParams.get('section');
-      if (initialSection === 'qr-links' && canAccessQrLinks(cfg)) {
+      var factLink = dom.customerConsole && cfg.customerActions.includes('card') && cfg.customerActions.includes('events')
+        ? dom.customerConsole.parseFactLink(window.location.hash) : null;
+      if (factLink) {
+        state.activeTab = 'customers';
+        ratingPlayer = null;
+        initialGameId = '';
+      } else if (initialSection === 'qr-links' && canAccessQrLinks(cfg)) {
         state.activeTab = 'marketing';
         state.marketingTab = 'qr-links';
       } else if (initialSection === 'notifications' && canAccessNotifications(cfg)) {
@@ -44322,7 +44405,7 @@
         state.marketingTab = 'notifications';
       } else if (ratingPlayer && canAccessPlayerRatings(cfg)) state.activeTab = 'playerRatings';
       else if (initialGameId) state.activeTab = 'games';
-      switchTab(state.activeTab);
+      switchTab(state.activeTab, factLink);
       setAnalyticsSubtab(state.analyticsSubtab);
       await loadSettings();
       if (ratingPlayer && state.activeTab === 'playerRatings') {
