@@ -161,6 +161,12 @@ function hashRequest(operation: string, payload: unknown): string {
   return createHash('sha256').update(operation + ':' + stableStringify(payload)).digest('hex');
 }
 
+// The local cancellation is final for the customer, but the partner may still
+// own the interval. A missing row on the daily list does not acknowledge it.
+function cancellationHeld(item: ScheduleOccurrence) {
+  return item.status === 'CANCELLED' && !!item.lundaSync && item.lundaSync !== 'SYNCED';
+}
+
 function occurrenceIssue(occurrence: ScheduleOccurrence): { issue: string | null; issueType: 'payment' | 'roster' | null } {
   if (occurrence.status !== 'CONFIRMED') return { issue: null, issueType: null };
   if (occurrence.type === 'TECHNICAL_CLOSURE') return { issue: null, issueType: null };
@@ -421,12 +427,14 @@ export class SchedulingService implements OnModuleDestroy {
           b.startMinute < item.startMinute + item.durationMinutes &&
           item.startMinute < b.startMinute + b.durationMinutes)) item.lundaSync = 'CONFLICT';
       }
+      const held = stored.filter(cancellationHeld).map(({ courtId, startMinute, durationMinutes }) =>
+        ({ courtId, startMinute, durationMinutes, technical: true }));
       lunda = {
         mode: club.mode, available: Boolean(snapshot),
         pending: stored.filter(item => item.lundaSync === 'PENDING').length,
         review: [...active, ...stored.filter(o => o.status === 'CANCELLED' && o.lundaSync)]
           .filter(o => !o.lundaSync || ['REVIEW','CONFLICT'].includes(o.lundaSync)).length,
-        busy: freeOfLocal(snapshot?.busy ?? [], active)
+        busy: freeOfLocal([...(snapshot?.busy ?? []), ...held], active)
       };
     }
     const viva = pilot ? vivaGrid(resources, active, external, upcomingDays, this.vivaPrimary, this.vivaPublic, date) : undefined;
@@ -434,6 +442,8 @@ export class SchedulingService implements OnModuleDestroy {
     const busy = viva ? viva.busy.map(item => ({ ...item, technical: item.kind === 'closure' })) : lunda?.busy;
     const start = pilot ? 660 : this.config.workdayStartMinute;
     const end = pilot ? 1380 : this.config.workdayEndMinute;
+    // A disconnected mirror cannot certify the release of pending cancellations.
+    if (!club && stored.some(cancellationHeld)) throw unavailable();
     const summary = this.buildSummary(date, resources, active, busy, start, end);
     if (lunda && !lunda.available) summary.freeWindowCount = 0;
     if (viva) {
@@ -699,12 +709,13 @@ export class SchedulingService implements OnModuleDestroy {
     const conflict = day.find(
       (item) =>
         item.id !== excludeId &&
-        item.status === 'CONFIRMED' &&
+        (item.status === 'CONFIRMED' || cancellationHeld(item)) &&
         item.courtId === courtId &&
         item.startMinute < end &&
         item.startMinute + item.durationMinutes > startMinute
     );
     if (conflict) {
+      if (cancellationHeld(conflict)) blocked();
       throw new ConflictException({
         code: 'SCHEDULE_RESOURCE_CONFLICT',
         message:

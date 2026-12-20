@@ -139,12 +139,33 @@ async function main() {
   assert.equal(writes[1].slots[0].begin,date + 'T11:00:00');
   assert.equal((await store.getById(created.id))?.lundaSync,'SYNCED');
   await service.cancel(created.id,{ expectedVersion: 2 },user,'cancel');
+  // A list can lag behind a confirmed block and omit it during cancellation.
+  const cancelling = bookings.get('ours');
+  bookings.clear();
+  const pendingDay = await day();
+  assert.equal(pendingDay.occurrences.length,0);
+  assert.deepEqual(pendingDay.lunda?.busy,[
+    { courtId: input.courtId, startMinute: 660, durationMinutes: 60, technical: true }
+  ]);
+  assert.equal(pendingDay.summary.occupiedMinutes,0);
+  assert.doesNotMatch(JSON.stringify(pendingDay),/Private title|Private note/);
+  const restarted = new SchedulingService(store);
+  await assert.rejects(restarted.create({ ...input,startMinute: 690 },user,'early-replace'),code('LUNDA_CONFLICT'));
+  assert.equal(posts,2);
+  delete process.env.SCHEDULING_LUNDA_JSON;
+  const offline = new SchedulingService(store);
+  process.env.SCHEDULING_LUNDA_JSON = JSON.stringify({ Zavidovo: settings });
+  await assert.rejects(offline.getDay(user,'Zavidovo',date),code('LUNDA_UNAVAILABLE'));
+  await assert.rejects(offline.create({ ...input,startMinute: 690 },user,'offline-replace'),code('LUNDA_CONFLICT'));
+  bookings.set('ours',cancelling);
+  assert.equal((await day()).lunda?.busy.length,1);
   await peer.processLunda();
   assert.deepEqual(writes[2],{ uid: 'ours' });
   assert.equal(bookings.get('ours').status,'CANCELLED');
   assert.equal((await store.getById(created.id))?.lundaSync,'SYNCED');
   bookings.clear();
   assert.equal((await day()).lunda?.pending,0);
+  assert.equal((await day()).lunda?.busy.length,0);
   assert.equal((await service.listEvents(created.id,user)).length,3);
   const conflict = await service.create(input,user,'race');
   collision = true;
