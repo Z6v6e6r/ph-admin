@@ -96,3 +96,14 @@ test('Lunda occupancy stays read-only and unverified availability cannot suggest
   assert.match(ui, /state\.lunda && !state\.lunda\.available/);
   assert.doesNotMatch(ui, /X-Api-Key|partner-api\.lundapadel|lundaUid|lundaJob/i);
 });
+
+test('Zavidovo uses a staff-scoped read check and never treats the snapshot as a reservation', () => {
+  assert.match(controller, /@Get\('check'\)\s+@Header\('Cache-Control', 'private, no-store'\)\s+@Permissions\('schedule:read'\)/);
+  assert.match(ui, /apiRequest\('\/admin\/scheduling\/check\?' \+ params.toString\(\), \{ method: 'GET' \}\)/);
+  assert.match(ui, /reply.status === 'NO_OVERLAP' && reply.reserved === false/);
+  assert.match(ui, /Проверка не резервирует корт/);
+  assert.match(ui, /state.viva.mode !== 'primary'/);
+  assert.match(ui, /Нет данных Viva/);
+  assert.match(ui, /if \(state.viva\) return;\s+if \(kind === 'create'\)/);
+  assert.doesNotMatch(ui, /api\.vivacrm|VIVA_ADMIN_API_TOKEN|35a83a42/);
+});

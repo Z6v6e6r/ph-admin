@@ -11,6 +11,8 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { hasAdminPermission, getStationScopeForPermission } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
+import { zavidovoCourts, ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
+import { overlaps, vivaGrid } from './viva-grid';
 import { blocked, configuredClubs, freeOfLocal, unavailable, Block } from './lunda';
 import { MongoSchedulingStore, SCHEDULING_STORE, ScheduleCommitResult, SchedulingStore } from './scheduling.store';
 import {
@@ -187,11 +189,27 @@ export class SchedulingService implements OnModuleDestroy {
   private readonly clubs: ReturnType<typeof configuredClubs>;
   private timer?: NodeJS.Timeout;
   private running = false;
-  private readonly logger = new Logger('LundaSchedule');
+  private readonly logger = new Logger('SchedulingService');
 
-  constructor(@Inject(SCHEDULING_STORE) private readonly store: SchedulingStore) {
+  private readonly vivaPilot: boolean;
+  private readonly vivaPrimary: boolean;
+  private readonly vivaPublic: boolean;
+
+  constructor(
+    @Inject(SCHEDULING_STORE) private readonly store: SchedulingStore,
+    @Inject(ZavidovoSchedule) private readonly viva?: ZavidovoSchedule
+  ) {
+    const mode = process.env.SCHEDULING_VIVA_ZAVIDOVO?.trim() || 'off';
+    if (!['off', 'public', 'review', 'primary'].includes(mode)) throw new Error('SCHEDULE_VIVA_MODE_INVALID');
+    this.vivaPilot = mode !== 'off';
+    this.vivaPrimary = mode === 'primary';
+    this.vivaPublic = mode === 'public';
     this.clubs = configuredClubs(process.env, store.governLunda?.bind(store));
-    if (this.clubs.has('Zavidovo')) {
+    if (this.vivaPilot) {
+      if (this.clubs.has('Zavidovo')) throw new Error('SCHEDULE_ZAVIDOVO_MULTIPLE_OWNERS');
+      this.config.resourcesByStation.Zavidovo = zavidovoCourts;
+    }
+    if (this.vivaPilot || this.clubs.has('Zavidovo')) {
       if (!this.config.stations.some(item => item.id === 'Zavidovo')) {
         this.config.stations = [...this.config.stations, { id: 'Zavidovo', name: 'Завидово' }];
       }
@@ -225,7 +243,7 @@ export class SchedulingService implements OnModuleDestroy {
     if (!claim) return;
     const result = await this.clubs.get(claim.stationId)!.reconcile(claim, () => this.store.markSent(claim));
     if (['REVIEW', 'CONFLICT'].includes(result.state) && claim.lundaJob.attempts < 24) {
-      // Keep reconciling delayed responses for two hours without ever repeating the write.
+      // Reconcile delayed responses without ever repeating the write.
       result.due = Date.now() + 300000;
     }
     await this.store.resolveJob(claim, result);
@@ -310,6 +328,9 @@ export class SchedulingService implements OnModuleDestroy {
     if (!stationId) {
       throw new BadRequestException({ code: 'SCHEDULE_STATION_REQUIRED', message: 'Выберите станцию' });
     }
+    if (this.vivaPilot && stationId.toLowerCase() === 'zavidovo' && stationId !== 'Zavidovo') {
+      throw new BadRequestException({ code: 'SCHEDULE_STATION_INVALID', message: 'Выберите Завидово из списка станций' });
+    }
     if (!this.stationAllowed(user, stationId, 'schedule:read')) {
       throw new ForbiddenException({
         code: 'SCHEDULE_STATION_FORBIDDEN',
@@ -319,15 +340,60 @@ export class SchedulingService implements OnModuleDestroy {
     return stationId;
   }
 
+  private assertCupWriter(stationId: string) {
+    if (!this.vivaPilot) return;
+    if (stationId.trim().toLowerCase() === 'zavidovo') {
+      throw new ConflictException({
+        code: 'SCHEDULE_VIVA_PRIMARY', message: 'Запись и изменения в Завидово подтверждает только Viva.'
+      });
+    }
+  }
+
+  async checkInterval(
+    user: RequestUser | undefined, stationId: string, date: string, courtId: string,
+    start: string, duration: string
+  ) {
+    this.assertStationPermission(user, stationId, 'schedule:read');
+    if (!this.vivaPilot || stationId !== 'Zavidovo') {
+      throw new NotFoundException({ code: 'SCHEDULE_VIVA_DISABLED', message: 'Сверка недоступна' });
+    }
+    if (typeof date !== 'string' || !date || !zavidovoCourts.some(r => r.id === courtId) ||
+        ![start, duration].every(v => typeof v === 'string' && /^\d{1,4}$/.test(v))) {
+      throw new BadRequestException({ code: 'SCHEDULE_INTERVAL_INVALID', message: 'Укажите дату, корт и время' });
+    }
+    const interval = { courtId, startMinute: Number(start), durationMinutes: Number(duration) };
+    const { startMinute, durationMinutes } = interval;
+    if (startMinute % 30 || durationMinutes % 30 || durationMinutes < 30 ||
+        startMinute < 660 || startMinute + durationMinutes > 1380) {
+      throw new BadRequestException({ code: 'SCHEDULE_INTERVAL_INVALID', message: 'Выберите время с 11:00 до 23:00 по Москве с шагом 30 минут' });
+    }
+    const result = await this.getDay(user, stationId, assertDate(date), true);
+    const grid = result.viva!;
+    const sources: string[] = [];
+    if (result.occurrences.some(item => overlaps(item, interval))) sources.push('CUP');
+    if ([...grid.busy, ...grid.conflicts].some(item => overlaps(item, interval))) sources.push('VIVA');
+    const status = !grid.available ? 'UNVERIFIED' : sources.length ? 'BUSY' : grid.mode === 'primary' ? 'NO_OVERLAP' : 'UNVERIFIED';
+    return { status, sources, checkedAt: grid.checkedAt, reserved: false };
+  }
+
   async getDay(
     user: RequestUser | undefined,
     stationIdInput?: string,
-    dateInput?: string
+    dateInput?: string,
+    fresh = false
   ): Promise<ScheduleDayView> {
     const stationId = this.resolveStationId(user, stationIdInput);
     const date = assertDate(dateInput || moscowDateString());
     const resources = this.resourcesFor(stationId);
-    const stored = await this.store.listByDay(stationId, date);
+    const pilot = this.vivaPilot && stationId === 'Zavidovo';
+    const [stored, upcomingDays, external] = await Promise.all([
+      this.store.listByDay(stationId, date),
+      pilot ? this.store.upcomingDays(stationId, moscowDateString()) : [],
+      pilot && this.viva ? this.viva.day(date, user!.id, fresh, this.vivaPublic).catch(() => {
+        this.logger.warn('VIVA_SCHEDULE_UNAVAILABLE');
+        return null;
+      }) : null
+    ]);
     const active = stored
       .filter((item) => item.status === 'CONFIRMED')
       .map(toView)
@@ -355,9 +421,16 @@ export class SchedulingService implements OnModuleDestroy {
         busy: freeOfLocal(snapshot?.busy ?? [], active)
       };
     }
-    const writable = !lunda || (lunda.mode === 'mirror' && lunda.available);
-    const summary = this.buildSummary(date, resources, active, lunda?.busy);
-    if (lunda && !lunda.available) summary.freeWindowCount = 0;
+    const viva = pilot ? vivaGrid(resources, active, external, upcomingDays, this.vivaPrimary, this.vivaPublic) : undefined;
+    const writable = !pilot && (!lunda || (lunda.mode === 'mirror' && lunda.available));
+    const busy = viva ? viva.busy.map(item => ({ ...item, technical: item.kind === 'closure' })) : lunda?.busy;
+    const start = pilot ? 660 : this.config.workdayStartMinute;
+    const end = pilot ? 1380 : this.config.workdayEndMinute;
+    const summary = this.buildSummary(date, resources, active, busy, start, end);
+    if ((lunda && !lunda.available) || (viva && (!viva.available || viva.mode === 'review'))) summary.freeWindowCount = 0;
+    if (viva) summary.attentionCount += active.filter(i => i.vivaOverlap && !i.issue).length +
+      viva.conflicts.filter(i => i.sources[0] === 'VIVA').length;
+    const intervals = [...active, ...(busy ?? [])];
     const stations = this.stationsFor(user);
     if (!stations.some((item) => item.id === stationId)) {
       stations.push({ id: stationId, name: this.stationName(stationId) });
@@ -369,13 +442,14 @@ export class SchedulingService implements OnModuleDestroy {
       date,
       timezone: 'Europe/Moscow',
       workday: {
-        startMinute: this.config.workdayStartMinute,
-        endMinute: this.config.workdayEndMinute,
+        startMinute: pilot ? Math.min(start, ...intervals.map(i => Math.floor(i.startMinute / 60) * 60)) : start,
+        endMinute: pilot ? Math.max(end, ...intervals.map(i => Math.ceil((i.startMinute + i.durationMinutes) / 60) * 60)) : end,
         slotMinutes: this.config.slotMinutes
       },
       resources,
       occurrences: active,
       ...(lunda ? { lunda } : {}),
+      ...(viva ? { viva } : {}),
       summary,
       permissions: {
         read: this.stationAllowed(user, stationId, 'schedule:read'),
@@ -390,22 +464,26 @@ export class SchedulingService implements OnModuleDestroy {
     date: string,
     resources: ScheduleResource[],
     occurrences: ScheduleOccurrenceView[],
-    busy: Block[] = []
+    busy: Block[] = [],
+    startOfDay = this.config.workdayStartMinute,
+    endOfDay = this.config.workdayEndMinute
   ): ScheduleDaySummary {
-    const dayMinutes = Math.max(0, this.config.workdayEndMinute - this.config.workdayStartMinute);
+    const dayMinutes = Math.max(0, endOfDay - startOfDay);
+    const minutes = (item: Block) => Math.max(0, Math.min(endOfDay, item.startMinute + item.durationMinutes)
+      - Math.max(startOfDay, item.startMinute));
     let closureMinutes = 0;
     let occupiedMinutes = 0;
     for (const block of busy) {
-      if (block.technical) closureMinutes += block.durationMinutes;
-      else occupiedMinutes += block.durationMinutes;
+      if (block.technical) closureMinutes += minutes(block);
+      else occupiedMinutes += minutes(block);
     }
     let payment = 0;
     let roster = 0;
     for (const occurrence of occurrences) {
       if (occurrence.type === 'TECHNICAL_CLOSURE') {
-        closureMinutes += occurrence.durationMinutes;
+        closureMinutes += minutes(occurrence);
       } else {
-        occupiedMinutes += occurrence.durationMinutes;
+        occupiedMinutes += minutes(occurrence);
       }
       if (occurrence.issueType === 'payment') payment += 1;
       if (occurrence.issueType === 'roster') roster += 1;
@@ -417,12 +495,13 @@ export class SchedulingService implements OnModuleDestroy {
         .filter((item) => item.courtId === resource.id)
         .map((item) => [item.startMinute, item.startMinute + item.durationMinutes] as [number, number])
         .sort((a, b) => a[0] - b[0]);
-      let cursor = this.config.workdayStartMinute;
+      let cursor = startOfDay;
       for (const [start, end] of items) {
+        if (start >= endOfDay) break;
         if (start - cursor >= 60) freeWindowCount += 1;
         cursor = Math.max(cursor, end);
       }
-      if (this.config.workdayEndMinute - cursor >= 60) freeWindowCount += 1;
+      if (endOfDay - cursor >= 60) freeWindowCount += 1;
     }
     return {
       date,
@@ -641,6 +720,7 @@ export class SchedulingService implements OnModuleDestroy {
       throw new BadRequestException({ code: 'SCHEDULE_STATION_REQUIRED', message: 'Выберите станцию' });
     }
     this.assertStationPermission(user, stationId, 'schedule:write');
+    this.assertCupWriter(stationId);
     const normalized = this.normalizeOccurrence(stationId, input, null);
     await this.checkLunda(normalized);
     return this.exclusive(async () => {
@@ -705,6 +785,7 @@ export class SchedulingService implements OnModuleDestroy {
     const initial = await this.store.getById(id);
     if (!initial) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
     this.assertStationPermission(user, initial.stationId, 'schedule:write');
+    this.assertCupWriter(initial.stationId);
     if (initial.status === 'CANCELLED') {
       throw new ConflictException({ code: 'SCHEDULE_OCCURRENCE_CANCELLED', message: 'Отменённое событие нельзя изменить' });
     }
@@ -724,6 +805,7 @@ export class SchedulingService implements OnModuleDestroy {
         const current = await this.store.getById(id);
         if (!current) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
         this.assertStationPermission(user, current.stationId, 'schedule:write');
+        this.assertCupWriter(current.stationId);
         if (current.status === 'CANCELLED') {
           throw new ConflictException({ code: 'SCHEDULE_OCCURRENCE_CANCELLED', message: 'Отменённое событие нельзя изменить' });
         }
@@ -803,12 +885,14 @@ export class SchedulingService implements OnModuleDestroy {
       const initial = await this.store.getById(id);
       if (!initial) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
       this.assertStationPermission(user, initial.stationId, 'schedule:cancel');
+      this.assertCupWriter(initial.stationId);
       return this.store.withDayLocks([initial.stationId + ':' + initial.date], async () => {
         const existing = await this.store.findIdempotency(user.id, idem.key);
         if (existing) return this.idempotencyReplay(existing, idem.hash) as ScheduleOccurrenceView;
         const current = await this.store.getById(id);
         if (!current) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
         this.assertStationPermission(user, current.stationId, 'schedule:cancel');
+        this.assertCupWriter(current.stationId);
         if (!Number.isInteger(input.expectedVersion) || input.expectedVersion !== current.version) {
           throw new ConflictException({
             code: 'SCHEDULE_VERSION_CONFLICT',

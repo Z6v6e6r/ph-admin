@@ -45,6 +45,7 @@ export type ScheduleCommitResult =
   | { status: 'version_conflict' };
 
 export interface SchedulingStore {
+  upcomingDays(stationId: string, from: string): Promise<string[]>;
   listByDay(stationId: string, date: string): Promise<ScheduleOccurrence[]>;
   getById(id: string): Promise<ScheduleOccurrence | null>;
   listEvents(occurrenceId: string): Promise<ScheduleEvent[]>;
@@ -107,6 +108,12 @@ export class MemorySchedulingStore implements SchedulingStore {
   private readonly events = new Map<string, ScheduleEvent[]>();
   private readonly idempotency = new Map<string, ScheduleIdempotencyRecord>();
   private lockQueue: Promise<void> = Promise.resolve();
+
+  async upcomingDays(stationId: string, from: string) {
+    const dates = [...this.occurrences.values()].filter(item => item.stationId.toLowerCase() === stationId.toLowerCase() &&
+      item.status === 'CONFIRMED' && item.date >= from).map(item => item.date);
+    return [...new Set(dates)].sort().slice(0, 32);
+  }
 
   async listByDay(stationId: string, date: string): Promise<ScheduleOccurrence[]> {
     return Array.from(this.occurrences.values())
@@ -175,6 +182,7 @@ export class MemorySchedulingStore implements SchedulingStore {
 }
 
 export class UnavailableSchedulingStore implements SchedulingStore {
+  async upcomingDays(): Promise<never> { return this.unavailable(); }
   async claim(): Promise<never> { return this.unavailable(); }
   async markSent(): Promise<never> { return this.unavailable(); }
   async resolveJob(): Promise<never> { return this.unavailable(); }
@@ -309,6 +317,16 @@ export class MongoSchedulingStore implements SchedulingStore {
     return db.collection<Record<string, unknown>>(
       this.collectionName('SCHEDULING_LOCKS_COLLECTION', 'cup_schedule_locks')
     );
+  }
+
+  async upcomingDays(stationId: string, from: string) {
+    return this.guard(async () => {
+      const rows = await (await this.occurrences()).aggregate<{ _id: string }>([
+        { $match: { stationId, status: 'CONFIRMED', date: { $gte: from } } },
+        { $group: { _id: '$date' } }, { $sort: { _id: 1 } }, { $limit: 32 }
+      ], { maxTimeMS: 2000, collation: { locale: 'en', strength: 2 } }).toArray();
+      return rows.map(row => row._id);
+    });
   }
 
   async listByDay(stationId: string, date: string): Promise<ScheduleOccurrence[]> {

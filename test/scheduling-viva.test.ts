@@ -1,0 +1,201 @@
+import * as assert from 'node:assert/strict';
+import { Logger } from '@nestjs/common';
+import type { RequestUser } from '../src/common/rbac/request-user.interface';
+import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
+import { VivaRequestGovernorService } from '../src/integrations/viva/viva-request-governor.service';
+import { ZavidovoSchedule } from '../src/integrations/viva/zavidovo-schedule';
+import { SchedulingService } from '../src/scheduling/scheduling.service';
+import { MemorySchedulingStore } from '../src/scheduling/scheduling.store';
+
+const stationId = 'Zavidovo';
+const studio = { id: '35a83a42-cf68-4c1c-ba1a-7fb5f1c744e9' };
+const room = { id: '82bae79d-8df6-4690-a8af-41264f0b7117' };
+const single = { id: '7240febc-d242-4735-b90c-8c8770d842fc' };
+const user: RequestUser = { id: 'demo', roles: [], stationIds: [stationId], permissions: ['*'], connectorRoutes: [] };
+const date = new Date(Date.now() + 86400000 * 3).toISOString().slice(0, 10);
+const row = { id: 'fixture', studio, room, status: 'ACTIVE', date, type: { name: 'Аренда' },
+  timeFrom: date + 'T09:00:00Z', timeTo: date + 'T13:00:00+03:00', clients: [{ name: 'Sensitive' }] };
+const input = { stationId, date, courtId: 'court-1', startMinute: 750, durationMinutes: 60,
+  type: 'COURT_RENTAL' as const, title: 'Local', paymentStatus: 'PAID' as const };
+function error(code: string) {
+  return (e: any) => e.getResponse?.().code === code;
+}
+
+async function main() {
+  Logger.overrideLogger(false);
+  delete process.env.SCHEDULING_LUNDA_JSON;
+  delete process.env.SCHEDULING_VIVA_ZAVIDOVO;
+  const store = new MemorySchedulingStore();
+  const old = new SchedulingService(store);
+  const local = await old.create(input, user, 'seed');
+  assert.equal((await old.getDay(user,stationId,date)).viva, undefined);
+  const admin = Object.assign(Object.create(VivaAdminService.prototype), {
+    getResolvedSettings: async () => ({ config: { baseUrl: 'https://api.vivacrm.ru' } }),
+    requireAccessToken: async () => 'synthetic-only'
+  }) as VivaAdminService;
+  let calls = 0;
+  let data: unknown = [row];
+  const before = globalThis.fetch;
+  globalThis.fetch = async (target, init) => {
+    const url = new URL(String(target));
+    calls++;
+    assert.equal(url.searchParams.get('studioId'),studio.id);
+    if (url.pathname === '/end-user/api/v1/iSkq6G/exercises') {
+      assert.equal(new Headers(init?.headers).get('authorization'),null);
+      assert.equal(url.origin,'https://api.vivacrm.ru');
+      if (data === 'missing-overnight' && url.searchParams.get('date') !== date) {
+        return Response.json([{ ...row, room: single, date: url.searchParams.get('date'), timeFrom: '23:30',
+          timeTo: date + 'T11:30:00+03:00', id: 'public-overnight' }]);
+      }
+      return Response.json(url.searchParams.get('date') === date && (data === 'partial' || data === 'public') ? [row] : []);
+    }
+    assert.equal(url.origin + url.pathname,'https://api.vivacrm.ru/api/v1/exercises');
+    assert.equal(init?.method,'GET');
+    assert.equal(init.redirect,'error');
+    assert.ok(init.signal);
+    assert.equal(url.searchParams.get('includeCanceled'),'true');
+    assert.equal(url.searchParams.get('size'),'1000');
+    if (url.searchParams.get('date') !== date) {
+      return Response.json([{ ...row, date: url.searchParams.get('date'), timeFrom: '23:30',
+        timeTo: date + 'T00:30:00+03:00', id: 'previous' }]);
+    }
+    if (data === 'partial' || data === 'missing-overnight') return Response.json([]);
+    if (data === 'down') return Response.json({message:'Sensitive'},{status:503});
+    if (data === 'paged') {
+      const number = Number(url.searchParams.get('page'));
+      return Response.json({ number, totalElements: 2, totalPages: 2, last: number === 1,
+        content: [{ ...row, id: 'page-' + number, room: number ? single : room }] });
+    }
+    return Response.json(data);
+  };
+  try {
+    process.env.SCHEDULING_VIVA_ZAVIDOVO = 'primary';
+    const make = (db = store) => new SchedulingService(db,
+      new ZavidovoSchedule(admin, new VivaRequestGovernorService()));
+    const service = make();
+    const wrong = { ...user, permissionStationScopes: { 'schedule:read': ['Lyubertsy'] } };
+    await assert.rejects(service.getDay(wrong,stationId,date),error('SCHEDULE_STATION_FORBIDDEN'));
+    await assert.rejects(service.checkInterval(wrong,stationId,date,'court-1','660','60'),error('SCHEDULE_STATION_FORBIDDEN'));
+    await assert.rejects(service.checkInterval(user,stationId,date,'court-1','670','60'),error('SCHEDULE_INTERVAL_INVALID'));
+    await assert.rejects(service.checkInterval(user,stationId,date,'court-9','660','60'),error('SCHEDULE_INTERVAL_INVALID'));
+    assert.equal(calls,0);
+    data = [row, { ...row, id:'other', studio:{ id:'elsewhere' }, room:{ id:'outside' } },
+      { ...row, id:'gone', status:'CANCELLED' },
+      { ...row, id:'technical', room:single, type:{ name:'Техническое закрытие' } }];
+    const [day, peer] = await Promise.all([service.getDay(user,stationId,date), service.getDay(user,stationId,date)]);
+    assert.deepEqual(day.viva, peer.viva);
+    assert.equal(calls,4);
+    assert.equal(day.viva?.mode,'review');
+    assert.deepEqual(day.viva?.upcomingDays,[date]);
+    assert.equal(day.viva?.exerciseCount,3);
+    assert.equal(day.resources.length,6);
+    assert.equal(day.resources[5].name,'Сингл №1');
+    assert.equal(day.permissions.write,false);
+    assert.equal(day.permissions.cancel,false);
+    assert.equal(day.viva?.busy.find(x => x.courtId === 'court-6')?.kind,'closure');
+    assert.equal(day.viva?.busy.find(x => x.startMinute === 0)?.durationMinutes,30);
+    assert.equal(day.summary.occupiedMinutes,90);
+    assert.equal(day.summary.sellableMinutes,6*720-60);
+    assert.equal(day.summary.attentionCount,1);
+    assert.equal(day.summary.freeWindowCount,0);
+    assert.equal(day.occurrences[0].vivaOverlap,true);
+    assert.deepEqual(day.viva?.conflicts,[{courtId:'court-1',startMinute:750,durationMinutes:30,sources:['CUP','VIVA']}]);
+    for (const privateValue of [room.id,studio.id,single.id,'Sensitive','synthetic-only','fixture']) {
+      assert.ok(!JSON.stringify(day).includes(privateValue));
+    }
+    const cached = await service.getDay(user,stationId,date);
+    assert.equal(calls,4);
+    assert.equal(cached.viva?.checkedAt,day.viva?.checkedAt);
+    const check = (s: SchedulingService, start = '750', duration = '30') =>
+      s.checkInterval(user,stationId,date,'court-1',start,duration);
+    assert.deepEqual((await check(service)).sources,['CUP','VIVA']);
+    assert.equal((await check(service,'900')).status,'UNVERIFIED');
+    await assert.rejects(service.update(local.id,{expectedVersion:1,startMinute:840},user,'move'),error('SCHEDULE_VIVA_PRIMARY'));
+    await assert.rejects(service.cancel(local.id,{expectedVersion:1},user,'cancel'),error('SCHEDULE_VIVA_PRIMARY'));
+    await Promise.all([service,make()].map((s, i) => assert.rejects(
+      s.create({...input,startMinute:900},user,'create-' + i),error('SCHEDULE_VIVA_PRIMARY'))));
+    assert.equal((await store.listByDay(stationId,date)).length,1);
+    const empty = make(new MemorySchedulingStore());
+    data = 'paged';
+    const paged = await empty.getDay(user,stationId,date);
+    assert.equal(paged.viva?.mode,'primary');
+    assert.equal(paged.viva?.exerciseCount,3);
+    const adjacent = await check(empty,'780','60');
+    assert.equal(adjacent.status,'NO_OVERLAP');
+    assert.equal(adjacent.reserved,false);
+    data = [{ ...row, id:'late', timeFrom:'13:00:00',timeTo:'14:30:00' }];
+    assert.equal((await check(empty,'780','60')).status,'BUSY');
+    data = 'down';
+    assert.equal((await check(empty)).status,'UNVERIFIED');
+    const beforeOther = calls;
+    const different = await empty.getDay({...user,stationIds:['Lyubertsy']},'Lyubertsy',date);
+    assert.equal(different.permissions.write,true);
+    assert.equal(different.viva,undefined);
+    assert.equal(calls,beforeOther);
+    const invalid = [
+      {content:[row]}, {content:[row],last:true,totalPages:2}, {items:[row],last:true,totalElements:2},
+      [row,row], [{...row,room:{id:'unknown'}}], [{...row,roomId:single.id}],
+      [{...row,rooms:[single]}], [{...row,timeTo:'07:00'}], [{...row,date:'2000-01-01'}],
+      [{...row,cancelled:true}], Array(1000).fill(row)
+    ];
+    await Promise.all(invalid.map(async response => {
+      const stub = { scheduleExercisesReader: async () => async () => response } as unknown as VivaAdminService;
+      const source = new ZavidovoSchedule(stub, new VivaRequestGovernorService());
+      await assert.rejects(source.day(date,'actor'),/INCOMPLETE/);
+    }));
+    process.env.SCHEDULING_VIVA_ZAVIDOVO = 'review';
+    const review = await make(new MemorySchedulingStore()).getDay(user,stationId,date);
+    assert.equal(review.viva?.mode,'review');
+    assert.equal(review.viva?.available,false);
+    assert.equal(review.permissions.write,false);
+    assert.equal(review.summary.freeWindowCount,0);
+    // In primary mode an omission would otherwise yield NO_OVERLAP.
+    process.env.SCHEDULING_VIVA_ZAVIDOVO = 'primary';
+    data = 'partial';
+    assert.equal((await check(make(new MemorySchedulingStore()))).status,'UNVERIFIED');
+    data = 'missing-overnight';
+    const overnight = await make(new MemorySchedulingStore()).checkInterval(user,stationId,date,'court-6','660','30');
+    assert.equal(overnight.status,'UNVERIFIED');
+    process.env.SCHEDULING_VIVA_ZAVIDOVO = 'public';
+    const scope = new MemorySchedulingStore();
+    data = 'public';
+    const publicAdmin = Object.assign(Object.create(VivaAdminService.prototype), {
+      getResolvedSettings: async () => { throw new Error('public reader must not use admin'); }
+    });
+    const publicSchedule = new SchedulingService(scope,
+      new ZavidovoSchedule(publicAdmin, new VivaRequestGovernorService()));
+    const publicDay = await publicSchedule.getDay(user,stationId,date);
+    assert.equal(publicDay.viva?.mode,'review');
+    assert.equal(publicDay.viva?.coverage,'published');
+    assert.equal(publicDay.viva?.available,true);
+    assert.equal(publicDay.viva?.exerciseCount,1);
+    assert.equal((await check(publicSchedule)).status,'BUSY');
+    assert.equal(publicDay.permissions.write,false);
+    assert.equal(publicDay.summary.freeWindowCount,0);
+    data = [];
+    assert.equal((await check(publicSchedule)).status,'UNVERIFIED');
+    const aliasStore = new MemorySchedulingStore();
+    delete process.env.SCHEDULING_VIVA_ZAVIDOVO;
+    await new SchedulingService(aliasStore).create({ ...input, stationId: 'zavidovo' },
+      { ...user, stationIds: [] },'alias');
+    assert.deepEqual(await aliasStore.upcomingDays('Zavidovo',date),[date]);
+    process.env.SCHEDULING_VIVA_ZAVIDOVO = 'review';
+    const noCalls = calls;
+    const restricted = new ZavidovoSchedule(admin, new VivaRequestGovernorService());
+    await assert.rejects(restricted.day('2000-01-01','reader'));
+    assert.equal(calls,noCalls);
+    const wrongOrigin = Object.assign(Object.create(VivaAdminService.prototype), {
+      getResolvedSettings: async () => ({ config: { baseUrl: 'https://other.invalid' } })
+    }) as VivaAdminService;
+    await assert.rejects(wrongOrigin.scheduleExercisesReader(AbortSignal.timeout(100)),/ORIGIN/);
+    assert.equal(calls,noCalls);
+    process.env.SCHEDULING_LUNDA_JSON = JSON.stringify({ Zavidovo: { mode:'mirror',courts:{ 'court-1':'remote' } } });
+    process.env.SCHEDULING_LUNDA_KEY_ZAVIDOVO = 'synthetic-only';
+    assert.throws(() => make(), /MULTIPLE_OWNERS/);
+    delete process.env.SCHEDULING_LUNDA_JSON;
+    process.env.SCHEDULING_VIVA_ZAVIDOVO = 'broken';
+    assert.throws(() => make(), /MODE_INVALID/);
+    console.log('scheduling-viva: ok');
+  } finally { globalThis.fetch = before; }
+}
+main().catch(e => { console.error(e); process.exitCode = 1; });

@@ -54,6 +54,7 @@ export interface ScheduleOccurrence {
 export type ScheduleIssueType = 'payment' | 'roster';
 
 export interface ScheduleOccurrenceView extends ScheduleOccurrence {
+  vivaOverlap?: boolean;
   issue: string | null;
   issueType: ScheduleIssueType | null;
 }
@@ -86,6 +87,7 @@ export interface ScheduleDayView {
   summary: ScheduleDaySummary;
   permissions: { read: boolean; write: boolean; cancel: boolean };
   serverTime: string;
+  viva?: import('./viva-grid').VivaGrid;
   lunda?: {
     mode: 'observe' | 'mirror';
     available: boolean;

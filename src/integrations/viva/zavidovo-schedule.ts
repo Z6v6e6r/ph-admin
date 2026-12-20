@@ -1,0 +1,237 @@
+import { Injectable } from '@nestjs/common';
+import { VivaAdminService, ZAVIDOVO_STUDIO_ID } from './viva-admin.service';
+import { VivaRequestGovernorService } from './viva-request-governor.service';
+
+const studio = ZAVIDOVO_STUDIO_ID;
+// Public Viva directory and LK1 zavidovoCourt. The two courts numbered 1 are distinct.
+const rooms = [
+  '82bae79d-8df6-4690-a8af-41264f0b7117',
+  'fd26d911-f11b-42dc-8704-3afe603bc48f',
+  '2da33138-e1a0-4dee-b3ae-1fc174a69ff4',
+  '3b701f77-7c04-405f-b583-bbf9aae76609',
+  '1779c4a4-fd48-477f-bd2d-25706611172e',
+  '7240febc-d242-4735-b90c-8c8770d842fc'
+];
+
+export const zavidovoCourts = rooms.map((_, index) => ({
+  id: 'court-' + (index + 1),
+  name: index === 5 ? 'Сингл №1' : 'Корт №' + (index + 1),
+  number: index + 1
+}));
+
+export type VivaSlot = {
+  courtId: string;
+  startMinute: number;
+  durationMinutes: number;
+  kind: 'training' | 'tournament' | 'rental' | 'closure' | 'busy';
+};
+
+type Row = Record<string, unknown>;
+function valid(condition: unknown): asserts condition {
+  if (!condition) throw Object.assign(new Error('VIVA_SCHEDULE_INCOMPLETE'), { status: 502 });
+}
+function record(value: unknown): value is Row {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+function identity(...values: unknown[]): string {
+  const ids = values.filter(v => v != null).map(v => {
+    valid(typeof v === 'string' && v.trim());
+    return v.trim().toLowerCase();
+  });
+  valid(new Set(ids).size === 1);
+  return ids[0];
+}
+
+function kind(row: Row): VivaSlot['kind'] {
+  const category = record(row.type) ? row.type.name : row.typeName;
+  if (typeof category !== 'string') return 'busy';
+  if (/техническ|закрыти|блокировк/i.test(category)) return 'closure';
+  if (/турнир/i.test(category)) return 'tournament';
+  if (/тренировк|игра\s*\+\s*тренер/i.test(category)) return 'training';
+  if (/аренда/i.test(category)) return 'rental';
+  return 'busy';
+}
+
+// Convert explicitly offset times to Moscow wall minutes. Unzoned provider clocks are local.
+function minute(raw: unknown, date: string) {
+  valid(typeof raw === 'string');
+  const parsed = /^(?:(\d{4}-\d\d-\d\d)T)?([01]\d|2[0-3]):([0-5]\d)(?::00(?:\.0+)?)?(Z|[+-]\d\d:\d\d)?$/.exec(raw);
+  valid(parsed && (parsed[1] || !parsed[4]));
+  const day = parsed[1] ?? date;
+  const midnight = Date.parse(day + 'T00:00:00Z');
+  valid(Number.isFinite(midnight) && new Date(midnight).toISOString().startsWith(day));
+  const instant = Date.parse(day + 'T' + parsed[2] + ':' + parsed[3] + ':00' + (parsed[4] ?? '+03:00'));
+  const offset = (instant - Date.parse(date + 'T00:00:00+03:00')) / 60000;
+  valid(Number.isSafeInteger(offset));
+  return offset;
+}
+
+function readSlot(row: Row, date: string): VivaSlot | null {
+  const station = identity(row.studioId, record(row.studio) ? row.studio.id : null,
+    row.stationId, record(row.station) ? row.station.id : null);
+  const candidates = [row.roomId, row.courtId, record(row.room) ? row.room.id : null,
+    record(row.court) ? row.court.id : null];
+  if (station !== studio) {
+    valid(!candidates.some(v => rooms.includes(String(v).toLowerCase())));
+    return null;
+  }
+  const statuses = [row.status, row.exerciseStatus, row.state].filter(x => x != null);
+  const isCancelled = (s: unknown) => ['CANCELLED', 'CANCELED', 'DELETED'].includes(String(s).toUpperCase());
+  const flags = [row.canceled, row.cancelled, row.isCancelled, row.deleted].filter(x => x != null);
+  valid(flags.every(x => typeof x === 'boolean'));
+  const cancelled = statuses.some(isCancelled);
+  if (flags.includes(true) || cancelled) {
+    valid(statuses.every(isCancelled));
+    valid(![row.canceled, row.cancelled, row.isCancelled].includes(false));
+    return null;
+  }
+  valid(!row.cancellationDate && !row.cancelledAt && !row.canceledAt && !row.deletedAt);
+  valid(row.date == null || row.date === date);
+  for (const key of ['rooms','courts','roomIds','courtIds','allocations','resources']) {
+    const value = row[key];
+    valid(value == null || (Array.isArray(value) && value.length === 0));
+  }
+  const index = rooms.indexOf(identity(...candidates));
+  valid(index >= 0);
+  const start = minute(row.timeFrom ?? row.startTime, date);
+  const rawEnd = row.timeTo ?? row.endTime;
+  const end = typeof rawEnd === 'string' && /^00:00(:00)?$/.test(rawEnd) && start > 0
+    ? 1440 : minute(rawEnd, date);
+  valid(start >= 0 && start < 1440 && end > start && end - start <= 1440);
+  return { courtId: zavidovoCourts[index].id, startMinute: start, durationMinutes: end - start, kind: kind(row) };
+}
+
+async function readDate(date: string, fetchPage: (date: string, page: number) => Promise<unknown>) {
+  const slots: VivaSlot[] = [];
+  const seen = new Set<string>();
+  let total: number | undefined;
+  let pages: number | undefined;
+  for (let page = 0; page < 5; page++) {
+    const raw = await fetchPage(date, page);
+    const data = record(raw) && record(raw.data) ? raw.data : raw;
+    let last = true;
+    let rows: unknown;
+    if (Array.isArray(data)) {
+      valid(page === 0 && data.length < 1000);
+      rows = data;
+    } else {
+      valid(record(data));
+      rows = data.content ?? data.items ?? data.data;
+      valid(data.number == null || data.number === page);
+      valid(typeof data.last === 'boolean' || Number.isSafeInteger(data.totalPages));
+      if (data.totalPages != null) {
+        const n = data.totalPages;
+        valid(typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= 5 && (pages == null || pages === n));
+        pages = n;
+        last = page + 1 >= n;
+        valid(data.last == null || data.last === last);
+      } else {
+        valid(pages == null);
+        last = data.last === true;
+      }
+      if (data.totalElements != null) {
+        const n = data.totalElements;
+        valid(typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && (total == null || total === n));
+        total = n;
+      }
+    }
+    valid(Array.isArray(rows) && rows.length <= 1000 && (rows.length || (last && page === 0)));
+    valid(pages !== 0 || !rows.length);
+    for (const row of rows) {
+      valid(record(row));
+      const id = identity(row.id, row.exerciseId, row.uuid);
+      valid(!seen.has(id));
+      seen.add(id);
+      const slot = readSlot(row, date);
+      if (slot) slots.push(slot);
+    }
+    if (last) {
+      valid(total == null || total === seen.size);
+      return slots;
+    }
+  }
+  throw new Error('VIVA_SCHEDULE_INCOMPLETE');
+}
+
+@Injectable()
+export class ZavidovoSchedule {
+  constructor(private readonly admin: VivaAdminService, private readonly governor: VivaRequestGovernorService) {}
+
+  private readonly cache = new Map<string, { checkedAt: string; slots: VivaSlot[] }>();
+  private readonly limits = new Map<string, { since: number; count: number }>();
+  private reading = 0;
+  private nextRead = 0;
+
+  async day(date: string, actor: string, fresh = false, publicOnly = false) {
+    const now = Date.now();
+    const distance = Date.parse(date + 'T00:00:00+03:00') - now;
+    valid(distance >= -32 * 86400000 && distance < 183 * 86400000);
+    for (const [id, entry] of this.limits) {
+      if (now - entry.since >= 60000) this.limits.delete(id);
+    }
+    const limit = this.limits.get(actor) ?? { since: now, count: 0 };
+    valid((this.limits.has(actor) || this.limits.size < 1000) && ++limit.count <= 30);
+    this.limits.set(actor, limit);
+    const key = (publicOnly ? 'public:' : 'admin:') + date;
+    const cached = this.cache.get(key);
+    if (!fresh && cached && now - Date.parse(cached.checkedAt) < 5000) return cached;
+    if (fresh) this.cache.delete(key);
+    return this.governor.run({
+      bucket: 'viva:zavidovo:schedule', key: 'viva:zavidovo:' + (fresh ? 'check:' : 'day:') + key,
+      timeoutMs: 8500,
+      execute: async signal => {
+        if (this.reading >= 2) throw new Error('VIVA_SCHEDULE_BUSY');
+        this.reading++;
+        try {
+          const checkedAt = new Date().toISOString();
+          let fetchPage = await this.admin.scheduleExercisesReader(signal, publicOnly);
+          const read = async (target: string, page: number) => {
+            const start = Math.max(this.nextRead, Date.now());
+            this.nextRead = start + 500;
+            const delay = start - Date.now();
+            if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+            signal.throwIfAborted();
+            return fetchPage(target, page);
+          };
+          const previous = new Date(Date.parse(date + 'T00:00:00Z') - 86400000).toISOString().slice(0, 10);
+          const prior = await readDate(previous, read);
+          const today = await readDate(date, read);
+          if (!publicOnly) {
+            // The public feed can omit studios without studioId. Use it as a lower bound,
+            // never splice individual fields from it into the administrative snapshot.
+            fetchPage = await this.admin.scheduleExercisesReader(signal, true);
+            for (const [day, administrative] of [[previous, prior], [date, today]] as const) {
+              const published = await readDate(day, read);
+              const counts = new Map<string, number>();
+              const fingerprint = (s: VivaSlot) => [s.courtId, s.startMinute, s.durationMinutes].join('/');
+              for (const slot of administrative) {
+                const id = fingerprint(slot);
+                counts.set(id, (counts.get(id) ?? 0) + 1);
+              }
+              for (const slot of published) {
+                if (day === previous && slot.startMinute + slot.durationMinutes <= 1440) continue;
+                const id = fingerprint(slot);
+                const remaining = counts.get(id) ?? 0;
+                valid(remaining > 0);
+                counts.set(id, remaining - 1);
+              }
+            }
+          }
+          const carry = prior.flatMap(item => {
+            const durationMinutes = item.startMinute + item.durationMinutes - 1440;
+            return durationMinutes > 0 ? [{ ...item, startMinute: 0, durationMinutes }] : [];
+          });
+          const slots = [...carry, ...today.map(item => ({
+            ...item, durationMinutes: Math.min(item.durationMinutes, 1440 - item.startMinute)
+          }))];
+          signal.throwIfAborted();
+          const snapshot = { slots, checkedAt };
+          if (this.cache.size >= 24) this.cache.delete(this.cache.keys().next().value!);
+          const recent = this.cache.get(key);
+          if (!recent || recent.checkedAt <= checkedAt) this.cache.set(key, snapshot);
+          return snapshot;
+        } finally { this.reading--; }
+      }
+    });
+  }
+}

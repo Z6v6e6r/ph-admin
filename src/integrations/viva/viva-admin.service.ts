@@ -21,6 +21,8 @@ import { VIVA_RESIDENT_DAY_SERVICE } from '../../tournaments/residency-7291-viva
 // Identify server-side widget traffic consistently, including preview and the single dispatch.
 export const STOREFRONT_USER_AGENT = 'PadlHub-LK-Subscription-Checkout/1.0';
 
+export const ZAVIDOVO_STUDIO_ID = '35a83a42-cf68-4c1c-ba1a-7fb5f1c744e9';
+
 type ResidencyAdminReader = (path: string) => Promise<Record<string, unknown>>;
 
 export type VivaClientCabinetStatus = 'FOUND' | 'NOT_FOUND' | 'DISABLED';
@@ -1114,6 +1116,51 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       return undefined;
     }
     return numeric;
+  }
+
+  // The reader is scoped to the existing Viva admin connection. Never hand a credential to a caller.
+  async scheduleExercisesReader(signal: AbortSignal, publicOnly = false) {
+    const origin = 'https://api.vivacrm.ru';
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (!publicOnly) {
+      const { config } = await this.getResolvedSettings();
+      if (config.baseUrl !== origin) throw new Error('VIVA_SCHEDULE_ORIGIN');
+      headers.Authorization = 'Bearer ' + await this.requireAccessToken();
+    }
+    return async (date: string, page: number): Promise<unknown> => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isInteger(page) || page < 0 || page >= 5) {
+        throw new Error('VIVA_SCHEDULE_QUERY');
+      }
+      const path = publicOnly ? '/end-user/api/v1/iSkq6G/exercises' : '/api/v1/exercises';
+      const url = new URL(path, origin);
+      url.search = new URLSearchParams({
+        date, studioId: ZAVIDOVO_STUDIO_ID, page: String(page), size: '1000',
+        ...(!publicOnly ? { includeCanceled: 'true' } : {})
+      }).toString();
+      const response = await fetch(url, {
+        method: 'GET', signal, redirect: 'error', headers
+      }).catch(() => { throw Object.assign(new Error('VIVA_SCHEDULE_NETWORK'), { status: 503 }); });
+      const reader = response.body?.getReader();
+      if (!response.ok || !response.headers.get('content-type')?.includes('application/json') || !reader) {
+        await reader?.cancel().catch(() => undefined);
+        throw Object.assign(new Error('VIVA_SCHEDULE_READ'), { status: response.status || 503 });
+      }
+      const chunks: Uint8Array[] = [];
+      let length = 0;
+      try {
+        for (;;) {
+          const part = await reader.read();
+          if (part.done) return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          length += part.value.length;
+          if (length > 8 * 1024 * 1024) throw new Error('VIVA_SCHEDULE_SIZE');
+          chunks.push(part.value);
+        }
+      } catch {
+        throw Object.assign(new Error('VIVA_SCHEDULE_PAYLOAD'), { status: 502 });
+      } finally {
+        await reader.cancel().catch(() => undefined);
+      }
+    };
   }
 
   async getExerciseStatus(
