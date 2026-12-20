@@ -248,7 +248,7 @@ export class ResidencyIncludedEntry {
     if (!row) return command.activeFrom >= effectiveAt ? 0 : null;
     const decision = classify(row, command);
     if (!decision) return 0;
-    if (decision.kind === 'HALF_PRICE' && readCancellation) {
+    if (readCancellation && (decision.kind === 'HALF_PRICE' || decision.kind === 'ALREADY_SETTLED')) {
       const cancellation = await this.readCancelledEntry(row, command, readCancellation, now);
       if (cancellation === 'UNVERIFIED') return null;
       if (cancellation) return 0;
@@ -260,12 +260,13 @@ export class ResidencyIncludedEntry {
     readCancellation: ReadResidencyEntryCancellation, now = Date.now()): Promise<boolean> {
     if (!validCommand(command) || !withinWindow(command, now)) return false;
     const row = await this.entries.findOne({ _id: instanceKey(command) }, readOptions);
-    if (classify(row, command)?.kind !== 'HALF_PRICE') return true;
+    const decision = classify(row, command);
+    if (decision?.kind !== 'HALF_PRICE' && decision?.kind !== 'ALREADY_SETTLED') return true;
     const candidate = await this.readCancelledEntry(row, command, readCancellation, now);
     if (candidate === 'UNVERIFIED') return false;
     if (!candidate) return true;
     const { original, cancellation, settlementEvidenceRef } = candidate;
-    await this.entries.updateOne({
+    const restored = await this.entries.updateOne({
       ...this.where(original, 'CONSUMED'), 'history.status': 'USED',
       'entry.bookingId': cancellation.bookingId, 'entry.transactionId': cancellation.transactionId,
       'entry.zeroEvidenceRef': settlementEvidenceRef
@@ -275,7 +276,9 @@ export class ResidencyIncludedEntry {
       $push: { refusals: { requestOperationId: original.requestOperationId, ownerOperationId: original.ownerOperationId,
         evidenceRef: '7291-viva-cancelled-and-refunded', cancellation: { ...cancellation, settlementEvidenceRef } } }
     }, { writeConcern });
-    return true;
+    // A competing request may have already reserved the restored visit.
+    // Reconcile on a new read instead of using this stale cancellation proof.
+    return restored.modifiedCount === 1;
   }
 
   private async readCancelledEntry(row: ResidencyEntryDocument | null, command: ResidencyEntryCommand,
@@ -287,11 +290,11 @@ export class ResidencyIncludedEntry {
       requestOperationId: entry.requestOperationId, ownerOperationId: entry.ownerOperationId };
     if (!validCommand(original)) return;
     const cancellation = await readCancellation(original, entry.bookingId, entry.transactionId);
-    if (cancellation === 'UNVERIFIED') return cancellation;
-    if (!cancellation || cancellation.bookingId !== entry.bookingId || cancellation.transactionId !== entry.transactionId
+    if (cancellation === 'UNVERIFIED' || cancellation === undefined) return cancellation;
+    if (cancellation.bookingId !== entry.bookingId || cancellation.transactionId !== entry.transactionId
       || !Number.isSafeInteger(cancellation.cancelledAt) || !Number.isSafeInteger(cancellation.refundedAt)
       || cancellation.cancelledAt < original.activeFrom
-      || cancellation.refundedAt < cancellation.cancelledAt || cancellation.refundedAt > now) return;
+      || cancellation.refundedAt < cancellation.cancelledAt || cancellation.refundedAt > now) return 'UNVERIFIED';
     return { original, cancellation, settlementEvidenceRef: entry.zeroEvidenceRef };
   }
 

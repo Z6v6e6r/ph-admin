@@ -62,21 +62,12 @@ export function readResidency7291Cancellation(command: ResidencyEntryCommand, bo
   return { bookingId, transactionId, cancelledAt: cancelledAt.floorMs, refundedAt: refundedAt.floorMs };
 }
 
-/** Builds evidence from independent, tenant-scoped Viva GETs and the same purchased instance. */
-export function readResidency7291ZeroEvidence(input: {
-  command: ResidencyEntryCommand;
-  bookingId: string;
-  transactionId: string;
-  evidenceRef: string;
-  currency: 'RUB';
-  transaction: unknown;
-  booking: unknown;
-  visitsBefore: { subscriptionId: string; visitsLeft: number };
-  visitsAfter: { subscriptionId: string; visitsLeft: number };
-}): ResidencyHistoricalZeroEvidence | undefined {
-  const { command, bookingId, transactionId, evidenceRef, visitsBefore, visitsAfter } = input;
-  const { tenantId, clientId, clientSubscriptionId, activeFrom, activeTo,
-    target: { exerciseId, studioId, basePriceMinor } } = command;
+// A PAID transaction alone cannot rule out a cancellation still being reconciled.
+export function verifiedResidency7291ZeroPaidAt(input: {
+  command: ResidencyEntryCommand; bookingId: string; transactionId: string; booking: unknown; transaction: unknown;
+}): number | undefined {
+  const { command, bookingId, transactionId } = input;
+  const { clientId, activeFrom, activeTo, target: { exerciseId, studioId, basePriceMinor } } = command;
   const transaction = record(input.transaction);
   const booking = record(input.booking);
   const line = single(transaction?.products);
@@ -87,7 +78,7 @@ export function readResidency7291ZeroEvidence(input: {
   const bookedAt = zonedInstant(booking?.createdAt);
 
   if (!transaction || !booking || !line || !service || !discount
-    || input.currency !== 'RUB' || transaction.id !== transactionId || transaction.status !== 'PAID'
+    || transaction.id !== transactionId || transaction.status !== 'PAID'
     || (transaction.currency !== undefined && transaction.currency !== 'RUB')
     || record(transaction.client)?.id !== clientId || record(transaction.paymentStudio)?.id !== studioId
     || transaction.paymentMethod !== 'NO_PAYMENT' || transaction.sum !== basePriceMinor
@@ -117,8 +108,29 @@ export function readResidency7291ZeroEvidence(input: {
     || (transaction.appliedSubscriptionIds !== undefined
       && (!Array.isArray(transaction.appliedSubscriptionIds) || transaction.appliedSubscriptionIds.length !== 0))
     || booking.clientOneTimeId !== service.oneTimeId || typeof service.oneTimeId !== 'string'
-    || booking.isCancelled !== false || booking.cancelled === true || booking.settled !== true
-    || settlement?.status !== 'PAID' || settlement.outstanding !== 0
+    || booking.isCancelled !== false || booking.cancelled === true || booking.canceled === true
+    || ['CANCELLED', 'CANCELED'].includes(String(booking.status ?? '').toUpperCase()) || booking.settled !== true
+    || settlement?.status !== 'PAID' || settlement.outstanding !== 0) return undefined;
+  return paidAt.floorMs;
+}
+
+/** Builds evidence from independent, tenant-scoped Viva GETs and the same purchased instance. */
+export function readResidency7291ZeroEvidence(input: {
+  command: ResidencyEntryCommand;
+  bookingId: string;
+  transactionId: string;
+  evidenceRef: string;
+  currency: 'RUB';
+  transaction: unknown;
+  booking: unknown;
+  visitsBefore: { subscriptionId: string; visitsLeft: number };
+  visitsAfter: { subscriptionId: string; visitsLeft: number };
+}): ResidencyHistoricalZeroEvidence | undefined {
+  const { command, bookingId, transactionId, evidenceRef, visitsBefore, visitsAfter } = input;
+  const { tenantId, clientId, clientSubscriptionId, activeFrom, activeTo,
+    target: { exerciseId, studioId, basePriceMinor } } = command;
+  const paidAt = verifiedResidency7291ZeroPaidAt(input);
+  if (input.currency !== 'RUB' || paidAt === undefined
     || visitsBefore.subscriptionId !== clientSubscriptionId || visitsAfter.subscriptionId !== clientSubscriptionId
     || !Number.isSafeInteger(visitsBefore.visitsLeft) || visitsBefore.visitsLeft < 0 || visitsBefore.visitsLeft > 30
     || visitsBefore.visitsLeft !== visitsAfter.visitsLeft) return undefined;
@@ -126,7 +138,7 @@ export function readResidency7291ZeroEvidence(input: {
   return {
     evidenceRef,
     instance: { tenantId, clientId, clientSubscriptionId, activeFrom, activeTo },
-    paidAt: paidAt.floorMs,
+    paidAt,
     transaction: { id: transactionId, clientId, exerciseId, studioId, bookingIds: [bookingId], status: 'PAID',
       currency: 'RUB', basePriceMinor, discountMinor: basePriceMinor, totalMinor: 0, toPayMinor: 0,
       chargedMinor: 0, depositMinor: 0, appliedSubscriptionIds: [], refunded: false },

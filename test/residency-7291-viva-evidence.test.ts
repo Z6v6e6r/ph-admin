@@ -10,7 +10,7 @@ import {
   RESIDENCY_ENTRY_INDEXES, ResidencyIncludedEntry,
   type ResidencyEntryCommand, type ResidencyEntryDocument
 } from '../src/tournaments/residency-included-entry';
-import { readResidency7291Cancellation, readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from '../src/tournaments/residency-7291-viva-evidence';
+import { readResidency7291Cancellation, verifiedResidency7291ZeroPaidAt, readResidency7291ZeroEvidence, VIVA_RESIDENT_DAY_SERVICE } from '../src/tournaments/residency-7291-viva-evidence';
 import { settleResidency7291, type Residency7291Attempt } from '../src/tournaments/residency-7291-checkout';
 import { TournamentCheckoutService } from '../src/tournaments/tournament-checkout.service';
 import { TournamentsController } from '../src/tournaments/tournaments.controller';
@@ -114,6 +114,16 @@ function activeRosterResponse(url: URL, init: RequestInit, rows: Array<Record<st
   return response;
 }
 
+test('a PAID status cannot substitute for the original active zero booking', () => {
+  const original = providerReadback(manual);
+  assert.equal(verifiedResidency7291ZeroPaidAt(original), now);
+  for (const booking of [undefined, cancelledReadback().booking, { ...original.booking, id: 'foreign' },
+    { ...original.booking, canceled: true }, { ...original.booking, status: 'CANCELLED' }]) {
+    assert.equal(verifiedResidency7291ZeroPaidAt({ ...original, booking }), undefined);
+  }
+  assert.equal(verifiedResidency7291ZeroPaidAt({ ...original, transaction: { id: transactionId, status: 'PAID' } }), undefined);
+});
+
 test('only the exact cancelled zero booking and refunded transaction restore an included visit', () => {
   const { booking, transaction, cancelledAt, refundedAt } = cancelledReadback();
   const reconcile = (b: unknown, p: unknown) => readResidency7291Cancellation(manual, bookingId, transactionId, b, p);
@@ -209,10 +219,38 @@ test('read-only cancellation quote and concurrent Mongo restoration preserve the
     assert.equal(await store.quote(next, now, at, async () => 'UNVERIFIED'), null);
     assert.equal(await store.restoreCancelledEntry(next, async () => 'UNVERIFIED', at), false);
     assert.equal(await store.quote(next, now, at, readCancellation), 0);
+    const rejoin = { ...next, target: manual.target };
+    assert.equal(await store.quote(rejoin, now, at, async () => undefined), null);
+    assert.equal(await store.quote(rejoin, now, at, readCancellation), 0);
+    const proof = await readCancellation(manual, bookingId, transactionId);
+    assert.ok(proof);
+    for (const invalid of [{ ...proof, refundedAt: at + 1 }, { ...proof, transactionId: 'foreign' }]) {
+      assert.equal(await store.quote(next, now, at, async () => invalid), null);
+      assert.equal(await store.restoreCancelledEntry(next, async () => invalid, at), false);
+    }
+    const expired = { ...next, target: { ...next.target, endsAt: next.activeTo + 1 } };
+    assert.equal(await store.quote(expired, now, at, readCancellation), null);
+    assert.equal(await store.restoreCancelledEntry(expired, readCancellation, at), false);
     assert.equal((await entries.findOne({}))?.entry?.phase, 'CONSUMED', 'quote must stay read-only');
 
-    await Promise.all([store.restoreCancelledEntry(next, readCancellation, at),
-      peer.restoreCancelledEntry(next, readCancellation, at)]);
+    // Hold the first verified response until a concurrent request has won the conditional update.
+    let resume!: () => void;
+    let observed!: () => void;
+    const delayed = new Promise<void>(resolve => { resume = resolve; });
+    const reading = new Promise<void>(resolve => { observed = resolve; });
+    const stale = store.restoreCancelledEntry(next, async () => {
+      observed();
+      await delayed;
+      return proof;
+    }, at);
+    await reading;
+    try {
+      assert.equal(await peer.restoreCancelledEntry(rejoin, readCancellation, at), true);
+    } finally {
+      resume();
+    }
+    assert.equal(await stale, false, 'a stale response must not authorize checkout');
+    assert.equal(await store.restoreCancelledEntry(next, async () => assert.fail('already restored'), at), true);
     const restored = await entries.findOne({});
     assert.equal(restored?.entry, undefined);
     assert.equal(restored?.history.status, 'UNUSED');
@@ -220,6 +258,7 @@ test('read-only cancellation quote and concurrent Mongo restoration preserve the
     assert.equal(restored?.refusals[0].cancellation?.transactionId, transactionId);
     assert.equal(restored?.operationKeys.length, 2);
     assert.equal((await store.reserve(manual, at)).kind, 'REFUSED');
+    assert.equal((await store.reserve(next, at, 79000)).kind, 'QUOTE_CHANGED');
     assert.equal(await store.recordHistoricalSettlement(manual, paid), false);
     const rival = { ...next, requestOperationId: 'rival-request', ownerOperationId: 'rival-owner' };
     const race = await Promise.all([store.reserve(next, at, 0), peer.reserve(rival, at, 0)]);
@@ -227,6 +266,30 @@ test('read-only cancellation quote and concurrent Mongo restoration preserve the
   } finally {
     await db.dropDatabase();
     await mongo.close();
+  }
+});
+
+test('a restored visit blocks a stale paid attempt before admission, booking or payment', async () => {
+  type Input = Parameters<typeof settleResidency7291>[0];
+  const command = later(manual);
+  const { booking } = providerReadback(command);
+  for (const stage of ['ADMISSION_PREPARED', 'PREPARED', 'BOOKING_LINKED'] as const) {
+    let effects = 0, checks = 0;
+    const forbidden = async () => { effects++; throw new Error('unexpected effect'); };
+    const result = await settleResidency7291({
+      command, phone, visitsNow: 30, newDispatchEnabled: true, expectedAmountMinor: 79000,
+      confirmCopay: async amount => { checks++; assert.equal(amount, 79000); return false; },
+      attempts: { findOne: async () => ({ command, stage, amountMinor: 79000, organizationId, visitsBefore: 30, bookingId }),
+        updateOne: forbidden } as unknown as Input['attempts'],
+      provider: { readResidency7291Studio: async () => studioAuthority,
+        readResidency7291Booking: async () => ({ ...booking, paymentType: 'ON_PLACE', settled: false, transactionId: null }),
+        createExerciseBooking: forbidden, createBookingPaymentCheckout: forbidden } as unknown as Input['provider'],
+      quota: { mayStart: async () => true } as unknown as Input['quota'],
+      formAdmission: forbidden, claimAdmissionDispatch: forbidden, canContinueDispatch: async () => true
+    });
+    assert.equal(result.state, 'PENDING_CONFIRMATION');
+    assert.equal(effects, 0);
+    assert.equal(checks, 1, stage);
   }
 });
 
@@ -251,6 +314,8 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
     { name: 'Viva CARD_ONLINE without acquiring readback is not paid', amountMinor: 79000, liveShape: true, missingCard: true },
     { name: 'explicit foreign currency in Viva receipt fails closed', amountMinor: 79000, wrongCurrency: true },
     { name: 'paid card readback after expiry', amountMinor: 79000, state: 'CONFIRMED', noDispatch: true },
+    { name: 'restored free visit blocks an old payable link', amountMinor: 79000, payable: true, restored: true },
+    { name: 'previously paid receipt remains readable after quota changes', amountMinor: 79000, restored: true, state: 'CONFIRMED' },
     { name: '790 ₽ opens the correctly bound payment link', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true },
     { name: '790 ₽ link accepts Viva WAITING/NEW with a future due date', amountMinor: 79000, state: 'PAYMENT_REQUIRED', payable: true, cardStatus: 'NEW', refundPlaceholders: true },
     { name: '790 ₽ link rejects Viva WAITING/NEW after its due date', amountMinor: 79000, payable: true, cardStatus: 'NEW', expired: true },
@@ -312,6 +377,7 @@ test('7291 validates the linked receipt before confirm or accepting a cash settl
         amountMinor: amount, bookingId, transactionId };
       const confirms: string[] = [];
       const result = await settleResidency7291({
+        confirmCopay: async current => !scenario.restored && current === amount,
         command, phone, visitsNow: scenario.noDispatch ? undefined : 30, newDispatchEnabled: !scenario.noDispatch,
         attempts: {
           findOne: async () => ({ ...attempt }),

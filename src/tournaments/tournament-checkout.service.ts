@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { ResidencyIncludedEntry, type ReadResidencyEntryCancellation, type ResidencyEntryCommand } from './residency-included-entry';
-import { readResidency7291Cancellation, VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
+import { readResidency7291Cancellation, verifiedResidency7291ZeroPaidAt, VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
 import { readResidency7291Attempt, settleResidency7291 } from './residency-7291-checkout';
 import { ResidencyProviderSyncService } from '../subscriptions/residency-provider-sync.service';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
@@ -664,10 +664,13 @@ export class TournamentCheckoutService {
     if (!provider) return 'UNVERIFIED';
     const transaction = await provider.readTournamentCopayTransaction(transactionId).catch(() => undefined);
     if (!record(transaction) || transaction.id !== transactionId) return 'UNVERIFIED';
-    if (transaction.status === 'PAID') return;
-    if (transaction.status !== 'REFUND') return 'UNVERIFIED';
+    if (transaction.status !== 'PAID' && transaction.status !== 'REFUND') return 'UNVERIFIED';
     const booking = await provider.readResidency7291Booking({ clientId: original.clientId,
       exerciseId: original.target.exerciseId, bookingId }).catch(() => undefined);
+    if (transaction.status === 'PAID') {
+      return verifiedResidency7291ZeroPaidAt({ command: original, bookingId, transactionId, booking, transaction }) === undefined
+        ? 'UNVERIFIED' : undefined;
+    }
     return readResidency7291Cancellation(original, bookingId, transactionId, booking, transaction) ?? 'UNVERIFIED';
   };
 
@@ -772,6 +775,7 @@ export class TournamentCheckoutService {
     }
     const result = await settleResidency7291({ command, phone: actor.phoneNorm, visitsNow: right?.visits, provider,
       quota: ledger, attempts, formAdmission, readAdmission, claimAdmissionDispatch, canContinueDispatch,
+      confirmCopay: async amount => await ledger.quote(command, effectiveAt, Date.now(), this.readCancelledResidencyEntry) === amount,
       releaseAdmissionBeforeDispatch, newDispatchEnabled,
       dispatchDeadlineMs: admissionDeadlineMs === undefined ? undefined : Math.min(admissionDeadlineMs, command.target.startsAt),
       beforeProviderDispatch: async () => admissionDeadlineMs !== undefined
