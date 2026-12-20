@@ -383,6 +383,9 @@
     small,.hint{display:block;color:var(--muted);font-size:13px;font-weight:400}
     .work label{display:grid;min-width:0;gap:6px;font-size:14px}
     .work input,.work select{min-width:0}.work form{padding:14px;border:1px solid var(--line);border-radius:11px}
+    [hidden]{display:none!important}.analytics-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+    @container(max-width:980px){.analytics-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    .analytics-metrics .metric small:last-child{margin:6px 0 0;font-size:12px}
     .work .fields{align-items:end}.work p{overflow-wrap:anywhere}
     input,button,select{font:inherit;font-size:14px;color:inherit;min-height:42px;border-radius:8px;
       background:white;border:1px solid #c3d0e1;padding:9px 12px;max-width:100%}
@@ -519,6 +522,8 @@
 
     if (actions.has('taskQueue') && actions.has('tasks') && actions.has('card'))
       get('.bar').append(button('Очередь команды', () => teamQueue()));
+    const canAnalyze = ['analytics','finance','activities','events','lunda','search','card'].every(a => actions.has(a));
+    if (canAnalyze) get('.bar').append(button('Аналитика', () => analytics()));
     if (actions.has('diagnostics')) get('.bar').append(button('Диагностика станции', diagnostics));
     const requests = new Map();
     let destroyed = false;
@@ -1025,6 +1030,268 @@
       return metrics;
     }
 
+    function analytics(target, client) {
+      if (!canAnalyze || blocked || destroyed || writing || uncertain) return;
+      if (!target) {
+        selected = { analytics: true };
+        grid.classList.add('show');
+        for (const item of results.querySelectorAll('.person')) item.setAttribute('aria-pressed', 'false');
+        target = node('div', null, 'stack');
+        article.replaceChildren(button('← К списку', back), target);
+      }
+      const title = node('h2', client ? 'Аналитика клиента' : 'Аналитика');
+      title.tabIndex = -1;
+      const tabs = node('div', null, 'line');
+      const period = choice('Период', { 7:'7 дней', 30:'30 дней', 90:'90 дней', 365:'365 дней', ALL:'Всё время', CUSTOM:'Свой период' });
+      period.value = '30';
+      const input = (name, type, value) => {
+        const el = node('input');
+        el.type = type;
+        el.value = value || '';
+        el.placeholder = name;
+        el.setAttribute('aria-label', name);
+        return el;
+      };
+      const from = input('Начало периода', 'date'), until = input('Последний день', 'date');
+      const dates = node('div', null, 'fields');
+      dates.append(from, until);
+      dates.hidden = true;
+      period.addEventListener('change', () => { dates.hidden = period.value !== 'CUSTOM'; });
+      const more = node('details');
+      const filters = {
+        seller: choice('Все продавцы', { PADLHUB:'PadlHub', LUNDA:'Лунда' }),
+        channel: choice('Все каналы', { LK1:'ЛК1', WIDGET:'Виджет', LK2_WEB:'ЛК2', IOS:'iOS', ANDROID:'Android', CUP:'ЦУП', WORKER:'Фоновые процессы', LUNDA:'Лунда' }),
+        product: choice('Все услуги', serviceNames),
+        platform: choice('Все платформы', { IOS:'iOS', ANDROID:'Android', WEB:'Браузер' }),
+        appVersion: input('Версия ЛК, например 2.4.0', 'text'),
+        group: choice('Все сегменты', {}),
+      };
+      const fields = node('div', null, 'sheet');
+      fields.append(...Object.values(filters));
+      more.append(node('summary', 'Фильтры'), fields, notice('Учитываются только факты с выбранными признаками. Версия ЛК известна для технических операций.'));
+      const anchor = choice('Группировать по', { VISIT:'Первый визит', PURCHASE:'Первая покупка', REGISTER:'Регистрация' });
+      anchor.value = 'VISIT';
+      const content = node('div', null, 'stack');
+      const controls = node('div', null, 'stack');
+      const row = node('div', null, 'sheet');
+      const status = node('div');
+      row.append(period, anchor, button('Показать', () => load(), 'primary'));
+      controls.append(row, dates, more, status);
+      const local = button('Станция', () => switchView(false));
+      const network = button('Вся сеть', () => switchView(true));
+      const segments = button('Сегменты', () => {
+        local.setAttribute('aria-pressed', 'false');
+        network.setAttribute('aria-pressed', 'false');
+        segments.setAttribute('aria-pressed', 'true');
+        controls.hidden = true;
+        read({ action:'analytics', period:30 }, data => editor(data.segments), () => segments.click());
+      });
+      tabs.append(local);
+      if (actions.has('networkAnalytics')) tabs.append(network);
+      if (!client && actions.has('segmentPreview')) tabs.append(segments);
+      target.replaceChildren(title, tabs, controls, content);
+      title.focus();
+      let across = false;
+      function switchView(all) {
+        across = all;
+        controls.hidden = false;
+        local.setAttribute('aria-pressed', String(!all));
+        network.setAttribute('aria-pressed', String(all));
+        segments.setAttribute('aria-pressed', 'false');
+        filters.group.hidden = all;
+        if (all) filters.group.value = '';
+        load();
+      }
+      function read(query, display, retry) {
+        content.replaceChildren(notice('Рассчитываем показатели…'));
+        run(query, display, () => failure(content, retry), content);
+      }
+      function load(offset = 0) {
+        let span = period.value === 'ALL' ? 'ALL' : Number(period.value);
+        status.replaceChildren();
+        if (period.value === 'CUSTOM') {
+          const last = Date.parse(until.value);
+          if (!from.value || !Number.isFinite(last) || from.value > until.value || from.value < '2000-01-01' ||
+            until.value >= new Date(Date.now() + 10800000).toISOString().slice(0,10))
+            return status.append(notice('Выберите завершённые дни по Москве, от начала до конца периода.', true));
+          span = { from:from.value, until:new Date(last + 86400000).toISOString().slice(0,10) };
+        }
+        if (!span || !anchor.value) return status.append(notice('Выберите период и основание когорты.', true));
+        if (filters.appVersion.value && !/^\d{1,4}(\.\d{1,4}){2}$/.test(filters.appVersion.value))
+          return status.append(notice('Укажите версию в формате 2.4.0.', true));
+        const query = { action:across ? 'networkAnalytics' : 'analytics', period:span, by:anchor.value, offset };
+        if (client) query.client = client;
+        for (const [k,v] of Object.entries(filters)) if (v.value) query[k] = v.value;
+        read(query, data => renderPanel(data, offset), () => load(offset));
+      }
+      const factNames = { VISIT:'Визиты', BOOKING:'Записи', PAYMENT:'Платежи', REFUND:'Возвраты', OPERATION:'Операции', TICKET:'Обращения' };
+      const reasons = { UNKNOWN:'Недостаточно данных', IN:'Входит', OUT:'Не входит' };
+      const causes = { RULE:'Новая версия', CORRECTION:'Исправление', TIME:'По времени', FACT:'Получены данные', ARCHIVE:'Архив' };
+      function renderPanel(data, offset) {
+        const c = data.current, prev = data.previous;
+        check(c && Array.isArray(c.entries) && Array.isArray(data.segments));
+        const picker = filters.group;
+        const chosen = picker.value;
+        picker.replaceChildren();
+        picker.add(new Option('Все сегменты', ''));
+        for (const item of data.segments) picker.add(new Option(item.name, item.segment));
+        picker.value = chosen;
+        const scope = data.sites > 1 ? 'Станций в сети · ' + data.sites : 'Станция · ' + station;
+        content.replaceChildren(node('strong', scope), notice(c.from + ' — ' + new Date(Date.parse(c.until) - 86400000).toISOString().slice(0,10) +
+          ' · завершённые дни по Москве' + (prev ? ' · ниже указан предыдущий период той же длины' : '')));
+        const metrics = node('div', null, 'analytics-metrics');
+        const format = (key,n) => n == null ? '—' : key === 'technicalRate' ? (100*n).toFixed(1) + '%' : n.toLocaleString('ru-RU',{ maximumFractionDigits:2 });
+        for (const [key,label] of Object.entries({ visits:'Визиты', players:'Игроки', bookings:'Записи', cancelled:'Отмены', noShow:'Неявки', frequency:'Визитов на игрока', technicalRate:'Операции со сбоем' })) {
+          const tile = node('div', null, 'metric');
+          tile.append(node('small', label), node('strong', format(key,c[key])));
+          if (prev) tile.append(node('small', 'Ранее · ' + format(key,prev[key])));
+          metrics.append(tile);
+        }
+        const external = node('div', null, 'metric');
+        external.append(node('small', 'Брони Лунды без связи'), node('strong', format('guests', c.lunda.guests)));
+        if (prev) external.append(node('small', 'Ранее · ' + format('guests', prev.lunda.guests)));
+        metrics.append(external);
+        content.append(metrics);
+        if (!c.bookings && !c.visits && !c.lunda.count && !c.money.some(m => m.count) && c.technicalRate == null)
+          content.append(notice('За этот период подходящих записей и операций нет.'));
+        if (c.incomplete.length) content.append(notice('Неполные данные · ' + c.incomplete.map(k => factNames[k]).join(', ') +
+          '. Ноль означает отсутствие наблюдений. Внешняя запись учитывается по первому импорту.', true));
+        content.append(node('h3', 'Движение денег'));
+        const amounts = node('div', null, 'sheet');
+        for (const m of c.money) {
+          const box = node('section', null, 'group');
+          const earlier = prev?.money.find(p => p.seller === m.seller);
+          box.append(node('strong', m.seller === 'PADLHUB' ? 'PadlHub' : 'Лунда'),
+            detail('Получено за вычетом возвратов', currency(m.net)), detail('Средний чек', currency(m.average)),
+            node('small', 'Операций · ' + m.count + ' · без суммы ' + m.unknown));
+          if (earlier) box.append(node('small', 'Ранее · ' + currency(earlier.net)));
+          amounts.append(box);
+        }
+        content.append(amounts, notice('Лунда · обновлено броней ' + c.lunda.count + ', без связи с клиентом ' + c.lunda.guests +
+          ', без суммы ' + c.lunda.missing + (c.lunda.count ? ' (' + Math.round(c.lunda.missing*100/c.lunda.count) + '%)' : '') +
+          '. Суммы из снимков брони исключены из журнала платежей.'));
+        if (c.entries.length || offset) {
+          const ledger = node('details');
+          ledger.open = !!offset;
+          ledger.append(node('summary', 'Операции за период'));
+          for (const e of c.entries) ledger.append(detail(e.day + ' · ' + e.seller + ' · ' +
+            ({ PAYMENT:'Платёж', REFUND:'Возврат', UNKNOWN:'Требует сверки' })[e.kind], currency(e.amount) + ' · ' + e.key));
+          if (offset) ledger.append(button('Назад', () => load(offset - 20)));
+          if (c.more) ledger.append(button('Далее', () => load(offset + 20)));
+          content.append(ledger);
+        }
+        const groups = node('section', null, 'group');
+        groups.append(node('h3', 'Когорты за 30 дней наблюдения'), notice('Вход по первому доступному событию. Повторы учитывают второе событие в течение 30 дней. Показаны наблюдения, полнота истории не подтверждена.'));
+        const months = (list, parent) => {
+          if (!list.length) parent.append(notice('Нет когорт для выбранных условий.'));
+          for (const m of list) parent.append(detail(m.month + ' · клиентов ' + m.size,
+            'Полных окон по времени ' + m.mature + (m.mature ? ' · вернулись ' + m.returned + ' · купили повторно ' + m.repeated : '')));
+        };
+        months(data.cohorts, groups);
+        for (const v of data.versions || []) {
+          const item = node('details');
+          item.append(node('summary', v.asOf + ' · ' + causes[v.cause] + ' · ' + v.snapshot.slice(0,8)));
+          months(v.cohorts, item);
+          groups.append(item);
+        }
+        content.append(groups);
+        for (const h of data.history) {
+          const line = node('section', null, 'group');
+          line.append(node('strong', h.name + ' · версия ' + h.version), node('span', h.day + ' · ' + reasons[h.decision] + ' · ' + causes[h.cause]));
+          h.counts.forEach((value,i) => {
+            const cond = h.rule.conditions[i];
+            line.append(node('small', (cond.exclude ? 'Исключение · ' : '') + factNames[cond.type] + ' за ' + cond.days + ' дн. · ' +
+              value.count + ' при пороге ' + cond.min + (value.match == null ? ' · неполные данные' : '')));
+          });
+          content.append(line);
+        }
+      }
+      function editor(items, existing, copy = false) {
+        requests.get(content)?.abort();
+        requests.delete(content);
+        const form = node('div', null, 'group');
+        const name = input('Название сегмента', 'text', copy ? '' : existing?.name);
+        name.maxLength = 48;
+        const mode = choice('Совпадение условий', { all:'Все условия', any:'Любое условие' });
+        mode.value = existing?.rule.mode || 'all';
+        const rules = node('div', null, 'stack');
+        const feedback = node('div', null, 'stack');
+        const conditions = [];
+        const add = (value = { type:'VISIT', days:30, min:1, exclude:false }) => {
+          if (conditions.length >= 6) return;
+          const row = node('div', null, 'fields');
+          const type = choice('Событие', { VISIT:'Визиты', BOOKING:'Записи', PAYMENT:'Платежи', REFUND:'Возвраты' });
+          type.value = value.type;
+          const op = choice('Условие', { yes:'Включить', no:'Исключить' });
+          op.value = value.exclude ? 'no' : 'yes';
+          const days = input('Дней', 'number', value.days), min = input('Минимум', 'number', value.min);
+          days.min = min.min = '1';
+          days.max = '3650'; min.max = '10000';
+          const field = (label, el) => { const box = node('label',label); box.append(el); return box; };
+          const condition = { row, value: () => ({ type:type.value, days:Number(days.value), min:Number(min.value), exclude:op.value === 'no' }), op };
+          conditions.push(condition);
+          row.append(op, type, field('За дней', days), field('Минимум', min), button('Убрать', () => {
+            invalidate(); row.remove(); conditions.splice(conditions.indexOf(condition),1); feedback.replaceChildren();
+          }));
+          rules.append(row);
+          feedback.replaceChildren();
+        };
+        const preview = () => {
+          const rule = { mode:mode.value, conditions:conditions.map(x => x.value()) };
+          if (!rule.mode || !conditions.length || conditions.some(x => !x.op.value) || rule.conditions.some(c =>
+            !c.type || !Number.isInteger(c.days) || c.days < 1 || c.days > 3650 || !Number.isInteger(c.min) || c.min < 1 || c.min > 10000))
+            return feedback.replaceChildren(notice('Задайте от 1 до 6 условий, срок до 3650 дней и минимум от 1 до 10 000.', true));
+          feedback.replaceChildren(notice('Проверяем состав…'));
+          run({ action:'segmentPreview', rule }, data => {
+            feedback.replaceChildren(node('strong', 'Подходят · ' + data.count + ' · недостаточно данных · ' + data.unknown));
+            for (const m of data.sample) feedback.append(node('small', m.person + ' · по условиям ' + m.counts.map(c => c.count).join(' / ')));
+            if (actions.has('segmentSave')) feedback.append(button('Сохранить сегмент', () => save(rule, false), 'primary'));
+          }, () => failure(feedback, preview), content);
+        };
+        const save = (rule, archive) => {
+          const title = archive ? existing.name : name.value.trim();
+          if (!/^[\p{L}][\p{L}\p{N} _-]{0,47}$/u.test(title) || title.replace(/[^\p{N}]/gu,'').length >= 6)
+            return feedback.replaceChildren(notice('Введите служебное название до 48 знаков без контактов. Начните с буквы.', true));
+          const update = existing && !copy;
+          const cmd = { action:'segmentSave', name:title, rule, archive, segment:update ? existing.segment : window.crypto.randomUUID(),
+            version:update ? existing.version : 0, commandKey:window.crypto.randomUUID() };
+          const commit = () => {
+            content.replaceChildren(notice('Сохраняем версию…'));
+            run(cmd, data => content.replaceChildren(notice((archive ? 'Сегмент архивирован' : 'Сегмент сохранён') + ' · версия ' + data.version),
+              button('К сегментам', () => segments.click())), reason => {
+              content.replaceChildren(notice(reason === conflict ? 'Версия изменилась. Откройте актуальную версию.' : 'Нет подтверждения записи. Повторите с прежним ключом.', true));
+              if (reason !== conflict) content.append(button('Повторить запрос', commit));
+              content.append(button('Сверить', () => segments.click()));
+            });
+          };
+          commit();
+        };
+        form.append(node('h3', existing && !copy ? (actions.has('segmentSave') ? 'Изменить сегмент' : 'Проверить условия') + ' · версия ' + existing.version : 'Новый сегмент'),
+          notice('Используйте служебное название без имён и контактов. Учитываются завершённые дни станции. Гости без связи исключены.'),
+          name, mode, rules, button('Добавить условие', () => { invalidate(); add(); }), button('Предпросмотр', preview), feedback);
+        for (const condition of existing?.rule.conditions || [undefined]) add(condition);
+        const invalidate = () => { requests.get(content)?.abort(); requests.delete(content); feedback.replaceChildren(); };
+        rules.addEventListener('input', invalidate);
+        mode.addEventListener('change', invalidate);
+        content.replaceChildren(form);
+        for (const item of items) {
+          const box = node('div', null, 'line');
+          box.append(node('strong', item.name + ' · версия ' + item.version));
+          if (actions.has('segmentSave')) box.append(button('Изменить', () => editor(items,item)), button('Копировать', () => editor(items,item,true)));
+          else box.append(button('Проверить условия', () => editor(items,item)));
+          if (actions.has('segmentSave')) box.append(button('В архив', () => {
+            invalidate();
+            feedback.replaceChildren(button('Подтвердить архивирование · ' + item.name, () => editorArchive(item), 'danger'));
+            feedback.querySelector('button').focus();
+          }));
+          content.append(box);
+        }
+        function editorArchive(item) { existing = item; copy = false; save(item.rule, true); }
+      }
+      switchView(false);
+    }
+
+
     function diagnostics() {
       if (!actions.has('diagnostics') || blocked || destroyed || writing) return;
       selected = { diagnostics: true };
@@ -1194,6 +1461,11 @@
       return run({ ...args, action: 'offers' }, data => {
         check(Array.isArray(data.items) && data.items.length <= 5);
         body.replaceChildren();
+        const states = { QUEUED: 'В очереди', CLAIMED: 'Ожидает подтверждения модуля', APPLIED: 'Исполнена', REJECTED: 'Отклонена' };
+        for (const receipt of data.history || []) {
+          check(sourceId(receipt.request) && Object.hasOwn(states, receipt.state));
+          body.append(detail(states[receipt.state] + ' · ' + time(receipt.created), receipt.request));
+        }
         if (!data.items.length) body.append(notice('Действующих предложений нет. Подготовьте изменение в модуле «' + ownerActions[kind][2] + '».'));
         for (const row of data.items) {
           check(sourceId(row.plan) && sourceId(row.target) && version(row.version) && row.effects?.type === kind);
@@ -1550,6 +1822,7 @@
       if (actions.has('lunda') && (c.userId || (c.state === 'GUEST' && c.provider === 'LUNDA')))
         tab('Лунда', () => lunda(section, c));
       if (c.userId) {
+        if (canAnalyze) tab('Аналитика клиента', () => analytics(section, c.userId));
         const kinds = Object.keys(ownerActions).filter(k => actions.has('owner.' + k) && actions.has(ownerActions[k][1]) &&
           (k !== 'RESTORE' || actions.has('finance')));
         if (actions.has('offers') && kinds.length) tab('Действия', () => ownerPanel(section, c, kinds));
@@ -1622,6 +1895,7 @@
     function reload() {
       if (uncertain || writing) return;
       if (selected?.teamQueue) return teamQueue();
+      if (selected?.analytics) return analytics();
       if (selected?.diagnostics) return diagnostics();
       if (selected) return open(selected.id, selected.compare, selected.eventId);
       return loadPage();

@@ -20,6 +20,7 @@ export interface Bridge {
   key: string;
   signingKey: string;
   dialogSources?: Array<{ binding: string; sourceId: string; expiresAt: number }>;
+  analyticsSites?: { station: string; cupStation: string }[];
   grants: Array<{ userId: string; actions: Grant[] }>;
 }
 
@@ -40,6 +41,11 @@ export async function customerBridge(): Promise<Bridge | undefined> {
         !/^[a-f0-9]{64}$/.test(config.peer) ||
         [config.ca, config.cert, config.key, config.signingKey, config.host, config.serverName].some(s => typeof s !== 'string' || !s) ||
         !Array.isArray(config.grants) || config.grants.some(g => !g.userId || !Array.isArray(g.actions))) throw new Error();
+    const sites = config.analyticsSites;
+    if (sites && (!Array.isArray(sites) || sites.length < 2 || sites.length > 32 ||
+        !sites.every(s => id.test(s.station) && /^[A-Za-z0-9_-]{1,80}$/.test(s.cupStation)) ||
+        !sites.some(s => s.station === config.station && s.cupStation === config.cupStation) ||
+        new Set(sites.map(s => s.station)).size !== sites.length || new Set(sites.map(s => s.cupStation)).size !== sites.length)) throw new Error();
     return config;
   } catch {
     throw new Error('CUSTOMER_BRIDGE_UNAVAILABLE');
@@ -53,6 +59,7 @@ export function canRun(config: Bridge, userId: string, action: Grant): boolean {
 export function bindCustomerBridge(config: Bridge, audit: Binding['audit']): Binding {
   return {
     tenant: config.tenant, station: config.station, cupStation: config.cupStation,
+    analyticsSites: config.analyticsSites,
     key: createPrivateKey(config.signingKey), audit,
     permits: async scope => {
       // Re-read policy on every challenge. Any change to the trusted endpoint invalidates this call.
@@ -60,6 +67,11 @@ export function bindCustomerBridge(config: Bridge, audit: Binding['audit']): Bin
       if (!current) return false;
       const allowed = (action: Grant) => canRun(current, scope.userId, action);
       const cmd = scope.command;
+      if (cmd.action === 'networkAnalytics' && (!current.analyticsSites || JSON.stringify(current.analyticsSites) !== JSON.stringify(config.analyticsSites))) return false;
+      if (cmd.action === 'analytics' || cmd.action === 'networkAnalytics' || cmd.action === 'segmentPreview' || cmd.action === 'segmentSave') {
+        if (!(['analytics','card','search','finance','activities','lunda','events'] as const).every(allowed)) return false;
+        if (cmd.action === 'segmentSave' && !allowed('segmentPreview')) return false;
+      }
       if (cmd.action === 'lunda' && (!allowed('search') || !allowed('card') || (cmd.money && !allowed('finance')))) return false;
       if (cmd.action === 'offers' || cmd.action === 'requestOwner') {
         const ownerRead = { CONTACT: 'preferences', LEVEL: 'sport', MOVE: 'activities', CANCEL: 'activities', RESTORE: 'rights' } as const;

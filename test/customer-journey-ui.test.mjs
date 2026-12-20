@@ -240,3 +240,28 @@ test('предложения владельца требуют отдельны�
   assert.equal(article.find('Подтвердить заявку'), undefined);
   assert.deepEqual(commands.at(-1), { action: 'offers', kind: 'CONTACT', id: card.userId, source: card.id });
 });
+
+test('аналитика клиента требует финансового доступа и показывает неполноту без ложного нуля', async () => {
+  const grant = ['analytics','events','activities','lunda'];
+  const hidden = await start(grant, () => card);
+  assert.equal(hidden.article.find('Аналитика клиента'), undefined);
+  const rows = { from:'2026-01-01', until:'2026-02-01', visits:2, players:1, bookings:3, cancelled:1, noShow:0,
+    frequency:2, technicalRate:null, lunda:{ count:2, guests:1, missing:1 }, entries:[], incomplete:['PAYMENT'],
+    money:[{ seller:'PADLHUB', count:1, net:null, average:null, unknown:1 }] };
+  const { click, article, commands } = await start([...grant,'finance'], cmd => cmd.action === 'card' ? card :
+    { sites:1, current:rows, previous:null, cohorts:[], segments:[], history:[] });
+  await click('Аналитика клиента');
+  assert.deepEqual(commands.at(-1), { action:'analytics', client:card.userId, period:30, by:'VISIT', offset:0 });
+  assert.match(article.text, /Неполные данные.*Платежи/);
+  assert.match(article.text, /Неизвестно/);
+  assert.match(article.text, /без суммы 1 \(50%\)/);
+  assert.equal(article.find('Вся сеть'), undefined);
+  assert.equal(article.find('Сегменты'), undefined);
+});
+test('история исполнителя доступна после истечения предложения', async () => {
+  const { click, article } = await start(['offers','owner.CONTACT','preferences'], cmd => cmd.action === 'card' ? card :
+    { items:[], history:[{ created:at(1), request:uuid(4), state:'APPLIED' }] });
+  await click('Действия');
+  assert.match(article.text, /Исполнена/);
+  assert.equal(article.find('Подтвердить заявку'), undefined);
+});

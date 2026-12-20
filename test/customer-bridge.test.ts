@@ -96,6 +96,15 @@ async function main() {
     assert.equal(await binding.permits(plan), true);
     await policy(['offers', 'owner.CONTACT']);
     assert.equal(await binding.permits(plan), false);
+    const readPanel = { ...grant, action: 'analytics' as const, command: { action:'analytics' as const, period:30 as const } };
+    const permissions = ['analytics','finance','events','activities','lunda'];
+    for (const omitted of permissions) {
+      await policy(permissions.filter(k => k !== omitted));
+      assert.equal(await binding.permits(readPanel), false);
+    }
+    await policy([...permissions,'networkAnalytics']);
+    assert.equal(await binding.permits(readPanel), true);
+    assert.equal(await binding.permits({ ...grant, action: 'networkAnalytics', command: { action:'networkAnalytics', period:30 } }), false);
     const staff: RequestUser = { authSource: 'token', id: 'operator', roles: [], roleIds: ['SUPPORT'], stationIds: ['local'],
       permissions: ['dialogs:read'], connectorRoutes: ['MAX_BOT'] };
     const dialog = { threadId: 'demo', clientId: 'fixture', stationId: 'local', connector: 'MAX_BOT',

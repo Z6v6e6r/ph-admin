@@ -4,7 +4,12 @@ import type { Request } from 'express';
 import type { AuthService } from '../auth/auth.service';
 
 export type OwnerKind = 'CONTACT' | 'LEVEL' | 'CANCEL' | 'MOVE' | 'RESTORE';
+type SegmentRule = { mode: 'all' | 'any'; conditions: Array<{ type: string; days: number; min: number; exclude: boolean }> };
 export type Command =
+  | { action: 'analytics' | 'networkAnalytics'; period: 7 | 30 | 90 | 365 | 'ALL' | { from: string; until: string };
+      client?: string; group?: string; sites?: string[]; seller?: string; product?: string; channel?: string; platform?: string; appVersion?: string; by?: string; offset?: number }
+  | { action: 'segmentPreview'; rule: SegmentRule }
+  | { action: 'segmentSave'; rule: SegmentRule; name: string; segment: string; version: number; commandKey: string; archive: boolean }
   | { action: 'lunda'; id: string; userId: string | null; offset?: number; money?: true }
   | { action: 'offers'; id: string; source: string; kind: OwnerKind }
   | { action: 'requestOwner'; id: string; source: string; kind: OwnerKind; plan: string; reason: 'CUSTOMER_REQUEST' | 'CORRECTION'; commandKey: string }
@@ -28,6 +33,7 @@ export type Binding = {
   station: string;
   cupStation: string;
   key: KeyObject;
+  analyticsSites?: { station: string; cupStation: string }[];
   // Independent, server-owned allowlist. No role, even '*', activates this bridge by itself.
   permits: (scope: { tenant: string; station: string; cupStation: string;
     userId: string; action: Command['action']; command: Readonly<Command> }) => Promise<boolean>;
@@ -57,6 +63,32 @@ function validFilters(filters: Record<string, string>): boolean {
 function valid(command: Command): boolean {
   const keys = Object.keys(command).sort().join(',');
   switch (command.action) {
+    case 'analytics':
+    case 'networkAnalytics': {
+      const p = command.period;
+      return Object.keys(command).every(k => ['action','period','client','group','by','seller','product','channel','appVersion','platform','offset'].includes(k)) &&
+        (typeof p === 'object' ? !!p && Object.keys(p).sort().join() === 'from,until' && [p.from,p.until].every(d => typeof d === 'string' && /^\d{4}-\d\d-\d\d$/.test(d)) && p.from < p.until : [7,30,90,365,'ALL'].includes(p)) &&
+        (command.client === undefined || isId(command.client)) && (command.group === undefined || (command.action === 'analytics' && isId(command.group))) &&
+        (command.by === undefined || ['VISIT','REGISTER','PURCHASE'].includes(command.by)) &&
+        (command.channel === undefined || [...channels,'LUNDA'].includes(command.channel)) &&
+        (command.seller === undefined || ['LUNDA','PADLHUB'].includes(command.seller)) &&
+        (command.product === undefined || ['PERSONAL','RENTAL','GROUP','GAME','TOURNAMENT'].includes(command.product)) &&
+        (command.platform === undefined || ['WEB','ANDROID','IOS'].includes(command.platform)) &&
+        (command.appVersion === undefined || (typeof command.appVersion === 'string' && /^\d{1,4}(\.\d{1,4}){2}$/.test(command.appVersion))) &&
+        (command.offset === undefined || (Number.isSafeInteger(command.offset) && command.offset >= 0 && command.offset <= 50000));
+    }
+    case 'segmentSave':
+    case 'segmentPreview': {
+      const r = command.rule;
+      return (command.action === 'segmentPreview' ? keys === 'action,rule' :
+        keys === 'action,archive,commandKey,name,rule,segment,version' && isId(command.commandKey) && isId(command.segment) &&
+        Number.isSafeInteger(command.version) && command.version >= 0 && typeof command.archive === 'boolean' &&
+        typeof command.name === 'string' && /^[\p{L}][\p{L}\p{N} _-]{0,47}$/u.test(command.name) && command.name.replace(/[^\p{N}]/gu,'').length < 6) &&
+        r && Object.keys(r).sort().join() === 'conditions,mode' && ['any','all'].includes(r.mode) && Array.isArray(r.conditions) &&
+        r.conditions.length > 0 && r.conditions.length <= 6 && r.conditions.every(c => c && Object.keys(c).sort().join() === 'days,exclude,min,type' &&
+          ['VISIT','BOOKING','PAYMENT','REFUND'].includes(c.type) && typeof c.exclude === 'boolean' &&
+          Number.isInteger(c.days) && c.days >= 1 && c.days <= 3650 && Number.isInteger(c.min) && c.min >= 1 && c.min <= 10000);
+    }
     case 'search':
       return Object.keys(command).every(key => ['action', 'query', 'after', 'kind', 'provider', 'channel', 'activity', 'entitlement', 'level'].includes(key)) &&
         typeof command.query === 'string' && command.query.length <= 120 && !/\p{Cc}/u.test(command.query) &&
@@ -136,6 +168,8 @@ export async function runCustomerOperation<T>(
       if (!user?.id || user.id === 'anonymous') return;
       const subject = createHash('sha256').update(JSON.stringify(['cup-staff-v1', tenant, user.id])).digest('hex');
       if (!staff) staff = subject;
+      if (command.action === 'networkAnalytics' && (!binding.analyticsSites?.length ||
+        !binding.analyticsSites.every(s => user.stationIds.includes(s.cupStation)))) return;
       if (!user.stationIds.includes(cupStation) || !user.roleIds?.length ||
           await permits({ tenant, station, cupStation, userId: user.id, action: command.action, command }) !== true) return;
       return subject;
@@ -145,7 +179,7 @@ export async function runCustomerOperation<T>(
     const data = Buffer.from(JSON.stringify({
       aud: 'lk2.customers.v1', purpose: 'customer-support', staff,
       tenant, station, issued, expires: issued + 15000,
-      nonce: randomUUID(), correlation, command
+      nonce: randomUUID(), correlation, command: command.action === 'networkAnalytics' ? { ...command, sites: binding.analyticsSites?.map(s => s.station) } : command
     })).toString('base64url');
     signed = data + '.' + sign(null, Buffer.from(data), key).toString('base64url');
   } catch {
