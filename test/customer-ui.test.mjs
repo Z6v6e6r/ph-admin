@@ -200,3 +200,80 @@ test('denial after a customer jump clears cached messages and drafts only for th
       assert.deepEqual(remaining, { 'BB|first': 'another' });
   }
 });
+
+function dialogScan(page) {
+  const block = panel.slice(panel.indexOf('function sameCustomerBinding('), panel.indexOf('function dialogCustomerId('));
+  const ctx = {
+    cfg: { apiBaseUrl: '/api', customerStation: 'north', userId: 'current' },
+    api: { getLegacyDialogs: page }, state: { activeTab: 'customers', allDialogs: [] },
+    URL, window: { location: new URL('http://localhost/') }, dom: { customerConsole: sdk },
+    canAccessDialogs: () => true, shouldHideDialog: () => false, normalizeLegacyDialog: row => row
+  };
+  runInNewContext(block, ctx);
+  return (selected = null, active = () => true) => ctx.customerDialogs(id(1), selected, active);
+}
+const thread = { threadId: 'linked', customerSourceId: id(1), stationId: 'north', clientId: 'profile',
+  connector: 'LK_WEB_MESSENGER', isResolved: true, resolvedByUserId: 'current', operationId: id(6) };
+const pageOfOthers = offset => Array.from({ length: 100 }, (_, i) =>
+  ({ ...thread, threadId: 'other-' + (i + offset), customerSourceId: id(2) }));
+
+test('station dialog scan passes 100, keeps minimal fields and never assumes an operation or discloses a staff ID', async () => {
+  const offsets = [];
+  const scan = dialogScan(async ({ stationId, offset, limit }) => {
+    assert.equal(stationId, 'north');
+    assert.equal(limit, 100);
+    offsets.push(offset);
+    return offset ? [thread, { ...thread, threadId: 'closed', resolvedByUserId: 'private-id' }] : pageOfOthers(0);
+  });
+  const result = await scan();
+  assert.deepEqual(offsets, [0, 100]);
+  assert.equal(result.length, 2);
+  assert.equal(result.partial, false);
+  assert.equal(result[0].resolvedBy, 'Вы');
+  assert.equal(result[1].resolvedBy, null);
+  assert.equal(result[0].operationId, null);
+  assert.ok(!JSON.stringify(result).includes('private-id'));
+});
+
+test('overlap, conflicting bindings, repeated pages, a bounded scan and errors are distinguished', async () => {
+  const first = [thread, ...pageOfOthers(0).slice(1)];
+  for (const change of [{ clientId: 'other' }, { connector: 'TG_BOT' }, { customerSourceId: id(2) },
+    { customerSourceId: undefined }, { currentStationId: 'south' }, { stationId: 'south' }]) {
+    const scan = dialogScan(async ({ offset }) => offset ? [{ ...thread, ...change }, thread] : first);
+    const list = await scan();
+    assert.equal(list.length, 0);
+    assert.equal(list.partial, true);
+    await assert.rejects(scan({ thread: thread.threadId, client: thread.clientId, connector: thread.connector }));
+  }
+  let pages = 0;
+  const repeated = await dialogScan(async () => { pages++; return first; })();
+  assert.equal(repeated.partial, true);
+  assert.equal(repeated.length, 1);
+  assert.equal(pages, 2);
+  const bounded = await dialogScan(async ({ offset }) => { assert.ok(offset < 500); return pageOfOthers(offset); })();
+  assert.equal(bounded.partial, true);
+  assert.equal(bounded.length, 0);
+  for (const status of [401, 403, 503]) {
+    const scan = dialogScan(async ({ offset }) => {
+      if (!offset) return first;
+      throw Object.assign(new Error('interrupted'), { status });
+    });
+    if (status === 503) assert.equal((await scan()).partial, true);
+    else await assert.rejects(scan(), /interrupted/);
+    await assert.rejects(scan({ thread: thread.threadId }), /interrupted/);
+  }
+});
+
+test('a late scan cannot open a rebound recipient or continue after leaving the card', async () => {
+  let calls = 0;
+  const scan = dialogScan(async ({ offset }) => {
+    calls++;
+    if (offset) return [];
+    return calls === 1 ? [thread, ...pageOfOthers(0).slice(1)] : [{ ...thread, clientId: 'changed' }];
+  });
+  await assert.rejects(scan({ thread: thread.threadId, client: thread.clientId, connector: thread.connector }));
+  assert.equal(calls, 3);
+  calls = 0;
+  await assert.rejects(scan(null, () => !calls));
+  assert.equal(calls, 1);
+});

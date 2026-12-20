@@ -86,6 +86,16 @@ async function main() {
     assert.equal(await binding.permits(quote), true);
     await policy(['noteAdd', 'notes']);
     assert.equal(await binding.permits(write), false);
+    const lunda = { ...grant, action: 'lunda' as const, command: { action: 'lunda' as const, id: randomUUID(), userId: null, money: true as const } };
+    const plan = { ...grant, action: 'offers' as const, command: { action: 'offers' as const, kind: 'CONTACT' as const, id: randomUUID(), source: randomUUID() } };
+    await policy(['lunda', 'offers', 'preferences']);
+    assert.equal(await binding.permits(lunda), false);
+    assert.equal(await binding.permits(plan), false);
+    await policy(['lunda', 'finance', 'offers', 'preferences', 'owner.CONTACT']);
+    assert.equal(await binding.permits(lunda), true);
+    assert.equal(await binding.permits(plan), true);
+    await policy(['offers', 'owner.CONTACT']);
+    assert.equal(await binding.permits(plan), false);
     const staff: RequestUser = { authSource: 'token', id: 'operator', roles: [], roleIds: ['SUPPORT'], stationIds: ['local'],
       permissions: ['dialogs:read'], connectorRoutes: ['MAX_BOT'] };
     const dialog = { threadId: 'demo', clientId: 'fixture', stationId: 'local', connector: 'MAX_BOT',

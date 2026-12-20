@@ -3,8 +3,9 @@ import { createPrivateKey } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { connect } from 'node:tls';
-import type { Binding, Command } from './customer-delegation';
+import type { Binding, Command, OwnerKind } from './customer-delegation';
 
+type Grant = Command['action'] | `owner.${OwnerKind}`;
 export interface Bridge {
   tenant: string;
   station: string;
@@ -19,7 +20,7 @@ export interface Bridge {
   key: string;
   signingKey: string;
   dialogSources?: Array<{ binding: string; sourceId: string; expiresAt: number }>;
-  grants: Array<{ userId: string; actions: Command['action'][] }>;
+  grants: Array<{ userId: string; actions: Grant[] }>;
 }
 
 const id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -45,7 +46,7 @@ export async function customerBridge(): Promise<Bridge | undefined> {
   }
 }
 
-export function canRun(config: Bridge, userId: string, action: Command['action']): boolean {
+export function canRun(config: Bridge, userId: string, action: Grant): boolean {
   return config.grants.some(entry => entry.userId === userId && entry.actions.includes(action));
 }
 
@@ -57,8 +58,14 @@ export function bindCustomerBridge(config: Bridge, audit: Binding['audit']): Bin
       // Re-read policy on every challenge. Any change to the trusted endpoint invalidates this call.
       const current = await customerBridge();
       if (!current) return false;
-      const allowed = (action: Command['action']) => canRun(current, scope.userId, action);
+      const allowed = (action: Grant) => canRun(current, scope.userId, action);
       const cmd = scope.command;
+      if (cmd.action === 'lunda' && (!allowed('search') || !allowed('card') || (cmd.money && !allowed('finance')))) return false;
+      if (cmd.action === 'offers' || cmd.action === 'requestOwner') {
+        const ownerRead = { CONTACT: 'preferences', LEVEL: 'sport', MOVE: 'activities', CANCEL: 'activities', RESTORE: 'rights' } as const;
+        if (!allowed('search') || !allowed('card') || !allowed('offers') || !allowed(`owner.${cmd.kind}`) ||
+            !allowed(ownerRead[cmd.kind]) || (cmd.kind === 'RESTORE' && !allowed('finance'))) return false;
+      }
       if (isTeamAction(scope.action) && (!allowed('search') || !allowed('card') || !allowed(teamReader(scope.action)))) return false;
       if ((('includeQuotes' in cmd && cmd.includeQuotes) || ('ref' in cmd && cmd.ref)) && !allowed('rights')) return false;
       if (cmd.action === 'rights' && cmd.checkEvents && !allowed('events')) return false;

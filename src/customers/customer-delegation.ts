@@ -3,7 +3,11 @@ import { createHash, KeyObject, randomUUID, sign } from 'node:crypto';
 import type { Request } from 'express';
 import type { AuthService } from '../auth/auth.service';
 
+export type OwnerKind = 'CONTACT' | 'LEVEL' | 'CANCEL' | 'MOVE' | 'RESTORE';
 export type Command =
+  | { action: 'lunda'; id: string; userId: string | null; offset?: number; money?: true }
+  | { action: 'offers'; id: string; source: string; kind: OwnerKind }
+  | { action: 'requestOwner'; id: string; source: string; kind: OwnerKind; plan: string; reason: 'CUSTOMER_REQUEST' | 'CORRECTION'; commandKey: string }
   | TeamCommand
   | { action: 'search'; query: string; after?: string; kind?: 'GUEST' | 'LINKED' | 'REVIEW' | 'REVOKED'; provider?: 'VIVA' | 'LUNDA'
       level?: string; entitlement?: string; channel?: string; activity?: 'ACTIVE' | 'INACTIVE' }
@@ -63,6 +67,17 @@ function valid(command: Command): boolean {
         (command.entitlement === undefined || (typeof command.entitlement === 'string' && /^(?!.*\d{10})[A-Z][A-Z0-9_-]{0,31}$/.test(command.entitlement))) &&
         (command.activity === undefined || ['ACTIVE', 'INACTIVE'].includes(command.activity)) &&
         (command.provider === undefined || ['VIVA', 'LUNDA'].includes(command.provider));
+    case 'lunda':
+      return isId(command.id) && (command.userId === null || isId(command.userId)) &&
+        Object.keys(command).every(k => ['action', 'id', 'userId', 'money', 'offset'].includes(k)) &&
+        (command.money === undefined || command.money === true) &&
+        (command.offset === undefined || (Number.isSafeInteger(command.offset) && command.offset >= 0 && command.offset <= 100000));
+    case 'offers':
+    case 'requestOwner':
+      return isId(command.id) && isId(command.source) && ['CONTACT', 'LEVEL', 'CANCEL', 'MOVE', 'RESTORE'].includes(command.kind) &&
+        (command.action === 'offers' ? keys === 'action,id,kind,source' :
+          keys === 'action,commandKey,id,kind,plan,reason,source' && isId(command.commandKey) && isId(command.plan) &&
+          ['CUSTOMER_REQUEST', 'CORRECTION'].includes(command.reason));
     case 'activities':
     case 'sport':
     case 'rights':

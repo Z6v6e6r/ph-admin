@@ -1125,6 +1125,124 @@
       load();
     }
 
+    function lunda(target, card, offset = 0) {
+      const reload = () => lunda(target, card, offset);
+      const cmd = { action: 'lunda', id: card.id, userId: card.userId, offset };
+      if (actions.has('finance')) cmd.money = true;
+      target.replaceChildren(notice('Загружаем заказы Лунды…'));
+      return run(cmd, data => {
+        check(Array.isArray(data.items) && data.items.length <= 20 && Number.isSafeInteger(data.total) &&
+          (data.next === null || data.next === offset + 20));
+        const header = node('header', null, 'line');
+        header.append(node('h3', 'Брони Лунды'), node('span', number(data.total) + ' на станции', 'badge'),
+          button('Обновить', () => lunda(target, card)));
+        target.replaceChildren(header, notice('Продавец — Лунда. Поступления учитываются отдельно от PadlHub. Данные отражают последний импорт каждой брони.'));
+        if (cmd.money && data.missing) target.append(notice('Без подтверждённой суммы · ' + number(data.missing) +
+          ' из ' + number(data.total) + '. Общий итог неизвестен.', true));
+        if (!data.items.length) target.append(notice('В доступных данных заказов нет.'));
+        for (const row of data.items) {
+          check(sourceId(row.id) && typeof row.cancelled === 'boolean' && typeof row.temporary === 'boolean' &&
+            Array.isArray(row.slots) && row.slots.length <= 24);
+          const entry = node('section', null, 'group');
+          const line = node('header', null, 'line');
+          line.append(node('h3', row.cancelled ? 'Бронь отменена' : 'Бронь Лунды'),
+            node('span', row.temporary ? 'Гость по брони' : 'Постоянный ID гостя', 'badge'));
+          entry.append(line, node('small', 'Изменение у продавца · ' + time(row.updated)));
+          for (const slot of row.slots) {
+            check(sourceId(slot.court) && Number.isSafeInteger(slot.minutes) && slot.minutes > 0);
+            entry.append(sheet(['Начало', time(slot.start)], ['Длительность', slot.minutes + ' мин'], ['ID корта', slot.court]));
+          }
+          if (cmd.money && row.money) {
+            const m = row.money;
+            const state = label({ PAID: 'Оплачено', CANCELLED: 'Отменено', DEPOSIT: 'Депозит',
+              OVERPAYMENT: 'Переплата', NOT_PAID: 'Не оплачено' }, m.status);
+            entry.append(sheet(['Статус у продавца', state], ['Сумма по данным Лунды', currency(m.netMinor)],
+              ['Внесено', currency(m.paidMinor)], ['Возвращено', currency(m.refundedMinor)]));
+            if (row.cancelled && m.refundedMinor === null) entry.append(notice('Отмена не подтверждает возврат.'));
+          }
+          entry.append(detail('ID брони в ЦУП', row.id));
+          target.append(entry);
+        }
+        const controls = node('div', null, 'line');
+        if (offset > 0) controls.append(button('Назад', () => lunda(target, card, Math.max(0, offset - 20))));
+        if (data.next !== null) controls.append(button('Далее', () => lunda(target, card, data.next)));
+        target.append(controls);
+      }, () => failure(target, reload));
+    }
+
+    const ownerActions = {
+      CONTACT: ['Подтверждённый контакт', 'preferences', 'Профиль'],
+      CANCEL: ['Отмена записи участника', 'activities', 'Расписание'],
+      MOVE: ['Перенос записи', 'activities', 'Расписание'],
+      RESTORE: ['Восстановление льготы', 'rights', 'Абонементы'],
+      LEVEL: ['Изменение уровня', 'sport', 'Уровни']
+    };
+    function ownerPanel(target, card, kinds, kind = kinds[0]) {
+      const refresh = () => ownerPanel(target, card, kinds, kind);
+      const args = { id: card.userId, source: card.id, kind };
+      const picker = choice('Вид действия', Object.fromEntries(kinds.map(k => [k, ownerActions[k][0]])));
+      picker.value = kind;
+      picker.addEventListener('change', () => {
+        if (kinds.includes(picker.value)) ownerPanel(target, card, kinds, picker.value);
+        else picker.value = kind;
+      });
+      const body = node('div', null, 'stack');
+      target.replaceChildren(node('h3', 'Заявки ответственным модулям'), picker,
+        notice('Показаны только предложения, подготовленные ответственным модулем. Операции с деньгами и смена входа недоступны.'),
+        button('Обновить предложения', refresh), body);
+      body.append(notice('Проверяем предложения…'));
+      return run({ ...args, action: 'offers' }, data => {
+        check(Array.isArray(data.items) && data.items.length <= 5);
+        body.replaceChildren();
+        if (!data.items.length) body.append(notice('Действующих предложений нет. Подготовьте изменение в модуле «' + ownerActions[kind][2] + '».'));
+        for (const row of data.items) {
+          check(sourceId(row.plan) && sourceId(row.target) && version(row.version) && row.effects?.type === kind);
+          const entry = node('section', null, 'group');
+          const e = row.effects;
+          entry.append(node('h3', ownerActions[kind][0]), sheet(['Ответственный модуль', ownerActions[kind][2]],
+            ['Версия', number(row.version)], ['ID объекта', row.target]));
+          if (kind === 'CONTACT') {
+            check(e.verified === true);
+            entry.append(detail('Владение подтверждено', label({ PHONE: 'Телефон', EMAIL: 'Электронная почта' }, e.channel)));
+          }
+          if (kind === 'LEVEL') entry.append(detail('Уровень', (e.before === null ? 'Не установлен' : label(levels, e.before)) + ' → ' + label(levels, e.after)));
+          if (kind === 'RESTORE') entry.append(detail('Визитов к восстановлению', number(e.visits)));
+          if (kind === 'CANCEL') entry.append(detail('Отмена записи на', time(e.start)));
+          if (kind === 'MOVE') entry.append(sheet(['Новое начало', time(e.start)], ['Окончание', time(e.end)]));
+          const receipt = id => {
+            check(sourceId(id));
+            body.replaceChildren(notice('Заявка поставлена в очередь. Исполнение ещё не подтверждено.'), detail('Номер заявки', id));
+          };
+          if (row.request) entry.append(detail('Заявка уже принята', row.request));
+          else if (actions.has('requestOwner')) {
+            const reason = choice('Основание заявки', { CUSTOMER_REQUEST: 'Просьба клиента', CORRECTION: 'Исправление' });
+            const feedback = node('div');
+            reason.addEventListener('change', () => feedback.replaceChildren());
+            const submit = button('Подтвердить заявку', () => {
+              if (writing || !entry.isConnected) return;
+              if (!reason.value) return feedback.replaceChildren(notice('Укажите основание заявки.', true));
+              if (!(Date.parse(row.expires) > Date.now())) return feedback.replaceChildren(notice('Срок предложения истёк. Обновите список.', true));
+              const command = Object.freeze({ ...args, action: 'requestOwner', plan: row.plan,
+                commandKey: window.crypto.randomUUID(), reason: reason.value });
+              const sendRequest = () => {
+                if (!target.isConnected || writing) return;
+                target.replaceChildren(body);
+                body.replaceChildren(notice('Сохраняем заявку…'));
+                run(command, data => receipt(data.request), error => {
+                  if (error === conflict) body.replaceChildren(notice('Конфликт версии или уже есть заявка на этот объект.', true), button('Сверить', refresh));
+                  else body.replaceChildren(notice('Результат неизвестен. Сверьте состояние или повторите с тем же ключом.', true),
+                    button('Повторить запрос', sendRequest), button('Сверить', refresh));
+                });
+              };
+              sendRequest();
+            }, 'primary');
+            entry.append(detail('Действует до', time(row.expires)), reason, submit, feedback);
+          }
+          body.append(entry);
+        }
+      }, () => failure(body, refresh));
+    }
+
     async function cases(section, c) {
       const area = node('div', null, 'stack');
       section.replaceChildren(area);
@@ -1139,7 +1257,8 @@
         const rows = await options.dialogs(c.id, null, active);
         if (!active()) return;
         area.replaceChildren(node('h3', 'Обращения на станции'),
-          notice('Показаны совпадения среди 100 последних диалогов станции. Сообщения и вложения доступны в исходной переписке.'));
+          notice('Сообщения и вложения доступны в исходной переписке.'));
+        if (rows.partial) area.append(notice('Показана только часть диалогов станции. Продолжить поиск можно в разделе «Диалоги».', true));
         if (!rows.length) area.append(notice('Подтверждённых диалогов в этой выборке нет.'));
         for (const row of rows) {
           const entry = node('section', null, 'group');
@@ -1153,6 +1272,7 @@
           entry.append(node('h3', row.connector), sheet(['Статус', row.resolved ? 'Закрыто' : 'Открыто'],
             ['Последнее сообщение', row.last ? time(row.last) : 'Неизвестно'],
             ['Время ответа', Number.isFinite(row.response) ? Math.ceil(row.response / 60000) + ' мин' : 'Неизвестно']), openCase);
+          if (row.resolvedBy === 'Вы') entry.append(detail('Закрыл обращение', 'Вы'));
           area.append(entry);
         }
       } catch (error) { failed(error); }
@@ -1427,7 +1547,12 @@
         entry?.focus();
       };
       const main = tab('Обзор', () => overview(section, c, receivedAt, level, go));
+      if (actions.has('lunda') && (c.userId || (c.state === 'GUEST' && c.provider === 'LUNDA')))
+        tab('Лунда', () => lunda(section, c));
       if (c.userId) {
+        const kinds = Object.keys(ownerActions).filter(k => actions.has('owner.' + k) && actions.has(ownerActions[k][1]) &&
+          (k !== 'RESTORE' || actions.has('finance')));
+        if (actions.has('offers') && kinds.length) tab('Действия', () => ownerPanel(section, c, kinds));
         for (const [action, title] of Object.entries(sections)) {
           if (actions.has(action)) tab(title, () => journey(section, c.userId, action, go));
         }

@@ -210,3 +210,33 @@ test('отзыв доступа к переписке очищает карто�
   await click('Обращения');
   assert.match(grid.text, /Нет доступа/);
 });
+
+test('временный гость Лунды видит заказы отдельно от финансов и технических блоков', async () => {
+  const guest = { ...card, provider: 'LUNDA', userId: null, state: 'GUEST' };
+  const rows = { items: [{ id: uuid(4), updated: at(1), temporary: true, cancelled: true,
+    slots: [{ court: uuid(7), start: at(2), minutes: 60 }],
+    money: { status: 'CANCELLED', netMinor: 12000, paidMinor: null, refundedMinor: null } }], total: 1, missing: 0, next: null };
+  for (const money of [true, false]) {
+    const { click, article, commands } = await start(money ? ['lunda', 'finance'] : ['lunda'], cmd => cmd.action === 'card' ? guest : rows);
+    await click('Лунда');
+    assert.equal(commands.at(-1).money, money || undefined);
+    assert.equal(commands.at(-1).userId, null);
+    assert.match(article.text, /Бронь отменена.*Гость по брони/);
+    assert.equal(article.text.includes('120 ₽'), money);
+    assert.equal(article.text.includes('Отмена не подтверждает возврат'), money);
+    assert.equal(article.find('Финансы'), undefined);
+  }
+});
+test('предложения владельца требуют отдельных прав и не передают контакт в браузер', async () => {
+  const policy = ['offers','preferences','owner.CONTACT'];
+  const hidden = await start(policy.slice(0, 2), () => card);
+  assert.equal(hidden.article.find('Действия'), undefined);
+  const { click, article, commands } = await start(policy, cmd => cmd.action === 'card' ? card : { items: [{
+    plan: uuid(7), target: card.userId, version: 1, expires: at(1), request: null,
+    effects: { type: 'CONTACT', channel: 'EMAIL', verified: true }
+  }] });
+  await click('Действия');
+  assert.match(article.text, /Владение подтверждено Электронная почта/);
+  assert.equal(article.find('Подтвердить заявку'), undefined);
+  assert.deepEqual(commands.at(-1), { action: 'offers', kind: 'CONTACT', id: card.userId, source: card.id });
+});

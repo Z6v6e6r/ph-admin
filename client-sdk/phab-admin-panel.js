@@ -18960,36 +18960,90 @@
       return true;
     }
 
+    function sameCustomerBinding(a, b) {
+      return a && b && a.customerSourceId === b.customerSourceId && a.clientId === b.clientId &&
+        a.stationId === b.stationId && a.connector === b.connector &&
+        (a.currentStationId || a.stationId) === (b.currentStationId || b.stationId);
+    }
+
+    // Offset pages can overlap as new messages arrive. A conflicting identity poisons
+    // the whole thread for this scan, even if a later page repeats the first binding.
+    async function customerDialogWindow(active, selected) {
+      var unique = new Map(), partial = false, selectedOffset = null;
+      var limit = 100;
+      for (var offset = 0; offset < 500; offset += limit) {
+        if (!active()) throw new Error();
+        var rows;
+        try {
+          rows = await api.getLegacyDialogs({ stationId: cfg.customerStation, limit: limit, offset: offset });
+        } catch (error) {
+          if (!offset || selected || error?.status === 401 || error?.status === 403) throw error;
+          partial = true;
+          break;
+        }
+        if (!Array.isArray(rows) || rows.length > limit || !active()) throw new Error();
+        var before = unique.size;
+        rows.forEach(function (row) {
+          if (!row || typeof row.threadId !== 'string' || !row.threadId) throw new Error();
+          var thread = row.threadId;
+          if (unique.has(thread)) {
+            partial = true;
+            if (!sameCustomerBinding(unique.get(thread), row)) {
+              unique.set(thread, null);
+              return;
+            }
+          }
+          unique.set(thread, row);
+          if (selected && thread === selected.thread) selectedOffset = offset;
+        });
+        if (rows.length < limit) break;
+        if (offset + limit >= 500 || unique.size === before) {
+          partial = true;
+          break;
+        }
+      }
+      // A long scan may have outlived the chosen binding or the staff permission.
+      if (selected && unique.get(selected.thread) && selectedOffset < offset) {
+        var latest = await api.getLegacyDialogs({ stationId: cfg.customerStation, limit: limit, offset: selectedOffset });
+        if (!Array.isArray(latest) || latest.length > limit || !active()) throw new Error();
+        var matches = latest.filter(function (row) { return row.threadId === selected.thread; });
+        if (matches.length !== 1 || !sameCustomerBinding(unique.get(selected.thread), matches[0])) throw new Error();
+        unique.set(selected.thread, matches[0]);
+      }
+      return { list: Array.from(unique.values()).filter(Boolean), partial: partial };
+    }
+
     // Resolve only rows decorated by the station-scoped messenger interceptor.
     async function customerDialogs(sourceId, selected, active) {
       if (!canAccessDialogs(cfg) || !dom.customerConsole.sourceId(sourceId) ||
           new URL(cfg.apiBaseUrl, window.location.href).href !== window.location.origin + '/api') throw new Error();
-      var list = await api.getLegacyDialogs({ stationId: cfg.customerStation, limit: 100, offset: 0 });
-      if (!Array.isArray(list) || !active() || state.activeTab !== 'customers') throw new Error();
+      var valid = function () { return active() && state.activeTab === 'customers' && canAccessDialogs(cfg); };
+      var result = await customerDialogWindow(valid, selected);
+      if (!valid()) throw new Error();
+      var list = result.list.filter(function (row) {
+        return row.stationId === cfg.customerStation && (!row.currentStationId || row.currentStationId === row.stationId);
+      });
       var rows = list.filter(function (row) {
-        return row.customerSourceId === sourceId && row.threadId && row.clientId &&
-          row.stationId === cfg.customerStation && (!row.currentStationId || row.currentStationId === row.stationId) &&
+        return row.customerSourceId === sourceId && row.clientId && row.connector &&
           !shouldHideDialog(normalizeLegacyDialog(row));
       });
-      var unique = new Map();
-      rows.forEach(function (row) {
-        var previous = unique.get(row.threadId);
-        if (!unique.has(row.threadId)) unique.set(row.threadId, row);
-        else if (!previous || previous.clientId !== row.clientId || previous.connector !== row.connector)
-          unique.set(row.threadId, null);
-      });
-      if (!selected) return Array.from(unique.values()).filter(Boolean).map(function (row) {
-        return { thread: row.threadId, connector: row.connector, resolved: row.isResolved === true,
-          client: row.clientId, last: row.lastMessageAt, response: row.lastStaffResponseTimeMs };
-      });
-      var current = unique.get(selected.thread);
-      if (!current || current.clientId !== selected.client || current.connector !== selected.connector ||
-          list.some(function (row) { return row.threadId === selected.thread && row.customerSourceId !== sourceId; })) throw new Error();
+      if (!selected) {
+        var cases = rows.map(function (row) {
+          return { thread: row.threadId, connector: row.connector, resolved: row.isResolved === true,
+            client: row.clientId, last: row.lastMessageAt, response: row.lastStaffResponseTimeMs,
+            resolvedBy: row.isResolved === true && cfg.userId && row.resolvedByUserId === cfg.userId ? 'Вы' : null,
+            operationId: null };
+        });
+        cases.partial = result.partial;
+        return cases;
+      }
+      var current = rows.find(function (row) { return row.threadId === selected.thread; });
+      if (!current || current.clientId !== selected.client || current.connector !== selected.connector) throw new Error();
       var match = normalizeLegacyDialog(current);
       if (!match || shouldHideDialog(match)) throw new Error();
-      var previous = state.allDialogs.find(function (row) { return row.dialogId === match.dialogId; });
-      if (previous && (previous.clientId !== match.clientId || previous.connector !== match.connector ||
-          previous.stationId !== match.stationId)) throw new Error();
+      if (state.allDialogs.some(function (previous) {
+        return previous.dialogId === match.dialogId && !sameCustomerBinding(previous, match);
+      })) throw new Error();
       if (dialogSearchTimer) window.clearTimeout(dialogSearchTimer);
       customerDialogEpoch++;
       state.dialogSearchQuery = '';
@@ -22720,10 +22774,9 @@
 
       // A filtered refresh must never silently select another recipient after a card jump.
       if (customerThread && (!state.selectedThreadId ||
-          !list.some(function (row) {
-            return row.dialogId === customerThread.dialogId && row.customerSourceId === customerThread.customerSourceId &&
-              row.clientId === customerThread.clientId && row.stationId === customerThread.stationId &&
-              row.connector === customerThread.connector;
+          !list.some(function (row) { return row.dialogId === customerThread.dialogId; }) ||
+          list.some(function (row) {
+            return row.dialogId === customerThread.dialogId && !sameCustomerBinding(row, customerThread);
           }))) {
         nextSelectedThreadId = null;
         state.latestMessagesRequestToken = null;
@@ -38484,8 +38537,25 @@
             stationId: serverStationId || undefined
           })) || [];
         if (startEpoch !== customerDialogEpoch) return null;
+        // The general list caps each request at 200. Follow a deep customer selection
+        // through a bounded refresh without keeping stale rows when it disappears.
+        var more = legacyDialogs.length >= limit;
+        if (!append && customerThread && state.selectedThreadId === customerThread.dialogId &&
+            !state.dialogSearchQuery && !serverStationId) {
+          var selected = customerThread;
+          more = legacyDialogs.length >= Math.min(limit, 200);
+          while (more && legacyDialogs.length < 500 &&
+              !legacyDialogs.some(function (row) { return row.threadId === selected.dialogId; })) {
+            var size = Math.min(100, 500 - legacyDialogs.length);
+            var next = await api.getLegacyDialogs({ limit: size, offset: legacyDialogs.length });
+            if (startEpoch !== customerDialogEpoch || customerThread !== selected || state.selectedThreadId !== selected.dialogId) return null;
+            if (!Array.isArray(next) || next.length > size) throw new Error();
+            legacyDialogs = legacyDialogs.concat(next);
+            more = next.length === size;
+          }
+        }
         var normalizedDialogs = legacyDialogs.map(normalizeLegacyDialog).filter(Boolean);
-        state.hasMoreDialogs = normalizedDialogs.length >= limit;
+        state.hasMoreDialogs = more;
         var applyOptions = Object.assign({}, opts, {
           preserveFilterOptions: Boolean(serverStationId)
         });
