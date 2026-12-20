@@ -30,6 +30,7 @@ export type Block = { technical?: boolean; courtId: string; startMinute: number;
 type Reservation = {
   uid: string;
   externalId?: string;
+  displayClosure: boolean;
   technical: boolean;
   cancelled: boolean;
   slots: Slot[];
@@ -64,6 +65,10 @@ function reservation(raw: any): Reservation {
   return {
     uid: raw.uid,
     externalId: typeof raw.externalId === 'string' ? raw.externalId : undefined,
+    // Only classify occupied minutes in the schedule. Never use this for ownership or writes.
+    displayClosure: raw.placeholder === true && raw.status === 'NOT_PAID' && raw.customer == null &&
+      !raw.forSplitGame && !raw.cancellation && (raw.payedSum ?? 0) === 0 &&
+      [raw.payments, raw.extraServices].every(x => x == null || (Array.isArray(x) && !x.length)),
     // Missing payment or participant fields are not evidence of an empty technical block.
     technical: raw.placeholder === true && raw.customer === null && raw.forSplitGame === false &&
       (cancelled || (raw.status === 'NOT_PAID' && raw.cancellation === null)) && raw.payedSum === 0 &&
@@ -246,7 +251,7 @@ export class LundaClub {
         const minute = (Date.parse(s.begin + 'Z') - Date.parse(date + 'T00:00:00Z')) / 60000;
         const left = Math.max(start, minute);
         const right = Math.min(end, minute + s.duration);
-        if (right > left) busy.push({ courtId, startMinute: left, durationMinutes: right - left, technical: item.technical });
+        if (right > left) busy.push({ courtId, startMinute: left, durationMinutes: right - left, technical: item.displayClosure });
       }
     }
     return { busy, verified };

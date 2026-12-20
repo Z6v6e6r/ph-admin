@@ -109,6 +109,16 @@ async function main() {
   await Promise.all([service.processLunda(), peer.processLunda()]);
   assert.equal(posts,1);
   assert.deepEqual(writes[0],{ externalId: created.id, placeholder: true, slots: [sample], extraServices: [], payments: [] });
+  // A sparse placeholder closes the interval but cannot prove it is ours.
+  const full = bookings.get('ours');
+  bookings.set('ours', { uid:'ours', externalId:created.id, placeholder:true, status:'NOT_PAID', slots:[sample] });
+  const sparse = await new LundaClub('mirror','synthetic',new Map(Object.entries(settings.courts)),'Zavidovo')
+    .day(date,[{...created,lundaSync:'SYNCED'}],0,1440);
+  assert.equal(sparse.busy.length,1);
+  assert.equal(sparse.busy[0].technical,true);
+  assert.equal(sparse.verified.size,0);
+  assert.equal(posts,1);
+  bookings.set('ours',full);
   const verified = await day();
   assert.equal(verified.lunda?.busy.length,0);
   assert.equal(verified.occurrences[0].lundaSync,'SYNCED');
