@@ -9,6 +9,7 @@ import {
   OnModuleDestroy
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
+import { rememberLunda, lundaReference } from './lunda-reference';
 import { hasAdminPermission, getStationScopeForPermission } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
 import { zavidovoCourts, ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
@@ -178,7 +179,7 @@ function occurrenceIssue(occurrence: ScheduleOccurrence): { issue: string | null
 }
 
 function toView(occurrence: ScheduleOccurrence): ScheduleOccurrenceView {
-  return { ...occurrence, ...occurrenceIssue(occurrence) };
+  return rememberLunda({ ...occurrence, ...occurrenceIssue(occurrence) }, lundaReference(occurrence));
 }
 
 @Injectable()

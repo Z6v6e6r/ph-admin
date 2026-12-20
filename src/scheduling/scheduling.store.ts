@@ -7,6 +7,7 @@ import {
   ScheduleOccurrence
 } from './scheduling.types';
 
+import { rememberLunda } from './lunda-reference';
 import type { LundaJob, Claim, Resolution } from './lunda';
 
 type OccurrenceDocument = ScheduleOccurrence & {
@@ -21,6 +22,11 @@ type OccurrenceDocument = ScheduleOccurrence & {
     state: Resolution['state'];
   }>;
 };
+
+function occurrenceRow(doc: OccurrenceDocument): ScheduleOccurrence {
+  const { _id, lundaUid, lundaJob, lundaReceipts, ...row } = doc;
+  return rememberLunda(row, lundaUid);
+}
 
 export const SCHEDULING_STORE = Symbol('SCHEDULING_STORE');
 
@@ -119,12 +125,12 @@ export class MemorySchedulingStore implements SchedulingStore {
     return Array.from(this.occurrences.values())
       .filter((item) => item.stationId === stationId && item.date === date)
       .sort((a, b) => a.courtId.localeCompare(b.courtId) || a.startMinute - b.startMinute)
-      .map(clone);
+      .map(item => rememberLunda(clone(item), this.uids.get(item.id)));
   }
 
   async getById(id: string): Promise<ScheduleOccurrence | null> {
     const found = this.occurrences.get(id);
-    return found ? clone(found) : null;
+    return found ? rememberLunda(clone(found), this.uids.get(found.id)) : null;
   }
 
   async listEvents(occurrenceId: string): Promise<ScheduleEvent[]> {
@@ -333,18 +339,18 @@ export class MongoSchedulingStore implements SchedulingStore {
     return this.guard(async () => {
       const collection = await this.occurrences();
       const rows = await collection
-        .find({ stationId, date }, { projection: { _id: 0, lundaJob: 0, lundaUid: 0, lundaReceipts: 0 } })
+        .find({ stationId, date }, { projection: { _id: 0, lundaJob: 0, lundaReceipts: 0 } })
         .sort({ courtId: 1, startMinute: 1 })
         .toArray();
-      return rows as unknown as ScheduleOccurrence[];
+      return rows.map(occurrenceRow);
     });
   }
 
   async getById(id: string): Promise<ScheduleOccurrence | null> {
     return this.guard(async () => {
       const collection = await this.occurrences();
-      const row = await collection.findOne({ _id: id as never }, { projection: { _id: 0, lundaJob: 0, lundaUid: 0, lundaReceipts: 0 } });
-      return (row as unknown as ScheduleOccurrence) ?? null;
+      const row = await collection.findOne({ _id: id as never }, { projection: { _id: 0, lundaJob: 0, lundaReceipts: 0 } });
+      return row ? occurrenceRow(row) : null;
     });
   }
 

@@ -2,6 +2,8 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { ScheduleOccurrence } from './scheduling.types';
 
+import { lundaReference } from './lunda-reference';
+
 export type Slot = { courtUid: string; begin: string; duration: number };
 export type LundaJob = {
   binding: string;
@@ -239,9 +241,15 @@ export class LundaClub {
     const reservations = await read;
     const busy: Block[] = [];
     const verified = new Set<string>();
+    const references = new Map<string, number>();
+    for (const r of reservations) {
+      if (r.externalId) references.set(r.externalId, (references.get(r.externalId) ?? 0) + 1);
+    }
     for (const item of reservations) {
       const own = local.find(o => o.lundaSync && o.status === 'CONFIRMED' && o.id === item.externalId);
-      if (own && item.technical && matches(item, this.target(own))) {
+      if (own && own.stationId === this.station && own.lundaSync === 'SYNCED' &&
+          references.get(own.id) === 1 && lundaReference(own) === item.uid &&
+          item.technical && matches(item, this.target(own))) {
         verified.add(own.id);
         continue;
       }

@@ -122,6 +122,18 @@ async function main() {
   const verified = await day();
   assert.equal(verified.lunda?.busy.length,0);
   assert.equal(verified.occurrences[0].lundaSync,'SYNCED');
+  assert.ok(!JSON.stringify(verified).includes('ours"'));
+  bookings.set('ours', { ...full, uid:'replacement' });
+  const drift = await day();
+  assert.equal(drift.lunda?.review,1);
+  assert.equal(drift.occurrences[0].lundaSync,'CONFLICT');
+  assert.ok(!JSON.stringify(drift).includes('replacement'));
+  await assert.rejects(service.update(created.id,{ expectedVersion: 1,startMinute: 660 },user,'drift'),code('LUNDA_CONFLICT'));
+  assert.equal(posts,1);
+  bookings.set('ours',full);
+  bookings.set('second',{ ...full, uid:'duplicate' });
+  assert.equal((await day()).occurrences[0].lundaSync,'CONFLICT');
+  bookings.delete('second');
   await service.update(created.id,{ expectedVersion: 1,startMinute: 660 },user,'move');
   await peer.processLunda();
   assert.equal(writes[1].slots[0].begin,date + 'T11:00:00');
