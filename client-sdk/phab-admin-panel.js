@@ -17,6 +17,8 @@
     authToken: '',
     cookieAuthOnly: false,
     customerPreview: false,
+    customerStation: '',
+    customerActions: [],
     playerRatingAdminEnabled: false,
     subscriptionAdminEnabled: false,
     subscriptionTestRuntimeEnabled: false,
@@ -10462,11 +10464,13 @@
     });
 
     var content = document.createElement('div');
-    // Offline CL-02 preview. This module is never fetched by the panel.
+    // Never mix the synthetic preview and the station-scoped console.
+    var customerConsole = cfg.customerPreview !== true && window.PHABCustomers &&
+      window.PHABCustomers.enabled(cfg.customerStation, cfg.customerActions) ? window.PHABCustomers : null;
     var tabCustomers = null;
     var customersSection = null;
-    if (cfg.customerPreview === true && window.PHABCustomersPreview &&
-        window.PHABCustomersPreview.enabled(cfg.customerPreview)) {
+    if (customerConsole || (cfg.customerPreview === true && window.PHABCustomersPreview &&
+        window.PHABCustomersPreview.enabled(cfg.customerPreview))) {
       tabCustomers = document.createElement('button');
       tabCustomers.type = 'button';
       tabCustomers.className = 'phab-admin-tab';
@@ -11081,6 +11085,17 @@
     var dialogTags = document.createElement('div');
     dialogTags.className = 'phab-admin-dialog-tags';
     dialogHead.appendChild(dialogTags);
+
+    var customerLink = null;
+    if (customerConsole && cfg.customerActions.includes('card')) {
+      customerLink = document.createElement('button');
+      customerLink.type = 'button';
+      customerLink.className = 'phab-admin-btn phab-admin-hidden';
+      customerLink.style.gridColumn = '1 / -1';
+      customerLink.style.justifySelf = 'start';
+      customerLink.textContent = 'Карточка клиента';
+      dialogHead.appendChild(customerLink);
+    }
 
     var dialogOptions = document.createElement('div');
     dialogOptions.className = 'phab-admin-dialog-options';
@@ -14440,6 +14455,8 @@
       tabGames: tabGames,
       tabSchedule: tabSchedule,
       tabCustomers: tabCustomers,
+      customerConsole: customerConsole,
+      customerLink: customerLink,
       customersSection: customersSection,
       tabPlayerRatings: tabPlayerRatings,
       tabTraffic: tabTraffic,
@@ -16160,6 +16177,7 @@
     var root = createRoot(cfg);
     var dom = createLayout(root, cfg);
     var customersPreview = null;
+    var customers = null;
     var api = createApi(cfg);
     var trafficPane = createTrafficPane(dom.trafficSection, api, cfg);
     var notificationApi = cfg.notificationApiBaseUrl ? createNotificationAdminApi(cfg) : null;
@@ -18851,7 +18869,17 @@
       applyDialogHeader(dialog);
     }
 
+    function dialogCustomerId() {
+      var selected = getSelectedDialog();
+      if (!dom.customerConsole || !selected || selected.dataSource !== 'messenger' ||
+          selected.stationId !== cfg.customerStation || !canAccessDialogs(cfg)) return null;
+      return dom.customerConsole.sourceId(selected.customerSourceId);
+    }
+
     function applyDialogHeader(dialog) {
+      if (dom.customerLink) {
+        dom.customerLink.classList.toggle('phab-admin-hidden', !dialog || !dialogCustomerId());
+      }
       renderMessageModeToggle();
       renderDialogSourceRow(dialog);
       if (!dialog) {
@@ -22327,6 +22355,7 @@
       return {
         dialogId: String(item.threadId),
         dataSource: 'messenger',
+        customerSourceId: dom.customerConsole ? dom.customerConsole.sourceId(item.customerSourceId) : null,
         connector: item.connector || '',
         stationId: item.stationId || '',
         stationName: item.stationName || item.stationId || 'Без станции',
@@ -22437,6 +22466,7 @@
         (Array.isArray(dialogs) ? dialogs : []).map(function (dialog) {
           return [
             String(dialog && dialog.dialogId || ''),
+            dom.customerConsole && dialog ? dom.customerConsole.sourceId(dialog.customerSourceId) : null,
             String(dialog && dialog.stationId || ''),
             String(dialog && dialog.stationName || ''),
             String(dialog && dialog.currentStationId || ''),
@@ -42712,7 +42742,7 @@
       notifyMarketing(true);
     }
 
-    function switchTab(nextTab) {
+    function switchTab(nextTab, customerOrigin) {
       if (nextTab === 'customers' && !dom.tabCustomers) return;
       if (nextTab === 'notifications') {
         state.marketingTab = 'notifications';
@@ -42827,7 +42857,18 @@
         var isCustomers = nextTab === 'customers';
         dom.tabCustomers.classList.toggle('phab-admin-tab-active', isCustomers);
         dom.customersSection.className = isCustomers ? '' : 'phab-admin-hidden';
-        if (isCustomers && !customersPreview) {
+        if (!isCustomers && customers) {
+          customers.destroy();
+          customers = null;
+        }
+        if (isCustomers && dom.customerConsole && !customers) {
+          customers = dom.customerConsole.mount(dom.customersSection, {
+            station: cfg.customerStation,
+            actions: cfg.customerActions,
+            onReturn: customerOrigin && customerOrigin.onReturn,
+            initialId: customerOrigin && customerOrigin.id
+          });
+        } else if (isCustomers && !dom.customerConsole && !customersPreview) {
           customersPreview = window.PHABCustomersPreview.mount(dom.customersSection, cfg.customerPreview);
         }
       }
@@ -42902,6 +42943,7 @@
         } else if (state.activeTab === 'tournaments') {
           await openTournamentsSchedule();
         } else if (state.activeTab === 'customers') {
+          if (customers) customers.reload();
           if (customersPreview) customersPreview.reload();
       } else if (state.activeTab === 'schedule') {
         if (window.PHABScheduleAdmin && typeof window.PHABScheduleAdmin.reload === 'function') {
@@ -42977,6 +43019,24 @@
       dom.tabSchedule.addEventListener('click', function () {
         switchTab('schedule');
       });
+      if (dom.customerLink) {
+        dom.customerLink.addEventListener('click', function () {
+          var id = dialogCustomerId();
+          if (!id || state.activeTab !== 'messages') return;
+          var scrollTop = dom.dialogsScrollBody.scrollTop;
+          var threadId = state.selectedThreadId;
+          switchTab('customers', {
+            id: id,
+            onReturn: function () {
+              switchTab('messages');
+              if (state.activeTab === 'messages' && state.selectedThreadId === threadId) {
+                dom.dialogsScrollBody.scrollTop = scrollTop;
+                dom.customerLink.focus({ preventScroll: true });
+              }
+            }
+          });
+        });
+      }
       if (dom.tabCustomers) {
         dom.tabCustomers.addEventListener('click', function () { switchTab('customers'); });
       }
@@ -44290,6 +44350,7 @@
 
     function destroy() {
       trafficPane.setActive(false);
+      if (customers) customers.destroy();
       if (customersPreview) customersPreview.destroy();
       if (communityResultsExportDialog) communityResultsExportDialog.close();
       if (communityEventRegistrationsDialog) communityEventRegistrationsDialog.close();

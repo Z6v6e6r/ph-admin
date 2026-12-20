@@ -2,14 +2,16 @@ import { createHash, KeyObject, randomUUID, sign } from 'node:crypto';
 import type { Request } from 'express';
 import type { AuthService } from '../auth/auth.service';
 
-type Command =
+export type Command =
+  | { action: 'search'; query: string; after?: string; kind?: 'GUEST' | 'LINKED' | 'REVIEW' | 'REVOKED'; provider?: 'VIVA' | 'LUNDA' }
+  | { action: 'events'; id: string; after?: string }
   | { action: 'queue'; after?: string }
-  | { action: 'compare' | 'history'; id: string }
-  | { action: 'confirm'; id: string; version: number; candidate: string; proof: string; reason: 'SOURCE_VERIFIED' }
-  | { action: 'revoke'; id: string; version: number; proof: string; reason: 'WRONG_PERSON' };
+  | { action: 'compare' | 'history' | 'card'; id: string }
+  | { action: 'confirm'; id: string; version: number; candidate: string; proof: string; commandKey: string; reason: 'SOURCE_VERIFIED' }
+  | { action: 'revoke'; id: string; version: number; proof: string; commandKey: string; reason: 'WRONG_PERSON' };
 
 type Audit = { correlation: string; result: 'denied' | 'issued'; staff?: string; action?: Command['action']; station: string };
-type Binding = {
+export type Binding = {
   tenant: string;
   station: string;
   cupStation: string;
@@ -24,17 +26,27 @@ const isId = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9
 function valid(command: Command): boolean {
   const keys = Object.keys(command).sort().join(',');
   switch (command.action) {
+    case 'search':
+      return Object.keys(command).every(key => ['action', 'query', 'after', 'kind', 'provider'].includes(key)) &&
+        typeof command.query === 'string' && command.query.length <= 120 && !/\p{Cc}/u.test(command.query) &&
+        (command.after === undefined || isId(command.after)) &&
+        (command.kind === undefined || ['GUEST', 'LINKED', 'REVIEW', 'REVOKED'].includes(command.kind)) &&
+        (command.provider === undefined || ['VIVA', 'LUNDA'].includes(command.provider));
+    case 'events':
+      return isId(command.id) && (keys === 'action,id' || (keys === 'action,after,id' &&
+        typeof command.after === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(command.after)));
     case 'queue':
       return keys === 'action' || (keys === 'action,after' && isId(command.after ?? ''));
     case 'compare':
+    case 'card':
     case 'history':
       return keys === 'action,id' && isId(command.id);
     case 'confirm':
     case 'revoke':
-      return isId(command.id) && isId(command.proof) && Number.isSafeInteger(command.version) &&
+      return isId(command.id) && isId(command.proof) && isId(command.commandKey) && Number.isSafeInteger(command.version) &&
         command.version > 0 && (command.action === 'confirm'
-          ? keys === 'action,candidate,id,proof,reason,version' && isId(command.candidate) && command.reason === 'SOURCE_VERIFIED'
-          : keys === 'action,id,proof,reason,version' && command.reason === 'WRONG_PERSON');
+          ? keys === 'action,candidate,commandKey,id,proof,reason,version' && isId(command.candidate) && command.reason === 'SOURCE_VERIFIED'
+          : keys === 'action,commandKey,id,proof,reason,version' && command.reason === 'WRONG_PERSON');
     default:
       return false;
   }

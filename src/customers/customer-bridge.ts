@@ -1,0 +1,118 @@
+import { createPrivateKey } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
+import { connect } from 'node:tls';
+import type { Binding, Command } from './customer-delegation';
+
+export interface Bridge {
+  tenant: string;
+  station: string;
+  cupStation: string;
+  origin: string;
+  host: string;
+  port: number;
+  serverName: string;
+  peer: string;
+  ca: string;
+  cert: string;
+  key: string;
+  signingKey: string;
+  grants: Array<{ userId: string; actions: Command['action'][] }>;
+}
+
+const id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+export async function customerBridge(): Promise<Bridge | undefined> {
+  const path = process.env.CUSTOMER_BRIDGE_FILE;
+  if (!path) return;
+  try {
+    const file = await stat(path);
+    if (!isAbsolute(path) || !file.isFile() || (file.mode & 0o077) || file.size > 262144) throw new Error();
+    const config: Bridge = JSON.parse(await readFile(path, 'utf8'));
+    const origin = new URL(config.origin);
+    if (origin.origin !== config.origin ||
+        (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(origin.hostname))) ||
+        !id.test(config.tenant) || !id.test(config.station) || !/^[A-Za-z0-9_-]{1,80}$/.test(config.cupStation) ||
+        !Number.isInteger(config.port) || config.port < 1 || config.port > 65535 ||
+        !/^[a-f0-9]{64}$/.test(config.peer) ||
+        [config.ca, config.cert, config.key, config.signingKey, config.host, config.serverName].some(s => typeof s !== 'string' || !s) ||
+        !Array.isArray(config.grants) || config.grants.some(g => !g.userId || !Array.isArray(g.actions))) throw new Error();
+    return config;
+  } catch {
+    throw new Error('CUSTOMER_BRIDGE_UNAVAILABLE');
+  }
+}
+
+export function canRun(config: Bridge, userId: string, action: Command['action']): boolean {
+  return config.grants.some(entry => entry.userId === userId && entry.actions.includes(action));
+}
+
+export function bindCustomerBridge(config: Bridge, audit: Binding['audit']): Binding {
+  return {
+    tenant: config.tenant, station: config.station, cupStation: config.cupStation,
+    key: createPrivateKey(config.signingKey), audit,
+    permits: async scope => {
+      // Re-read policy on every challenge. Any change to the trusted endpoint invalidates this call.
+      const current = await customerBridge();
+      return !!current && current.tenant === scope.tenant && current.station === scope.station &&
+        current.cupStation === scope.cupStation && current.peer === config.peer &&
+        current.origin === config.origin && current.signingKey === config.signingKey &&
+        canRun(current, scope.userId, scope.action);
+    }
+  };
+}
+
+type Reply = { ok: true; data: unknown } | { ok: false };
+export async function exchangeCustomerCommand(
+  config: Bridge, signed: string, stillCurrent: (value: string) => Promise<boolean>
+): Promise<Reply> {
+  const socket = connect({
+    host: config.host, port: config.port, servername: config.serverName,
+    key: config.key, ca: config.ca, cert: config.cert, minVersion: 'TLSv1.3', rejectUnauthorized: true
+  });
+  const timer = setTimeout(() => socket.destroy(), 12000);
+  try {
+    socket.setEncoding('utf8');
+    socket.once('secureConnect', () => {
+      if (!socket.authorized || socket.getPeerCertificate().fingerprint256.replaceAll(':', '').toLowerCase() !== config.peer) {
+        socket.destroy();
+        return;
+      }
+      socket.write(JSON.stringify(signed) + '\n');
+    });
+    return await readCustomerReply(socket, line => socket.write(line), signed, stillCurrent);
+  } finally {
+    clearTimeout(timer);
+    socket.destroy();
+  }
+}
+
+export async function readCustomerReply(
+  frames: AsyncIterable<unknown>, send: (line: string) => void, signed: string,
+  stillCurrent: (value: string) => Promise<boolean>
+): Promise<Reply> {
+  let pending = '';
+  const checks = new Set<string>();
+  for await (const chunk of frames) {
+    pending += String(chunk);
+    if (pending.length > 131072) break;
+    while (pending.includes('\n')) {
+      const end = pending.indexOf('\n');
+      const message = JSON.parse(pending.slice(0, end));
+      pending = pending.slice(end + 1);
+      if (typeof message?.check === 'string' && id.test(message.check) && checks.size < 2 && !checks.has(message.check)) {
+        const current = await stillCurrent(signed);
+        send(JSON.stringify({ challenge: message.check, current }) + '\n');
+        if (!current) return { ok: false };
+        checks.add(message.check);
+      } else if (message?.result?.ok === false) {
+        return { ok: false };
+      } else if (message?.result?.ok === true && checks.size === 2 && Object.prototype.hasOwnProperty.call(message.result, 'data')) {
+        return { ok: true, data: message.result.data };
+      } else {
+        throw new Error('CUSTOMER_BRIDGE_INVALID_REPLY');
+      }
+    }
+  }
+  throw new Error('CUSTOMER_BRIDGE_CLOSED');
+}

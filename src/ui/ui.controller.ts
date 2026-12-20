@@ -1,3 +1,4 @@
+import { canRun, customerBridge } from '../customers/customer-bridge';
 import { Controller, Get, Logger, Query, Req, Res } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { existsSync, readFileSync } from 'node:fs';
@@ -403,6 +404,13 @@ export class UiController {
           return undefined;
         })
       : undefined;
+    const customerConfig = authContext.user ? await customerBridge().catch(() => undefined) : undefined;
+    const customerStaff = customerConfig
+      ? await this.authService.resolveCustomerStaff(request).catch(() => undefined)
+      : undefined;
+    const customerStation = customerConfig && customerStaff?.roleIds?.length &&
+      customerStaff.stationIds.includes(customerConfig.cupStation) &&
+      canRun(customerConfig, customerStaff.id, 'search') ? customerConfig.cupStation : undefined;
     const giftAccess = giftCatalogAccess(giftUser);
     const giftOperations = giftUser ? giftCertificateAccess(giftUser) : undefined;
     const hasGiftAccess =
@@ -416,6 +424,10 @@ export class UiController {
       roleIds: authContext.user?.roleIds || roles,
       permissions: authContext.user ? authContext.user.permissions || [] : undefined,
       permissionStationScopes: authContext.user?.permissionStationScopes,
+      customerStation,
+      customerActions: customerConfig && customerStation && customerStaff
+        ? customerConfig.grants.filter(g => g.userId === customerStaff.id).flatMap(g => g.actions)
+        : undefined,
       stationIds,
       connectorRoutes,
       title: query.title?.trim() || 'ЦУП Дворотека',
@@ -541,6 +553,7 @@ export class UiController {
     <script>
       window.__PHAB_ADMIN_CONFIG__ = ${configJson};
     </script>
+    ${customerStation ? '<script src="/api/client-script/customers.js"></script>' : ''}
     <script src="/api/client-script/admin-panel.js"></script>
     <script src="/api/client-script/scheduling-admin.js"></script>
     <script src="/api/client-script/gift-certificates-admin.js"></script>
