@@ -41,11 +41,11 @@ class Element {
 }
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
-async function start(actions, response, options = {}) {
+async function start(actions, response, options = {}, clock = Date) {
   const window = { addEventListener() {}, removeEventListener() {} };
   runInNewContext(source, {
     window, document: { createElement: tag => new Element(tag) }, Option: Element,
-    AbortController, setTimeout, clearTimeout
+    AbortController, setTimeout, clearTimeout, Date: clock
   });
   const commands = [];
   const host = new Element();
@@ -201,6 +201,41 @@ test('приватные разделы не следуют из одной ка
   assert.match(article.text, /Записей пока нет/);
   await click('Профиль');
   assert.equal(article.find('Сохранить профиль'), undefined);
+});
+
+test('пилот закрывает истёкший экран до запроса и скрывает обращения в режиме чтения', async () => {
+  const options = { dialogs: async () => [] };
+  for (const pilot of [undefined, { mode: 'STOP', until: Date.now() + 60000 }, { mode: 'READ', until: Date.now() - 1 }]) {
+    const view = await start(['directoryOnly'], () => card, { ...options, pilot });
+    assert.equal(view.commands.length, 0);
+    assert.match(view.grid.text, /Нет доступа/);
+    view.api.destroy();
+  }
+  for (const mode of ['READ', 'SUPPORT']) {
+    const view = await start(['directoryOnly'], () => card, { ...options, pilot: { mode, until: Date.now() + 60000 } });
+    try {
+      assert.equal(view.commands.length, 1);
+      assert.equal(!!view.article.find('Обращения'), mode === 'SUPPORT');
+    } finally { view.api.destroy(); }
+  }
+});
+
+test('поздний ответ по обращениям очищает карточку даже при остановленном таймере вкладки', async () => {
+  let now = Date.now(), resolve, active;
+  class Clock extends Date { static now() { return now; } }
+  const view = await start(['directoryOnly'], () => card, {
+    pilot: { mode: 'SUPPORT', until: now + 60000 },
+    dialogs: (_id, _row, current) => { active = current; return new Promise(done => { resolve = done; }); }
+  }, Clock);
+  try {
+    await view.click('Обращения');
+    now += 60000;
+    resolve([{ connector: 'PRIVATE' }]);
+    await settle();
+    assert.equal(active(), false);
+    assert.equal(view.article.text, '');
+    assert.match(view.grid.text, /Нет доступа/);
+  } finally { view.api.destroy(); }
 });
 
 test('отзыв доступа к переписке очищает карточку и результаты', async () => {

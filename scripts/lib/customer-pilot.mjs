@@ -122,6 +122,8 @@ function integrity(index, scope, issue) {
   };
   const blockCount = countBy(blocks, 'booking');
   for (const b of blocks) {
+    // A cancelled local booking is not proof its partner block was released.
+    if (scope.pools.some(p => p.seller === 'LUNDA' && overlap(p, b))) issue('blocks', 'PARTNER_POOL_OVERLAP');
     const own = byBooking.get(b.booking);
     if (!own || b.state !== 'MATCHED' || b.expires <= scope.asOf ||
       ['court', 'start', 'end'].some(k => own[k] !== b[k])) issue('blocks', 'UNPROVEN_BLOCK');
@@ -209,7 +211,7 @@ const gates = {
   LUNDA_FINANCE: { need: ['clients', 'guests', 'bookings', 'statements'], proof: ['GUEST', 'CURRENCY_UNIT', 'EXTERNAL_SNAPSHOT'] },
   PADLHUB_SALE: { need: ['clients', 'bookings', 'blocks', 'captures', 'refunds', 'events', 'queue'],
     proof: [...sale, 'LK_FLOW', 'BLOCK_EXCLUSIVE', 'LOST_BLOCK_REPLY', 'EXPLICIT_CANCEL', 'NO_MOVE'] },
-  LUNDA_SALE: { need: ['clients', 'guests', 'bookings', 'statements', 'events', 'queue'],
+  LUNDA_SALE: { need: ['clients', 'guests', 'bookings', 'blocks', 'statements', 'events', 'queue'],
     proof: [...sale, 'LUNDA_FLOW', 'GUEST', 'CURSOR_TIES', 'OVERLAP_RESCAN'] },
   LAST_VISIT: { need: ['clients', 'contracts', 'balances', 'bookings', 'blocks', 'events', 'queue'],
     proof: ['SUBSCRIBER', 'NETWORK_RESERVE', 'LAST_VISIT_RACE', 'VISIT_EXPIRY', 'RELEASE_VISIT',

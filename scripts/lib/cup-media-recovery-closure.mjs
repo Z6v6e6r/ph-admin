@@ -60,6 +60,8 @@ export const MEDIA_SCHEDULE_MARKETING_CANDIDATE_SDK_SHA256 = '7cd41f7c16fe29dcdc
 // CL-02 adds a local opt-in tab. The separately loaded preview is absent from the served SDK.
 export const MEDIA_CUSTOMER_PREVIEW_CANDIDATE_SDK_SHA256 = 'e262b7740bf84961433c435165cea26f9599fb1e0ae0e8758191d648f559820f';
 // CL-01/02 scoped customer console. The historical recovery SDK remains pinned.
+// Pass only the pilot mode and expiry to the customer panel. Keep recovery pinned.
+export const MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256 = 'bbfb97c0bae72d4efddc32854eea330c4ded313d2ebbbcc9b4a93e64abb636ef';
 export const MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256 = '53550580f0eab565216d10ab4dfd71013c7f4f4ddc2cf0de92e090a017fd59f9';
 export const MEDIA_CUSTOMER_TEAM_CANDIDATE_SDK_SHA256 = '87dc3706ac4292b5d5523fa57c1886a943a27370e956eeb949611093bf421850';
 export const MEDIA_CUSTOMER_JOURNEY_CANDIDATE_SDK_SHA256 = 'e044553481dbe408bfdf0d59efe43b6b3f777939cdb0320279d283a0b89ca989';
@@ -95,7 +97,8 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
       MEDIA_CUSTOMER_OVERVIEW_CANDIDATE_SDK_SHA256,
       MEDIA_CUSTOMER_JOURNEY_CANDIDATE_SDK_SHA256,
       MEDIA_CUSTOMER_TEAM_CANDIDATE_SDK_SHA256,
-      MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256
+      MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256,
+      MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256
     ].includes(candidateSha256), 'Unreviewed candidate SDK drift');
     return;
   }

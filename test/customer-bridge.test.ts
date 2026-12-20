@@ -167,6 +167,26 @@ async function main() {
     const indexed = { ...config, grants: [{ userId: staff.id, actions: ['card', 'search'] }], dialogSources: [link] };
     await writeFile(path, JSON.stringify(indexed));
     assert.equal(await decorate(), link.sourceId);
+    try {
+      process.env.CUSTOMER_PILOT_RUN = runId;
+      const mode = (mode: string) => writeFile(path, JSON.stringify({
+        ...indexed, pilot: { ...pilot, mode, staff: [staff.id], until: Date.now() + 60000 }
+      }));
+      for (const change of ['STOP', 'READ', 'removeLink']) {
+        await mode('SUPPORT');
+        assert.equal(await decorate(), link.sourceId);
+        const rows = await withDialogSources([dialog], staff, request, { resolveCustomerStaff: async () => {
+          if (change === 'removeLink') await writeFile(path, JSON.stringify({ ...indexed, dialogSources: [], pilot }));
+          else await mode(change);
+          return staff;
+        } }, () => true);
+        assert.equal(rows[0]?.customerSourceId, undefined, change);
+      }
+    } finally {
+      if (prior === undefined) delete process.env.CUSTOMER_PILOT_RUN;
+      else process.env.CUSTOMER_PILOT_RUN = prior;
+      await writeFile(path, JSON.stringify(indexed));
+    }
     assert.equal(await decorate({ ...staff, id: 'other' }), undefined);
     assert.equal(await decorate({ ...staff, authSource: 'headers' }), undefined);
     assert.equal(await decorate({ ...staff, connectorRoutes: ['TG_BOT'] }), undefined);

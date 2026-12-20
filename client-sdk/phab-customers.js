@@ -454,6 +454,10 @@
     const { station, onReturn, initialId } = options;
     if (!enabled(station, options.actions)) return null;
     const actions = new Set(options.actions);
+    const restricted = actions.has('directoryOnly');
+    const pilot = options.pilot;
+    const expired = () => restricted && (!['READ', 'SUPPORT'].includes(pilot?.mode) ||
+      !Number.isSafeInteger(pilot.until) || Date.now() >= pilot.until);
     if (initialId != null && (!sourceId(initialId) || !actions.has('card'))) return null;
     const fetcher = options.fetch || window.fetch.bind(window);
     const container = node('div');
@@ -541,6 +545,20 @@
     let page = 0;
     let cursors = [null];
     let searchTimer;
+    let expiryTimer;
+
+    // Local cleanup only. Each command still needs the live server grant.
+    function checkExpiry() {
+      if (!restricted || destroyed || blocked) return;
+      clearTimeout(expiryTimer);
+      if (expired()) return lock();
+      expiryTimer = setTimeout(checkExpiry, Math.min(2147483647, pilot.until - Date.now()));
+    }
+
+    function stopExpiry() {
+      clearTimeout(expiryTimer);
+      window.removeEventListener('focus', checkExpiry);
+    }
 
     function clearPending() {
       clearTimeout(searchTimer);
@@ -549,6 +567,7 @@
     }
 
     function lock() {
+      stopExpiry();
       clearPending();
       blocked = true;
       selected = null;
@@ -556,6 +575,7 @@
       cursors = [];
       results.replaceChildren();
       article.replaceChildren();
+      grid.inert = false;
       grid.className = 'locked';
       grid.replaceChildren(notice('Нет доступа к разделу или объекту. Проверьте станцию и права сотрудника.', true));
     }
@@ -565,7 +585,7 @@
       if (destroyed || blocked || writing || uncertain) return;
       if (!section) clearPending();
       else requests.get(section)?.abort();
-      if (!actions.has(command.action)) return lock();
+      if (expired() || !actions.has(command.action)) return lock();
       const controller = new AbortController();
       requests.set(section, controller);
       const timer = setTimeout(() => controller.abort(), 15000);
@@ -584,7 +604,7 @@
       requests.delete(section);
       writing = false;
       grid.inert = false;
-      if (error === denied) return lock();
+      if (expired() || error === denied) return lock();
       try {
         if (error || controller.signal.aborted) throw new Error();
         success(result);
@@ -1746,7 +1766,11 @@
     async function cases(section, c) {
       const area = node('div', null, 'stack');
       section.replaceChildren(area);
-      const active = () => area.isConnected && !destroyed && !blocked && selected?.id === c.id;
+      const active = () => {
+        if (!destroyed && !blocked && expired()) lock();
+        return area.isConnected && !destroyed && !blocked && selected?.id === c.id;
+      };
+      if (!active()) return;
       const failed = error => {
         if (!active()) return;
         if (error?.status === 401 || error?.status === 403) lock();
@@ -2057,7 +2081,8 @@
         for (const [action, title] of Object.entries(sections)) {
           if (actions.has(action)) tab(title, () => journey(section, c.userId, action, go));
         }
-        if (typeof options.dialogs === 'function') tab('Обращения', () => cases(section, c));
+        if (typeof options.dialogs === 'function' && (!restricted || pilot.mode === 'SUPPORT'))
+          tab('Обращения', () => cases(section, c));
         for (const [action, title] of Object.entries({ notes: 'Заметки', tasks: 'Задачи', preferences: 'Профиль' })) {
           if (actions.has(action)) tab(title, () => team(section, c, action));
         }
@@ -2132,6 +2157,7 @@
 
     function destroy() {
       destroyed = true;
+      stopExpiry();
       clearPending();
       window.removeEventListener('pagehide', lock);
       container.remove();
@@ -2162,6 +2188,10 @@
       }
     });
     window.addEventListener('pagehide', lock, { once: true });
+    if (restricted) {
+      window.addEventListener('focus', checkExpiry);
+      checkExpiry();
+    }
     if (initialId) open(initialId, false, options.initialEvent);
     else loadPage();
     return { reload, open: id => open(id), busy: () => (writing || uncertain) && !blocked, destroy };

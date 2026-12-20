@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { Request } from 'express';
 import type { AuthService } from '../auth/auth.service';
 import { getStationScopeForPermission, hasAdminPermission } from '../common/rbac/permissions';
@@ -28,6 +29,8 @@ export async function withDialogSources(rows: DialogRow[], user: RequestUser, re
     const config = await customerBridge();
     if (!config || (config.pilot && config.pilot.mode !== 'SUPPORT') || !Array.isArray(config.dialogSources) || !config.dialogSources.length) return clean;
     const staff = await auth.resolveCustomerStaff(request);
+    // Grants and links can change while the session store resolves the employee.
+    if (!isDeepStrictEqual(config, await customerBridge())) return clean;
     if (!staff?.roleIds?.length || staff.authSource !== 'token' || staff.storedRightsConfirmed === false || staff.id !== user.id ||
         !hasAdminPermission(staff.permissions, 'dialogs:read') ||
         !staff.stationIds.includes(config.cupStation) || !canRun(config, staff.id, 'search') ||

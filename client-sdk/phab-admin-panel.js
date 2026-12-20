@@ -43118,6 +43118,7 @@
           customers = dom.customerConsole.mount(dom.customersSection, {
             station: cfg.customerStation,
             actions: cfg.customerActions,
+            pilot: cfg.customerPilot,
             dialogs: canAccessDialogs(cfg) ? customerDialogs : undefined,
             openLevels: canOpenCustomerLevels() ? openCustomerLevels : undefined,
             onReturn: customerOrigin && customerOrigin.onReturn,

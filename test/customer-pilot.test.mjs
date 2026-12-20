@@ -134,6 +134,38 @@ test('CL-09.3 Adjacent intervals allowed. Overlap in either order and competing 
   }
 });
 
+test('CL-09.3 Neither seller can exclude a pending cancellation with missing or ambiguous block data', () => {
+  for (const [reason, change] of [
+    ['MISSING_SOURCE', data => { delete data.blocks; }],
+    ['GAP', data => { data.blocks.complete = false; }],
+    ['UNRESOLVED', data => { data.blocks.disputed++; }],
+    ['CONFLICT', data => { const b = data.blocks.rows[0]; data.blocks.rows.push({ ...b, end: b.end + 60000 }); }]
+  ]) {
+    const sample = fixture();
+    for (const cut of [sample.before,sample.after]) change(cut.data);
+    const r = evaluate(sample);
+    for (const f of ['PADLHUB_SALE','LUNDA_SALE']) blocked(r, f, 'blocks/' + reason);
+    assert.ok(r.candidates.includes('READ'));
+  }
+});
+
+test('CL-09.3 An unresolved cancellation inside the partner pool holds both sales, never hides the client', () => {
+  const example = fixture();
+  for (const cut of [example.before, example.after]) {
+    const stale = { ...cut.data.bookings.rows[0], id:hash('OLD'), state:'CANCELLED' };
+    stale.start = example.scope.pools[1].start;
+    stale.end = stale.start + 1800000;
+    cut.data.bookings.rows.push(stale);
+    cut.data.blocks.rows.push(row('STALE', { booking:stale.id, court:stale.court,
+      start:stale.start, end:stale.end, state:'UNKNOWN', expires:at-1 }));
+  }
+  const r = evaluate(example);
+  for (const f of ['PADLHUB_SALE','LUNDA_SALE']) blocked(r, f, 'blocks/PARTNER_POOL_OVERLAP');
+  assert.ok(r.candidates.includes('READ'));
+  for (const cut of [example.before,example.after]) cut.data.blocks.rows[1].state='CANCELLED';
+  assert.ok(evaluate(example).candidates.includes('LUNDA_SALE'));
+});
+
 test('CL-09.3 Matched block never proves the last visit. Invalid block, expiry or missing evidence holds own sale', () => {
   const f = signoff(fixture());
   f.evidence.checks.find(c => c.code === 'NETWORK_RESERVE').passed = false;
