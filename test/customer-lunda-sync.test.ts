@@ -56,9 +56,9 @@ test('offset includes placeholders; unfinished scans retain a fixed range until 
       if (path === '/v1/bookings/load') return booking;
       assert.equal(q.dateFrom, period.dateFrom);
       offsets.push(q.offset);
-      if (q.offset === '0') return { items: [booking, { ...booking, uid: 'block', placeholder: true }], hasNext: true };
+      if (q.offset === '0') return { items: [booking, { ...booking, uid: 'block', placeholder: true, status: 'NOT_PAID' }], hasNext: true };
       changed = true;
-      return { items: [], hasNext: false };
+      return { items: [{ ...booking, uid: 'block2', placeholder: true, status: 'NOT_PAID' }], hasNext: false };
     }
   });
   const a = await sync.run();
@@ -72,6 +72,35 @@ test('rejects repeated nonempty offset pages and never claims complete coverage'
   const { sync } = setup({ read: async path => path === '/v1/bookings/changes' ? idle :
     path === '/v1/bookings/load' ? booking : { hasNext: true, items: [booking] } });
   assert.equal((await sync.run()).snapshot, 'REVIEW');
+});
+
+test('snapshot rejects terminal repeats, shifted boundaries, placeholder loops and empty tails across runs', async () => {
+  const block = { ...booking, uid: 'block', placeholder: true, status: 'NOT_PAID' };
+  const b = { ...booking, uid: 'b' };
+  for (const [head, tail] of [
+    [[booking], [booking]], [[booking,b], [b,block]], [[block], [block]], [[block], []]
+  ]) {
+    const { sync } = setup({ maxPages: 1, read: async (path,q) => {
+      if (path === '/v1/bookings/changes') return idle;
+      if (path === '/v1/bookings/load') return q.uid === 'b' ? b : booking;
+      return q.offset === '0' ? { items:head, hasNext:true } : { items:tail, hasNext:false };
+    } });
+    assert.equal((await sync.run()).snapshot, 'MORE');
+    assert.equal((await sync.run()).snapshot, 'REVIEW');
+    assert.equal((await sync.run()).snapshot, 'MORE');
+  }
+});
+
+test('rejects repeated IDs in a page and paid placeholders without advancing the change cursor', async () => {
+  const block = { ...booking, placeholder:true, status:'NOT_PAID' };
+  for (const items of [[booking,booking],[block,booking],[{ ...block, status:'PAID' }],
+    [{ ...block, payedSum:1 }],[{ ...block, status:'CANCELLED', payedSum:10 }]]) {
+    let calls = 0;
+    const { sync } = setup({ read:async path => path === '/v1/bookings/load' ? booking :
+      { items,hasNext:false,nextCursor:second }, receive:async () => { calls++; throw Error(); } });
+    const report = await sync.run();
+    assert.deepEqual([report.changes,report.snapshot,calls],['REVIEW','SKIPPED',0]);
+  }
 });
 
 test('ignores neither a missing receipt nor a cursor conflict; does not advance in memory', async () => {

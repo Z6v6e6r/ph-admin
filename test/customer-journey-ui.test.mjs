@@ -41,8 +41,8 @@ class Element {
 }
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
-async function start(actions, response, options = {}, clock = Date) {
-  const window = { addEventListener() {}, removeEventListener() {} };
+async function start(actions, response, options = {}, clock = Date, BroadcastChannel) {
+  const window = { addEventListener() {}, removeEventListener() {}, BroadcastChannel };
   runInNewContext(source, {
     window, document: { createElement: tag => new Element(tag) }, Option: Element,
     AbortController, setTimeout, clearTimeout, Date: clock
@@ -216,8 +216,30 @@ test('пилот закрывает истёкший экран до запро�
     try {
       assert.equal(view.commands.length, 1);
       assert.equal(!!view.article.find('Обращения'), mode === 'SUPPORT');
+      assert.equal(/Только чтение до .*МСК.*Записи, платежи и обращения/.test(view.article.text), mode === 'READ');
     } finally { view.api.destroy(); }
   }
+});
+
+test('смена сессии ЦУП в соседней вкладке закрывает карточку и игнорирует запоздавший ответ', async () => {
+  let channel, closed = 0, release;
+  class MockChannel {
+    constructor(name) { assert.equal(name, 'phab-admin-session'); channel = this; }
+    close() { closed++; }
+  }
+  const view = await start(['directoryOnly'], () => new Promise(resolve => { release = resolve; }),
+    { pilot: { mode: 'READ', until: Date.now() + 60000 } }, Date, MockChannel);
+  try {
+    assert.equal(view.commands.length,1);
+    channel.onmessage({ data: 'changed' });
+    release(card);
+    await settle();
+    assert.equal(view.article.text, '');
+    assert.match(view.grid.text, /Нет доступа/);
+    await view.api.reload();
+    assert.equal(view.commands.length,1);
+  } finally { view.api.destroy(); }
+  assert.equal(closed,1);
 });
 
 test('поздний ответ по обращениям очищает карточку даже при остановленном таймере вкладки', async () => {

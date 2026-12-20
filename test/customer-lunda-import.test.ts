@@ -10,7 +10,7 @@ async function main() {
   const body = { ...brief, customer: { name: 'SYNTHETIC_GUEST', phone: 'synthetic-only' }, slots: [slot], currency: 'RUB',
     payedSum: 3200, payments: [{ amount: 3400 }, { amount: -200 }] };
   const after = '2026-01-03T08:02:00Z';
-  const page = { items: [brief, { ...brief, uid: 'block', placeholder: true }], hasNext: false, nextCursor: after };
+  const page = { items: [brief, { ...brief, uid: 'block', placeholder: true, status: 'NOT_PAID' }], hasNext: false, nextCursor: after };
   const calls: string[] = [];
   let details: unknown = body;
   let list: unknown = page;

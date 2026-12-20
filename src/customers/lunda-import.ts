@@ -139,13 +139,24 @@ export function createLundaPageReader(config: Binding) {
       return { idle: true as const, after };
     ensure(!before || (after && after > before));
     const orders = [];
+    const scanKeys = new Set<string>();
     let placeholders = 0;
     for (const raw of list.items) {
       const row = record(raw);
       ensure(typeof row.uid === 'string' && identifier.test(row.uid) && typeof row.placeholder === 'boolean');
       const updated = utc(row.updatedAt);
       ensure(!after || updated <= after);
-      if (row.placeholder) { placeholders++; continue; }
+      const booking = createHmac('sha256', pseudonymKey)
+        .update(JSON.stringify([tenant, station, account, row.uid])).digest('hex');
+      ensure(!scanKeys.has(booking));
+      scanKeys.add(booking);
+      if (row.placeholder) {
+        // Never skip an apparent customer payment while moving the cursor.
+        ensure((row.status === 'NOT_PAID' || row.status === 'CANCELLED') &&
+          (row.payedSum === undefined || row.payedSum === 0));
+        placeholders++;
+        continue;
+      }
       const item = await get('/v1/bookings/load', { uid: row.uid });
       ensure(item.uid === row.uid && item.placeholder === false && item.status === row.status &&
         utc(item.updatedAt) === updated && typeof item.status === 'string' &&
@@ -153,7 +164,7 @@ export function createLundaPageReader(config: Binding) {
       const slots = item.slots ?? [];
       ensure(Array.isArray(slots) && slots.length <= 24 && (item.status === 'CANCELLED' || slots.length));
       orders.push({
-        booking: createHmac('sha256', pseudonymKey).update(JSON.stringify([tenant, station, account, row.uid])).digest('hex'),
+        booking,
         updated: utc(item.updatedAt), guest: null, status: item.status,
         slots: slots.map(s => {
           const slot = record(s);
@@ -175,6 +186,6 @@ export function createLundaPageReader(config: Binding) {
       issued: Date.now(), position, orders });
     ensure(Buffer.byteLength(payload) <= 131072);
     return { idle: false as const, payload, signature: sign(null, Buffer.from(payload), signingKey).toString('base64url'),
-      placeholders, after, more: list.hasNext, offset: changes ? null : input.offset + list.items.length };
+      scanKeys, placeholders, after, more: list.hasNext, offset: changes ? null : input.offset + list.items.length };
   };
 }

@@ -43007,7 +43007,10 @@
         nextTab = 'settings';
       }
       if (!canAccessDialogs(cfg) && nextTab === 'messages') {
-        nextTab = canAccessGames(cfg) ? 'games' : canAccessTournaments(cfg) ? 'tournaments' : canAccessSettingsRoot(cfg) ? 'settings' : canAccessMarketing(cfg) ? 'marketing' : 'messages';
+        nextTab = dom.customerConsole && cfg.customerPilot ? 'customers' :
+          canAccessGames(cfg) ? 'games' : canAccessTournaments(cfg) ? 'tournaments' :
+          canAccessSettingsRoot(cfg) ? 'settings' : canAccessMarketing(cfg) ? 'marketing' :
+          dom.mobileTabSelect.options[0]?.value || 'none';
       }
       if (!canAccessGames(cfg) && nextTab === 'games') {
         nextTab = canAccessDialogs(cfg) ? 'messages' : 'tournaments';
@@ -43036,6 +43039,7 @@
       if (!canOpenSubscriptionsTab(cfg) && nextTab === 'subscriptions') {
         nextTab = 'messages';
       }
+      if (nextTab === 'messages' && !canAccessDialogs(cfg)) nextTab = dom.mobileTabSelect.options[0]?.value || 'none';
       state.activeTab = nextTab;
       dom.tabTraffic.className = 'phab-admin-tab' + (nextTab === 'traffic' ? ' phab-admin-tab-active' : '') + (canAccessTraffic(cfg) ? '' : ' phab-admin-hidden');
       var isMessages = nextTab === 'messages';
@@ -43175,6 +43179,11 @@
           throw error;
         }
       } finally {
+        try {
+          var channel = new window.BroadcastChannel('phab-admin-session');
+          channel.postMessage('changed');
+          channel.close();
+        } catch (_error) { /* Session checks remain authoritative. */ }
         scenarioPane.suspend();
         cfg.authToken = '';
         storeNotificationToken('');
@@ -44609,14 +44618,14 @@
         state.activeTab = 'marketing';
         state.marketingTab = 'notifications';
       } else if (ratingPlayer && canAccessPlayerRatings(cfg)) state.activeTab = 'playerRatings';
-      else if (initialGameId) state.activeTab = 'games';
+      else if (initialGameId && canAccessGames(cfg)) state.activeTab = 'games';
       switchTab(state.activeTab, factLink);
       setAnalyticsSubtab(state.analyticsSubtab);
       await loadSettings();
       if (ratingPlayer && state.activeTab === 'playerRatings') {
         await selectPlayerRating(ratingPlayer);
         if (ratingResult) await showRatingResult(ratingPlayer, ratingResult);
-      } else if (initialGameId) {
+      } else if (initialGameId && state.activeTab === 'games') {
         await loadGames();
         var initialGame = normalizeArray(state.games).find(function (game) { return String(game && game.id || '') === initialGameId; }) || { id: initialGameId, name: 'Игра ' + initialGameId };
         await openGameDetails(initialGame);
@@ -44633,7 +44642,15 @@
           refreshDialogsView().catch(handleError);
         }
       }, cfg.pollIntervalMs);
-      setStatus('Готово', false);
+      if (state.activeTab === 'none' && !dom.mobileTabSelect.options.length) {
+        var unavailable = document.createElement('p');
+        unavailable.setAttribute('role', 'status');
+        unavailable.style.padding = '16px';
+        unavailable.textContent = 'Нет доступных разделов. Проверьте права и время смены.';
+        dom.messagesSection.after(unavailable);
+        dom.mobileTabSelect.disabled = true;
+        setStatus(unavailable.textContent, true);
+      } else setStatus('Готово', false);
     }
 
     function destroy() {

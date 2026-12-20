@@ -40,6 +40,23 @@ test('console requires a station, stays separate from the preview and trusts onl
   assert.deepEqual(source.match(/\.innerHTML\s*=.*/g), ['.innerHTML = layout;']);
 });
 
+test('an operator without dialogs opens the pilot directly and gets no hidden chat fallback', () => {
+  const routing = panel.slice(panel.indexOf('function switchTab(nextTab, customerOrigin)'),
+    panel.indexOf('state.activeTab = nextTab;')) + 'return nextTab; }';
+  for (const [dialogs, pilot, first, expected] of [
+    [false,true,'customers','customers'],[false,false,null,'none'],
+    [false,false,'schedule','schedule'],[true,true,'messages','messages']
+  ]) {
+    const ctx = { customers:null, cfg:{ customerPilot:pilot }, canAccessDialogs:()=>dialogs,
+      dom:{ customerConsole:pilot, tabCustomers:pilot, mobileTabSelect:{options:first?[{value:first}]:[]} } };
+    for (const name of ['Games','Tournaments','Schedule','SettingsRoot','Marketing','Communities','Laboratory','PlayerRatings'])
+      ctx['canAccess'+name] = () => first === name.toLowerCase();
+    ctx.canOpenSubscriptionsTab = () => false;
+    runInNewContext(routing,ctx);
+    assert.equal(ctx.switchTab('messages'),expected);
+  }
+});
+
 test('level navigation requires station permission and clears the previously selected player', () => {
   const block = panel.slice(panel.indexOf('function canOpenCustomerLevels()'), panel.indexOf('function dialogCustomerId()'));
   let abort = 0, focus = 0, search = 0;

@@ -61,6 +61,7 @@ export const MEDIA_SCHEDULE_MARKETING_CANDIDATE_SDK_SHA256 = '7cd41f7c16fe29dcdc
 export const MEDIA_CUSTOMER_PREVIEW_CANDIDATE_SDK_SHA256 = 'e262b7740bf84961433c435165cea26f9599fb1e0ae0e8758191d648f559820f';
 // CL-01/02 scoped customer console. The historical recovery SDK remains pinned.
 // Pass only the pilot mode and expiry to the customer panel. Keep recovery pinned.
+export const MEDIA_CUSTOMER_SHIFT_CANDIDATE_SDK_SHA256 = '8d38f83308dd9926a8e5a9bb8cb01b2bfd11941988827f5fd8a9ed51f3c41d81';
 export const MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256 = 'bbfb97c0bae72d4efddc32854eea330c4ded313d2ebbbcc9b4a93e64abb636ef';
 export const MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256 = '53550580f0eab565216d10ab4dfd71013c7f4f4ddc2cf0de92e090a017fd59f9';
 export const MEDIA_CUSTOMER_TEAM_CANDIDATE_SDK_SHA256 = '87dc3706ac4292b5d5523fa57c1886a943a27370e956eeb949611093bf421850';
@@ -98,7 +99,8 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
       MEDIA_CUSTOMER_JOURNEY_CANDIDATE_SDK_SHA256,
       MEDIA_CUSTOMER_TEAM_CANDIDATE_SDK_SHA256,
       MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256,
-      MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256
+      MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256,
+      MEDIA_CUSTOMER_SHIFT_CANDIDATE_SDK_SHA256
     ].includes(candidateSha256), 'Unreviewed candidate SDK drift');
     return;
   }

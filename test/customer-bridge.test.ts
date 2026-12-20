@@ -7,7 +7,7 @@ import type { Request } from 'express';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import type { AuthService } from '../src/auth/auth.service';
 import type { AuthPersistenceService } from '../src/auth/auth-persistence.service';
-import { bindCustomerBridge, canRun, customerBridge, readCustomerReply } from '../src/customers/customer-bridge';
+import { bindCustomerBridge, canRun, customerBridge, readCustomerReply, readShiftPin } from '../src/customers/customer-bridge';
 import { lastValueFrom, of } from 'rxjs';
 import { CustomerDialogInterceptor } from '../src/customers/customer-dialog.interceptor';
 import { MessengerController } from '../src/messenger/messenger.controller';
@@ -91,9 +91,12 @@ async function main() {
     const quote = { ...grant, action: 'rights' as const, command: { action: 'rights' as const, id: randomUUID(), checkEvents: true as const } };
     const runId = randomUUID();
     const pilot = {run: runId,station:config.station,until:Date.now()+60000,mode:'READ',staff:[grant.userId]};
+    const restrictedActions = ['notes','noteAdd','noteEdit','noteErase','tasks','taskQueue','taskAdd',
+      'taskAssign','taskMove','preferences','preferenceEdit','offers','requestOwner',
+      'owner.CONTACT','owner.LEVEL','owner.CANCEL','owner.MOVE','owner.RESTORE'] as const;
     const setPilot = async (change: object) => {
       await writeFile(path, JSON.stringify({...config,pilot:{...pilot,...change},grants:[
-        {userId:grant.userId,actions:['search','card','notes','noteAdd','requestOwner','overview','facts','lunda','preferences',...launchPermissions]}
+        {userId:grant.userId,actions:['search','card','overview','facts','lunda',...new Set([...restrictedActions,...launchPermissions])]}
       ]}));
     };
     const prior = process.env.CUSTOMER_PILOT_RUN;
@@ -125,6 +128,35 @@ async function main() {
         await setPilot(change);
         await assert.rejects(customerBridge(),/UNAVAILABLE/);
       }
+      const shift = { ...pilot, from:Date.now()-1000, staff:[grant.userId,'manager'] };
+      const pin = () => readShiftPin({ ...config, ...shift });
+      process.env.CUSTOMER_PILOT_RUN = pin();
+      await setPilot(shift);
+      const during = (await customerBridge())!;
+      assert.equal(canRun(during,grant.userId,'card'),true);
+      assert.equal(canRun(during,'manager','card'),false); // roster alone is not a grant
+      for (const action of restrictedActions) assert.equal(canRun(during,grant.userId,action),false,action);
+      const pinnedRead = bindCustomerBridge(during,async()=>undefined);
+      assert.equal(await pinnedRead.permits(readCard),true);
+      await setPilot({...shift,mode:'STOP'});
+      assert.equal(await pinnedRead.permits(readCard),false);
+      for (const change of [{mode:'SUPPORT'}, {staff:[...shift.staff,'other']}, {from:shift.from-1},
+        {until:shift.until+1}, {run:randomUUID()}, {from:undefined}]) {
+        await setPilot({...shift,...change});
+        await assert.rejects(customerBridge(),/UNAVAILABLE/);
+      }
+      for (const change of [{station:randomUUID()},{tenant:randomUUID()},{cupStation:'other'},{origin:'https://other.invalid'}]) {
+        await writeFile(path, JSON.stringify({...config,...change,pilot:{...shift,station:change.station ?? config.station}}));
+        await assert.rejects(customerBridge(),/UNAVAILABLE/);
+      }
+      for (const change of [{from:Date.now()+30000}, {from:Date.now()-30000,until:Date.now()-1}]) {
+        process.env.CUSTOMER_PILOT_RUN = readShiftPin({...config,...shift,...change});
+        await setPilot({...shift,...change});
+        assert.equal(canRun((await customerBridge())!,grant.userId,'search'),false);
+      }
+      process.env.CUSTOMER_PILOT_RUN = runId;
+      await setPilot(shift);
+      await assert.rejects(customerBridge(),/UNAVAILABLE/);
     } finally {
       if (prior === undefined) delete process.env.CUSTOMER_PILOT_RUN;
       else process.env.CUSTOMER_PILOT_RUN = prior;

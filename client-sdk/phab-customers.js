@@ -546,6 +546,7 @@
     let cursors = [null];
     let searchTimer;
     let expiryTimer;
+    let sessionChannel;
 
     // Local cleanup only. Each command still needs the live server grant.
     function checkExpiry() {
@@ -556,8 +557,13 @@
     }
 
     function stopExpiry() {
+      if (sessionChannel) {
+        sessionChannel.close();
+        sessionChannel = null;
+      }
       clearTimeout(expiryTimer);
       window.removeEventListener('focus', checkExpiry);
+      window.removeEventListener('blur', lock);
     }
 
     function clearPending() {
@@ -806,6 +812,11 @@
       const identity = node('div', null, 'sheet');
       identity.append(detail('ID клиента', c.userId || 'Связь не подтверждена'), detail('ID источника', c.id),
         detail('Изменение связи', time(c.updatedAt)), detail('Карточка получена', receivedAt));
+      if (restricted && pilot?.mode === 'READ') {
+        section.replaceChildren(notice('Только чтение до ' + time(new Date(pilot.until).toISOString()) +
+          '. Доступны поиск и карточка. Записи, платежи и обращения в этом режиме не показаны.'), identity);
+        return;
+      }
       section.replaceChildren(identity);
       if (c.state === 'REVIEW' && actions.has('compare')) section.append(notice('Проверьте кандидатов во вкладке «Связь».', true));
       if (!c.userId || !(actions.has('overview') || actions.has('facts'))) return;
@@ -2190,6 +2201,15 @@
     });
     window.addEventListener('pagehide', lock, { once: true });
     if (restricted) {
+      try {
+        sessionChannel = new window.BroadcastChannel('phab-admin-session');
+        sessionChannel.onmessage = event => {
+          if (event.data === 'changed' && !destroyed && !blocked) lock();
+        };
+      } catch {
+        // If cross-tab notifications are unavailable, never leave an unattended card visible.
+        window.addEventListener('blur', lock, { once: true });
+      }
       window.addEventListener('focus', checkExpiry);
       checkExpiry();
     }

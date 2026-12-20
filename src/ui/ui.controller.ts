@@ -343,6 +343,11 @@ export class UiController {
               // ignore localStorage errors
             }
 
+            try {
+              var channel = new window.BroadcastChannel('phab-admin-session');
+              channel.postMessage('changed');
+              channel.close();
+            } catch (_error) { /* No session data in cross-tab notifications. */ }
             window.location.href = loginTarget();
           } catch (error) {
             var message = error && error.message ? error.message : 'Ошибка авторизации';

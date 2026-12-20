@@ -51,7 +51,7 @@ export function createLundaSync(config: LundaSyncConfig) {
   let started = false;
   let nextSnapshot = 0;
   let pending: (Window & { offset: number }) | undefined;
-  let previousPage: string | undefined;
+  const seen = new Set<string>();
 
   // Racing the deadline also bounds an adapter that ignores cancellation. A timed-out
   // delivery may have committed; the next attempt always starts at the durable cursor.
@@ -139,18 +139,21 @@ export function createLundaSync(config: LundaSyncConfig) {
       if (snapshot && !pending) {
         const { dateFrom, dateTo } = window();
         pending = { dateFrom, dateTo, offset: 0 };
-        previousPage = undefined;
+        seen.clear();
       }
       let position = snapshot ? null : await cursor();
       for (let i = 0; i < budget; i++) {
         const page = await load(snapshot ? pending! : { cursor: position });
         if (page.idle) return 'COMPLETE';
-        if (snapshot && page.more) {
-          // A provider ignoring offset must not keep this scan alive indefinitely.
-          // Placeholder-only pages intentionally share a receipt and cannot be compared.
-          const { page: key, orders } = JSON.parse(page.payload);
-          if (orders.length && previousPage === key) throw new SyncFailure('REVIEW');
-          previousPage = orders.length ? key : undefined;
+        if (snapshot) {
+          // Keep the entire offset window, including technical blocks, across runs.
+          // A repeated boundary or an empty advertised tail cannot certify coverage.
+          if ((seen.size && !page.scanKeys.size) || seen.size + page.scanKeys.size > 10000)
+            throw new SyncFailure('REVIEW');
+          for (const key of page.scanKeys) {
+            if (seen.has(key)) throw new SyncFailure('REVIEW');
+            seen.add(key);
+          }
         }
         const receipt = await deliver(page.payload, page.signature);
         result.pages++;
@@ -160,7 +163,7 @@ export function createLundaSync(config: LundaSyncConfig) {
         result.stale += receipt.stale;
         result.placeholders += page.placeholders;
         if (snapshot) {
-          if (!page.more) pending = undefined;
+          if (!page.more) { pending = undefined; seen.clear(); }
           else if (pending && page.offset !== null && page.offset > pending.offset) pending.offset = page.offset;
           else throw new SyncFailure('REVIEW');
         } else {
@@ -171,7 +174,7 @@ export function createLundaSync(config: LundaSyncConfig) {
       }
       return 'MORE';
     } catch (error) {
-      if (snapshot) pending = undefined;
+      if (snapshot) { pending = undefined; seen.clear(); }
       if (lifetime.signal.aborted) return 'STOPPED';
       if (error instanceof SyncFailure) return error.code;
       if (readFailure) return readFailure;
