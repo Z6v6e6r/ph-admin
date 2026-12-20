@@ -48,6 +48,7 @@ export async function settleResidency7291(input: {
   bookingDispatchReviewEnabled?: boolean;
   bookingDispatchReviewOnly?: boolean;
   expectedAmountMinor?: number;
+  confirmCopay?: (amountMinor: number) => Promise<boolean>;
 }): Promise<Result> {
   const { command, provider, attempts, quota, visitsNow, expectedAmountMinor } = input;
   const _id = attemptId(command.tenantId, command.clientId, command.requestOperationId);
@@ -135,6 +136,10 @@ export async function settleResidency7291(input: {
   }
   if (amountMinor === undefined) return pending;
   const included = amountMinor === 0;
+  // Old attempts can outlive the paid quote. Do not start a new effect or
+  // reveal a payable link once the original free visit has been returned.
+  const quotedAmount = amountMinor;
+  const priceStillValid = async () => included || await input.confirmCopay?.(quotedAmount) === true;
   const releaseRefused = async () => {
     if (!await input.releaseAdmissionBeforeDispatch?.() || !included) return;
     const evidenceRef = '7291-authoritative-admission-refusal';
@@ -174,7 +179,8 @@ export async function settleResidency7291(input: {
     if (isAuthoritativeAdmissionRefusal(failure)) await refuseWithoutDispatch(stage);
   };
   if (stage === 'ADMISSION_PREPARED') {
-    if (!canDispatch || !dispatchDeadlineOpen() || !await advance(stage, 'ADMISSION_DISPATCHED')) return pending;
+    if (!canDispatch || !dispatchDeadlineOpen() || !await priceStillValid()
+      || !dispatchDeadlineOpen() || !await advance(stage, 'ADMISSION_DISPATCHED')) return pending;
     try {
       await input.formAdmission();
     } catch (failure) {
@@ -218,6 +224,7 @@ export async function settleResidency7291(input: {
         return await refuseWithoutDispatch(stage) ? { state: 'ADMISSION_REFUSED' } : pending;
       }
     }
+    if (!await priceStillValid() || !dispatchDeadlineOpen()) return pending;
     try {
       if (!await input.claimAdmissionDispatch()) return pending;
     } catch (failure) {
@@ -261,7 +268,7 @@ export async function settleResidency7291(input: {
       exerciseId: command.target.exerciseId, bookingId: originalBookingId }).catch(() => undefined);
     if (!booking || !matchesActiveBooking(command, originalBookingId, booking)
       || booking.settled !== false || booking.transactionId != null
-      || !await input.canContinueDispatch() || !dispatchDeadlineOpen()) return pending;
+      || !await priceStillValid() || !await input.canContinueDispatch() || !dispatchDeadlineOpen()) return pending;
     // The zero path claims its original booking only after the Viva preflight.
     // Once the checkout CAS wins, even a lost HTTP response is reconciliation only.
     const residencyZeroDispatch = included ? zeroDispatch('PAYMENT_DISPATCHED', originalBookingId) : undefined;
@@ -270,6 +277,7 @@ export async function settleResidency7291(input: {
       studioId: command.target.studioId, bookingIds: [originalBookingId], paymentMethod: included ? 'NO_PAYMENT' : 'SMS',
       amountMinor, baseAmountMinor: command.target.basePriceMinor, discountAmountMinor: command.target.basePriceMinor - amountMinor,
       discountReason, productId: VIVA_RESIDENT_DAY_SERVICE, exactResidencyService: true,
+      ...(included && { verifiedResidencyBooking: booking }),
       residencyZeroDispatch, dispatchBeforeMs: input.dispatchDeadlineMs,
       beforeResidencyDispatch: input.beforeProviderDispatch }).catch(() => undefined);
     if (!checkout?.transactionId) return pending;
@@ -315,8 +323,8 @@ export async function settleResidency7291(input: {
       && (cardStatus === 'PENDING' || (transaction.status === 'WAITING' && cardStatus === 'NEW'));
     const alreadySettled = booking.settled === true
       || (record(booking.bookingSettlement) && booking.bookingSettlement.status === 'PAID');
-    return paymentUrl && activeCard && Date.parse(transaction.paymentDueDate) > Date.now()
-      && !alreadySettled
+    return paymentUrl && activeCard && !alreadySettled && await priceStillValid()
+      && Date.parse(transaction.paymentDueDate) > Date.now()
       ? { state: 'PAYMENT_REQUIRED', ...receipt, paymentUrl } : pending;
   }
   if (observed.transaction.status === 'WAITING' && stage === 'PAYMENT_LINKED' && canDispatch

@@ -101,7 +101,7 @@ function fixture(stage: Residency7291Attempt['stage'] = 'PREPARED') {
   };
   const run = (bookingDispatchReviewEnabled: boolean, newDispatchEnabled = true, bookingDispatchReviewOnly = false) => settleResidency7291({
     command, phone: ['+7', '0000000000'].join(''), visitsNow: 30, newDispatchEnabled, bookingDispatchReviewEnabled,
-    bookingDispatchReviewOnly,
+    bookingDispatchReviewOnly, confirmCopay: async amount => amount === 79000,
     provider: mockProvider as unknown as Input['provider'],
     attempts: attempts as unknown as Input['attempts'],
     quota: { mayStart: async () => true, readRecordedBookingAck: async () => undefined } as unknown as Input['quota'],
