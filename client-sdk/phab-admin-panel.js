@@ -16,6 +16,7 @@
     authHeaders: {},
     authToken: '',
     cookieAuthOnly: false,
+    customerPreview: false,
     playerRatingAdminEnabled: false,
     subscriptionAdminEnabled: false,
     subscriptionTestRuntimeEnabled: false,
@@ -10461,6 +10462,20 @@
     });
 
     var content = document.createElement('div');
+    // Offline CL-02 preview. This module is never fetched by the panel.
+    var tabCustomers = null;
+    var customersSection = null;
+    if (cfg.customerPreview === true && window.PHABCustomersPreview &&
+        window.PHABCustomersPreview.enabled(cfg.customerPreview)) {
+      tabCustomers = document.createElement('button');
+      tabCustomers.type = 'button';
+      tabCustomers.className = 'phab-admin-tab';
+      tabCustomers.textContent = 'Клиенты';
+      tabs.insertBefore(tabCustomers, tabSchedule);
+      customersSection = document.createElement('div');
+      customersSection.className = 'phab-admin-hidden';
+      content.appendChild(customersSection);
+    }
     content.className = 'phab-admin-content';
     root.appendChild(content);
 
@@ -14424,6 +14439,8 @@
       tabMessages: tabMessages,
       tabGames: tabGames,
       tabSchedule: tabSchedule,
+      tabCustomers: tabCustomers,
+      customersSection: customersSection,
       tabPlayerRatings: tabPlayerRatings,
       tabTraffic: tabTraffic,
       trafficSection: trafficSection,
@@ -16142,6 +16159,7 @@
 
     var root = createRoot(cfg);
     var dom = createLayout(root, cfg);
+    var customersPreview = null;
     var api = createApi(cfg);
     var trafficPane = createTrafficPane(dom.trafficSection, api, cfg);
     var notificationApi = cfg.notificationApiBaseUrl ? createNotificationAdminApi(cfg) : null;
@@ -18363,6 +18381,7 @@
         !hasPlayerRatingPermission(cfg, 'audit:read') || !hasPlayerRatingPermission(cfg, 'player-ratings:read'));
       [
         { value: 'messages', label: 'Диалоги', hidden: !canAccessDialogs(cfg) },
+        { value: 'customers', label: 'Клиенты', hidden: !dom.tabCustomers },
         { value: 'schedule', label: 'Расписание', hidden: !canAccessSchedule(cfg) },
         { value: 'games', label: 'Игры', hidden: !canAccessGames(cfg) },
         { value: 'tournaments', label: 'Турниры', hidden: !canAccessTournaments(cfg) },
@@ -42694,6 +42713,7 @@
     }
 
     function switchTab(nextTab) {
+      if (nextTab === 'customers' && !dom.tabCustomers) return;
       if (nextTab === 'notifications') {
         state.marketingTab = 'notifications';
         nextTab = 'marketing';
@@ -42803,6 +42823,14 @@
       dom.messagesSection.className = isMessages ? '' : 'phab-admin-hidden';
       dom.gamesSection.className = isGames ? '' : 'phab-admin-hidden';
       dom.scheduleSection.className = isSchedule ? '' : 'phab-admin-hidden';
+      if (dom.tabCustomers) {
+        var isCustomers = nextTab === 'customers';
+        dom.tabCustomers.classList.toggle('phab-admin-tab-active', isCustomers);
+        dom.customersSection.className = isCustomers ? '' : 'phab-admin-hidden';
+        if (isCustomers && !customersPreview) {
+          customersPreview = window.PHABCustomersPreview.mount(dom.customersSection, cfg.customerPreview);
+        }
+      }
       dom.playerRatingsSection.className = isPlayerRatings ? '' : 'phab-admin-hidden';
       dom.tournamentsSection.className = isTournaments ? '' : 'phab-admin-hidden';
       dom.communitiesSection.className = isCommunities ? '' : 'phab-admin-hidden';
@@ -42873,6 +42901,8 @@
           await loadCommunities();
         } else if (state.activeTab === 'tournaments') {
           await openTournamentsSchedule();
+        } else if (state.activeTab === 'customers') {
+          if (customersPreview) customersPreview.reload();
       } else if (state.activeTab === 'schedule') {
         if (window.PHABScheduleAdmin && typeof window.PHABScheduleAdmin.reload === 'function') {
           await window.PHABScheduleAdmin.reload();
@@ -42920,7 +42950,7 @@
           loadGames().catch(handleError);
           return;
         }
-        if (nextTab === 'schedule') {
+        if (nextTab === 'schedule' || nextTab === 'customers') {
           return;
         }
         if (nextTab === 'playerRatings') {
@@ -42947,6 +42977,9 @@
       dom.tabSchedule.addEventListener('click', function () {
         switchTab('schedule');
       });
+      if (dom.tabCustomers) {
+        dom.tabCustomers.addEventListener('click', function () { switchTab('customers'); });
+      }
       dom.notificationLoginBtn.addEventListener('click', function () {
         submitNotificationLogin().catch(handleError);
       });
@@ -44257,6 +44290,7 @@
 
     function destroy() {
       trafficPane.setActive(false);
+      if (customersPreview) customersPreview.destroy();
       if (communityResultsExportDialog) communityResultsExportDialog.close();
       if (communityEventRegistrationsDialog) communityEventRegistrationsDialog.close();
       if (pollTimer) {

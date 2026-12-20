@@ -1,0 +1,81 @@
+import * as assert from 'node:assert/strict';
+import { generateKeyPairSync, randomUUID, verify } from 'node:crypto';
+import type { Request } from 'express';
+import { AuthService } from '../src/auth/auth.service';
+import type { AuthPersistenceService } from '../src/auth/auth-persistence.service';
+import { Role } from '../src/common/rbac/role.enum';
+import { runCustomerOperation } from '../src/customers/customer-delegation';
+
+async function main() {
+  process.env.ADMIN_AUTH_SECRET = randomUUID();
+  process.env.ADMIN_AUTH_ENABLED = 'true';
+  const user = { id: 'test-operator', login: 'test-operator', password: randomUUID(), active: true,
+    roleIds: [Role.SUPPORT], stationIds: ['local'], connectorRoutes: [] };
+  let online = true;
+  const store = {
+    isConfigured: () => true, isEnabled: () => online, ensureConnected: async () => online,
+    loadUsers: async () => [user], findUserById: async () => user,
+    loadRoles: async () => [{ id: Role.SUPPORT, name: 'Support', permissions: ['dialogs:read'], stationIds: ['local'] }],
+    appendAudit: async () => undefined, seedRoles: async () => undefined, seedUsers: async () => undefined
+  };
+  const auth = new AuthService(store as unknown as AuthPersistenceService);
+  await auth.onModuleInit();
+  const { accessToken } = await auth.login(user.login, user.password);
+  const request = { headers: { authorization: 'Bearer ' + accessToken } } as Request;
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const log: unknown[] = [];
+  let allowed = true;
+  const tenant = randomUUID(), station = randomUUID();
+  const binding: Parameters<typeof runCustomerOperation>[2] = {
+    tenant, station, cupStation: 'local', key: privateKey,
+    audit: async entry => { log.push(entry); },
+    permits: async scope => allowed && scope.tenant === tenant && scope.station === station &&
+      scope.userId === user.id && scope.cupStation === 'local' && scope.action === 'history'
+  };
+  const command = { action: 'history' as const, id: randomUUID() };
+  const reject = (req = request, input: unknown = command) =>
+    assert.rejects(runCustomerOperation(auth, req, binding, input as typeof command,
+      async () => assert.fail('denied command reached receiver')), /CUSTOMER_ACCESS_DENIED/);
+  await reject({ headers: { 'x-user-id': user.id, 'x-user-roles': 'SUPER_ADMIN' } } as unknown as Request);
+  await reject(request, { action: 'attachment', id: command.id });
+  await reject(request, { ...command, id: [command.id] });
+  await reject(request, { ...command, station });
+  await reject(request, { action: 'queue' });
+  user.stationIds = ['other'];
+  await reject();
+  user.stationIds = ['local'];
+  user.active = false;
+  await reject();
+  user.active = true;
+  online = false;
+  await reject();
+  online = true;
+  await runCustomerOperation(auth, request, binding, command, async (signed, check) => {
+    const [data, signature] = signed.split('.');
+    assert.ok(verify(null, Buffer.from(data), publicKey, Buffer.from(signature, 'base64url')));
+    const claims = JSON.parse(Buffer.from(data, 'base64url').toString());
+    assert.equal(claims.station, station);
+    assert.equal(claims.tenant, tenant);
+    assert.deepEqual(claims.command, command);
+    assert.equal(claims.expires - claims.issued, 15000);
+    assert.equal(await check(signed), true);
+    assert.equal(await check(signed + 'x'), false);
+    allowed = false;
+    assert.equal(await check(signed), false);
+  });
+  assert.equal(log.length, 11);
+  allowed = true;
+  const captured = { ...binding, permits: async () => {
+    captured.station = randomUUID();
+    return true;
+  }};
+  await runCustomerOperation(auth, request, captured, command, async signed => {
+    const data = signed.split('.')[0];
+    assert.equal(JSON.parse(Buffer.from(data, 'base64url').toString()).station, station);
+  });
+  for (const value of [user.login, user.password, accessToken, command.id]) {
+    assert.ok(!JSON.stringify(log).includes(value));
+  }
+  console.log('Customer delegation checks passed');
+}
+void main().catch(error => { console.error(error); process.exitCode = 1; });
