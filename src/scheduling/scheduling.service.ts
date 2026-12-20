@@ -12,6 +12,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { hasAdminPermission, getStationScopeForPermission } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
 import { zavidovoCourts, ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
+import { ReviewDesk } from './review-desk';
 import { reviewIssues } from './schedule-review';
 import { overlaps, vivaGrid } from './viva-grid';
 import { blocked, configuredClubs, freeOfLocal, unavailable, Block } from './lunda';
@@ -192,7 +193,7 @@ export class SchedulingService implements OnModuleDestroy {
   private running = false;
   private readonly logger = new Logger('SchedulingService');
 
-  // Advisory only. No staff identifiers, leases or reservations survive a request.
+  // This in-flight warning is separate from the durable, explicitly requested desk holds.
   private readonly checking = new Set<Block & { date: string; concurrent: boolean }>();
   private readonly vivaPilot: boolean;
   private readonly vivaPrimary: boolean;
@@ -228,6 +229,14 @@ export class SchedulingService implements OnModuleDestroy {
         throw new Error('SCHEDULING_LUNDA_COURTS_INVALID');
       }
     }
+  }
+
+  private desk?: ReviewDesk;
+
+  enableReviewDesk(file: string) {
+    if (this.desk || !this.vivaPilot || this.vivaPrimary || this.vivaPublic || this.clubs.size || !this.viva)
+      throw Error('SCHEDULE_DESK_MODE');
+    this.desk = new ReviewDesk(file);
   }
 
   onModuleInit() {
@@ -273,6 +282,7 @@ export class SchedulingService implements OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     clearInterval(this.timer);
+    this.desk?.close();
     await this.store.close?.();
   }
 
@@ -355,10 +365,42 @@ export class SchedulingService implements OnModuleDestroy {
     }
   }
 
-  async checkInterval(
-    user: RequestUser | undefined, stationId: string, date: string, courtId: string,
-    start: string, duration: string
-  ) {
+  private assertDeskSession(user: RequestUser | undefined) {
+    if (!user?.id?.trim() || user.id === 'anonymous' || user.authSource !== 'token' || user.storedRightsConfirmed === false)
+      throw new ForbiddenException({code:'SCHEDULE_DESK_SESSION',message:'Требуется активная сессия ЦУП'});
+  }
+
+  private deskWriter(user: RequestUser) {
+    if (!this.desk) throw new NotFoundException({code:'SCHEDULE_DESK_DISABLED'});
+    this.assertDeskSession(user);
+    this.assertStationPermission(user,'Zavidovo','schedule:read');
+    this.assertStationPermission(user,'Zavidovo','schedule:write');
+    return this.desk;
+  }
+
+  async hold(user: RequestUser, input: unknown, key?: string) {
+    const desk = this.deskWriter(user);
+    const dto = input as Record<string,unknown>;
+    if (!dto || typeof dto !== 'object' || Object.keys(dto).length !== 5 || dto.stationId !== 'Zavidovo' ||
+        typeof dto.date !== 'string' || typeof dto.courtId !== 'string' ||
+        typeof dto.startMinute !== 'number' || typeof dto.durationMinutes !== 'number' ||
+        ![60,90,120].includes(dto.durationMinutes))
+      throw new BadRequestException({code:'SCHEDULE_HOLD_INVALID',message:'Выберите корт и 60, 90 или 120 минут'});
+    const s = this.checkedSlot(user,dto.stationId,dto.date,dto.courtId,String(dto.startMinute),String(dto.durationMinutes));
+    return desk.acquire(user,s,key, async () => {
+      const result = await this.inspectSlot(user,s,false);
+      return {outcome:result.outcome,checkedAt:result.reply.checkedAt};
+    });
+  }
+
+  releaseHold(user: RequestUser, id: string, key?: string) {
+    const desk = this.deskWriter(user);
+    if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id)) throw new BadRequestException({code:'SCHEDULE_HOLD_INVALID'});
+    return desk.release(user,id,key);
+  }
+
+  private checkedSlot(user: RequestUser | undefined, stationId: string, date: string,
+    courtId: string, start: string, duration: string) {
     this.assertStationPermission(user, stationId, 'schedule:read');
     if (!this.vivaPilot || stationId !== 'Zavidovo') {
       throw new NotFoundException({ code: 'SCHEDULE_VIVA_DISABLED', message: 'Сверка недоступна' });
@@ -373,8 +415,27 @@ export class SchedulingService implements OnModuleDestroy {
         startMinute < 660 || startMinute + durationMinutes > 1380) {
       throw new BadRequestException({ code: 'SCHEDULE_INTERVAL_INVALID', message: 'Выберите время с 11:00 до 23:00 по Москве с шагом 30 минут' });
     }
-    const check = { ...interval, date: assertDate(date), concurrent: false };
-    if (!this.vivaPrimary && !this.vivaPublic) {
+    if (this.desk) this.assertDeskSession(user);
+    return {...interval,date:assertDate(date)};
+  }
+
+  async checkInterval(
+    user: RequestUser | undefined, stationId: string, date: string, courtId: string,
+    start: string, duration: string
+  ) {
+    const slot = this.checkedSlot(user,stationId,date,courtId,start,duration);
+    const {reply,outcome} = await this.inspectSlot(user!,slot,true);
+    if (this.desk?.check(user!,slot,outcome)) {
+      return {...reply,status:'BUSY',offered:false,reason:undefined,held:true,
+        sources:Array.from(new Set([...reply.sources,'CUP']))};
+    }
+    return reply;
+  }
+
+  private async inspectSlot(user: RequestUser, interval: Block & { date:string }, advisory: boolean) {
+    const {courtId,startMinute,durationMinutes} = interval;
+    const check = { ...interval, concurrent: false };
+    if (advisory && !this.vivaPrimary && !this.vivaPublic) {
       for (const other of this.checking) {
         if (check.date === other.date && overlaps(other, check)) other.concurrent = check.concurrent = true;
       }
@@ -384,7 +445,10 @@ export class SchedulingService implements OnModuleDestroy {
     }
     let result: ScheduleDayView;
     try {
-      result = await this.getDay(user, stationId, check.date, true);
+      result = await this.getDay(user, 'Zavidovo', check.date, true);
+    } catch (error) {
+      if (advisory) this.desk?.check(user,interval,'UNAVAILABLE');
+      throw error;
     } finally {
       this.checking.delete(check);
     }
@@ -405,10 +469,13 @@ export class SchedulingService implements OnModuleDestroy {
       check.concurrent || !grid.available || !grid.closuresVerified || grid.unverifiedCourts.includes(courtId) ||
       Date.parse(check.date + 'T00:00:00+03:00') + startMinute * 60000 <= Date.now() ? 'UNAVAILABLE' :
       offered ? 'REVIEW' : 'NOT_OFFERED';
-    return { status, sources, checkedAt: grid.checkedAt, reserved: false, reason, closed,
+    const outcome = closed ? 'CLOSED' : sources.length ? 'BUSY' : check.concurrent ? 'CONCURRENT' :
+      reason === 'REVIEW' && offered ? 'OFFER' : reason === 'NOT_OFFERED' ? 'NOT_OFFERED' : 'UNAVAILABLE';
+    const reply = { status, sources, checkedAt: grid.checkedAt, reserved: false, reason, closed,
       ...(result.reviewIssues ? { lundaCoverage: !result.lunda ? 'NOT_CONNECTED' :
         result.lunda.available ? 'OBSERVED' : 'UNAVAILABLE' } : {}),
       ...(check.concurrent ? { concurrentCheck: true } : {}), offered: !sources.length && offered };
+    return {reply,outcome} as const;
   }
 
   async getDay(
@@ -421,6 +488,7 @@ export class SchedulingService implements OnModuleDestroy {
     const date = assertDate(dateInput || moscowDateString());
     const resources = this.resourcesFor(stationId);
     const pilot = this.vivaPilot && stationId === 'Zavidovo';
+    if (pilot && this.desk) this.assertDeskSession(user);
     const club = this.clubs.get(stationId);
     // Compare independent snapshots. Never infer ownership from a matching time or externalId.
     const [initial, upcomingDays, external, observed] = await Promise.all([
@@ -503,6 +571,17 @@ export class SchedulingService implements OnModuleDestroy {
       active.filter(i => i.vivaOverlap && !i.issue).length +
       viva.conflicts.filter(i => i.sources[0] === 'VIVA').length;
     const intervals = [...active, ...(busy ?? [])];
+    // Fresh checks and hold commands arbitrate again under the desk transaction.
+    const desk = pilot && this.desk && !fresh
+      ? this.desk.view(user!,date,this.stationAllowed(user,stationId,'schedule:write')) : undefined;
+    if (desk && viva) {
+      for (const offer of viva.reviewStarts) {
+        for (const h of desk.holds) {
+          if (overlaps(offer,h)) offer.durationMinutes = Math.max(0,h.startMinute-offer.startMinute);
+        }
+      }
+      viva.reviewStarts = viva.reviewStarts.filter(r => r.durationMinutes >= 30);
+    }
     const stations = this.stationsFor(user);
     if (!stations.some((item) => item.id === stationId)) {
       stations.push({ id: stationId, name: this.stationName(stationId) });
@@ -520,6 +599,7 @@ export class SchedulingService implements OnModuleDestroy {
       },
       resources,
       occurrences: active,
+      ...(desk ? {desk} : {}),
       ...(lunda ? { lunda } : {}),
       ...(viva ? { viva } : {}),
       ...(viva?.mode === 'review' && viva.coverage === 'admin'
