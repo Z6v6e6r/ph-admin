@@ -187,6 +187,188 @@
     return el;
   }
 
+  const sections = { activities: 'Записи', sport: 'Спорт', rights: 'Абонементы', finance: 'Финансы' };
+  const origins = { ...providers, CUP: 'ЦУП', LK2: 'ЛК2' };
+  const serviceNames = { RENTAL: 'Аренда', PERSONAL: 'Персональное занятие', GROUP: 'Группа', GAME: 'Игра', TOURNAMENT: 'Турнир' };
+  const placeStates = { CONFIRMED: 'Подтверждена', WAITLIST: 'Лист ожидания', CANCEL_PENDING: 'Ожидает отмены',
+    CANCELLED: 'Отменена', MOVED: 'Перенесена' };
+  const attendance = { ATTENDED: 'Был на занятии', NO_SHOW: 'Неявка', UNKNOWN: 'Нет отметки',
+    RESTORED: 'Посещение восстановлено', REVERSED: 'Отметка отменена' };
+  const outcomes = { WIN: 'Победа', LOSS: 'Поражение', DRAW: 'Ничья', VOID: 'Аннулировано', NOT_RECORDED: 'Результата нет' };
+  const reasons = {
+    ACTIVE_SERVICES_LIMIT_REACHED: 'Лимит будущих записей исчерпан',
+    DISCOUNT_APPLIED: 'Льгота применена', FROZEN: 'Абонемент заморожен',
+    OUTSIDE_CONTRACT: 'Дата вне срока договора', NO_FREE_VISITS: 'Нет свободных визитов',
+    SOURCE_UNKNOWN: 'Сведения об остатке не подтверждены'
+  };
+  const discrepancies = {
+    PAYMENT_UNKNOWN: 'Результат оплаты неизвестен', RECEIPT_MISSING: 'Нет чека',
+    AMOUNT_MISMATCH: 'Расхождение суммы', PAID_WITHOUT_SERVICE: 'Оплата без услуги',
+    ENTITLEMENT_PENDING: 'Ожидание выдачи права', REFUND_UNBOUND: 'Нет исходного платежа для возврата',
+    EXCESS_REFUND: 'Сумма возврата превышает оплату', INCOMPLETE: 'Не все операции получены'
+  };
+
+  function label(map, key) {
+    check(known(map, key));
+    return map[key];
+  }
+
+  function reference(value) {
+    check(typeof value === 'string' && /^(?:B|TRN|L|GAME|A|SUB|Z|ORDER|ORD|G|GROUP|S|RENT|C|Q|GC|I|P|R|TRY|RC|T|TICKET|PAY|REF|V)-[0-9]{1,9}$/.test(value));
+    return value;
+  }
+
+  function sheet(...fields) {
+    const grid = node('div', null, 'sheet');
+    for (const [title, value] of fields) grid.append(detail(title, value));
+    return grid;
+  }
+
+  function activityRow(entry, d) {
+    check(version(d.capacity) && Number.isSafeInteger(d.occupied) && d.occupied >= 0 && d.occupied <= d.capacity);
+    const held = label({ HELD: 'Занят', RELEASED: 'Освобождён' }, d.courtState);
+    const service = label(serviceNames, d.service);
+    entry.append(node('strong', service + ' · ' + reference(d.session)),
+      node('small', time(d.start) + ' — ' + time(d.end)),
+      sheet(['Запись участника', label(placeStates, d.state)], ['Явка', label(attendance, d.attendance)],
+        ['Занято мест', d.occupied + ' из ' + d.capacity], ['Корт ' + reference(d.court), held]));
+    if (d.movedFrom) entry.append(detail('До переноса', time(d.movedFrom)));
+    if (d.state === 'CANCELLED' && d.courtState === 'HELD')
+      entry.append(notice('Запись участника отменена. Корт остаётся за занятием.'));
+  }
+
+  function sportRow(entry, d) {
+    const actor = label({ COACH: 'Тренер', PLAYER: 'Игрок', ADMIN: 'Администратор', SYSTEM: 'Система' }, d.actor);
+    const basis = label({ GAME: 'Игра', ASSESSMENT: 'Оценка', CORRECTION: 'Корректировка', IMPORT: 'Импорт' }, d.basis);
+    check(d.score === null || (typeof d.score === 'string' && /^\d{1,2}-\d{1,2}( \d{1,2}-\d{1,2}){0,4}$/.test(d.score)));
+    const rating = v => Number.isFinite(v) ? v.toLocaleString('ru-RU', { maximumFractionDigits: 5 }) : 'Нет данных';
+    entry.append(node('strong', label(outcomes, d.result) + (d.score ? ' · ' + d.score : '')),
+      sheet(['Уровень', (d.before === null ? 'Нет данных' : label(levels, d.before)) + ' → ' + label(levels, d.after)],
+        ['Рейтинг', rating(d.ratingBefore) + ' → ' + rating(d.ratingAfter)], ['Инициатор', actor],
+        ['Основание', basis], ['Доставка в ЛК', d.deliveredAt ? time(d.deliveredAt) : 'Не подтверждена']));
+  }
+
+  function rightsRow(entry, d) {
+    check(typeof d.product === 'string' && /^(?!.*\d{10})[A-Z][A-Z0-9_-]{0,31}$/.test(d.product) &&
+      version(d.version) && typeof d.frozen === 'boolean' && Array.isArray(d.bookings) &&
+      d.bookings.length <= 32 && Number.isSafeInteger(d.hidden) && d.hidden >= 0 &&
+      d.used === d.bookings.length + d.hidden);
+    const q = d.quote;
+    if (q) {
+      const result = node('div', null, q.code === 'DISCOUNT_APPLIED' ? 'compact' : 'warning');
+      result.append(node('strong', reference(q.ref) + ' · ' + label(reasons, q.code)),
+        node('small', 'Дата услуги · ' + time(q.start)),
+        sheet(['Базовая цена', currency(q.baseMinor)], ['Цена по расчёту', currency(q.priceMinor)]));
+      entry.append(result);
+    }
+    entry.append(node('strong', d.product + ' · Условия версии ' + d.version + (d.frozen ? ' · Заморожен' : '')),
+      node('small', time(d.validFrom) + ' — ' + time(d.validUntil)),
+      sheet(['Свободно визитов', number(d.free)], ['Будущие записи', number(d.used) + ' из ' + number(d.limit)],
+        ['Предусмотрено', number(d.total)], ['Списано', number(d.spent)], ['Возвращено', number(d.restored)],
+        ['В резерве', number(d.reserved)]));
+    if (q || d.used) entry.append(node('strong', 'Записи, учтённые на этот момент'));
+    if (q && d.used === 0) entry.append(notice('В расчёт не вошла ни одна запись.'));
+    for (const booking of d.bookings) {
+      check(version(booking.revision));
+      entry.append(detail(reference(booking.ref) + ' · Редакция ' + booking.revision, time(booking.start)));
+    }
+    if (d.hidden) entry.append(notice('В лимите учтены записи вне доступной области · ' + d.hidden + '. Подробности скрыты.'));
+  }
+
+  function operationButton(entry, operationId, go, ref) {
+    if (operationId === null || !go) return;
+    check(sourceId(operationId));
+    const link = button('Открыть операцию', () => go({ operationId }));
+    link.setAttribute('aria-label', 'Открыть операцию · ' + ref);
+    entry.append(link);
+  }
+
+  function financeRow(entry, d, go) {
+    const owner = label({ FINANCE: 'Финансы', SUPPORT: 'Поддержка', LUNDA: 'Лунда' }, d.owner);
+    const seller = label({ PADLHUB: 'PadlHub', LUNDA: 'Лунда' }, d.seller);
+    const service = label({ ISSUED: 'Выдана', PENDING: 'В ожидании', MISSING: 'Не выдана', REVOKED: 'Отозвана' }, d.service);
+    check(Array.isArray(d.flags) && Array.isArray(d.operations) && d.operations.length <= 32 &&
+      Array.isArray(d.lines) && d.lines.length <= 24);
+    const review = label({ OPEN: 'Требуется сверка', RESOLVED: 'Сверка завершена', CLEAR: 'Без расхождений' }, d.review);
+    const state = node('div', null, d.review === 'OPEN' ? 'hot' : 'compact');
+    state.append(node('strong', seller + ' · ' + review));
+    for (const flag of d.flags) state.append(node('p', label(discrepancies, flag)));
+    if (d.review === 'OPEN') state.append(node('p', 'Сначала проверьте расхождение. Не повторяйте списание или выдачу права.'));
+    entry.append(state, sheet(['Поступления', currency(d.receivedMinor)], ['Возвраты', currency(d.refundedMinor)],
+      ['Итог продавца', currency(d.netMinor)], ['Услуга', service], ['Ответственные', owner],
+      ['Получатель', label({ SELF: 'Сам плательщик', OTHER: 'Другой участник' }, d.beneficiary)]));
+    if (d.certificate !== null) entry.append(detail('Сертификат', reference(d.certificate)));
+    for (const item of d.lines) entry.append(detail('Позиция ' + reference(item.ref),
+      currency(item.priceMinor) + ' · Скидка ' + currency(item.discountMinor)));
+    if (!d.operations.length) entry.append(notice('Денежных операций в доступных данных нет.'));
+    for (const op of d.operations) {
+      const kind = label({ CAPTURE: 'Оплата', REFUND: 'Возврат', DECLINED: 'Отказ', UNKNOWN: 'Итог неизвестен' }, op.type);
+      const line = node('div', null, 'event');
+      line.append(node('strong', kind + ' ' + reference(op.ref) + ' · ' + currency(op.amountMinor)),
+        node('small', time(op.at) + ' · Попытка ' + reference(op.attempt)),
+        node('small', op.receipt ? 'Чек ' + reference(op.receipt) : 'Чек не указан'));
+      if (op.payment) line.append(node('small', 'Исходный платёж ' + reference(op.payment)));
+      operationButton(line, op.operationId, go, seller + ' · ' + op.ref);
+      entry.append(line);
+    }
+  }
+
+  function journeyRow(action, row, go) {
+    check(sourceId(row.id) && version(row.revision) && (row.operationId === null || sourceId(row.operationId)));
+    const entry = node('section', null, 'group');
+    const header = node('header', null, 'line');
+    header.append(node('h3', reference(row.ref)), node('span', 'Редакция ' + row.revision, 'badge'));
+    entry.append(header, node('small', 'Дата события · ' + time(row.occurredAt)));
+    const render = { activities: activityRow, sport: sportRow, rights: rightsRow, finance: financeRow };
+    label(render, action)(entry, row.data, go);
+    const source = node('details');
+    source.append(node('summary', 'Источник · ' + label(origins, row.origin) + ' · ' + label(channels, row.channel)),
+      detail('Сверка', time(row.checkedAt)), detail('ID объекта', row.id));
+    entry.append(source);
+    operationButton(entry, row.operationId, go, row.ref + ' · Редакция ' + row.revision);
+    return entry;
+  }
+
+  function existingJourney(action, rows) {
+    const kinds = { activities: ['BOOKING', 'VISIT', 'TOURNAMENT'], sport: ['LEVEL', 'TOURNAMENT'],
+      rights: ['SUBSCRIPTION'], finance: ['PAYMENT', 'REFUND'] };
+    const limits = {
+      activities: 'Нет полной истории изменений мест и занятости корта. Запись сама по себе не подтверждает явку.',
+      sport: 'Могут отсутствовать результат, причина изменения уровня и подтверждение доставки в ЛК.',
+      rights: 'Остаток указан на дату сверки. Состав ограничений и расчёт цены могут отсутствовать.',
+      finance: 'Полная цепочка операций и чеков недоступна. Эти суммы могут повторять сведения заказов.'
+    };
+    check(Array.isArray(rows) && rows.length <= 20);
+    const block = node('details', null, 'compact');
+    block.append(node('summary', 'Из сводки · без подробной сверки'), notice(label(limits, action), true));
+    for (const row of rows) {
+      check(sourceId(row.id) && label(kinds, action).includes(row.kind));
+      const text = [label(statuses, row.status)];
+      if (row.kind === 'LEVEL' && row.level !== null) text.push(label(levels, row.level));
+      if (row.kind === 'SUBSCRIPTION') {
+        if (typeof row.entitlement === 'string' && /^(?!.*\d{10})[A-Z][A-Z0-9_-]{0,31}$/.test(row.entitlement))
+          text.push(row.entitlement);
+        text.push('Остаток на дату сверки · ' + number(row.remaining));
+      }
+      if (action === 'finance')
+        text.push(label({ PADLHUB: 'PadlHub', LUNDA: 'Лунда' }, row.seller), currency(row.amountMinor));
+      const ref = row.ref === null ? row.id : reference(row.ref);
+      const item = detail(label(factTypes, row.kind) + ' · ' + ref, text.join(' · '));
+      item.append(node('small', time(row.occurredAt) + ' · ' + label(origins, row.origin) + ' · ' + label(channels, row.channel)),
+        node('small', 'Сверка · ' + time(row.checkedAt)));
+      block.append(item);
+    }
+    return block;
+  }
+
+  function journeyPage(action, response, go, seen) {
+    check(known(sections, action) && Array.isArray(response.items) && response.items.length <= 6 &&
+      typeof response.partial === 'boolean' &&
+      (response.next === null || (typeof response.next === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(response.next) &&
+        response.items.length && !seen.has(response.next))));
+    return response.items.map(row => journeyRow(action, row, go));
+  }
+
   // Static template only. Provider values and search terms never enter an HTML string.
   const layout = `<style>
     :host{display:block;container-type:inline-size;font:15px/1.45 system-ui,sans-serif;color:#14253b;
@@ -893,6 +1075,43 @@
       }, () => failure(target, () => incidents(target, id, ticketId, go)));
     }
 
+    function journey(target, userId, action, go) {
+      const list = node('div', null, 'stack');
+      const status = node('div', null, 'stack');
+      const controls = node('div', null, 'stack');
+      const seen = new Set();
+      const fallback = node('div');
+      const intro = node('div', null, 'line');
+      intro.append(node('strong', label(sections, action)), node('small', 'По времени события, сначала новые редакции'));
+      if (action === 'sport' && typeof options.openLevels === 'function')
+        intro.append(button('Перейти к уровням', () => options.openLevels()));
+      target.replaceChildren(intro, status, list, controls, fallback,
+        notice('Другие доступные факты и сводка за период находятся во вкладке «Обзор».'));
+      const openOperation = actions.has('events') ? go : null;
+      function load(after) {
+        const command = { action, id: userId };
+        if (after) command.after = after;
+        controls.replaceChildren(notice('Загружаем историю…'));
+        run(command, response => {
+          const entries = journeyPage(action, response, openOperation, seen);
+          if (!after && response.existing?.length) fallback.replaceChildren(existingJourney(action, response.existing));
+          if (response.partial) status.replaceChildren(notice('История неполная. Часть источников недоступна или сведения ещё не получены.', true));
+          if (!after && !entries.length) list.append(notice('Подробная история пока не поступила. Отсутствие данных не означает, что операций не было.'));
+          list.append(...entries);
+          controls.replaceChildren();
+          if (response.next) {
+            seen.add(response.next);
+            controls.append(button('Показать ещё', () => load(response.next)));
+          }
+          if (after && entries.length) {
+            entries[0].tabIndex = -1;
+            entries[0].focus();
+          }
+        }, () => failure(controls, () => load(after)));
+      }
+      load();
+    }
+
     function showCard(c, eventId) {
       const receivedAt = time(new Date().toISOString());
       const intro = node('header', null, 'stack');
@@ -928,6 +1147,9 @@
       };
       const main = tab('Обзор', () => overview(section, c, receivedAt, level, go));
       if (c.userId) {
+        for (const [action, title] of Object.entries(sections)) {
+          if (actions.has(action)) tab(title, () => journey(section, c.userId, action, go));
+        }
         if (actions.has('events')) eventTab = tab('Лента', () => {
           timeline(section, c, jump || {});
           jump = null;

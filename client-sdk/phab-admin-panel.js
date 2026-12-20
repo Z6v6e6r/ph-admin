@@ -18908,6 +18908,30 @@
       container.appendChild(trigger);
     }
 
+    function canOpenCustomerLevels() {
+      var scope = playerRatingPermissionScope(cfg, 'player-ratings:read');
+      return canAccessPlayerRatings(cfg) && (scope === null || (Array.isArray(scope) && scope.includes(cfg.customerStation)));
+    }
+
+    function openCustomerLevels() {
+      if (!canOpenCustomerLevels() || state.playerRatingEditSubmitting) return;
+      if (playerRatingsSearchTimer) window.clearTimeout(playerRatingsSearchTimer);
+      if (playerRatingsSearchAbort) playerRatingsSearchAbort.abort();
+      playerRatingCandidateCheck = null;
+      state.selectedPlayerRatingKey = null;
+      state.selectedPlayerRating = null;
+      state.selectedPlayerRatingEvents = [];
+      state.playerRatingEventsCursor = null;
+      state.playerRatingAssignmentPrevious = null;
+      state.playerRatingEditReturnFocus = null;
+      closePlayerRatingEdit();
+      if (dom.playerRatingAssignmentCandidates) clearNode(dom.playerRatingAssignmentCandidates);
+      dom.playerRatingsSearchInput.value = '';
+      switchTab('playerRatings');
+      searchPlayerRatings(false).catch(handleError);
+      dom.playerRatingsSearchInput.focus();
+    }
+
     function dialogCustomerId() {
       var selected = getSelectedDialog();
       if (!dom.customerConsole || !selected || selected.dataSource !== 'messenger' ||
@@ -42916,6 +42940,7 @@
           customers = dom.customerConsole.mount(dom.customersSection, {
             station: cfg.customerStation,
             actions: cfg.customerActions,
+            openLevels: canOpenCustomerLevels() ? openCustomerLevels : undefined,
             onReturn: customerOrigin && customerOrigin.onReturn,
             returnLabel: customerOrigin && customerOrigin.returnLabel,
             initialReference: customerOrigin && customerOrigin.reference,

@@ -8,6 +8,7 @@ export type Command =
   | { action: 'overview' | 'facts'; id: string; days: 7 | 30 | 90 }
   | { action: 'diagnostics' }
   | { action: 'incidents'; id: string }
+  | { action: 'activities' | 'sport' | 'rights' | 'finance'; id: string; after?: string }
   | { action: 'events'; id: string; after?: string; filters?: Record<string, string> }
   | { action: 'queue'; after?: string }
   | { action: 'compare' | 'history' | 'card'; id: string }
@@ -59,6 +60,12 @@ function valid(command: Command): boolean {
         (command.entitlement === undefined || (typeof command.entitlement === 'string' && /^(?!.*\d{10})[A-Z][A-Z0-9_-]{0,31}$/.test(command.entitlement))) &&
         (command.activity === undefined || ['ACTIVE', 'INACTIVE'].includes(command.activity)) &&
         (command.provider === undefined || ['VIVA', 'LUNDA'].includes(command.provider));
+    case 'activities':
+    case 'sport':
+    case 'rights':
+    case 'finance':
+      return isId(command.id) && (keys === 'action,id' || (keys === 'action,after,id' &&
+        typeof command.after === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(command.after)));
     case 'events':
       return isId(command.id) && Object.keys(command).every(key => ['action', 'id', 'after', 'filters'].includes(key)) &&
         (command.filters === undefined || validFilters(command.filters)) &&

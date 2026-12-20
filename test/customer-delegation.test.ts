@@ -66,14 +66,18 @@ async function main() {
   assert.equal(log.length, 11);
   allowed = true;
   await reject(request, { action: 'diagnostics' });
+  for (const action of ['activities', 'sport', 'rights', 'finance']) await reject(request, { action, id: command.id });
   const reader = { ...binding, permits: async () => true };
-  for (const data of [{ action: 'facts', id: command.id, days: 90 }, { action: 'incidents', id: command.id },
+  for (const data of [...['activities', 'sport', 'rights', 'finance'].map(action => ({ action, id: command.id, after: 'safe_cursor' })),
+    { action: 'facts', id: command.id, days: 90 }, { action: 'incidents', id: command.id },
     { action: 'overview', id: command.id, days: 7 }, { action: 'events', id: command.id, filters: { code: 'BOOKED' } },
     { action: 'search', query: '', level: 'C+', activity: 'ACTIVE', channel: 'WIDGET' }, { action: 'diagnostics' }]) {
     await runCustomerOperation(auth, request, reader, data as unknown as typeof command, async (value, check) => assert.equal(await check(value), true));
   }
   for (const data of [{ action: 'overview', id: command.id, days: 365 }, { action: 'facts', id: command.id, days: 30, station },
     { action: 'events', id: command.id, filters: { station } }, { action: 'search', query: '', entitlement: ['X'] },
+    { action: 'finance', id: command.id, station }, { action: 'sport', id: command.id, after: '!' },
+    { action: 'rights', id: command.id, grant: 'staff' }, { action: 'activities', id: command.id, commandKey: command.id },
     { action: 'diagnostics', id: command.id }]) {
     await assert.rejects(runCustomerOperation(auth, request, reader, data as unknown as typeof command,
       async () => assert.fail('invalid filter reached receiver')), /CUSTOMER_ACCESS_DENIED/);

@@ -40,6 +40,28 @@ test('console requires a station, stays separate from the preview and trusts onl
   assert.deepEqual(source.match(/\.innerHTML\s*=.*/g), ['.innerHTML = layout;']);
 });
 
+test('level navigation requires station permission and clears the previously selected player', () => {
+  const block = panel.slice(panel.indexOf('function canOpenCustomerLevels()'), panel.indexOf('function dialogCustomerId()'));
+  let abort = 0, focus = 0, search = 0;
+  const state = { selectedPlayerRatingKey: 'old', selectedPlayerRating: { id: 'old' } };
+  const dom = { playerRatingsSearchInput: { value: 'old', focus() { focus++; } } };
+  let scoped = ['other'];
+  const context = { state, dom, cfg: { customerStation: 'local' }, canAccessPlayerRatings: () => true,
+    playerRatingPermissionScope: () => scoped, playerRatingsSearchTimer: null,
+    playerRatingsSearchAbort: { abort() { abort++; } }, closePlayerRatingEdit() {}, switchTab() {},
+    searchPlayerRatings: async () => { assert.equal(dom.playerRatingsSearchInput.value, ''); search++; },
+    handleError: assert.fail };
+  runInNewContext(block + ';openCustomerLevels()', context);
+  assert.equal(abort, 0);
+  scoped = ['local'];
+  runInNewContext('openCustomerLevels()', context);
+  assert.equal(abort, 1);
+  assert.equal(state.selectedPlayerRatingKey, null);
+  assert.equal(state.selectedPlayerRating, null);
+  assert.equal(focus, 1);
+  assert.equal(search, 1);
+});
+
 test('same-origin, no redirect, no query-string payload or credential forwarding', async () => {
   const cmd = { action: 'search', query: 'слово' };
   const signal = new AbortController().signal;
