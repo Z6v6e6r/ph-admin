@@ -21,6 +21,7 @@ export interface Bridge {
   signingKey: string;
   dialogSources?: Array<{ binding: string; sourceId: string; expiresAt: number }>;
   analyticsSites?: { station: string; cupStation: string }[];
+  pilot?: { run: string; station: string; until: number; mode: 'STOP'|'READ'|'SUPPORT'; staff: string[] };
   grants: Array<{ userId: string; actions: Grant[] }>;
 }
 
@@ -41,6 +42,17 @@ export async function customerBridge(): Promise<Bridge | undefined> {
         !/^[a-f0-9]{64}$/.test(config.peer) ||
         [config.ca, config.cert, config.key, config.signingKey, config.host, config.serverName].some(s => typeof s !== 'string' || !s) ||
         !Array.isArray(config.grants) || config.grants.some(g => !g.userId || !Array.isArray(g.actions))) throw new Error();
+    const pilot = config.pilot;
+    // Pin the pilot independently of the grants file. Dropping the section in a
+    // partial update must never silently restore regular permissions.
+    const expected = process.env.CUSTOMER_PILOT_RUN;
+    if (expected !== undefined || pilot !== undefined) {
+      if (!expected || !id.test(expected) || !pilot || pilot.run !== expected || pilot.station !== config.station ||
+          Object.keys(pilot).some(k => !['run','station','mode','until','staff'].includes(k)) ||
+          !['STOP','READ','SUPPORT'].includes(pilot.mode) || !Number.isSafeInteger(pilot.until) ||
+          !Array.isArray(pilot.staff) || pilot.staff.length > 100 || !pilot.staff.every(s => typeof s === 'string' && s.length > 0) ||
+          new Set(pilot.staff).size !== pilot.staff.length) throw new Error();
+    }
     const sites = config.analyticsSites;
     if (sites && (!Array.isArray(sites) || sites.length < 2 || sites.length > 32 ||
         !sites.every(s => id.test(s.station) && /^[A-Za-z0-9_-]{1,80}$/.test(s.cupStation)) ||
@@ -52,7 +64,20 @@ export async function customerBridge(): Promise<Bridge | undefined> {
   }
 }
 
+// The basic directory includes guest identities. Mixed financial summaries, provider
+// details and automation commands require separate acceptance outside the pilot.
+const pilotRead = new Set<Grant>(['search','card']);
+const pilotSupport = new Set<Grant>(['tasks','taskQueue','notes','preferences',
+  'noteAdd','noteEdit','noteErase','taskAdd','taskAssign','taskMove','preferenceEdit']);
+
 export function canRun(config: Bridge, userId: string, action: Grant): boolean {
+  const pilot = config.pilot;
+  if (pilot || process.env.CUSTOMER_PILOT_RUN !== undefined) {
+    if (!pilot || pilot.run !== process.env.CUSTOMER_PILOT_RUN || pilot.station !== config.station ||
+        pilot.until <= Date.now() || !pilot.staff.includes(userId) ||
+        (pilot.mode !== 'READ' && pilot.mode !== 'SUPPORT') ||
+        (!pilotRead.has(action) && !(pilot.mode === 'SUPPORT' && pilotSupport.has(action)))) return false;
+  }
   return config.grants.some(entry => entry.userId === userId && entry.actions.includes(action));
 }
 
@@ -64,7 +89,7 @@ export function bindCustomerBridge(config: Bridge, audit: Binding['audit']): Bin
     permits: async scope => {
       // Re-read policy on every challenge. Any change to the trusted endpoint invalidates this call.
       const current = await customerBridge();
-      if (!current) return false;
+      if (!current || config.pilot?.run !== current.pilot?.run) return false;
       const allowed = (action: Grant) => canRun(current, scope.userId, action);
       const cmd = scope.command;
       if (cmd.action.startsWith('automation')) {

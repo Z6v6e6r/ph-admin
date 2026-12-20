@@ -1,4 +1,6 @@
-// CL-09. Pure fixture evaluator. No connector, flag writes, customer data or release authority.
+// CL-09. Offline comparison for both synthetic tests and independently signed snapshots.
+import { isDeepStrictEqual } from 'node:util';
+import { createPublicKey, verify } from 'node:crypto';
 import { createHash } from 'node:crypto';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -7,7 +9,7 @@ const code = v => typeof v === 'string' && /^[A-Z][A-Z_-]{1,39}$/.test(v);
 const num = v => Number.isSafeInteger(v) && v >= 0;
 const time = v => num(v) && v > 0 && v < 4102444800000;
 const exact = (v, keys) => v && typeof v === 'object' && !Array.isArray(v) &&
-  Object.keys(v).sort().join('|') === [...keys].sort().join('|');
+  Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
 function check(valid) {
   if (!valid) throw new Error('INVALID_PILOT_INPUT');
 }
@@ -98,31 +100,41 @@ function parse(scope, capture, issue) {
 
 function integrity(index, scope, issue) {
   const values = domain => [...index[domain].values()].map(item => item.row);
-  const clients = values('clients').filter(c => c.state === 'ACTIVE').map(c => c.id);
-  for (const g of values('guests')) if (g.client && !clients.includes(g.client)) issue('guests', 'INVALID_LINK');
-  if (!clients.length) issue('clients', 'NO_SAMPLE');
+  const clients = new Set(values('clients').filter(c => c.state === 'ACTIVE').map(c => c.id));
+  for (const g of values('guests')) if (g.client && !clients.has(g.client)) issue('guests', 'INVALID_LINK');
+  if (!clients.size) issue('clients', 'NO_SAMPLE');
   const bookings = active(values('bookings'));
   for (const who of ['PADLHUB', 'LUNDA']) if (!bookings.some(b => b.seller === who)) issue('bookings', 'NO_SAMPLE');
-  for (const [i, row] of bookings.entries()) {
+  const lastEnd = new Map();
+  for (const row of bookings.sort((a,b) => a.start-b.start)) {
     if (row.end <= scope.asOf) issue('bookings', 'OUTSIDE_HORIZON');
-    if (bookings.slice(i + 1).some(b => overlap(row, b))) issue('bookings', 'DOUBLE_SALE');
+    if ((lastEnd.get(row.court) || 0) > row.start) issue('bookings', 'DOUBLE_SALE');
+    lastEnd.set(row.court, Math.max(lastEnd.get(row.court) || 0, row.end));
     if (!scope.pools.some(p => p.seller === row.seller && p.court === row.court &&
       p.start <= row.start && row.end <= p.end)) issue('bookings', 'OUTSIDE_POOL');
   }
   const blocks = active(values('blocks'));
+  const byBooking = new Map(bookings.filter(r => r.seller === 'PADLHUB').map(r => [r.id, r]));
+  const countBy = (list,key) => {
+    const counts = new Map();
+    for (const row of list) counts.set(row[key], (counts.get(row[key]) || 0) + 1);
+    return counts;
+  };
+  const blockCount = countBy(blocks, 'booking');
   for (const b of blocks) {
-    const own = bookings.find(r => r.id === b.booking && r.seller === 'PADLHUB');
+    const own = byBooking.get(b.booking);
     if (!own || b.state !== 'MATCHED' || b.expires <= scope.asOf ||
       ['court', 'start', 'end'].some(k => own[k] !== b[k])) issue('blocks', 'UNPROVEN_BLOCK');
   }
   for (const own of bookings.filter(r => r.seller === 'PADLHUB')) {
-    if (blocks.filter(b => b.booking === own.id).length !== 1) issue('blocks', 'BLOCK_COUNT');
+    if (blockCount.get(own.id) !== 1) issue('blocks', 'BLOCK_COUNT');
   }
   const balances = values('balances');
   if (!balances.some(b => b.remaining === 1)) issue('balances', 'NO_LAST_VISIT_SAMPLE');
+  const balanceCount = countBy(balances,'contract');
   for (const c of values('contracts')) {
-    if (c.expires <= scope.asOf || !clients.includes(c.client)) issue('contracts', 'INVALID_CONTRACT');
-    if (balances.filter(b => b.contract === c.id).length !== 1) issue('balances', 'BALANCE_COUNT');
+    if (c.expires <= scope.asOf || !clients.has(c.client)) issue('contracts', 'INVALID_CONTRACT');
+    if (balanceCount.get(c.id) !== 1) issue('balances', 'BALANCE_COUNT');
   }
   for (const b of balances) if (!index.contracts.has(b.contract)) issue('balances', 'UNBOUND');
   const orders = new Set(), refunded = new Map();
@@ -141,9 +153,12 @@ function integrity(index, scope, issue) {
     refunded.set(r.payment, total);
   }
   const external = values('statements');
+  if (!external.some(s => s.minor !== null && index.bookings.get(s.booking)?.row.seller === 'LUNDA'))
+    issue('statements','NO_SAMPLE');
+  const statementCount = countBy(external, 'booking');
   for (const s of external) if (index.bookings.get(s.booking)?.row.seller !== 'LUNDA') issue('statements', 'FOREIGN_SALE');
   for (const b of values('bookings').filter(r => r.seller === 'LUNDA')) {
-    if (external.filter(s => s.booking === b.id).length !== 1) issue('statements', 'SNAPSHOT_COUNT');
+    if (statementCount.get(b.id) !== 1) issue('statements', 'SNAPSHOT_COUNT');
   }
 }
 
@@ -187,11 +202,11 @@ const sale = ['READ_PILOT', 'ADMIN', 'BANK_DECLINE', 'LATE_PAYMENT', 'CONNECTION
   'RESTORED', 'STOP_PRESERVES_PAYMENTS', 'QUEUE_RETAINED', 'ADJACENT', 'RACE_BOTH_ORDERS',
   'ONE_SELLER_PER_SLOT', 'NO_CHARGE_LOSER', 'PARTNER_POOL', 'LOCAL_POOL'];
 const gates = {
-  READ: { need: ['clients'], proof: ['SEARCH', 'CARD'] },
+  READ: { need: ['clients','guests'], proof: ['SEARCH', 'CARD'] },
   SUPPORT: { need: ['clients', 'tickets', 'queue'], proof: ['READ_PILOT', 'ADMIN', 'STOP_WRITES'] },
   LUNDA_READ: { need: ['clients', 'guests', 'events'], proof: ['GUEST', 'CURSOR_TIES', 'OVERLAP_RESCAN'] },
-  PADLHUB_FINANCE: { need: ['clients', 'captures', 'refunds'], proof: ['MONEY_OWNER', 'PARTIAL_REFUND'] },
-  LUNDA_FINANCE: { need: ['clients', 'guests', 'statements'], proof: ['GUEST', 'CURRENCY_UNIT', 'EXTERNAL_SNAPSHOT'] },
+  PADLHUB_FINANCE: { need: ['clients', 'bookings', 'captures', 'refunds'], proof: ['MONEY_OWNER', 'PARTIAL_REFUND'] },
+  LUNDA_FINANCE: { need: ['clients', 'guests', 'bookings', 'statements'], proof: ['GUEST', 'CURRENCY_UNIT', 'EXTERNAL_SNAPSHOT'] },
   PADLHUB_SALE: { need: ['clients', 'bookings', 'blocks', 'captures', 'refunds', 'events', 'queue'],
     proof: [...sale, 'LK_FLOW', 'BLOCK_EXCLUSIVE', 'LOST_BLOCK_REPLY', 'EXPLICIT_CANCEL', 'NO_MOVE'] },
   LUNDA_SALE: { need: ['clients', 'guests', 'bookings', 'statements', 'events', 'queue'],
@@ -212,6 +227,10 @@ export function comparePilot(scope, before, after) {
 }
 
 export function assessPilot(input) {
+  return evaluate(input, 'SYNTHETIC');
+}
+
+function evaluate(input, mode) {
   const { scope, before, after, evidence, now } = input ?? {};
   const report = comparePilot(scope, before, after);
   const decisions = {};
@@ -220,7 +239,7 @@ export function assessPilot(input) {
   if (!report.fingerprint) return denyAll('INVALID_OR_UNSCOPED');
   try {
     check(exact(evidence, ['mode', 'report', 'approved', 'validUntil', 'checks', 'shadow', 'expansion']) &&
-      evidence.mode === 'SYNTHETIC' && evidence.report === report.fingerprint && time(now) &&
+      evidence.mode === mode && evidence.report === report.fingerprint && time(now) &&
       now >= after.captured && time(evidence.validUntil) && now < evidence.validUntil &&
       Array.isArray(evidence.approved) && evidence.approved.every(f => features.includes(f)) &&
       exact(evidence.shadow, zeroCounters) && zeroCounters.every(k => evidence.shadow[k] === 0));
@@ -254,4 +273,97 @@ export function assessPilot(input) {
     if (decisions.PADLHUB_SALE.length) decisions.LAST_VISIT.push('OWN_SALE_CLOSED');
     return { report, decisions, candidates: features.filter(name => !decisions[name].length), productionAuthorized: false };
   } catch { return denyAll('INVALID_OR_STALE_EVIDENCE'); }
+}
+
+// A report is advisory only. The reviewer signs the exact preliminary fingerprint
+// and an independent set of effect counters. Neither file grants runtime access.
+const sections = ['clients','guests','contracts','balances','tickets','events','queue'];
+const commercial = domains.filter(k => !sections.includes(k));
+export function inspectPilot(policy, packet) {
+  try {
+    const now = Date.now();
+    check(exact(policy, ['run','scope','expires','keys']) && exact(packet, ['before','after','commercial','review']) &&
+      exact(policy.keys,['before','after','commercial','review']) &&
+      typeof policy.run === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(policy.run));
+    const { run, scope, expires } = policy;
+    check(time(expires) && expires > now && time(scope.asOf) && now >= scope.asOf &&
+      expires - scope.asOf <= 3600000 && Array.isArray(scope.pools) && scope.pools.length <= 2000);
+    const keys = new Map(), used = new Set();
+    for (const [part,pem] of Object.entries(policy.keys)) {
+      check(typeof pem === 'string' && pem.startsWith('-----BEGIN PUBLIC KEY-----'));
+      const key = createPublicKey(pem);
+      const thumb = key.export({ type:'spki',format:'der' }).toString('base64');
+      check(key.asymmetricKeyType === 'ed25519' && !used.has(thumb));
+      used.add(thumb); keys.set(part,key);
+    }
+    const open = part => {
+      const sealed = packet[part];
+      check(exact(sealed,['payload','signature']) && typeof sealed.payload === 'string' &&
+        typeof sealed.signature === 'string' && /^[A-Za-z0-9_-]{86}$/.test(sealed.signature));
+      const signature = Buffer.from(sealed.signature,'base64url');
+      check(signature.toString('base64url') === sealed.signature &&
+        verify(null,Buffer.from(sealed.payload),keys.get(part),signature));
+      const body = JSON.parse(sealed.payload);
+      check(exact(body,['purpose','run','scope','part','content']) && body.purpose === 'customer.pilot.v1' &&
+        body.run === run && body.part === part && isDeepStrictEqual(body.scope,scope));
+      return body.content;
+    };
+    const capture = (name,allowed) => {
+      const v = open(name);
+      check(exact(v,['tenant','station','service','asOf','captured','data']) &&
+        ['tenant','station','service','asOf'].every(k => v[k] === scope[k]) &&
+        time(v.captured) && v.captured >= scope.asOf && v.captured <= now &&
+        v.data && typeof v.data === 'object' && !Array.isArray(v.data));
+      for (const [key,source] of Object.entries(v.data)) {
+        check(allowed.includes(key) && Array.isArray(source?.rows) && source.rows.length <= 10000 &&
+          source.through <= v.captured && source.rows.every(r => key !== 'events' ||
+            (r.occurred >= scope.from && (r.delivered === null || r.delivered <= v.captured))));
+      }
+      return v;
+    };
+    const before = capture('before',domains);
+    const after = capture('after',sections);
+    check(before.captured <= after.captured);
+    const cuts = [before.captured,after.captured];
+    if (packet.commercial !== null) {
+      const extra = capture('commercial',commercial);
+      check(before.captured <= extra.captured);
+      cuts.push(extra.captured);
+      after.captured = Math.max(after.captured,extra.captured);
+      Object.assign(after.data,extra.data);
+    }
+    const report = comparePilot(scope,before,after);
+    check(report.fingerprint);
+    const fingerprint = digest([run,report.fingerprint,cuts,packet.before.payload,packet.after.payload,packet.commercial?.payload]);
+    let result, deadline=expires;
+    if (packet.review !== null) {
+      const evidence = open('review');
+      check(time(evidence.validUntil) && Date.now() < evidence.validUntil && evidence.report === fingerprint && evidence.validUntil <= expires &&
+        Array.isArray(evidence.approved) && new Set(evidence.approved).size === evidence.approved.length &&
+        Array.isArray(evidence.checks) && evidence.checks.every(c => c.report === fingerprint));
+      deadline=evidence.validUntil;
+      // The signed envelope additionally binds the run, all input bytes and source cuts.
+      result = evaluate({scope,before,after,now,evidence:{...evidence,report:report.fingerprint,
+        checks:evidence.checks.map(c=>({...c,report:report.fingerprint}))}},'SHADOW');
+      check(!result.decisions.READ.includes('INVALID_OR_STALE_EVIDENCE'));
+    }
+    const summary = Object.fromEntries(domains.map(k => {
+      const delta = report.differences[k];
+      const totals = x => x ? { count:x.count,duplicates:x.duplicates,disputed:x.disputed,rejected:x.rejected,
+        missing:x.missing,totals:x.totals,p95ms:x.p95ms } : null;
+      return [k,{before:totals(report.before[k]),after:totals(report.after[k]),
+        missing:delta.missing.length,extra:delta.extra.length,changed:delta.changed.length}];
+    }));
+    const finished=Date.now();
+    check(finished < deadline && finished >= now);
+    if (result?.candidates.includes('PADLHUB_SALE'))
+      check(!after.data.blocks.rows.some(b => b.state !== 'CANCELLED' && b.expires <= finished));
+    if (result?.candidates.includes('LAST_VISIT'))
+      check(!after.data.contracts.rows.some(c => c.expires <= finished));
+    return { status: result?'REVIEWED':'AWAITING_REVIEW',fingerprint,station:scope.station,service:scope.service,
+      build:scope.build,asOf:scope.asOf,cuts,summary,issues:report.issues,
+      candidates:result?.candidates ?? [],decisions:result?.decisions ?? {},productionAuthorized:false };
+  } catch {
+    return { status:'BLOCKED',reason:'INVALID_PACKAGE_OR_EFFECTS',candidates:[],productionAuthorized:false };
+  }
 }

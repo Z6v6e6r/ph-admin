@@ -427,6 +427,7 @@ export class UiController {
       customerStation,
       customerActions: customerConfig && customerStation && customerStaff
         ? customerConfig.grants.filter(g => g.userId === customerStaff.id).flatMap(g => g.actions)
+          .filter(action => canRun(customerConfig, customerStaff.id, action))
         : undefined,
       stationIds,
       connectorRoutes,

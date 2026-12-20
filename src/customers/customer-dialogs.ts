@@ -26,7 +26,7 @@ export async function withDialogSources(rows: DialogRow[], user: RequestUser, re
   if (user.authSource !== 'token' || !request || !auth || !clean.length || !process.env.CUSTOMER_BRIDGE_FILE) return clean;
   try {
     const config = await customerBridge();
-    if (!config || !Array.isArray(config.dialogSources) || !config.dialogSources.length) return clean;
+    if (!config || (config.pilot && config.pilot.mode !== 'SUPPORT') || !Array.isArray(config.dialogSources) || !config.dialogSources.length) return clean;
     const staff = await auth.resolveCustomerStaff(request);
     if (!staff?.roleIds?.length || staff.authSource !== 'token' || staff.storedRightsConfirmed === false || staff.id !== user.id ||
         !hasAdminPermission(staff.permissions, 'dialogs:read') ||

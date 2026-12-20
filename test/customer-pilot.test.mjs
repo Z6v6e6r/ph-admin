@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { assessPilot, comparePilot, features } from '../scripts/lib/customer-pilot.mjs';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { assessPilot, comparePilot, features, inspectPilot } from '../scripts/lib/customer-pilot.mjs';
 
 const hash = value => createHash('sha256').update('synthetic/' + value).digest('hex');
 const at = Date.parse('2027-01-03T08:00:00.000Z'), hour = 3600000;
@@ -12,7 +16,8 @@ const proof = ('RELEASE RESTORE STATION_APPROVAL NO_LEAK REVOKE STAFF_GROUP ROUT
   'ADJACENT RACE_BOTH_ORDERS ONE_SELLER_PER_SLOT NO_CHARGE_LOSER PARTNER_POOL LOCAL_POOL LK_FLOW BLOCK_EXCLUSIVE ' +
   'LOST_BLOCK_REPLY EXPLICIT_CANCEL NO_MOVE LUNDA_FLOW SUBSCRIBER NETWORK_RESERVE LAST_VISIT_RACE VISIT_EXPIRY ' +
   'RELEASE_VISIT LOST_VISIT_REPLY NO_VIVA_RECORDS NO_AUTO_CHARGE').split(' ');
-function fixture(station = 'LYUBERTSY') {
+function fixture(station = 'LYUBERTSY', cut = at) {
+  const at = cut;
   const tenant = hash('TENANT'), service = 'RENTAL', from = at - hour;
   const slot = { court: hash(1), start: at + 7 * hour, end: at + 8.5 * hour };
   const adjacent = { ...slot, start: slot.end, end: slot.end + hour };
@@ -91,7 +96,10 @@ test('CL-09.1 Missing or partial source, conflict, unknown amounts and different
   blocked(r, 'SUPPORT', 'tickets/UNRESOLVED');
   blocked(r, 'PADLHUB_SALE', 'queue/DIFFERENT_CUT');
   assert.equal(r.report.after.statements.totals.RUB.missing, 1);
-  assert.ok(r.candidates.includes('PADLHUB_FINANCE'));
+  blocked(r,'READ','guests/GAP');
+  blocked(r,'PADLHUB_FINANCE','READ_CLOSED');
+  f.after.data.guests.complete=true;
+  assert.ok(evaluate(f).candidates.includes('PADLHUB_FINANCE'));
 });
 
 test('CL-09.2 Duplicates, missing event and p95 lag are explicit. Shadow must never produce effects', () => {
@@ -211,4 +219,110 @@ test('CL-09.1 Two equally empty snapshots prove no scenario', () => {
   const report = evaluate(f);
   assert.deepEqual(report.candidates, []);
   blocked(report, 'READ', 'clients/NO_SAMPLE');
+});
+
+test('CL-09 detail needs a matched sample and verified booking coverage for the seller', () => {
+  const f=fixture();
+  for (const cut of [f.before,f.after]) {
+    cut.data.statements.rows=[];
+    cut.data.bookings.rows=cut.data.bookings.rows.filter(b=>b.seller!=='LUNDA');
+  }
+  blocked(evaluate(f),'LUNDA_FINANCE','statements/NO_SAMPLE');
+  const gap=fixture();
+  gap.after.data.bookings.complete=false;
+  for(const name of ['PADLHUB_FINANCE','LUNDA_FINANCE']) blocked(evaluate(gap),name,'bookings/GAP');
+});
+
+function signed() {
+  const data = fixture('LYUBERTSY',Date.now()-120000);
+  const {scope,before,after} = data;
+  const {evidence} = signoff(data);
+  const keys = {}, pairs = {};
+  const policy = { run: randomUUID(),scope,expires:Date.now()+60000,keys };
+  const packet = {before:null,after:null,commercial:null,review:null};
+  for (const part of Object.keys(packet)) {
+    pairs[part] = generateKeyPairSync('ed25519');
+    keys[part] = pairs[part].publicKey.export({format:'pem',type:'spki'});
+  }
+  function seal(part,content,change={}) {
+    const payload = JSON.stringify({purpose:'customer.pilot.v1',run:policy.run,scope,part,content,...change});
+    packet[part] = {payload,signature:sign(null,Buffer.from(payload),pairs[part].privateKey).toString('base64url')};
+  }
+  const commercial = {...after,data:{}};
+  for (const key of ['bookings','blocks','captures','refunds','statements']) {
+    commercial.data[key]=after.data[key];delete after.data[key];
+  }
+  seal('before',before);seal('after',after);seal('commercial',commercial);
+  const review = (change={}) => {
+    packet.review=null;
+    const {fingerprint:report} = inspectPilot(policy,packet);
+    assert.ok(report);
+    seal('review',{...evidence,report,validUntil:policy.expires,mode:'SHADOW',
+      checks:evidence.checks.map(c=>({...c,report})),...change});
+  };
+  return {policy,packet,review,seal,after,commercial,evidence,run:()=>inspectPilot(policy,packet)};
+}
+
+test('CL-09 verifies independent signed projections and returns aggregate evidence only', () => {
+  const f=signed();
+  assert.equal(f.run().status,'AWAITING_REVIEW');
+  assert.deepEqual(f.run().candidates,[]);
+  f.review();
+  const result=f.run();
+  assert.equal(result.status,'REVIEWED');
+  assert.equal(result.productionAuthorized,false);
+  assert.equal(result.summary.events.after.p95ms,9000);
+  assert.equal(result.candidates.length,8);
+  assert.equal(result.summary.captures.after.totals.RUB.known,900000);
+  for (const value of [hash(1),hash(2),hash(7),hash('TENANT'),f.policy.run,'signature','PUBLIC KEY'])
+    assert.ok(!JSON.stringify(result).includes(value));
+  f.packet.commercial=null;
+  assert.equal(f.run().status,'BLOCKED');
+  f.review();
+  assert.deepEqual(f.run().candidates,['READ','SUPPORT','LUNDA_READ']);
+  blocked(f.run(),'PADLHUB_SALE','blocks/MISSING_SOURCE');
+});
+
+test('CL-09 refuses swapped signatures, cross-station runs, suppressed effects and forged completion', () => {
+  for (const mutate of [
+    f=>{f.packet.before.signature=f.packet.after.signature;},
+    f=>{f.policy.keys.before=f.policy.keys.after;},
+    f=>{f.packet.before.payload+=' ';},
+    f=>{f.policy.run=randomUUID();},
+    f=>{f.policy.expires=Date.now()-1;},
+    f=>{f.seal('after',f.after,{scope:{...f.policy.scope,station:'OTHER'}});},
+    f=>{f.seal('after',f.after,{part:'before'});},
+    f=>{f.seal('after',{...f.after,data:{...f.after.data,...f.commercial.data}});},
+    f=>{f.seal('commercial',{...f.commercial,captured:Date.now()+5000});},
+    f=>{f.review({shadow:{...f.evidence.shadow,vivaBookings:1}});},
+    f=>{f.review({mode:'SYNTHETIC'});},
+    f=>{f.review({approved:['UNKNOWN']});},
+    f=>{f.review({validUntil:f.policy.expires+1});},
+    f=>{f.review({checks:[{code:'READ',steps:'untrusted'}]});},
+    f=>{f.after.data.clients.rows[0].revision++;f.seal('after',f.after);}
+  ]) {
+    const f=signed();f.review();mutate(f);
+    assert.deepEqual(f.run(),{status:'BLOCKED',reason:'INVALID_PACKAGE_OR_EFFECTS',candidates:[],productionAuthorized:false});
+  }
+});
+
+test('CL-09 operator CLI rejects public inputs, links and malformed data without echoing values', () => {
+  const root=mkdtempSync(join(tmpdir(),'cup-pilot-'));
+  try {
+    const f=signed();f.review();
+    const policy=join(root,'policy.json'), packet=join(root,'bundle.json'), link=join(root,'link');
+    const invoke=path=>spawnSync(process.execPath,['scripts/customer-pilot.mjs',policy,path],{encoding:'utf8'});
+    writeFileSync(policy,JSON.stringify(f.policy),{mode:0o600});
+    writeFileSync(packet,JSON.stringify(f.packet),{mode:0o600});
+    const result=invoke(packet);
+    assert.equal(result.status,0);
+    assert.deepEqual(JSON.parse(result.stdout),JSON.parse(JSON.stringify(f.run())));
+    symlinkSync(packet,link);
+    assert.equal(invoke(link).status,2);
+    chmodSync(packet,0o644);assert.equal(invoke(packet).status,2);
+    chmodSync(packet,0o600);writeFileSync(packet,'private-canary');
+    const failure=invoke(packet);
+    assert.equal(failure.status,2);
+    assert.doesNotMatch(failure.stdout+failure.stderr,/private-canary/);
+  } finally { rmSync(root,{recursive:true,force:true}); }
 });

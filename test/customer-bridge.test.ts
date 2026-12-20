@@ -7,7 +7,7 @@ import type { Request } from 'express';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import type { AuthService } from '../src/auth/auth.service';
 import type { AuthPersistenceService } from '../src/auth/auth-persistence.service';
-import { bindCustomerBridge, customerBridge, readCustomerReply } from '../src/customers/customer-bridge';
+import { bindCustomerBridge, canRun, customerBridge, readCustomerReply } from '../src/customers/customer-bridge';
 import { lastValueFrom, of } from 'rxjs';
 import { CustomerDialogInterceptor } from '../src/customers/customer-dialog.interceptor';
 import { MessengerController } from '../src/messenger/messenger.controller';
@@ -89,6 +89,46 @@ async function main() {
     }
     const write = { ...grant, action: 'noteAdd' as const, command: { action: 'noteAdd' as const, ref: 'Q-17' } };
     const quote = { ...grant, action: 'rights' as const, command: { action: 'rights' as const, id: randomUUID(), checkEvents: true as const } };
+    const runId = randomUUID();
+    const pilot = {run: runId,station:config.station,until:Date.now()+60000,mode:'READ',staff:[grant.userId]};
+    const setPilot = async (change: object) => {
+      await writeFile(path, JSON.stringify({...config,pilot:{...pilot,...change},grants:[
+        {userId:grant.userId,actions:['search','card','notes','noteAdd','requestOwner','overview','facts','lunda','preferences',...launchPermissions]}
+      ]}));
+    };
+    const prior = process.env.CUSTOMER_PILOT_RUN;
+    try {
+      process.env.CUSTOMER_PILOT_RUN = runId;
+      await assert.rejects(customerBridge(), /UNAVAILABLE/);
+      await setPilot({});
+      const scoped = bindCustomerBridge((await customerBridge())!,async()=>undefined);
+      const readCard = {...grant,action:'card' as const,command:{action:'card' as const,id:randomUUID()}};
+      assert.equal(await scoped.permits(readCard),true);
+      assert.equal(await scoped.permits(write),false);
+      const reading=(await customerBridge())!;
+      for(const action of ['lunda','finance','overview','facts','requestOwner','notes','tasks','taskQueue','preferences'] as const)
+        assert.equal(canRun(reading,grant.userId,action),false,action);
+      await setPilot({mode:'SUPPORT'});
+      const supported=(await customerBridge())!;
+      for(const action of ['lunda','finance','overview','facts','requestOwner','automationList'] as const)
+        assert.equal(canRun(supported,grant.userId,action),false,action);
+      assert.equal(await scoped.permits(write),false); // quote references require a separate right
+      const plainNote = {...write,command:{action:'noteAdd' as const}};
+      assert.equal(await scoped.permits(plainNote),true);
+      assert.equal(await scoped.permits(launch),false);
+      for (const change of [{staff:[]},{until:Date.now()-1},{mode:'STOP'}]) {
+        await setPilot(change);
+        assert.equal(await scoped.permits(readCard),false);
+        assert.equal(await scoped.permits(plainNote),false);
+      }
+      for (const change of [{mode:'LIVE'},{station:randomUUID()},{run:randomUUID()},{staff:'operator'}]) {
+        await setPilot(change);
+        await assert.rejects(customerBridge(),/UNAVAILABLE/);
+      }
+    } finally {
+      if (prior === undefined) delete process.env.CUSTOMER_PILOT_RUN;
+      else process.env.CUSTOMER_PILOT_RUN = prior;
+    }
     await policy(['noteAdd', 'rights']);
     assert.equal(await binding.permits(write), false);
     assert.equal(await binding.permits(quote), false);
