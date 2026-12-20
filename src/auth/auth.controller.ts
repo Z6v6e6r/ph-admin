@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   Param,
   Patch,
   Post,
@@ -13,7 +14,7 @@ import {
 } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
-import { ADMIN_PERMISSION_CATALOG } from '../common/rbac/permissions';
+import { ADMIN_PERMISSION_CATALOG, giftCertificateAccess } from '../common/rbac/permissions';
 import { Permissions } from '../common/rbac/permissions.decorator';
 import { RequestUser } from '../common/rbac/request-user.interface';
 import { CreateAdminRoleDto } from './dto/create-admin-role.dto';
@@ -65,6 +66,17 @@ export class AuthController {
   @Get('me')
   me(@CurrentUser() user?: RequestUser): { user: RequestUser | null } {
     return { user: user ?? null };
+  }
+
+  @Get('gift-certificate-access')
+  @Header('Cache-Control', 'private, no-store')
+  async giftCertificateAccess(@Req() request: Request) {
+    const { user, source } = await this.authService.resolveUserFromRequest(request, {
+      allowHeaderFallback: false,
+      requireCurrentAccess: true
+    });
+    if (source !== 'token' || !user) throw new UnauthorizedException('Требуется действующая сессия ЦУП.');
+    return { actorId: user.id, access: giftCertificateAccess(user) };
   }
 
   @Get('permissions')

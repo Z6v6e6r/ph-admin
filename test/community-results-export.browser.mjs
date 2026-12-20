@@ -26,7 +26,7 @@ const facts = members.map((member,i) => ({
   collectedAt:new Date(now).toISOString(),eventType:'visit',metrics:{visitsAttended:1}
 }));
 const snapshot = buildCommunityRatingSnapshot({communityId:'fixture-community',period:'all',members,facts,nowTs:now});
-const panel = readFileSync(new URL('../client-sdk/phab-admin-panel.js',import.meta.url),'utf8');
+const panel = readFileSync(new URL('../dist/client-sdk/phab-admin-panel.js',import.meta.url),'utf8');
 const helpers = panel.slice(panel.indexOf('  function communityResultsExportOptions('),panel.indexOf('  function createApi('));
 const server = createServer(async (req,res) => {
   const url = new URL(req.url,'http://localhost');
@@ -42,7 +42,7 @@ const server = createServer(async (req,res) => {
     res.end(JSON.stringify(result));
   } else if (url.pathname === '/client-script/community-results-templates.js') {
     res.setHeader('Content-Type','application/javascript');
-    res.end(readFileSync(new URL('../client-sdk/phab-community-results-templates.js',import.meta.url)));
+    res.end(readFileSync(new URL('../dist/client-sdk/phab-community-results-templates.js',import.meta.url)));
   } else if (url.pathname === '/client-script/community-results-assets.json') {
     res.setHeader('Content-Type','application/json');
     res.end(readFileSync(new URL('../dist/client-sdk/community-results-assets.json',import.meta.url)));
@@ -115,9 +115,19 @@ try {
   await call('Network.enable');
   await call('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:dir});
   await call('Page.navigate',{url:base});
-  await waitUntil(() => evaluate("!!document.querySelector('#open')"),'fixture loaded');
+  await waitUntil(() => evaluate("typeof document.querySelector('#open')?.onclick === 'function'"),'fixture ready');
   await evaluate("document.querySelector('#open').focus();document.querySelector('#open').click()");
   assert.equal(await evaluate('document.activeElement.name'),'division');
+  assert.deepEqual(await evaluate("Array.from(document.querySelector('[name=division]').options,o=>[o.value,o.textContent])"),[
+    ['','Выберите дивизион'], ['ultranovice','Ультрановичок · D'], ['start','Старт · D/D+'],
+    ['rokot','Рокот · D+/C'], ['smash','Смеш · C/C+']
+  ]);
+  await evaluate("window.PHABCommunityResultsTemplates={version:'vnd-results-figma-v2'};document.querySelector('[name=division]').value='ultranovice'");
+  await generate('all'); await statusIncludes('Готово.');
+  assert.equal(await evaluate('window.PHABCommunityResultsTemplates.version'),'vnd-results-figma-v3');
+  assert.deepEqual(await evaluate('window.lastOptions'),{period:'all',places:10,details:'templates-v1'});
+  await evaluate("document.querySelector('[data-download]').click()");
+  await waitUntil(() => existsSync(join(dir,'community-results-all-figma-ultranovice-p01.png')),'Ultranovice PNG download');
   assert.equal(await evaluate("document.querySelector('[name=template],input[type=file]')"),null);
   await evaluate("document.querySelector('[name=division]').value='start'");
   for (const period of ['month','week','all']) {

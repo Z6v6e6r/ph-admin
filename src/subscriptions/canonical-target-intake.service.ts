@@ -148,7 +148,7 @@ export class CanonicalTargetIntakeService {
     if (record(body) && body.contractVersion === 3) {
       return this.ingestActorQuarter(integrationToken, options.authorizationHeader, body, options.now?.() ?? new Date());
     }
-    const tenantId = this.runtimeTenantId();
+    const tenantId = this.runtimeTenantId(body);
     if (record(body) && Object.prototype.hasOwnProperty.call(body, 'contractVersion')) {
       return this.ingestQuarter(tenantId, body, options.now?.() ?? new Date());
     }
@@ -297,8 +297,15 @@ export class CanonicalTargetIntakeService {
     return { ...target, snapshotId: existing.snapshotId, replay: true };
   }
 
-  private runtimeTenantId(): string {
+  private runtimeTenantId(body: unknown): string {
     const tenantId = String(process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? '').trim();
+    // LK1 uses its provider tenant key for both actor identity and subscription
+    // projections. Only the unversioned group training contract uses this exception.
+    // The tenant is always selected by the server, never by the submitted facts.
+    if (tenantId === 'iSkq6G' && record(body) && !Object.prototype.hasOwnProperty.call(body, 'contractVersion')
+      && body.action === 'BOOK_GROUP_TRAINING' && body.category === 'GROUP_TRAINING') {
+      return tenantId;
+    }
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(tenantId)) {
       throw new ServiceUnavailableException({
         code: 'SUBSCRIPTIONS_RUNTIME_TENANT_ID_INVALID',

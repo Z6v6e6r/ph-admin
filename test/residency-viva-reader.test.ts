@@ -6,6 +6,7 @@ import { actor, providerFixture } from './residency-provider-sync.test';
 
 async function main() {
   const oldFetch = globalThis.fetch, oldFlag = process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED;
+  const oldQuoteFlag = process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED;
   process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'true';
   const service: any = new VivaAdminService();
   service.requireAccessToken = async () => 'synthetic-admin-token';
@@ -15,7 +16,8 @@ async function main() {
   let cases = 0;
   const page = (rows: any[], number = 0, total = rows.length, pages = rows.length ? 1 : 0) =>
     ({ content: rows, number, numberOfElements: rows.length, totalElements: total, totalPages: pages, last: number + 1 >= pages });
-  async function run(transform: (path: string, body: any) => any = (_p, b) => b, options: { redirect?: boolean; status?: number } = {}) {
+  async function run(transform: (path: string, body: any) => any = (_p, b) => b,
+    options: { redirect?: boolean; status?: number; quote?: boolean } = {}) {
     const calls: string[] = [];
     globalThis.fetch = (async (url: any, init: any) => {
       const parsed = new URL(String(url)); calls.push(parsed.pathname);
@@ -31,10 +33,38 @@ async function main() {
       Object.defineProperty(response, 'url', { value: options.redirect ? 'https://evil.example/' : String(url) });
       return response;
     }) as any;
-    const result = await service.readResidencySubscriptionEvidence(input);
+    const result = options.quote ? await service.readResidencyQuoteEvidence(input) : await service.readResidencySubscriptionEvidence(input);
     return { result, calls };
   }
   try {
+    for (const sync of [false, true]) {
+      for (const quote of [false, true]) {
+        process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = String(sync);
+        process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED = String(quote);
+        let authCalls = 0;
+        service.requireAccessToken = async () => { authCalls++; return 'synthetic-admin-token'; };
+        for (const isQuote of [false, true]) {
+          const before = authCalls;
+          const read = run(undefined, { quote: isQuote });
+          if (isQuote ? quote : sync) {
+            assert.equal((await read).calls.length, 3);
+            assert.equal(authCalls, before + 1);
+          } else {
+            const code = isQuote ? 'RESIDENCY_QUOTE_CONTEXT_DISABLED' : 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE';
+            await assert.rejects(read, error => (error as any).getResponse()?.code === code);
+            assert.equal(authCalls, before);
+          }
+          cases++;
+        }
+        if (!sync) {
+          const before = authCalls;
+          await assert.rejects(service.scanResidencyTransactions(1, input.studioId, Date.now() + 5000),
+            error => (error as any).getResponse()?.code === 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE');
+          assert.equal(authCalls, before);
+          cases++;
+        }
+      }
+    }
     let result = await run(); assert.equal(result.calls.length, 3); assert.equal(result.result.subscription.subscriptionId, input.clientSubscriptionId);
     assert.ok(result.result.productEvidenceRef.startsWith('evidence:residency-product:')); cases++;
     result = await run((p, b) => {
@@ -59,6 +89,15 @@ async function main() {
     await assert.rejects(run(undefined, { redirect: true })); cases++;
     await assert.rejects(run(undefined, { status: 503 })); cases++;
     process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'false'; await assert.rejects(service.readResidencySubscriptionEvidence(input)); cases++;
+    process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED = 'false';
+    await assert.rejects(run(undefined, { quote: true })); cases++;
+    process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED = 'true';
+    result = await run((p, b) => p.includes('/clients/') ? page([
+      { subscriptionId: 'subscription:ra-fixture', transactionId: 'transaction:ra-fixture' }, providerFixture().subscription
+    ]) : b, { quote: true });
+    assert.equal(result.result.subscription.subscriptionId, input.clientSubscriptionId);
+    assert.equal(result.calls.length, 3);
+    cases++;
     process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'true';
     service.getResolvedSettings = async () => ({ config: { baseUrl: 'https://evil.example' } });
     await assert.rejects(service.readResidencySubscriptionEvidence(input)); cases++;
@@ -77,6 +116,8 @@ async function main() {
   } finally {
     globalThis.fetch = oldFetch;
     if (oldFlag === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED; else process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = oldFlag;
+    if (oldQuoteFlag === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED = oldQuoteFlag;
   }
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });

@@ -1,8 +1,9 @@
-import { Controller, Get, Query, Req, Res } from '@nestjs/common';
+import { Controller, Get, Logger, Query, Req, Res } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { AuthService } from '../auth/auth.service';
+import { giftCatalogAccess, giftCertificateAccess } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
 import { Role } from '../common/rbac/role.enum';
 import { releaseCapabilities } from '../common/release-capabilities';
@@ -90,6 +91,8 @@ const escapeHtml = (value: string): string =>
 
 @Controller('ui')
 export class UiController {
+  private readonly logger = new Logger(UiController.name);
+
   constructor(private readonly authService: AuthService) {}
 
   @Get('favicon.svg')
@@ -370,6 +373,8 @@ export class UiController {
     @Res() response: Response,
     @Query() query: AdminUiQuery
   ): Promise<void> {
+    const giftTenantKey = String(process.env.PADLHUB_NOTIFICATION_TENANT_KEY ?? '').trim();
+    const giftMediaBaseUrl = String(process.env.PADLHUB_NOTIFICATION_API_BASE_URL ?? '').trim();
     const authContext = await this.resolveAdminAuthContext(request);
     if (authContext.redirectToLogin) {
       response.redirect(authContext.redirectToLogin);
@@ -390,6 +395,18 @@ export class UiController {
     const pollIntervalMs = Number(query.pollIntervalMs);
 
     const authToken = String(query.authToken ?? '').trim();
+    const giftUser = authContext.user && giftTenantKey && giftMediaBaseUrl
+      ? await this.authService.resolveUserFromRequest(request, {
+          allowHeaderFallback: false, requireCurrentAccess: true
+        }).then(({ user }) => user).catch(() => {
+          this.logger.warn('Certificate catalog permissions could not be loaded');
+          return undefined;
+        })
+      : undefined;
+    const giftAccess = giftCatalogAccess(giftUser);
+    const giftOperations = giftUser ? giftCertificateAccess(giftUser) : undefined;
+    const hasGiftAccess =
+      giftAccess.read || Boolean(giftOperations && Object.values(giftOperations).some(Boolean));
     const config = {
       ...releaseCapabilities(),
       mountSelector: '#phab-admin-root',
@@ -409,6 +426,10 @@ export class UiController {
       trainingRestrictionsAdminEnabled:
         ['1', 'true', 'yes', 'on'].includes(
           String(process.env.TRAINING_RESTRICTIONS_ADMIN_ENABLED ?? '').trim().toLowerCase()
+        ),
+      gameRestrictionsAdminEnabled:
+        ['1', 'true', 'yes', 'on'].includes(
+          String(process.env.GAME_RESTRICTIONS_ADMIN_ENABLED ?? '').trim().toLowerCase()
         ),
       subscriptionAdminEnabled:
         ['1', 'true', 'yes'].includes(
@@ -446,6 +467,19 @@ export class UiController {
       // actually configured; otherwise the panel keeps its operator-login path.
       ...(padlhubAdminProxyEnabled()
         ? { padlhubAdminProxyBaseUrl: PADLHUB_ADMIN_PROXY_PREFIX }
+        : {}),
+      ...(hasGiftAccess && giftTenantKey && giftMediaBaseUrl
+        ? {
+            giftCertificateAdmin: {
+              tenantKey: giftTenantKey,
+              mediaBaseUrl: giftMediaBaseUrl,
+              ...giftAccess,
+              ...(giftOperations ?? {}),
+              // The CUP gift workspace reads the approved catalog, analytics and sales registry
+              // through the same deployed bridge that the storefront publisher uses.
+              bridge: true
+            }
+          }
         : {}),
       cookieAuthOnly: Boolean(authContext.user),
       authToken: authContext.user ? undefined : authToken || undefined
@@ -508,10 +542,12 @@ export class UiController {
       window.__PHAB_ADMIN_CONFIG__ = ${configJson};
     </script>
     <script src="/api/client-script/admin-panel.js"></script>
+    <script src="/api/client-script/scheduling-admin.js"></script>
     <script src="/api/client-script/gift-certificates-admin.js"></script>
     <script src="/api/client-script/referral-links-admin.js"></script>
     <script src="/api/client-script/qr-links-admin.js"></script>
     <script src="/api/client-script/training-restrictions-admin.js"></script>
+    <script src="/api/client-script/piter-broadcast-admin.js"></script>
     <script>
       (function bootstrap() {
         function start() {

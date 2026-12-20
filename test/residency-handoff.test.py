@@ -1,0 +1,221 @@
+"""Offline gate tests. With two arguments, also exercise the exact Linux runtime and packaged tools."""
+import datetime as dt
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+artifact = len(sys.argv) == 3
+tools = Path(sys.argv[2]) / "residency" if artifact else Path("deploy/server-147/residency")
+module = runpy.run_path(str(tools / "stage.py"))
+guard, sha, stage = (module[key] for key in ("guard", "sha", "stage"))
+seed = dict(version=1, scope="tenant", policyDigest="sha256:" + "b" * 64,
+            paidFrom="2026-01-01T00:00:00.000Z", issuedAt="2026-02-01T00:00:00.000Z",
+            expiresAt="2026-02-01T20:00:00.000Z", tenantId="fixture", mode="autoactivate-paid")
+data = json.dumps(seed).encode()
+previous = f"SEED_SHA = '{sha(data)}'\nAPPROVED_OVERLAP = []\nAPPROVED_RIGHTS = []\n".encode()
+source = "a" * 40
+
+
+class Handoff(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        rows = []
+        for name in ("dist/main.js", "dist/subscriptions/residency-provider-sync.service.js",
+                     "dist/tournaments/tournament-level-admission.js", "dist/tournaments/residency-fpr-v5.js",
+                     "dist/integrations/viva/viva-admin.service.js", "package.json", "package-lock.json"):
+            file = self.root / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"fixture")
+            rows.append(dict(path=name, sha256=sha(b"fixture")))
+        raw = json.dumps(dict(schema="PHAB_CUP_RUNTIME_RELEASE_V1", repository="Z6v6e6r/ph-admin",
+                              sourceCommit=source, configurationIncluded=False, databaseChanges=False, files=rows)).encode()
+        (self.root / "runtime-manifest.json").write_bytes(raw)
+        self.digest = sha(raw)
+
+    def test_independent_watch(self):
+        now = guard["parse_utc"](seed["issuedAt"])
+        heartbeat = json.dumps(dict(type="residency_commercial_admission", state="valid", source=source,
+                                    expiresAt=seed["expiresAt"]), separators=(",", ":"))
+        scan = dict(confirmedPayments=1, activeRights=1, paidWithoutRights=0, withinGrace=0)
+        watch = guard["watch"]
+        with patch.dict(watch.__globals__, SOURCE=source, check_runtime=lambda tenant: (2, source, scan),
+                        command=lambda argv: "active" if "is-active" in argv else heartbeat):
+            watch(seed, now)
+            with self.assertRaisesRegex(guard["GuardError"], "RENEWAL_DUE"):
+                watch(seed, now + dt.timedelta(hours=17))
+            scan["paidWithoutRights"] = 1
+            with self.assertRaisesRegex(guard["GuardError"], "UNRECONCILED"):
+                watch(seed, now)
+            heartbeat = ""
+            with self.assertRaisesRegex(guard["GuardError"], "HEARTBEAT"):
+                watch(seed, now)
+
+    def test_inventory(self):
+        verify = guard["verify_release"]
+        verify(self.root, source, self.digest, full=True)
+        for wrong, digest in [(source, "a"*64), ("b"*40, self.digest)]:
+            with self.assertRaises(guard["GuardError"]):
+                verify(self.root, wrong, digest)
+        file = self.root / "dist/main.js"
+        file.write_text("changed")
+        with self.assertRaisesRegex(guard["GuardError"], "FILE_DRIFT"):
+            verify(self.root, source, self.digest)
+        file.unlink()
+        with self.assertRaisesRegex(guard["GuardError"], "INCOMPLETE"):
+            verify(self.root, source, self.digest)
+        file.symlink_to(self.root / "package.json")
+        with self.assertRaisesRegex(guard["GuardError"], "UNTRUSTED"):
+            verify(self.root, source, self.digest)
+
+    def test_explicit_continuous_admission(self):
+        prepare = guard["prepare"]
+        grant = guard["continuous_grant"](seed, seed)
+        later = guard["parse_utc"](seed["expiresAt"]) + dt.timedelta(days=90)
+        with patch.dict(prepare.__globals__, SEED_SHA=sha(data)):
+            self.assertEqual(prepare(data, json.dumps(grant).encode(), later), ("valid", grant, None))
+            self.assertEqual(prepare(data, b"stop", later)[0], "operator_stop")
+            for change in (dict(version=1), dict(version=3), dict(expiresAt=seed["expiresAt"]),
+                           dict(scope="order"), dict(paidFrom=seed["issuedAt"]), dict(policyDigest="changed"),
+                           dict(tenantId="another"), dict(issuedAt="2099-01-01T00:00:00.000Z")):
+                with self.assertRaises(guard["GuardError"]):
+                    prepare(data, json.dumps(dict(grant, **change)).encode(), later)
+        with self.assertRaises(guard["GuardError"]):
+            guard["continuous_grant"](dict(seed, scope="canary"), seed)
+
+        watch = guard["watch"]
+        record = dict(type="residency_commercial_admission", state="valid", source=source,
+                      issuedAt=grant["issuedAt"], paidFrom=grant["paidFrom"], expiresAt=None,
+                      cohortAuditSha256="a"*64)
+        scan = dict(confirmedPayments=1, activeRights=1, paidWithoutRights=0, withinGrace=0)
+        with patch.dict(watch.__globals__, SOURCE=source, check_runtime=lambda tenant: (2, source, scan),
+                        command=lambda argv: "active" if "is-active" in argv else json.dumps(record, separators=(",", ":"))):
+            watch(grant, later)
+            del record["cohortAuditSha256"]
+            with self.assertRaisesRegex(guard["GuardError"], "AUDIT_STALE"):
+                watch(grant, later)
+
+    @unittest.skipUnless(os.geteuid() == 0, "root-owned Linux control fixture")
+    def test_operator_switch_and_recurring_checks(self):
+        main = guard["main"]
+        gate, baseline, lock = [self.root / name for name in ("gate", "seed", "lock")]
+        for path in (gate, baseline, lock):
+            path.write_bytes(data)
+            path.chmod(0o600)
+        now = guard["parse_utc"](seed["issuedAt"])
+        scan = dict(confirmedPayments=2, activeRights=2, paidWithoutRights=0, withinGrace=0)
+        audits = []
+
+        def verify(*args, acceptance=False):
+            audits.append(acceptance)
+            return b"fixture", now
+
+        def invoke(*args):
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["guard", *args]), contextlib.redirect_stdout(output):
+                main()
+            return json.loads(output.getvalue())
+
+        with patch.dict(main.__globals__, SOURCE=source, MANIFEST_SHA=self.digest, AUDITOR_SHA=self.digest,
+                        SEED_SHA=sha(data), GATE=gate, SEED=baseline, LOCK=lock, now_utc=lambda: now,
+                        check_runtime=lambda tenant: ("2", source, scan), verify_overlap=verify,
+                        recent_audit=lambda admission, hours: False):
+            self.assertEqual(invoke()["state"], "valid")
+            self.assertEqual(gate.read_bytes(), data)
+            with patch.dict(main.__globals__, verify_overlap=lambda *a, **k: guard["require"](False, "AUDIT_FAILED")):
+                with self.assertRaisesRegex(guard["GuardError"], "AUDIT_FAILED"):
+                    invoke("--enable-continuous")
+            self.assertEqual(gate.read_bytes(), data)
+            self.assertIsNone(invoke("--enable-continuous")["expiresAt"])
+            v2 = gate.read_bytes()
+            self.assertEqual(json.loads(v2), dict(seed, version=2, expiresAt=None))
+            now += dt.timedelta(days=7)
+            self.assertEqual(invoke("--check")["state"], "valid")
+            self.assertEqual(audits, [True])
+            self.assertEqual(invoke()["state"], "valid")
+            self.assertEqual(audits, [True, False])
+            self.assertEqual(gate.read_bytes(), v2)
+            scan["paidWithoutRights"] = 1
+            with self.assertRaisesRegex(guard["GuardError"], "UNRECONCILED"):
+                invoke()
+            self.assertEqual(invoke("--stop")["state"], "operator_stop")
+            with self.assertRaisesRegex(guard["GuardError"], "ADMISSION_STOPPED"):
+                invoke("--enable-continuous")
+            self.assertEqual(gate.read_bytes(), b"stop\n")
+
+    def test_repin_and_window(self):
+        with tempfile.TemporaryDirectory() as output:
+            dest = Path(output) / "new"
+            with self.assertRaisesRegex(guard["GuardError"], "INCUMBENT_DRIFT"):
+                stage(self.root, source, self.digest, previous, "a"*64, dest)
+            pins = stage(self.root, source, self.digest, previous, sha(previous), dest)
+            file = dest / "renew-commercial.py"
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(pins["renewer"], sha(file.read_bytes()))
+            self.assertEqual(pins["auditor"], sha(next(dest.glob("*.cjs")).read_bytes()))
+            newer = module["bind"](file.read_bytes(), pins["renewer"], "b"*40, "c"*64, b"audit")
+            self.assertIn(sha(data).encode(), newer)
+            self.assertNotIn(self.digest.encode(), newer)
+            bound = runpy.run_path(str(file))
+            prepare = bound["prepare"]
+            start, end = [bound["parse_utc"](seed[k]) for k in ("issuedAt", "expiresAt")]
+            self.assertEqual(prepare(data, b"stop\n", start)[0], "operator_stop")
+            self.assertEqual(prepare(data, data, start)[0], "valid")
+            state, updated, prior = prepare(data, data, start + dt.timedelta(hours=16))
+            self.assertEqual((state, prior), ("renewed", seed["expiresAt"]))
+            self.assertEqual(updated["expiresAt"], "2026-02-02T12:00:00.000Z")
+            with self.assertRaisesRegex(bound["GuardError"], "EXPIRED"):
+                prepare(data, data, end)
+            with self.assertRaisesRegex(bound["GuardError"], "SCOPE_DRIFT"):
+                prepare(data, json.dumps(dict(seed, tenantId="other")).encode(), start)
+
+    def test_no_unreconciled_or_new_overlap(self):
+        now = guard["parse_utc"](seed["issuedAt"])
+        audit = dict(version=1, source=source, expectedStudios=28, startedAt=seed["issuedAt"],
+                     completedAt=seed["issuedAt"], paidFrom=seed["paidFrom"], oldExpiry=seed["expiresAt"],
+                     counts=dict(errors=0, confirmed=1, references=1, excluded=0, active=1),
+                     overlapping=[], verifiedRights=[])
+        scan = dict(confirmedPayments=1, activeRights=1, paidWithoutRights=0, withinGrace=0, competingClients=0)
+        check = guard["require_sealed_cohort"]
+        with patch.dict(check.__globals__, APPROVED_OVERLAP=[], APPROVED_RIGHTS=[]):
+            check(audit, seed, source, scan, now, now)
+            for change in (dict(paidWithoutRights=1), dict(activeRights=0), dict(competingClients=1)):
+                with self.assertRaises(guard["GuardError"]):
+                    check(audit, seed, source, dict(scan, **change), now, now)
+        with self.assertRaisesRegex(guard["GuardError"], "STALE"):
+            check(audit, seed, source, scan, now, now + dt.timedelta(minutes=1))
+        pairs = [[dict(holder=i, ref=i+j, until=seed["expiresAt"]) for j in "ab"] for i in "xyz"]
+        rights = sum(pairs, [])
+        audit.update(overlapping=pairs[::-1], verifiedRights=rights[::-1])
+        with patch.dict(check.__globals__, APPROVED_OVERLAP=pairs, APPROVED_RIGHTS=rights):
+            check(audit, seed, source, dict(scan, competingClients=3), now, now)
+            with self.assertRaisesRegex(guard["GuardError"], "UNAPPROVED"):
+                check(dict(audit, overlapping=[pairs[0]]*3), seed, source, dict(scan, competingClients=3), now, now)
+            pairs[0][0]["until"] = seed["issuedAt"]
+            check(dict(audit, overlapping=pairs[1:], verifiedRights=rights[1:]), seed, source,
+                  dict(scan, competingClients=2), now, now)
+            with self.assertRaisesRegex(guard["GuardError"], "UNAPPROVED"):
+                check(dict(audit, overlapping=[], verifiedRights=[]), seed, source, scan, now, now)
+
+
+if artifact:
+    runtime = Path(sys.argv[1])
+    raw = (Path(sys.argv[2]) / "runtime-manifest.json").read_bytes()
+    marker = runtime / "runtime-manifest.json"
+    with marker.open("xb") as stream:
+        stream.write(raw)
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            stage(runtime, json.loads(raw)["sourceCommit"], sha(raw), previous, sha(previous), Path(temp) / "test")
+    finally:
+        marker.unlink()
+else:
+    unittest.main()

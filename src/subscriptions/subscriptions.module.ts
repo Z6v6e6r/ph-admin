@@ -1,3 +1,4 @@
+import { CheckoutController, CheckoutRecovery } from './checkout-recovery';
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { VivaAdminModule } from '../integrations/viva/viva-admin.module';
@@ -20,6 +21,7 @@ import { SubscriptionRuntimeContextService } from './subscription-runtime-contex
 import { ResidencyObservationRepository } from './residency-observation.repository';
 import { ResidencyPublicPaymentWorker } from './residency-public-payment.worker';
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
+import { ResidencyQuoteContextService } from './residency-quote-context.service';
 import { SubscriptionPolicyRegistryService } from './subscription-policy-registry.service';
 import { SubscriptionActivationService } from './subscription-activation.service';
 import { SubscriptionActivationDeadlineWorker } from './subscription-activation-deadline.worker';
@@ -41,6 +43,7 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
 @Module({
   imports: [AuthModule, LkIdentityModule, VivaAdminModule],
   controllers: [
+    CheckoutController,
     SubscriptionsController,
     SubscriptionTestController,
     SubscriptionTrustedShadowController,
@@ -48,6 +51,7 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
     CanonicalTargetIntakeController
   ],
   providers: [
+    CheckoutRecovery,
     SubscriptionsService,
     SubscriptionShadowQuoteService,
     SubscriptionCanonicalTargetResolverService,
@@ -58,6 +62,7 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
     ResidencyObservationRepository,
     ResidencyProviderSyncService,
     ResidencyPublicPaymentWorker,
+    ResidencyQuoteContextService,
     SubscriptionPolicyRegistryService,
     SubscriptionActivationService,
     SubscriptionActivationDeadlineWorker,

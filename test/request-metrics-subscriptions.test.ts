@@ -180,7 +180,7 @@ test('residency reads and refreshes record bounded routes without provider facts
   const interceptor = new RequestMetricsInterceptor({ record: (route: string, _duration: number,
     status: number, sample: Record<string, unknown>) => rows.push({ route, status, sample }) } as any);
   for (const base of ['/api/internal/subscriptions', '/internal/subscriptions']) {
-    for (const suffix of ['/residency-booking-context', '/residency-booking-refresh']) {
+    for (const suffix of ['/residency-booking-context', '/residency-booking-refresh', '/lk-test-residency-quote-context']) {
       for (const status of [200, 403, 503]) {
         const result = lastValueFrom(interceptor.intercept(context(suffix, status,
           `${base}${suffix}?clientSubscriptionId=private-id`, base), {
@@ -193,6 +193,6 @@ test('residency reads and refreshes record bounded routes without provider facts
       }
     }
   }
-  assert.equal(rows.length, 12);
+  assert.equal(rows.length, 18);
   assert.doesNotMatch(JSON.stringify(rows), /private|secret|proof|token|providerClientId|transactionId/);
 });

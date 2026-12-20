@@ -5,6 +5,7 @@ import {
   Controller,
   Delete,
   Get,
+  ForbiddenException,
   Header,
   Optional,
   Param,
@@ -431,6 +432,75 @@ export class TournamentsController {
     if (!this.checkoutService) throw new ServiceUnavailableException();
     return this.checkoutService.residency7291(id, this.pickString(request.headers.authorization),
       this.pickString(request.headers['x-cup-integration-token']), body);
+  }
+
+  @Get('residency-fpr-exceptions')
+  @Permissions('tournaments:read')
+  listFprExceptions(@Query('after') after: string | undefined, @CurrentUser() user?: RequestUser) {
+    if (user?.authSource !== 'token' || !user.id) throw new ForbiddenException();
+    return this.tournamentsService.listFprExceptions(user, after ?? '');
+  }
+
+  @Get(':exerciseId/residency-fpr-exception')
+  @Permissions('tournaments:read')
+  getFprException(@Param('exerciseId') exerciseId: string, @Query('tournamentId') tournamentId: string | undefined,
+    @CurrentUser() user?: RequestUser) {
+    if (user?.authSource !== 'token' || !user.id) throw new ForbiddenException();
+    return this.tournamentsService.readFprException(exerciseId, user, tournamentId);
+  }
+
+  @Patch(':exerciseId/residency-fpr-exception')
+  @Permissions('tournaments:write')
+  setFprException(@Param('exerciseId') exerciseId: string, @Body() body: Record<string, unknown>,
+    @Query('tournamentId') tournamentId: string | undefined, @CurrentUser() user?: RequestUser) {
+    if (user?.authSource !== 'token' || !user.id) throw new ForbiddenException();
+    return this.tournamentsService.writeFprException(exerciseId, user, body, tournamentId);
+  }
+
+  @Post(':id/residency-fpr-v5/admit')
+  @Roles()
+  admitFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.residencyFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']),
+      this.pickString(request.headers['x-fpr-compatibility-digest']), body);
+  }
+
+  @Post(':id/residency-fpr-v5/quote')
+  @Header('Cache-Control', 'no-store')
+  @Roles()
+  quoteFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.residencyFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']),
+      this.pickString(request.headers['x-fpr-compatibility-digest']), body, false, true);
+  }
+
+  @Post(':id/residency-fpr-v5/dispatch')
+  @Roles()
+  dispatchFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.dispatchFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']),
+      this.pickString(request.headers['x-fpr-compatibility-digest']), body);
+  }
+
+  @Get(':id/residency-fpr-v5/status')
+  @Header('Cache-Control', 'no-store')
+  @Roles()
+  reconcileFprV5(@Param('id') id: string, @Req() request: Request,
+    @Query('operationId') operationId: unknown, @Query('clientSubscriptionId') clientSubscriptionId: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.reconcileFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']), { operationId, clientSubscriptionId });
+  }
+
+  @Post(':id/residency-fpr-v5/withdraw')
+  @Roles()
+  withdrawFprV5(@Param('id') id: string, @Req() request: Request, @Body() body: unknown) {
+    if (!this.checkoutService) throw new ServiceUnavailableException();
+    return this.checkoutService.residencyFprV5(id, this.pickString(request.headers.authorization),
+      this.pickString(request.headers['x-cup-integration-token']), undefined, body, true);
   }
 
   @Post(':id/subscription-admission/abort')

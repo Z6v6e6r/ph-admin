@@ -785,7 +785,7 @@ async function main() {
           enrichTournamentParticipantWithViva: async (p: Row) => p,
           invalidatePublicDirectoryCache: () => {},
           vivaAdminService: { createExerciseBooking: async (binding: Row) => {
-            assert.deepEqual(binding, { exerciseId: 'exercise-' + name, clientId: actor(354).clientId, phone: actor(354).phoneNorm });
+            assert.deepEqual(binding, { forbidRedirect: true, exerciseId: 'exercise-' + name, clientId: actor(354).clientId, phone: actor(354).phoneNorm });
             bookingPosts += 1;
             return { outcome: 'CREATED', bookingId: 'free-provider-booking' };
           } }
@@ -830,7 +830,7 @@ async function main() {
             enrichTournamentParticipantWithViva: async (participant: Row) => participant,
             invalidatePublicDirectoryCache: () => {},
             vivaAdminService: { createExerciseBooking: async (binding: Row) => {
-              assert.deepEqual(binding, { exerciseId: 'exercise-' + name, clientId: player.clientId, phone: player.phoneNorm });
+              assert.deepEqual(binding, { forbidRedirect: true, exerciseId: 'exercise-' + name, clientId: player.clientId, phone: player.phoneNorm });
               providerBookings++;
               return { outcome: 'CREATED', bookingId: 'original-free-booking' };
             } }

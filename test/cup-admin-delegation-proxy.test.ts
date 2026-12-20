@@ -1,12 +1,13 @@
 import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
-import { NotFoundException, PayloadTooLargeException, ServiceUnavailableException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException, PayloadTooLargeException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { Request, Response } from 'express';
-import { ROLES_KEY } from '../src/common/rbac/roles.decorator';
+import { RequestWithUser } from '../src/common/rbac/request-user.interface';
+import { CURRENT_ADMIN_SESSION_KEY, ROLES_KEY } from '../src/common/rbac/roles.decorator';
 import { Role } from '../src/common/rbac/role.enum';
 import {
   PADLHUB_ADMIN_PROXY_PREFIX,
@@ -127,7 +128,11 @@ async function main(): Promise<void> {
     '0:locations/:locationId',
     '1:locations',
     '4:locations/:locationId',
-    '1:location-media'
+    '1:location-media',
+    '0:gift-certificate-catalog',
+    '2:gift-certificate-catalog/draft',
+    '1:gift-certificate-catalog/draft/publish',
+    '1:gift-certificate-media'
   ]);
   assert.deepEqual(declared, expectedDeclared, 'controller route allowlist changed');
 
@@ -336,7 +341,94 @@ async function main(): Promise<void> {
     /if \(cfg\.padlhubAdminProxyBaseUrl\) \{\s*\/\/ The console authorizes this block/
   );
 
+  await checkGiftRoutes();
+
   process.stdout.write('cup-admin-delegation proxy: ok\n');
+}
+
+async function checkGiftRoutes(): Promise<void> {
+  const giftToken = 'separate-gift-delegation-fixture-credential';
+  const service = configuredService({ PADLHUB_GIFT_CATALOG_DELEGATION_TOKEN: giftToken });
+  const controller = new PadlhubAdminProxyController(service);
+  const png = Buffer.from('synthetic image bytes');
+  const incomingKey = 'cup-gift-test-command-0001';
+  const headers: Record<string, string> = {
+    origin: 'https://cup.test', host: 'cup.test', 'sec-fetch-site': 'same-origin',
+    'content-type': 'application/json', 'idempotency-key': incomingKey
+  };
+  function request(permission: string, extra: Partial<RequestWithUser> = {}, scope: string[] | null = null) {
+    const requestHeaders = (extra.headers ?? headers) as Record<string, string>;
+    return {
+      protocol: 'https', headers: requestHeaders, get: (name: string) => requestHeaders[name],
+      is: (type: string) => requestHeaders['content-type'] === type,
+      authSource: 'token',
+      user: { id: 'cup-catalog-operator', roles: [], stationIds: [], connectorRoutes: [],
+        permissions: [permission], permissionStationScopes: { [permission]: scope } },
+      body: { expectedRevision: null, catalog: {} },
+      async *[Symbol.asyncIterator]() { yield png; },
+      ...extra
+    } as unknown as RequestWithUser;
+  }
+  const read = 'gift-certificates:read';
+  const manage = 'gift-certificates:manage';
+  const publish = 'gift-certificates:publish';
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  globalThis.fetch = (async (url, init) => {
+    calls.push({ url: String(url), init: init ?? {} });
+    return Response.json({ draft: null, published: null });
+  }) as typeof fetch;
+  try {
+    for (const handler of [controller.getGiftCatalog, controller.saveGiftDraft, controller.publishGiftDraft, controller.uploadGiftMedia]) {
+      assert.equal(Reflect.getMetadata(CURRENT_ADMIN_SESSION_KEY, handler), true);
+      assert.deepEqual(Reflect.getMetadata(ROLES_KEY, handler), []);
+    }
+    const response = () => fakeResponse().response;
+    await assert.rejects(() => controller.getGiftCatalog(TENANT, request(read, { authSource: 'headers' }), response()), UnauthorizedException);
+    await assert.rejects(() => controller.getGiftCatalog(TENANT, request(read, { user: undefined }), response()), UnauthorizedException);
+    await assert.rejects(() => controller.getGiftCatalog(TENANT, request(read, {}, []), response()), ForbiddenException);
+    await assert.rejects(() => controller.saveGiftDraft(TENANT, request(read), response()), ForbiddenException);
+    await assert.rejects(() => controller.publishGiftDraft(TENANT, request(manage), response()), ForbiddenException);
+    await assert.rejects(() => controller.uploadGiftMedia(TENANT, request(publish), response()), ForbiddenException);
+    await assert.rejects(() => controller.getGiftCatalog('other-tenant', request(read), response()), NotFoundException);
+    await assert.rejects(() => controller.saveGiftDraft(TENANT, request(manage, { headers: { ...headers, origin: 'https://other.test' } }), response()), ForbiddenException);
+    const badKey = fakeResponse();
+    await controller.saveGiftDraft(TENANT, request(manage, { headers: { ...headers, 'idempotency-key': 'short' } }), badKey.response);
+    assert.equal(badKey.captured.statusCode, 400);
+    assert.equal(calls.length, 0);
+
+    await controller.getGiftCatalog(TENANT, request(read), response());
+    await controller.saveGiftDraft(TENANT, request(manage), response());
+    await controller.publishGiftDraft(TENANT, request(publish), response());
+    await controller.uploadGiftMedia(TENANT, request(manage, { headers: { ...headers, 'content-type': 'image/png' } }), response());
+    assert.deepEqual(calls.map(({ url, init }) => `${init.method} ${new URL(url).pathname}`), [
+      'GET /admin/api/v1/local-padel/gift-certificate-catalog',
+      'PUT /admin/api/v1/local-padel/gift-certificate-catalog/draft',
+      'POST /admin/api/v1/local-padel/gift-certificate-catalog/draft/publish',
+      'POST /admin/api/v1/local-padel/gift-certificate-media'
+    ]);
+    assert.deepEqual(calls[3].init.body, png);
+    for (const { url, init } of calls) {
+      const forwarded = init.headers as Record<string, string>;
+      const proof = /^Bearer cupgiftv1\.(\d{10,16})\.([0-9a-f]{64})$/.exec(forwarded.Authorization);
+      assert.ok(proof);
+      const scopedKey = init.method === 'GET' ? '' : 'cup-gift:' + createHash('sha256')
+        .update(JSON.stringify(['cup-catalog-operator', incomingKey])).digest('hex');
+      assert.equal(forwarded['Idempotency-Key'] ?? '', scopedKey);
+      const bodyHash = createHash('sha256').update(init.body as Buffer ?? '').digest('hex');
+      const path = new URL(url).pathname.slice('/admin/api/v1/local-padel'.length);
+      assert.equal(proof[2], createHmac('sha256', giftToken).update(JSON.stringify([
+        'cupgiftv1', TENANT, proof[1], init.method, path, forwarded['X-Correlation-ID'],
+        scopedKey, forwarded['Content-Type'] ?? '', bodyHash
+      ])).digest('hex'));
+    }
+    const disabled = new PadlhubAdminProxyController(configuredService({ PADLHUB_GIFT_CATALOG_DELEGATION_TOKEN: TOKEN }));
+    await assert.rejects(() => disabled.getGiftCatalog(TENANT, request(read), response()), ServiceUnavailableException);
+    assert.equal(calls.length, 4);
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete process.env.PADLHUB_GIFT_CATALOG_DELEGATION_TOKEN;
+  }
 }
 
 main().catch((error) => {

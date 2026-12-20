@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  var VERSION = 'vnd-results-figma-v2';
+  var VERSION = 'vnd-results-figma-v3';
   function paginate(rows) {
     if (!Array.isArray(rows) || rows.length > 50) throw new Error('Максимум 50 мест.');
     var pages = [];
@@ -9,7 +9,7 @@
   }
   function prepare(input, assets) {
     var key = input.design + '_' + input.division;
-    if (!assets || assets.version !== VERSION || !/^figma_(start|rokot|smash)$/.test(key) ||
+    if (!assets || assets.version !== VERSION || !/^figma_(ultranovice|start|rokot|smash)$/.test(key) ||
         !assets.html || !Object.prototype.hasOwnProperty.call(assets.html, key)) throw new Error('Неизвестный макет.');
     if (!Array.isArray(input.rows) || !input.rows.length || input.rows.length > 10 ||
         input.rows.some(function (row) { return !Number.isInteger(row.rank) || row.rank < 1 ||
@@ -120,5 +120,5 @@
     context.drawImage(image, 0, 0); image.src = '';
     return canvas;
   }
-  window.PHABCommunityResultsTemplates = { paginate: paginate, prepare: prepare, render: render };
+  window.PHABCommunityResultsTemplates = { version: VERSION, paginate: paginate, prepare: prepare, render: render };
 })();

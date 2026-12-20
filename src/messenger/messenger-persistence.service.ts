@@ -1,5 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { Collection, Db, MongoClient } from 'mongodb';
+import { Collection, Db, MongoClient, MongoServerError } from 'mongodb';
 import { ensureMongoIndex, isMongoIndexReadinessError } from '../common/mongo-index.guard';
 import { DEFAULT_DIALOGS_MONGODB_DB } from '../common/constants/dialogs-mongo.constants';
 import {
@@ -11,7 +11,8 @@ import {
   MessengerConnectorConfig,
   MessengerStationConfig,
   StaffResponseMetric,
-  ThreadAiConfig
+  ThreadAiConfig,
+  TournamentBroadcastTargets
 } from './messenger.types';
 
 interface PersistedMetrics {
@@ -28,6 +29,13 @@ interface PersistedAiInsight {
   threadId: string;
   insight: DialogAiInsight;
 }
+
+interface StationBroadcastSettings {
+  _id: string;
+  tournamentBroadcastTargets?: TournamentBroadcastTargets;
+}
+
+const STATION_BROADCAST_TIMEOUT_MS = 4000;
 
 export interface MessengerPersistedState {
   threads: ChatThread[];
@@ -172,6 +180,46 @@ export class MessengerPersistenceService implements OnModuleInit, OnModuleDestro
     );
   }
 
+  async persistStationBroadcastTargets(
+    stationId: string,
+    targets: TournamentBroadcastTargets | null,
+    expected: TournamentBroadcastTargets | null
+  ): Promise<boolean> {
+    const filter = { _id: stationId, tournamentBroadcastTargets: expected ?? { $exists: false } };
+    try {
+      const result = await this.stationBroadcastSettings().updateOne(
+        filter,
+        targets
+          ? { $set: { tournamentBroadcastTargets: targets } }
+          : { $unset: { tournamentBroadcastTargets: '' } },
+        {
+          upsert: expected === null && targets !== null,
+          writeConcern: { w: 'majority' },
+          timeoutMS: STATION_BROADCAST_TIMEOUT_MS
+        }
+      );
+      if (!result.acknowledged) {
+        throw new Error('Station broadcast settings write was not acknowledged');
+      }
+      if (result.matchedCount === 1 || result.upsertedCount === 1) return true;
+      if (expected !== null || targets !== null) return false;
+      return (await this.loadStationBroadcastTargets(stationId)) === null;
+    } catch (error) {
+      if (expected === null && error instanceof MongoServerError && error.code === 11000) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  async loadStationBroadcastTargets(stationId: string): Promise<TournamentBroadcastTargets | null> {
+    const settings = await this.stationBroadcastSettings().findOne(
+      { _id: stationId },
+      { timeoutMS: STATION_BROADCAST_TIMEOUT_MS }
+    );
+    return settings?.tournamentBroadcastTargets ?? null;
+  }
+
   persistConnector(connector: MessengerConnectorConfig): void {
     this.fireAndForget(
       async () => {
@@ -252,6 +300,10 @@ export class MessengerPersistenceService implements OnModuleInit, OnModuleDestro
 
   private stations(): Collection<MessengerStationConfig> {
     return this.requireDb().collection<MessengerStationConfig>('messenger_station_configs');
+  }
+
+  private stationBroadcastSettings(): Collection<StationBroadcastSettings> {
+    return this.requireDb().collection<StationBroadcastSettings>('messenger_station_broadcast_settings');
   }
 
   private connectors(): Collection<MessengerConnectorConfig> {

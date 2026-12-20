@@ -57,6 +57,20 @@ export function supportDialogHistoryBinding(dialog: SupportDialog): string {
   }));
 }
 
+export type SupportDialogResolutionChange = Pick<SupportDialog, 'isResolved' | 'updatedAt'> &
+  Partial<Pick<SupportDialog, 'resolvedAt' | 'resolvedByUserId' | 'unreadCount' |
+    'hasUnreadMessages' | 'hasNewMessages' | 'pendingClientMessageIds' | 'waitingForStaffSince'>>;
+
+const RESOLUTION_SNAPSHOT_FIELDS = [...HISTORY_BINDING_FIELDS, 'status', 'isResolved', 'resolvedAt',
+  'resolvedByUserId', 'updatedAt', 'lastMessageAt', 'lastClientMessageAt', 'unreadCount',
+  'unreadClientMessages', 'hasUnreadMessages', 'hasNewMessages', 'pendingClientMessageIds',
+  'waitingForStaffSince'] as const;
+
+export function supportDialogResolutionSnapshot(dialog: SupportDialog): unknown[] {
+  const raw = dialog as unknown as Record<string, unknown>;
+  return RESOLUTION_SNAPSHOT_FIELDS.map(key => raw[key]);
+}
+
 export interface SupportHistoryPageOptions {
   connectors: SupportConnectorRoute[];
   connectorAliases?: string[];
@@ -547,6 +561,70 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy 
     }
   }
 
+  async updateStoredDialogResolution(
+    dialogId: string,
+    change: SupportDialogResolutionChange,
+    checkAccess: (dialog: SupportDialog) => void
+  ): Promise<(SupportDialogListContext & { before: SupportDialog }) | null> {
+    const deadline = performance.now() + 5000;
+    let selected: { backend: SupportPersistenceBackendState; dialog: SupportDialog & { _id: unknown } } | undefined;
+    let backends: SupportPersistenceBackendState[];
+    try {
+      backends = this.historyBackends();
+      for (const backend of backends) {
+        // Two configurations can point to the same physical collection.
+        const config = selected?.backend.config;
+        if (config && config.uri === backend.config.uri && config.dbName === backend.config.dbName &&
+            config.collections.dialogs === backend.config.collections.dialogs) {
+          continue;
+        }
+        const copies = await this.collection<SupportDialog>(backend, 'dialogs').find({ id: dialogId },
+          { limit: 2, ...this.historyReadOptions(deadline) }).toArray();
+        if (copies.length > 1 || (copies.length > 0 && selected)) {
+          throw new Error('Ambiguous persisted dialog');
+        }
+        if (copies.length === 1) selected = { backend, dialog: copies[0] };
+      }
+    } catch {
+      throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOG_RESOLUTION_UNAVAILABLE' });
+    }
+
+    if (!selected) return null;
+    const { backend, dialog } = selected;
+    checkAccess(dialog);
+    let client: SupportDialogSummaryClient | null;
+    try {
+      const clients = await this.loadDialogSummaryClients(backends, [dialog.clientId], deadline);
+      client = clients.get(dialog.clientId)?.value ?? null;
+    } catch {
+      throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOG_RESOLUTION_UNAVAILABLE' });
+    }
+    checkAccess(dialog);
+
+    const raw = dialog as unknown as Record<string, unknown>;
+    const filter: Document = { _id: dialog._id };
+    for (const key of RESOLUTION_SNAPSHOT_FIELDS) {
+      filter[key] = raw[key] === undefined ? { $exists: false } : { $eq: raw[key], $exists: true };
+    }
+    const set: Document = {};
+    const unset: Document = {};
+    for (const [key, value] of Object.entries(change)) {
+      if (value === undefined) unset[key] = '';
+      else set[key] = value;
+    }
+    let updated: SupportDialog | null;
+    try {
+      // Update the observed document in place, including dialogs in a historical store.
+      updated = await this.collection<SupportDialog>(backend, 'dialogs').findOneAndUpdate(filter,
+        { $set: set, $unset: unset },
+        { returnDocument: 'after', projection: { _id: 0 }, ...this.historyReadOptions(deadline) });
+    } catch {
+      throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOG_RESOLUTION_UNAVAILABLE' });
+    }
+    if (!updated) throw new ConflictException({ code: 'SUPPORT_DIALOG_RESOLUTION_CONFLICT' });
+    return { dialog: updated, client, before: dialog };
+  }
+
   /** Bounded ranked prefix only; no history, hydration, reconciliation or writes. */
   async findDialogListIds(options: SupportDialogListOptions, deadline: number): Promise<string[]> {
     try {
@@ -626,20 +704,27 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy 
         }
       }
       const clientIds = [...new Set([...dialogs.values()].map(dialog => dialog.clientId))];
-      const clients = new Map<string, { value: SupportDialogSummaryClient; timestamp: number }>();
-      for (const backend of backends) {
-        const copies = await this.collection<SupportClientProfile>(backend, 'clients').find({ id: { $in: clientIds } },
-          { projection: { _id: 0, id: 1, displayName: 1, primaryPhone: 1, emails: 1, updatedAt: 1, createdAt: 1 }, limit: clientIds.length + 1,
-            ...this.historyReadOptions(deadline) }).toArray();
-        if (copies.length > clientIds.length) throw new Error('Duplicate client records');
-        for (const copy of copies) {
-          const client = { id: copy.id, displayName: copy.displayName, primaryPhone: copy.primaryPhone, emails: copy.emails ?? [] };
-          const timestamp = this.resolveClientTimestamp(copy);
-          if (!clients.has(copy.id) || timestamp >= clients.get(copy.id)!.timestamp) clients.set(copy.id, { value: client, timestamp });
-        }
-      }
+      const clients = await this.loadDialogSummaryClients(backends, clientIds, deadline);
       return [...dialogs.values()].map(dialog => ({ dialog, client: clients.get(dialog.clientId)?.value ?? null }));
     } catch { throw new ServiceUnavailableException({ code: 'SUPPORT_DIALOG_LIST_UNAVAILABLE' }); }
+  }
+
+  private async loadDialogSummaryClients(
+    backends: SupportPersistenceBackendState[], clientIds: string[], deadline: number
+  ): Promise<Map<string, { value: SupportDialogSummaryClient; timestamp: number }>> {
+    const clients = new Map<string, { value: SupportDialogSummaryClient; timestamp: number }>();
+    for (const backend of backends) {
+      const copies = await this.collection<SupportClientProfile>(backend, 'clients').find({ id: { $in: clientIds } },
+        { projection: { _id: 0, id: 1, displayName: 1, primaryPhone: 1, emails: 1, updatedAt: 1, createdAt: 1 },
+          limit: clientIds.length + 1, ...this.historyReadOptions(deadline) }).toArray();
+      if (copies.length > clientIds.length) throw new Error('Duplicate client records');
+      for (const copy of copies) {
+        const client = { id: copy.id, displayName: copy.displayName, primaryPhone: copy.primaryPhone, emails: copy.emails ?? [] };
+        const timestamp = this.resolveClientTimestamp(copy);
+        if (!clients.has(copy.id) || timestamp >= clients.get(copy.id)!.timestamp) clients.set(copy.id, { value: client, timestamp });
+      }
+    }
+    return clients;
   }
 
   async findExportDialogIds(

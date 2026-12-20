@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+const ui = readFileSync(new URL('../client-sdk/phab-scheduling-admin.js', import.meta.url), 'utf8');
+const panel = readFileSync(new URL('../client-sdk/phab-admin-panel.js', import.meta.url), 'utf8');
+const controller = readFileSync(new URL('../src/scheduling/scheduling.controller.ts', import.meta.url), 'utf8');
+const service = readFileSync(new URL('../src/scheduling/scheduling.service.ts', import.meta.url), 'utf8');
+const permissions = readFileSync(new URL('../src/common/rbac/permissions.ts', import.meta.url), 'utf8');
+const uiController = readFileSync(new URL('../src/ui/ui.controller.ts', import.meta.url), 'utf8');
+const clientScript = readFileSync(new URL('../src/client-script/client-script.controller.ts', import.meta.url), 'utf8');
+const copyScript = readFileSync(new URL('../scripts/copy-client-sdk.mjs', import.meta.url), 'utf8');
+
+test('CUP mounts the schedule tab and hides it without schedule:read', () => {
+  assert.match(panel, /tabSchedule\.textContent = 'Расписание'/);
+  assert.match(panel, /function canAccessSchedule\(cfg\)/);
+  assert.match(panel, /!canAccessSchedule\(cfg\) && nextTab === 'schedule'/);
+  assert.match(panel, /scheduleSection\.id = 'phab-schedule-section'/);
+  assert.match(panel, /dom\.tabSchedule\.addEventListener\('click'/);
+  assert.match(uiController, /client-script\/scheduling-admin\.js/);
+  assert.match(clientScript, /streamSchedulingAdmin/);
+  assert.match(clientScript, /'scheduling-admin\.js'/);
+  assert.match(copyScript, /'phab-scheduling-admin\.js'/);
+});
+
+test('new permissions exist in the server catalog and the role editor options', () => {
+  for (const key of ['schedule:read', 'schedule:write', 'schedule:cancel']) {
+    assert.ok(permissions.includes(key), 'server catalog missing ' + key);
+    assert.ok(panel.includes("['" + key + "'"), 'panel role editor missing ' + key);
+  }
+  assert.match(permissions, /\[Role\.STATION_ADMIN\]: \[[\s\S]*?'schedule:write'/);
+});
+
+test('UI uses real CUP scheduling endpoints and idempotency keys', () => {
+  for (const marker of [
+    "'/admin/scheduling/day?'",
+    "'/admin/scheduling/occurrences'",
+    "'/admin/scheduling/occurrences/' + encodeURIComponent(id) + '/cancel'",
+    "'/admin/scheduling/occurrences/' + encodeURIComponent(id) + '/events'",
+    "headers['Idempotency-Key'] = opts.idempotencyKey",
+    "method: 'POST'",
+    "method: 'PATCH'"
+  ]) assert.ok(ui.includes(marker), marker);
+  assert.match(controller, /@Get\('day'\)/);
+  assert.match(controller, /@Post\('occurrences'\)/);
+  assert.match(controller, /@Patch\('occurrences\/:id'\)/);
+  assert.match(controller, /@Post\('occurrences\/:id\/cancel'\)/);
+  assert.match(controller, /@Get\('occurrences\/:id\/events'\)/);
+  assert.match(controller, /@Permissions\('schedule:read'\)/);
+  assert.match(controller, /@Permissions\('schedule:write'\)/);
+  assert.match(controller, /@Permissions\('schedule:cancel'\)/);
+  assert.match(controller, /@Headers\('idempotency-key'\)/);
+  assert.match(service, /SCHEDULE_RESOURCE_CONFLICT/);
+  assert.match(service, /SCHEDULE_VERSION_CONFLICT/);
+  assert.match(service, /IDEMPOTENCY_KEY_REUSED/);
+  assert.match(service, /IDEMPOTENCY_KEY_REQUIRED/);
+  assert.match(service, /SCHEDULE_STATION_FORBIDDEN/);
+});
+
+test('UI exposes loading, error, conflict and read-only states', () => {
+  for (const marker of [
+    'Загружаем расписание…',
+    'Не удалось загрузить данные',
+    'Только просмотр',
+    'Событие уже изменено другим сотрудником',
+    'Слот уже занят',
+    'Найти слот',
+    'data-sch-form="create"',
+    'data-sch-form="edit"',
+    'data-sch-form="move"',
+    'data-sch-form="cancel"'
+  ]) {
+    assert.ok(ui.includes(marker) || service.includes(marker), marker);
+  }
+  assert.ok(!ui.includes('На этот день событий нет'), 'empty-day block must stay removed');
+  assert.ok(!ui.includes('Создать событие'), 'empty-day CTA must stay removed');
+  assert.match(ui, /if \(!hasPermission\('schedule:read'\)\) return;/);
+  assert.match(ui, /credentials: 'same-origin'/);
+  assert.doesNotMatch(ui, /localStorage\.setItem\([^\n]*(?:phone|token)/i);
+});
+
+test('UI syntax is valid JavaScript', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  execFileSync(process.execPath, ['--check', fileURLToPath(new URL('../client-sdk/phab-scheduling-admin.js', import.meta.url))]);
+});
+
+test('Lunda occupancy stays read-only and unverified availability cannot suggest free slots', () => {
+  const panelStart = ui.indexOf("if (item.source === 'LUNDA') {");
+  assert.ok(panelStart > 0);
+  const external = ui.slice(panelStart, ui.indexOf('var ready =', panelStart));
+  assert.match(external, /Только просмотр/);
+  assert.match(external, /return;/);
+  assert.doesNotMatch(external, /edit-event|move-event|cancel-event|history-event/);
+  assert.match(ui, /Свободные окна неизвестны/);
+  assert.match(ui, /state\.lunda && !state\.lunda\.available/);
+  assert.doesNotMatch(ui, /X-Api-Key|partner-api\.lundapadel|lundaUid|lundaJob/i);
+});
+
+test('Zavidovo uses a staff-scoped read check and never treats the snapshot as a reservation', () => {
+  assert.match(controller, /@Get\('check'\)\s+@Header\('Cache-Control', 'private, no-store'\)\s+@Permissions\('schedule:read'\)/);
+  assert.match(ui, /apiRequest\('\/admin\/scheduling\/check\?' \+ params.toString\(\), \{ method: 'GET' \}\)/);
+  assert.match(ui, /reply.status === 'NO_OVERLAP' && reply.reserved === false/);
+  assert.match(ui, /Проверка не резервирует корт/);
+  assert.match(ui, /state.viva.mode !== 'primary'/);
+  assert.match(ui, /els\.kpis\.style\.display = state\.viva \? 'none' : ''/);
+  assert.match(ui, /return state\.viva\.rentalStarts\.find/);
+  assert.match(ui, /slot\.startMinute > after && slot\.durationMinutes >= 60/);
+  assert.match(ui, /checkViva\(els\.drawer\.querySelector/);
+  assert.match(ui, /Viva не предлагает аренду/);
+  assert.match(ui, /Аренда не проверена/);
+  assert.match(ui, /Нет данных Viva/);
+  assert.match(ui, /if \(state.viva\) return;\s+if \(kind === 'create'\)/);
+  assert.doesNotMatch(ui, /api\.vivacrm|VIVA_ADMIN_API_TOKEN|35a83a42/);
+});

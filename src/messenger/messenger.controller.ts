@@ -631,7 +631,7 @@ export class MessengerController {
     @Param('threadId') threadId: string,
     @Body() body: { resolved?: boolean } = {},
     @CurrentUser() user?: RequestUser
-  ): StationDialogSummary {
+  ): Promise<StationDialogSummary> {
     if (!user) {
       throw new UnauthorizedException('User context is missing');
     }
@@ -648,7 +648,7 @@ export class MessengerController {
     @Param('dialogId') dialogId: string,
     @Body() body: { resolved?: boolean } = {},
     @CurrentUser() user?: RequestUser
-  ): StationDialogSummary {
+  ): Promise<StationDialogSummary> {
     if (!user) {
       throw new UnauthorizedException('User context is missing');
     }
@@ -669,18 +669,18 @@ export class MessengerController {
     }
   }
 
-  private setCompatibleDialogResolution(
+  private async setCompatibleDialogResolution(
     dialogId: string,
     resolved: boolean,
     user: RequestUser
-  ): StationDialogSummary {
+  ): Promise<StationDialogSummary> {
     try {
       return this.messengerService.setThreadResolution(dialogId, resolved, user);
     } catch (error) {
       if (!(error instanceof NotFoundException)) {
         throw error;
       }
-      const summary = this.supportService.setDialogResolution(dialogId, resolved, user);
+      const summary = await this.supportService.setDialogResolution(dialogId, resolved, user);
       return this.mapSupportDialogToLegacy(summary);
     }
   }

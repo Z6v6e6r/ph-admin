@@ -1,3 +1,4 @@
+import { get } from 'node:https';
 import { ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 
 const PROFILE_URL = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/profile';
@@ -9,6 +10,39 @@ const phone = (value: unknown): string | null => {
   return /^7\d{10}$/.test(normalized) ? normalized : null;
 };
 
+// Viva rejects fetch on this end-user route. A single native HTTPS GET never follows redirects.
+function readProfile(authorization: string, signal: AbortSignal): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const request = get(PROFILE_URL, {
+      headers: { Authorization: authorization, Accept: 'application/json' }, signal
+    }, response => {
+      response.on('error', reject);
+      if (response.statusCode !== 200) {
+        response.destroy();
+        reject(new Error('Profile unavailable'));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      response.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > 1024 * 1024) {
+          response.destroy(new Error('Profile too large'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on('end', () => {
+        try {
+          if (!response.complete) throw new Error('Incomplete profile');
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch (error) { reject(error); }
+      });
+    });
+    request.on('error', reject);
+  });
+}
+
 /** The already verified widget JWT may omit the provider id. Resolve only its own profile. */
 export async function resolveResidencyProviderIdentity(authorization: string | undefined,
   tenantId: string, phoneNorm: string): Promise<string> {
@@ -18,10 +52,7 @@ export async function resolveResidencyProviderIdentity(authorization: string | u
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5000);
   try {
-    const response = await fetch(PROFILE_URL, { method: 'GET', redirect: 'error',
-      headers: { Authorization: authorization!, Accept: 'application/json' }, signal: controller.signal });
-    if (response.status !== 200 || response.url !== PROFILE_URL) throw new Error('Profile unavailable');
-    const profile: unknown = await response.json();
+    const profile = await readProfile(authorization!, controller.signal);
     if (!profile || typeof profile !== 'object' || Array.isArray(profile)) throw new Error('Invalid profile');
     const row = profile as Record<string, unknown>;
     const phones = [row.phone, row.phoneNumber, row.mobile].filter(value => value !== undefined && value !== null);

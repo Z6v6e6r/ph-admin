@@ -207,8 +207,30 @@ comma-separated `sha256:` digests. Each is the canonical residency digest of
 acquisitionInstantNs, activeTo, binding }` from one approved existing observation.
 Keep the digests in deployment configuration. A matching, currently eligible
 `NO_PAYMENT` purchase with the same original binding and expiry can read its
-existing right. The zero-price path uses fresh Viva evidence and performs no
-observation write. Expired, reversed, unlisted, or missing rights fail closed.
+existing right using fresh Viva evidence. Expired, reversed, or unlisted rights
+fail closed.
+
+A provider-issued replacement at 0 RUB can be imported for one verified
+instance. Confirm the superseded issuance is reversed and the replacement is
+owned by the same client, currently active, fully discounted and marked
+`PAID` / `NO_PAYMENT` by Viva. Preserve the replacement's issuance time and
+expiry. In the two-slot setting replace the reversed digest with the exact
+replacement digest. Keep any unrelated approved digest.
+
+The operator can then authorize the initial import by supplying a root-owned
+0600 file at the commercial control path with suffix `.legacy-zero-replacement`.
+Use `version: 1`, `mode: "legacy-zero-replacement"`, the current `tenantId`
+and `policyDigest`, and `purchases` containing the single replacement digest.
+Use UTC millisecond `issuedAt` and `expiresAt` at most 15 minutes apart. The
+primary control must retain `autoactivate-paid` tenant scope for the same
+policy. The replacement grant has its own expiry and leaves the paid window
+and cutoff in force.
+The owner's booking preview can then import the observation once. Confirm
+that a repeated preview returns the original term and observation revision
+and that the group quote uses the published percentage. Remove the temporary
+grant after verified import. Removing the grant or setting the primary control
+to STOP closes initial import. Subsequent reads of an imported right still
+require exact binding and fresh eligible provider evidence.
 
 The agreed PURCHASE rule grants monetary discounts immediately for 30 days from
 confirmed issuance. Its authority is the linked PAID transaction's `paymentDate`,

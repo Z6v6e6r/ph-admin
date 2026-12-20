@@ -46,6 +46,7 @@ function build(row: CustomTournament, rating: number | null, clientIdInToken = t
     createExerciseBooking: async (input: unknown) => { viva.bookings.push(input); return { outcome: 'CREATED', bookingId: 'booking-1' }; },
     listExerciseBookings: async () => { viva.listed += 1; return []; },
     createBookingPaymentCheckout: async (input: any) => {
+      assert.equal(input.forbidRedirect, true);
       viva.checkouts += 1;
       return { clientId: 'client-1', productId: 'p', bookingIds: input.bookingIds, transactionId: 'tx-1',
         paymentUrl: 'https://pay.example/tx-1', toPayMinor: input.amountMinor, paid: false };
@@ -61,6 +62,7 @@ function build(row: CustomTournament, rating: number | null, clientIdInToken = t
       listCustomTournaments: async () => [row],
       findCustomTournamentById: async (id: string) => (id === row.id ? row : null),
       findCustomTournamentBySlug: async (slug: string) => (slug === row.slug ? row : null),
+      findCheckoutTournamentByExerciseId: async () => ({ tournament: row, mappingChecks: [] }),
       findCustomTournamentBySourceTournamentId: async (id: string) => (id === row.sourceTournamentId ? row : null)
     } as never,
     {} as never,
@@ -79,7 +81,10 @@ function build(row: CustomTournament, rating: number | null, clientIdInToken = t
   const collection = memoryCollection();
   const service = new TournamentServerBookingService(
     tournaments,
-    { serverBookingAttemptsCollection: async () => collection } as never,
+    { serverBookingAttemptsCollection: async () => collection,
+      claimServerBookingDispatch: async (doc: any, revision: number) =>
+        (await collection.replaceOne({ _id: doc._id, revision }, doc)).matchedCount ? 'CLAIMED' : 'STALE'
+    } as never,
     vivaAdmin as never
   );
   return { service, tournaments, collection, viva };
@@ -133,6 +138,21 @@ async function main() {
     await status(join('fixture-key-0002'), 503, 'TOURNAMENT_NEW_OPERATIONS_PAUSED');
     assert.deepEqual([...h.collection.rows.values()], [terminal]);
     assert.equal(h.viva.bookings.length, 1);
+
+    const admitted = { ...before, state: 'ADMITTED', bookingId: null, payment: null, bookingAcknowledged: undefined };
+    h.collection.rows.set(admitted._id, admitted);
+    await status(join(), 503, 'TOURNAMENT_NEW_OPERATIONS_PAUSED');
+    assert.equal((await h.service.status('level-cup', 'Bearer synthetic')).state, 'ADMITTED');
+    assert.equal(h.viva.bookings.length, 1);
+
+    const historical = { ...admitted, state: 'BOOKED', bookingId: 'original-legacy-booking' };
+    h.collection.rows.set(historical._id, historical);
+    const disputed = await h.service.status('level-cup', 'Bearer synthetic');
+    assert.equal(disputed.errorCode, 'BOOKING_ATTRIBUTION_REQUIRED');
+    assert.equal(disputed.paymentUrl, null);
+    assert.deepEqual(await join(), disputed);
+    assert.deepEqual([...h.collection.rows.values()], [historical]);
+    assert.equal(h.viva.checkouts, 1, 'historical BOOKED never starts a payment without a causal ACK');
   });
   await withEnv({ TOURNAMENT_SERVER_BOOKING_MODE: 'enabled', TOURNAMENT_LEVEL_ADMISSION_MODE: 'enforce' }, async () => {
     // Out of range: refusal with the decision, no attempt.
@@ -159,7 +179,7 @@ async function main() {
     assert.equal(view.paymentUrl, 'https://pay.example/tx-1');
     assert.equal(view.toPayMinor, 250000);
     assert.equal(view.levelDecision.reasonCode, 'LEVEL_ALLOWED');
-    assert.deepEqual(allowed.viva.bookings, [{ exerciseId: 'exercise-level-1', clientId: 'client-1', phone: PHONE }]);
+    assert.deepEqual(allowed.viva.bookings, [{ exerciseId: 'exercise-level-1', clientId: 'client-1', phone: PHONE, forbidRedirect: true }]);
     assert.equal(allowed.viva.checkouts, 1);
     await allowed.service.join('level-cup', 'Bearer synthetic', 'fixture-key-0001');
     assert.equal(allowed.viva.bookings.length, 1, 'retry never books twice');
@@ -190,7 +210,7 @@ async function main() {
       assert.equal((await join()).state, 'PAYMENT_PENDING');
       assert.equal(reads, 2, 'the pre-dispatch rule refresh reuses the verified profile');
       assert.equal(h.collection.rows.size, 1);
-      assert.deepEqual(h.viva.bookings, [{ exerciseId: 'exercise-level-1', clientId: 'client-1', phone: PHONE }]);
+      assert.deepEqual(h.viva.bookings, [{ exerciseId: 'exercise-level-1', clientId: 'client-1', phone: PHONE, forbidRedirect: true }]);
     } finally {
       globalThis.fetch = originalFetch;
     }

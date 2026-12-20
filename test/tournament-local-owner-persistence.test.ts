@@ -10,6 +10,13 @@ function repo() {
 }
 test('every legacy capacity/payment transition has permanent adopted-document absence predicate',async()=>{
  process.env.TOURNAMENT_LOCAL_OPERATIONS_ENABLED='false';const {service,filters}=repo();
+ // The two legacy dispatch claims now run inside a causally consistent Mongo session.
+ let sessions = 0;
+ service.client = { withSession: async (options: any, work: (session: object) => Promise<unknown>) => {
+   assert.equal(options.causalConsistency, true);
+   sessions++;
+   return work({});
+ } };
  await service.appendPublicWaitlistWithAdmission('local','12025550101',{}, {gender:'MIXED',updatedAt:'now'});
  await service.reservePublicJoinPayment('local',{phone:'12025550101',transactionId:'payment'});
  await service.claimPublicJoinTransactionCreate('local','attempt','12025550101','now');
@@ -20,6 +27,7 @@ test('every legacy capacity/payment transition has permanent adopted-document ab
  await service.bindPublicJoinSubscriptionBooking('local','attempt','12025550101','booking');
  await service.appendPublicParticipantIfCapacity('local','12025550101',{});
  await service.finalizePublicJoinPayment('local','attempt','12025550101',{});
+ assert.equal(sessions, 2);
  assert.equal(filters.length,10);for(const q of filters)assert.deepEqual(q.localParticipationOperations,{$exists:false});
 });
 test('stale admin/LK1 roster replacement and recreate cannot overwrite adoption, even flag off',async()=>{

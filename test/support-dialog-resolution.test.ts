@@ -174,7 +174,7 @@ async function main(): Promise<void> {
 
   const serviceBeforeRestart = createService(persistence);
   await serviceBeforeRestart.hydrateFromPersistence();
-  const updated = serviceBeforeRestart.setDialogResolution('dialog-promo-1', true, user);
+  const updated = await serviceBeforeRestart.setDialogResolution('dialog-promo-1', true, user);
 
   assert.equal(updated.isResolved, true);
   assert.equal(updated.unreadCount, 0);

@@ -20,6 +20,16 @@ The operator may atomically replace `stop` with a version 1 `autoactivate-paid` 
 
 Derive the canary fingerprint with `residencyAutoactivationOrderFingerprint` using the exact tenant, Viva holder and transaction ID independently read back before funding. Use the existing `reconcile-paid` manifest for separately granted recovery of known historical tuples.
 
+### Continuous paid activation
+
+Version 2 of `autoactivate-paid` requires tenant scope and an explicit JSON null in `expiresAt`.
+The original tenant, policy digest, issue time and payment cutoff remain bound. The operator must
+select this version through the [server handoff](../deploy/server-147/residency/README.md).
+Time-limited v1 grants keep their existing deadlines. A missing expiry never enables continuous
+activation. Canary orders and separate recovery grants retain their time limits. The worker
+continues to check the grant before issuing a right and again in the write transaction.
+Every purchase retains its own original 30-day term.
+
 The public-payment worker requires a fresh Viva transaction for the exact 790 RUB Residency purchase. Card settlement requires a recognized sale channel (`SMS` or `WIDGET`), one full `CARD_ONLINE` leg, confirmed acquiring and zero or absent deposit. Deposit settlement requires `NO_PAYMENT`, zero remaining balance, zero discount and a single 79,000-kopeck `DEPOSIT` leg matching the transaction's deposit debit. Mixed funding, free promotions and contradictory evidence stay outside automatic issuance.
 
 The repository checks the worker's funding proof and admission before the first write in each transaction attempt. The standard deposit path requires a scoped `autoactivate-paid` manifest and an eligible purchase at or after its `paidFrom`. Ordinary refresh and legacy HTTP cannot create a new deposit right. Buyer and Resident Day readback use the existing observation after the worker issues it. The original Viva term and the paid-sale publication are authoritative. Majority readback must confirm one matching observation.

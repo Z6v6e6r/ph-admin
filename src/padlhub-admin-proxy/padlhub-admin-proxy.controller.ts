@@ -1,6 +1,7 @@
 import {
   BadGatewayException,
   Controller,
+  ForbiddenException,
   Get,
   Headers,
   NotFoundException,
@@ -11,21 +12,24 @@ import {
   Put,
   Req,
   Res,
-  ServiceUnavailableException
+  ServiceUnavailableException,
+  UnauthorizedException,
+  UnsupportedMediaTypeException
 } from '@nestjs/common';
 import { Request, Response } from 'express';
+import { giftCatalogAccess } from '../common/rbac/permissions';
+import { RequestWithUser } from '../common/rbac/request-user.interface';
 import { Role } from '../common/rbac/role.enum';
-import { Roles } from '../common/rbac/roles.decorator';
+import { CurrentAdminSession, Roles } from '../common/rbac/roles.decorator';
 import { PadlhubAdminProxyService, type ForwardResponse } from './padlhub-admin-proxy.service';
 
 /**
- * The ЦУП side of the notification and station-card blocks.
+ * Explicit ЦУП proxies for notifications, station cards and the certificate catalog.
  *
  * Before this module the browser called the PadlHub admin API directly and therefore needed its own
  * short-lived `phub-admin` token — an extra operator login inside ЦУП. Now the browser calls these
  * routes with the ordinary ЦУП session, and the ЦУП attaches the narrow server-side delegation
- * credential instead. The route list is the allowlist: nothing outside «Уведомления» and «Станции»
- * is forwarded.
+ * credential instead. The route list is the allowlist.
  */
 // Notification campaigns and the public station catalog are console-wide surfaces, and sending pushes
 // is a critical action: the bridge stays least-privilege at SUPER_ADMIN until the owner decides which
@@ -229,6 +233,86 @@ export class PadlhubAdminProxyController {
     writeResponse(response, forwarded);
   }
 
+  @Get('gift-certificate-catalog')
+  @CurrentAdminSession()
+  getGiftCatalog(@Param('tenantKey') tenantKey: string, @Req() request: RequestWithUser, @Res() response: Response) {
+    return this.forwardGift(request, response, tenantKey, 'read', '/gift-certificate-catalog', 'GET');
+  }
+
+  @Put('gift-certificate-catalog/draft')
+  @CurrentAdminSession()
+  saveGiftDraft(@Param('tenantKey') tenantKey: string, @Req() request: RequestWithUser, @Res() response: Response) {
+    return this.forwardGift(request, response, tenantKey, 'manage', '/gift-certificate-catalog/draft', 'PUT');
+  }
+
+  @Post('gift-certificate-catalog/draft/publish')
+  @CurrentAdminSession()
+  publishGiftDraft(@Param('tenantKey') tenantKey: string, @Req() request: RequestWithUser, @Res() response: Response) {
+    return this.forwardGift(request, response, tenantKey, 'publish', '/gift-certificate-catalog/draft/publish', 'POST');
+  }
+
+  @Post('gift-certificate-media')
+  @CurrentAdminSession()
+  uploadGiftMedia(@Param('tenantKey') tenantKey: string, @Req() request: RequestWithUser, @Res() response: Response) {
+    return this.forwardGift(request, response, tenantKey, 'manage', '/gift-certificate-media', 'POST');
+  }
+
+  private async forwardGift(
+    request: RequestWithUser,
+    response: Response,
+    tenantKey: string,
+    permission: keyof ReturnType<typeof giftCatalogAccess>,
+    path: string,
+    method: 'GET' | 'PUT' | 'POST'
+  ): Promise<void> {
+    const user = request.user;
+    if (!user || request.authSource !== 'token') {
+      throw new UnauthorizedException('Требуется действующая сессия ЦУП.');
+    }
+    if (!giftCatalogAccess(user)[permission]) {
+      throw new ForbiddenException({
+        code: 'GIFT_CERTIFICATE_CUP_PERMISSION_REQUIRED',
+        message: 'Недостаточно прав для этой операции с каталогом сертификатов.'
+      });
+    }
+    const origin = request.get('origin');
+    const fetchSite = request.get('sec-fetch-site');
+    const bearer = /^Bearer\s+\S+$/i.test(request.get('authorization') ?? '');
+    if ((fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') ||
+      (origin && origin !== `${request.protocol}://${request.get('host')}`) ||
+      (!origin && method !== 'GET' && !bearer)) {
+      throw new ForbiddenException('Недоверенный источник запроса.');
+    }
+    this.assertAvailable(tenantKey, this.proxy.giftCatalogEnabled);
+
+    let idempotencyKey: string | undefined;
+    let contentType: string | undefined;
+    let body: Buffer | undefined;
+    if (method !== 'GET') {
+      idempotencyKey = headerValue(request, 'idempotency-key');
+      if (!idempotencyKey || !/^[A-Za-z0-9._:-]{16,128}$/.test(idempotencyKey)) {
+        response.status(400).json({
+          code: 'IDEMPOTENCY_KEY_REQUIRED',
+          message: 'Для этой операции требуется корректный Idempotency-Key.'
+        });
+        return;
+      }
+      if (path === '/gift-certificate-media') {
+        contentType = request.get('content-type');
+        if (!contentType || !['image/jpeg', 'image/png', 'image/webp'].includes(contentType)) {
+          throw new UnsupportedMediaTypeException('Поддерживаются JPEG, PNG и WebP.');
+        }
+        body = await readRawBody(request, this.proxy.maxMediaBytes);
+      } else {
+        if (!request.is('application/json')) throw new UnsupportedMediaTypeException();
+        contentType = 'application/json';
+        body = Buffer.from(JSON.stringify(request.body));
+      }
+    }
+    const forwarded = await this.send({ method, path, body, contentType, idempotencyKey, giftOperatorId: user.id });
+    writeResponse(response, forwarded);
+  }
+
   private async forwardJson(
     request: Request,
     response: Response,
@@ -273,8 +357,8 @@ export class PadlhubAdminProxyController {
     }
   }
 
-  private assertAvailable(tenantKey: string): void {
-    if (!this.proxy.enabled) {
+  private assertAvailable(tenantKey: string, enabled = this.proxy.enabled): void {
+    if (!enabled) {
       throw new ServiceUnavailableException({
         code: 'PADLHUB_ADMIN_PROXY_NOT_CONFIGURED',
         message: 'PadlHub Admin API не настроен для этого ЦУП-контейнера.',

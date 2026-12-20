@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="263" viewBox="0 0 720 263">
+  <defs>
+    <linearGradient id="header" gradientUnits="userSpaceOnUse" x1="-42.199696" y1="-23.631092" x2="-57.710548" y2="317.435627">
+      <stop stop-color="#55d599"/>
+      <stop offset="1" stop-color="#f5fff9"/>
+    </linearGradient>
+    <linearGradient id="blend" gradientUnits="userSpaceOnUse" x1="418" x2="455">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+    <mask id="edge" maskUnits="userSpaceOnUse" x="418" y="36" width="300" height="203">
+      <rect x="418" y="36" width="300" height="203" fill="url(#blend)"/>
+    </mask>
+    <linearGradient id="front" x2=".5" y2="1">
+      <stop stop-color="#009269"/>
+      <stop offset=".53" stop-color="#007853"/>
+      <stop offset=".54" stop-color="#005a3c"/>
+      <stop offset="1" stop-color="#003c28"/>
+    </linearGradient>
+    <linearGradient id="side" x2="0" y2="1">
+      <stop stop-color="#adffe6"/>
+      <stop offset=".6" stop-color="#f4fff9"/>
+      <stop offset="1" stop-color="#33b88a"/>
+    </linearGradient>
+    <path id="grade" fill-rule="evenodd" d="M0 19 47 11Q83 5 83 46V132Q83 172 49 174L0 178ZM22 42V153L45 150Q60 149 60 131V49Q60 34 46 37ZM109 10 126 7 110 175 93 178ZM136 9 183 1Q219-5 219 36V123Q219 162 185 164L136 168ZM158 32V143L181 140Q196 139 196 121V39Q196 24 182 27ZM244 51 254 49V72L272 69V83L254 86V110L244 112V88L226 91V77L244 74Z"/>
+  </defs>
+  <rect x="418" y="36" width="300" height="203" fill="url(#header)" mask="url(#edge)"/>
+  <g transform="translate(439 60) skewX(-4)">
+    <use href="#grade" transform="translate(5 2)" fill="url(#side)" stroke="#087655" stroke-width="1"/>
+    <use href="#grade" fill="url(#front)" stroke="#087655" stroke-width=".6"/>
+  </g>
+</svg>

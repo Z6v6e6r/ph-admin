@@ -38,6 +38,7 @@ function fixture() {
     },
     isEnabled: () => true,
     readVivaTennisCheckout: async () => null,
+    hasFprBookingAttempt: async () => false,
     findCheckoutTournamentByExerciseId: async (ref: string) => ref === exerciseId
       ? { tournament: clone(row), mappingChecks: [] } : null,
     readPublicAdmissionRule: async () => ({ gender: row.gender, accessLevels: clone(row.accessLevels),
@@ -477,4 +478,31 @@ test('canonical identity conflicts block admission even without a tournament lev
   };
   await assert.rejects(f.service.subscriptionAdmission(exerciseId, auth, subscription), errorCode('TOURNAMENT_IDENTITY_MISMATCH'));
   assert.equal(f.operation, null);
+});
+
+test('Viva tournament price reads identify the LK service without changing transaction requests', async t => {
+  const checkout = Object.create(TournamentCheckoutService.prototype);
+  const base = 'https://api.vivacrm.ru/end-user/api/';
+  const calls: RequestInit[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    calls.push(init);
+    return new Response('{}', { status: calls.length === 4 ? 403 : 200 });
+  });
+  const exercise = base + 'v1/fixture/exercises/event';
+  const products = base + 'v2/fixture/products/one-times?exerciseId=event';
+  await checkout.http(exercise, auth);
+  await checkout.http(products, undefined);
+  await checkout.http(base + 'v2/fixture/transactions', auth, { synthetic: true });
+  await assert.rejects(checkout.http(exercise, auth), (error: any) =>
+    error.getStatus() === 503 && error.getResponse().code === 'TOURNAMENT_PROVIDER_UNAVAILABLE');
+  assert.deepEqual(calls.map(c => c.method), ['GET', 'GET', 'POST', 'GET']);
+  for (const call of calls) {
+    assert.equal(call.redirect, 'error');
+    assert.ok(call.signal);
+    const headers = new Headers(call.headers);
+    assert.equal(headers.get('authorization'), call === calls[1] ? '' : auth);
+    assert.equal(headers.get('user-agent'), call.method === 'GET'
+      ? process.env.VIVA_END_USER_USER_AGENT?.trim() || 'PadlHub-LK-Tournament-Refresh/1.0' : null);
+  }
+  assert.equal(calls[2].body, '{"synthetic":true}');
 });

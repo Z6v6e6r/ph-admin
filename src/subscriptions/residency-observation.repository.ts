@@ -1,7 +1,7 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { MongoClient, Db } from 'mongodb';
 import { isDeepStrictEqual } from 'node:util';
-import { residencyAdmissionOpen, residencyPublicPaymentAdmitted } from './residency-admission-control';
+import { freeResidencyAdmitted, residencyAdmissionOpen, residencyLegacyZeroReplacementAdmitted, residencyPublicPaymentAdmitted } from './residency-admission-control';
 import { RESIDENCY_PRODUCT_ID, residencyBookingPolicyBlockers } from './residency-booking-policy';
 import { validateStoredSubscriptionPolicyPublication, validateStoredSubscriptionProviderMapping,
   validateStoredSubscriptionProjectionFence } from './subscription-runtime-contracts';
@@ -86,6 +86,25 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
         .listIndexes({ timeoutMS: residencyRemainingMS(deadline) }).toArray(), deadline);
       if (required.some(index => !indexes.some(actual => subscriptionIndexMatches(actual, index)))) residencyFailure('CATALOG_INDEXES_NOT_READY');
     }
+    return this.readBinding(tenantId, deadline);
+  }
+
+  async quoteBinding(tenantId: string, deadline: number): Promise<ResidencyBindingSnapshot> {
+    await this.connect(false, deadline);
+    return this.readBinding(tenantId, deadline);
+  }
+
+  async quoteObservation(identity: Pick<StoredResidencyObservation, 'tenantId' | 'providerClientId' | 'clientSubscriptionId'>,
+    deadline: number): Promise<StoredResidencyObservation | null> {
+    await this.connect(false, deadline);
+    const rows = await this.database().collection<StoredResidencyObservation>(RESIDENCY_OBSERVATION_COLLECTION)
+      .find(identity, { projection: { _id: 0 }, timeoutMS: residencyRemainingMS(deadline),
+        readPreference: 'primary', readConcern: { level: 'majority' } }).limit(2).toArray();
+    if (rows.length > 1) residencyFailure('OBSERVATION_NOT_UNIQUE');
+    return rows[0] ?? null;
+  }
+
+  private async readBinding(tenantId: string, deadline: number): Promise<ResidencyBindingSnapshot> {
     const mappings = await this.database().collection<StoredSubscriptionProviderMapping>('subscription_provider_mappings')
       .find({ tenantId, provider: 'VIVA', providerProductId: RESIDENCY_PRODUCT_ID, state: 'VERIFIED' },
         { projection: { _id: 0 }, timeoutMS: residencyRemainingMS(deadline), readPreference: 'primary', readConcern: { level: 'majority' } }).limit(2).maxTimeMS(5000).toArray();
@@ -96,10 +115,11 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
       .find({ subscriptionTypeId: mapping.subscriptionTypeId },
         { projection: { _id: 0 }, timeoutMS: residencyRemainingMS(deadline), readPreference: 'primary', readConcern: { level: 'majority' } }).maxTimeMS(5000).toArray();
     publications.forEach(validateStoredSubscriptionPolicyPublication);
-    const fence = await this.database().collection<StoredSubscriptionProjectionFence>('subscription_projection_fences')
-      .findOne({ subscriptionTypeId: mapping.subscriptionTypeId },
-        { projection: { _id: 0 }, timeoutMS: residencyRemainingMS(deadline), maxTimeMS: 5000, readPreference: 'primary', readConcern: { level: 'majority' } });
-    if (!fence) residencyFailure('FENCE_MISSING');
+    const fences = await this.database().collection<StoredSubscriptionProjectionFence>('subscription_projection_fences')
+      .find({ subscriptionTypeId: mapping.subscriptionTypeId },
+        { projection: { _id: 0 }, timeoutMS: residencyRemainingMS(deadline), readPreference: 'primary', readConcern: { level: 'majority' } }).limit(2).maxTimeMS(5000).toArray();
+    if (fences.length !== 1) residencyFailure(fences.length ? 'FENCE_NOT_UNIQUE' : 'FENCE_MISSING');
+    const fence = fences[0];
     validateStoredSubscriptionProjectionFence(fence);
     const current = publications.find(p => p.publicationId === fence.binding.publicationId);
     if (!current || current.state !== 'PUBLISHED' || current.mappingId !== mapping.mappingId
@@ -113,9 +133,11 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
   async persist(
     snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
     deadline = Date.now() + 5000, paidOrder = false,
-    paymentAdmission: false | { funding: 'card' | 'deposit' | null } | 'deposit-readback' = false
+    paymentAdmission: false | { funding: 'card' | 'deposit' | null } | 'deposit-readback' | 'legacy-zero-replacement' | 'issued-free' = false
   ): Promise<StoredResidencyObservation> {
-    const publicPayment = paymentAdmission && paymentAdmission !== 'deposit-readback' ? paymentAdmission : false;
+    const publicPayment = typeof paymentAdmission === 'object' ? paymentAdmission : false;
+    const issuedFree = paymentAdmission === 'issued-free';
+    const zeroReplacement = issuedFree || paymentAdmission === 'legacy-zero-replacement';
     const times = [observation.evidence.productObservedAt, observation.evidence.instanceObservedAt, observation.updatedAt].map(Date.parse);
     if (observation.schemaVersion !== 1 || observation.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
       || times.some(t => !Number.isFinite(t) || t > Date.now()) || Date.now() - Math.min(...times) >= 30000
@@ -141,7 +163,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
     const samePaidPurchase = (saved: StoredResidencyObservation): boolean => {
       const before = saved.facts;
       const after = observation.facts;
-      return paidOrder && before.eligible && after.eligible
+      return (paidOrder || zeroReplacement) && before.eligible && after.eligible
         && saved.providerClientId === observation.providerClientId && saved.clientRefHash === observation.clientRefHash
         && before.transactionId === after.transactionId && before.purchaseAmountMinor === after.purchaseAmountMinor
         && before.paymentDateRaw === after.paymentDateRaw && before.acquisitionInstantNs === after.acquisitionInstantNs
@@ -169,7 +191,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           !== residencyDigest([...snapshot.publications].sort((a, b) => a.policyVersion - b.policyVersion))) {
           residencyFailure('BINDING_CHANGED');
         }
-        if (publicPayment) {
+        if (publicPayment || zeroReplacement) {
           const projectorEnabled = ['SUBSCRIPTIONS_INSTANCE_PROJECTOR_CONTRACTS_ENABLED',
             'SUBSCRIPTIONS_INSTANCE_PROJECTOR_READINESS_ENABLED'].some(name =>
             /^(true|1|yes)$/i.test((process.env[name] ?? '').trim()));
@@ -180,7 +202,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
             residencyFailure('PUBLIC_PROJECTOR_STATE');
           }
         }
-        if (paidOrder) {
+        if (paidOrder || zeroReplacement) {
           const anotherInstance = await observations.findOne({
             tenantId: identity.tenantId, clientSubscriptionId: { $ne: identity.clientSubscriptionId },
             'facts.transactionId': observation.facts.transactionId
@@ -190,6 +212,12 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
             committed = existing;
             return;
           }
+        }
+        if (zeroReplacement) {
+          const projected = await db.collection('subscription_instances').findOne({
+            tenantId: identity.tenantId, clientSubscriptionId: identity.clientSubscriptionId
+          }, { session, projection: { _id: 1 } });
+          if (existing || projected) residencyFailure('OBSERVATION_CHANGED');
         }
         const resolution = resolveSubscriptionSalePeriod({ purchasedAt: observation.facts.purchasedAt,
           publications: snapshot.publications });
@@ -232,8 +260,10 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
         const newPublicPayment = (!existing || depositFunded) && publicPayment && paidOrder && observation.facts.eligible
           && observation.facts.paymentStatus === 'PAID'
           && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
-        if ((!existing || observation.facts.eligible)
-          && !await withinResidencyDeadline(() => newPublicPayment
+        if ((zeroReplacement || !existing || observation.facts.eligible)
+          && !await withinResidencyDeadline(() => issuedFree
+            ? freeResidencyAdmitted(observation, true) : zeroReplacement
+            ? residencyLegacyZeroReplacementAdmitted(observation) : newPublicPayment
             ? residencyPublicPaymentAdmitted({
               tenantId: observation.tenantId, providerClientId: observation.providerClientId,
               providerTransactionId: observation.facts.transactionId, clientSubscriptionId: observation.clientSubscriptionId

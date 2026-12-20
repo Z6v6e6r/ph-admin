@@ -47,6 +47,8 @@ const inventory = root => {
 };
 const sourceCommit = git('rev-parse', 'HEAD'), sourceTree = git('rev-parse', 'HEAD^{tree}');
 assert.equal(git('status', '--porcelain'), '', 'Tracked source must be clean');
+// Every candidate must retain the serving residency line. Also check behavior after compilation.
+git('merge-base', '--is-ancestor', '280cb7c3bee2f95451a270fc5084ae8d94297bda', sourceCommit);
 const baseline = '8a68cdec6a15a0065acbab90c08b25237133d076';
 const patchFile = path.join(source, 'deploy/recovery/tournament-state-safe-8a68.patch');
 const recovery = path.join(scratch, 'recovery');
@@ -185,6 +187,13 @@ const manifest = { schema: 'PHAB_CUP_RUNTIME_RELEASE_V1', repository: 'Z6v6e6r/p
   configurationIncluded: false, databaseChanges: false };
 fs.writeFileSync(path.join(output, 'runtime-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 run('tar', ['-czf', path.join(output, 'cup-runtime.tgz'), '-C', runtime, 'dist', 'client-sdk', 'node_modules', 'package.json', 'package-lock.json']);
+run('node', ['test/residency-runtime.cjs', runtime]);
+const handoff = path.join(output, 'residency');
+fs.mkdirSync(handoff);
+for (const name of ['renew-commercial.py', 'audit.cjs', 'stage.py', 'phab-residency-watch.timer', 'phab-residency-watch.service']) {
+  fs.copyFileSync(path.join(source, 'deploy/server-147/residency', name), path.join(handoff, name));
+}
+run('python3', ['-B', 'test/residency-handoff.test.py', runtime, output]);
 const checksums = inventory(output).map(row => `${row.sha256}  ${row.path}`).join('\n') + '\n';
 fs.writeFileSync(path.join(output, 'SHA256SUMS'), checksums);
 assert.equal(git('status', '--porcelain'), '', 'Build altered tracked source');

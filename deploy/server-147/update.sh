@@ -5,6 +5,14 @@ APP_DIR="${APP_DIR:-/opt/ph-admin}"
 REPO_BRANCH="${REPO_BRANCH:-main}"
 SERVICE_NAME="${SERVICE_NAME:-phab-api}"
 
+# CUP206 is an immutable runtime paired with a specific commercial renewal guard.
+if [[ "$SERVICE_NAME" == phab-api-cup206 || "$SERVICE_NAME" == phab-api-cup206.service ||
+      -d /etc/phab-residency || -d /var/lib/phab-cup206-handoff ]] ||
+   systemctl cat phab-api-cup206.service >/dev/null 2>&1; then
+  echo "CUP206 requires the verified runtime and residency handoff. Legacy install/update blocked." >&2
+  exit 1
+fi
+
 if [ "$(id -u)" -eq 0 ]; then
   SUDO=""
 else

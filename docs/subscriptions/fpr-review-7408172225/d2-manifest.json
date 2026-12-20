@@ -1,0 +1,47 @@
+{
+  "schema": "LK1_FPR_D2_REVIEW_V1",
+  "installable": false,
+  "nodeCount": 5868,
+  "baseSha256": "4886a34263f7e1d953d8c7a0773042df74e923c491759e20c85bb4770d63101f",
+  "candidateSha256": "db6497de8728b55fd4987646bc8d4d212b358e37c0b900bb9962e430b4e6c686",
+  "inverseSha256": "4886a34263f7e1d953d8c7a0773042df74e923c491759e20c85bb4770d63101f",
+  "unchangedFieldsAndNodeOrder": true,
+  "syntaxCompiled": true,
+  "functions": [
+    {
+      "id": "lk_subscription_booking_router_20260804",
+      "file": "lk_subscription_booking_router_20260804.js",
+      "oldSha256": "8842904e2976d700981506ab17e001b9a26bc8797fbfb5f0dced6262ca7ebf14",
+      "newSha256": "78b993d6a73fa0aa3f67e2c966b6a8f342316bed472444c1f1e8f5e4c992df55",
+      "newBytes": 575401
+    },
+    {
+      "id": "lk_subscription_managed_policy_20260820",
+      "file": "lk_subscription_managed_policy_20260820.js",
+      "oldSha256": "422b1bddf984ae6c73ce3a06947cae6c1acf84f0ffefdf4276acd9c3bd1051f0",
+      "newSha256": "d9e5b335216fbfdf46d0fd5f2752a6abf17b731d07de8cc602bcbc276afc378a",
+      "newBytes": 72538
+    },
+    {
+      "id": "lk_subscription_price_preview_20260908_router",
+      "file": "lk_subscription_price_preview_20260908_router.js",
+      "oldSha256": "5b856785e094f8ffc9512db7097c367b6a4fc4442129cf4a7e8ae5d8408f52f5",
+      "newSha256": "32df7976cd7303166072d327be736ea623d6226c286eb25a23477885149b74b8",
+      "newBytes": 217548
+    },
+    {
+      "id": "lk_subscription_price_preview_20260908_evaluate",
+      "file": "lk_subscription_price_preview_20260908_evaluate.js",
+      "oldSha256": "3e030794d6428eab202ec0472b8116f266f736581527a28e56e4b5beef71fa0e",
+      "newSha256": "468f75dcd030e705248bb55171943784fcd46a4ae332f883d707c9d6b7fe3418",
+      "newBytes": 65649
+    }
+  ],
+  "residentDayRoute": {
+    "unchanged": true,
+    "withoutResidentDayQuote": "RESIDENCY_7291_QUOTE_CHANGED",
+    "withZeroOrPositiveQuote": "residency-7291",
+    "ordinaryFprAdmissionReached": false
+  },
+  "actualProviderNetworkAndDatabaseCalls": 0
+}

@@ -13,6 +13,73 @@ import { ResidencyProviderSyncService } from '../src/subscriptions/residency-pro
 import { ResidencyObservationRepository } from '../src/subscriptions/residency-observation.repository';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
+import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-public-payment.worker';
+import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
+
+async function checkPriorityScan() {
+  const originalNow = Date.now;
+  let time = originalNow();
+  Date.now = () => time;
+  try {
+    const row = (transactionId: string) => ({ transactionId, clientId: 'owner-' + transactionId });
+    let rows = ['a', 'b', 'c', 'd'].map(row);
+    const reads: string[] = [];
+    let costs = 90_000, unavailable = false;
+    const viva = {
+      async scanResidencyTransactions() {
+        if (unavailable) throw Error('provider timeout');
+        return rows.slice();
+      },
+      async readResidencyPaymentCandidate({ transactionId }: { transactionId: string }) {
+        time += costs;
+        reads.push(transactionId);
+        return { paidAt: time, until: time + 86400000, eligible: true, clientSubscriptionId: transactionId };
+      }
+    };
+    const owner = {
+      async reconcilePublicPayment({ clientSubscriptionId }: { clientSubscriptionId: string }, activate: boolean) {
+        assert.ok(activate);
+        return { active: clientSubscriptionId !== 'b', activated: false };
+      }
+    };
+    const worker = new ResidencyPublicPaymentWorker(viva as unknown as VivaAdminService,
+      owner as unknown as ResidencyProviderSyncService);
+    const run = () => worker.runCycle({ studios: 1, studioId: 'fixture', graceMinutes: 5, activate: true });
+    assert.equal((await run()).remainingPayments, 3);
+    unavailable = true;
+    assert.equal((await run()).sliceFailed, true);
+    unavailable = false;
+    rows.push(row('new'));
+    assert.equal((await run()).sliceFailed, false);
+    assert.deepEqual(reads, ['a', 'b', 'new']);
+    costs = 0;
+    assert.equal((await run()).state, 'INCOMPLETE');
+    assert.deepEqual(reads, ['a', 'b', 'new', 'c', 'd']);
+    rows.push(row('latest'));
+    reads.length = 0;
+    const completed = await run();
+    assert.deepEqual(reads, ['b', 'latest', 'a', 'c', 'd', 'new']);
+    assert.equal(completed.activeRights, 5);
+    assert.equal(completed.withinGrace, 1);
+
+    costs = 90_000;
+    await run();
+    rows.push(...Array.from({ length: 17 }, (_, i) => row('extra-' + i)));
+    costs = 0;
+    const overflow = await run();
+    assert.equal(overflow.state, 'INCOMPLETE');
+    assert.equal(overflow.confirmedPayments, rows.length - 1);
+    reads.length = 0;
+    assert.equal((await run()).confirmedPayments, rows.length);
+    assert.ok(reads.indexOf('extra-16') < reads.indexOf('a'));
+    costs = 90_000;
+    await run();
+    rows[0] = { ...row('a'), clientId: 'different' };
+    const before = reads.length;
+    assert.equal((await run()).state, 'INCOMPLETE_SCAN');
+    assert.equal(reads.length, before);
+  } finally { Date.now = originalNow; }
+}
 
 export const NOW = '2026-11-10T13:00:00.000Z';
 export const actor = { tenantId: 'tenant:residency-test', providerClientId: 'client:residency-test', clientRefHash: 'a'.repeat(64) };
@@ -31,9 +98,9 @@ export function providerFixture() {
 export const normalize = (fixture = providerFixture()) => normalizeResidencyProviderFacts({
   ...fixture, providerClientId: actor.providerClientId, clientSubscriptionId: 'subscription:residency-test', observedAt: NOW
 });
-export function bindingFixture(tournaments=false) {
+export function bindingFixture(tournaments=false, groupTrainingEventTypeIds = ['viva:direction:2468:type:605']) {
   const dto = buildResidencyPolicyCandidate({ effectiveAt: '2026-11-09T00:00:00.000Z',
-    gameEventTypeIds: ['viva:direction:4588:type:1613'], groupTrainingEventTypeIds: ['viva:direction:2468:type:605'],
+    gameEventTypeIds: ['viva:direction:4588:type:1613'], groupTrainingEventTypeIds,
     ...(tournaments?{tournamentEventTypeIds:['viva:direction:5280:type:1013']}: {}) });
   const service = Object.create(SubscriptionsService.prototype) as any;
   const policy = service.normalizePolicy(dto);
@@ -49,6 +116,73 @@ export function bindingFixture(tournaments=false) {
     evidenceRef: 'evidence:original', verifiedAt: dto.effectiveAt, verifiedBy: 'admin:test', revision: 1,
     createdAt: dto.effectiveAt, createdBy: 'admin:test', updatedAt: dto.effectiveAt, updatedBy: 'admin:test', idempotency: publication.idempotency };
   return { mapping, publications: [publication], fence: buildSubscriptionProjectionFence({ mapping, publication, previous: null }) };
+}
+
+export function newTournamentPurchase() {
+  const source = providerFixture();
+  Object.assign(source.subscription, { status: 'NEW', visitsLeft: 30, activationDate: null, expirationDate: null });
+  Object.assign(source.transaction, { paymentMethod: 'SMS', createDate: source.transaction.paymentDate,
+    paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79000 }], cardPaymentInfo: { status: 'CONFIRMED' } });
+  source.transaction.products[0].type = 'SUBSCRIPTION';
+  return source;
+}
+
+async function testImmediateFprDiscount() {
+  const evidence = newTournamentPurchase();
+  const { subscription, transaction } = evidence;
+  const expected = { tenantId: actor.tenantId, clientId: actor.providerClientId,
+    clientSubscriptionId: subscription.subscriptionId };
+  let reads = 0;
+  class Service extends ResidencyProviderSyncService { protected now() { return new Date(NOW); } }
+  const service = new Service({ authorizeResidencyTournamentRead: async () => actor } as never,
+    { binding: async () => bindingFixture(), read: async () => null,
+      persist: async () => assert.fail('tournament quote cannot import a right') } as never,
+    { readResidencySubscriptionEvidence: async (input: Record<string, unknown>) => {
+      reads++;
+      assert.equal(input.requireUniqueTransaction, true);
+      assert.equal(input.clientId, expected.clientId);
+      return structuredClone(evidence);
+    } } as never);
+  const read = () => service.readFprV5TournamentRight('Bearer fixture', expected);
+  const start = Date.parse(transaction.paymentDate);
+  const term = { purchasedAt: start, activeFrom: start, activeTo: start + 30 * 86400000, visits: 30 };
+  await assert.rejects(service.readFprV5TournamentRight('Bearer fixture', { ...expected, clientId: 'other' }));
+  await assert.rejects(service.readFprV5TournamentRight('Bearer fixture', { ...expected, tenantId: 'other' }));
+  assert.equal(reads, 0);
+  assert.deepEqual(await read(), term);
+  await assert.rejects(service.readTournamentRight('Bearer fixture', expected), /Conflict/);
+  delete subscription.visitsLeft;
+  assert.equal((await read()).activeFrom, start);
+  subscription.visitsLeft = null;
+  assert.equal((await read()).activeTo, term.activeTo);
+  await assert.rejects(service.readTournamentRight('Bearer fixture', expected), /Conflict/);
+  subscription.visitsLeft = 30;
+  transaction.paymentMethod = 'WIDGET';
+  assert.deepEqual(await read(), term);
+  const invalid = [
+    { status: 'WAITING' }, { status: 'UNPAID' }, { refundSum: 1 },
+    { transactionRefunds: [{ status: 'PENDING' }] }, { paymentDate: '2026-11-11T12:00:00.000Z' },
+    { paymentMethod: 'NO_PAYMENT', toPay: 0, discount: 79000, paymentLegs: [], cardPaymentInfo: null,
+      products: [{ ...transaction.products[0], discount: 79000 }] },
+    { paymentLegs: [] }, { cardPaymentInfo: { status: 'PENDING' } },
+    { paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 78999 }] },
+    { paymentMethod: 'NO_PAYMENT', toPay: 0, deposit: 79000, cardPaymentInfo: null,
+      paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 79000 }] },
+    { client: { id: 'another-owner' } }, { id: 'other-payment' }, { currency: 'USD' },
+    { products: [{ ...transaction.products[0], id: 'wrong-product' }] }
+  ];
+  for (const patch of invalid) {
+    evidence.transaction = { ...transaction, ...patch };
+    await assert.rejects(read);
+  }
+  evidence.transaction = transaction;
+  for (const patch of [{ status: 'HOLD' }, { status: 'EXPIRED' }, { status: 'REFUNDED' },
+    { status: 'FINISHED' }, { status: 'NO_VISITS' }, { frozenAt: NOW }, { visitsLeft: -1 }]) {
+    evidence.subscription = { ...subscription, ...patch };
+    await assert.rejects(read);
+  }
+  evidence.subscription = { ...subscription, status: 'ACTIVE', activationDate: NOW };
+  assert.deepEqual(await read(), term, 'provider activation never restarts the paid period');
 }
 
 async function testFirstPaidActivation() {
@@ -609,6 +743,7 @@ async function main() {
     process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN = 'synthetic-integration-token-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER = 'synthetic-client-hash-pepper-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = actor.tenantId;
+    await testImmediateFprDiscount();
     await testFirstPaidActivation();
     await testObservationPreview();
     cases += await testExactPublicPaymentGuard();
@@ -697,6 +832,7 @@ async function main() {
     repository.persist = async (_: any, o: any) => ({ ...o, facts: { ...o.facts, eligible: false } });
     await assert.rejects(service.refresh('Bearer test', 'test', { clientSubscriptionId: 'subscription:residency-test' })); cases += 1;
   } finally { env.forEach((k, i) => saved[i] === undefined ? delete process.env[k] : process.env[k] = saved[i]); }
-  console.log(`residency provider normalization + JIT service: ${cases} cases PASS`);
+  await checkPriorityScan();
+  console.log(`residency provider normalization + JIT service: ${cases} cases and priority scan PASS`);
 }
 if (require.main === module) main().catch(e => { console.error(e); process.exitCode = 1; });

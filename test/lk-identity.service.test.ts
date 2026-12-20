@@ -1,6 +1,7 @@
 import * as assert from 'node:assert/strict';
 import {
   generateKeyPairSync,
+  randomBytes,
   JsonWebKey,
   KeyObject,
   sign as signPayload
@@ -72,6 +73,10 @@ async function expectStatus(promise: Promise<unknown>, status: number): Promise<
 
 async function main(): Promise<void> {
   const envNames = [
+    'LK_GAMES_IDENTITY_INTEGRATION_TOKEN',
+    'LK_GAMES_IDENTITY_BINDING',
+    'PADLHUB_PLAYER_LEVEL_PROJECTION_TENANT_KEY',
+    'PADLHUB_PLAYER_LEVEL_PROJECTION_TOKEN',
     'LK_IDENTITY_INTEGRATION_TOKEN',
     'LK_IDENTITY_KEYCLOAK_ISSUER',
     'LK_IDENTITY_KEYCLOAK_JWKS_URL',
@@ -431,6 +436,50 @@ async function main(): Promise<void> {
       unavailableService.verify(bearer(signToken(keyA)), integrationToken),
       503
     );
+
+    const gamesToken = randomBytes(32).toString('hex');
+    const projectionToken = randomBytes(32).toString('hex');
+    process.env.LK_GAMES_IDENTITY_INTEGRATION_TOKEN = gamesToken;
+    process.env.PADLHUB_PLAYER_LEVEL_PROJECTION_TOKEN = projectionToken;
+    process.env.PADLHUB_PLAYER_LEVEL_PROJECTION_TENANT_KEY = 'local-padel';
+    const signed = bearer(signToken(keyA));
+    for (const binding of [undefined, 'other:local-padel', 'iSkq6G:other', 'iSkq6G:local-padel:other']) {
+      if (binding === undefined) delete process.env.LK_GAMES_IDENTITY_BINDING;
+      else process.env.LK_GAMES_IDENTITY_BINDING = binding;
+      await expectStatus(new LkIdentityService().verifyGames(signed, gamesToken), 503);
+    }
+    process.env.LK_GAMES_IDENTITY_BINDING = 'iSkq6G:local-padel';
+    for (const shared of ['', 'short', integrationToken, projectionToken]) {
+      process.env.LK_GAMES_IDENTITY_INTEGRATION_TOKEN = shared;
+      await expectStatus(new LkIdentityService().verifyGames(signed, shared), 503);
+    }
+    process.env.LK_GAMES_IDENTITY_INTEGRATION_TOKEN = gamesToken;
+    for (const name of ['LK_IDENTITY_EXPECTED_TENANT_KEY', 'PADLHUB_PLAYER_LEVEL_PROJECTION_TENANT_KEY']) {
+      const expected = process.env[name]!;
+      process.env[name] = 'other';
+      await expectStatus(new LkIdentityService().verifyGames(signed, gamesToken), 503);
+      process.env[name] = expected;
+    }
+    const games = new LkIdentityService();
+    for (const wrong of [undefined, 'invalid', integrationToken, projectionToken]) {
+      await expectStatus(games.verifyGames(signed, wrong), 403);
+    }
+    await expectStatus(games.verify(signed, gamesToken), 403);
+    await expectStatus(games.verifyGames(signed, gamesToken), 503); // JWKS unavailable
+    globalThis.fetch = async () => Response.json({ keys: [keyA.jwk] });
+    const online = new LkIdentityService();
+    const ordinary = await online.verify(signed, integrationToken);
+    const mapped = await online.verifyGames(signed, gamesToken);
+    assert.deepEqual(mapped, { ...ordinary, actor: { ...ordinary.actor, tenantKey: 'local-padel' } });
+    assert.equal((await online.verify(signed, integrationToken)).actor.tenantKey, 'iSkq6G');
+    for (const invalid of [
+      bearer(signToken(keyA, { tenant_key: 'local-padel' })),
+      bearer(signToken(keyA, { tenantKey: 'other' })),
+      bearer(signToken(keyA, { tenant_key: 'other' })),
+      bearer(signToken(keyA, { exp: 1 })),
+      bearer(signToken(keyA, { aud: 'other' })),
+      bearer(signToken({ ...keyB, kid: keyA.kid }))
+    ]) await expectStatus(online.verifyGames(invalid, gamesToken), 401);
 
     console.log('LK identity verifier test passed');
   } finally {

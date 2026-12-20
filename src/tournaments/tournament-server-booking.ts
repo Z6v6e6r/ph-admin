@@ -110,6 +110,7 @@ export interface TournamentServerBookingAttempt {
   providerDecision: DecisionSnapshot | null;
   price: TournamentServerBookingPrice;
   bookingId: string | null;
+  bookingAcknowledged?: true;
   payment: { transactionId: string | null; paymentUrl: string | null; toPayMinor: number; expiresAt: string | null } | null;
   errorCode: string | null;
   createdAt: string;
@@ -123,6 +124,8 @@ export interface TournamentServerBookingStore {
   /** Replaces the document only when its stored revision equals `expectedRevision`. */
   replace(doc: TournamentServerBookingAttempt, expectedRevision: number): Promise<boolean>;
 }
+
+export type ServerBookingDispatchClaim = 'CLAIMED' | 'STALE' | 'BLOCKED';
 
 export type ProviderBookingResult =
   | { outcome: 'CREATED'; bookingId: string }
@@ -213,6 +216,7 @@ export class TournamentServerBookingCoordinator {
       assertNewOperationsOpen: () => void;
       admission: TournamentServerBookingAdmissionPort;
       store: TournamentServerBookingStore;
+      claimBooking: (doc: TournamentServerBookingAttempt, expectedRevision: number) => Promise<ServerBookingDispatchClaim>;
       booking: VivaAdminBookingPort;
       checkout: VivaAdminBookingCheckoutPort;
       now?: () => Date;
@@ -325,8 +329,12 @@ export class TournamentServerBookingCoordinator {
     doc: TournamentServerBookingAttempt,
     patch: Partial<TournamentServerBookingAttempt>
   ): Promise<TournamentServerBookingAttempt | null> {
-    const next = { ...doc, ...patch, revision: doc.revision + 1, updatedAt: this.now() };
+    const next = this.nextRevision(doc, patch);
     return (await this.ports.store.replace(next, doc.revision)) ? next : null;
+  }
+
+  private nextRevision(doc: TournamentServerBookingAttempt, patch: Partial<TournamentServerBookingAttempt>): TournamentServerBookingAttempt {
+    return { ...doc, ...patch, revision: doc.revision + 1, updatedAt: this.now() };
   }
 
   /** Only a response to this generation's actual dispatch can reconcile its receipt. */
@@ -373,6 +381,7 @@ export class TournamentServerBookingCoordinator {
     switch (doc.state) {
       case 'ADMITTED': {
         // Fresh decision immediately before the only provider write of this generation.
+        this.ports.assertNewOperationsOpen();
         const checked = await refresh();
         if (checked.tournamentId !== doc.tournamentId || checked.actor.clientId !== doc.clientId
           || checked.actor.phone !== admission.actor.phone || checked.exerciseId !== doc.exerciseId || checked.studioId !== doc.studioId
@@ -388,8 +397,16 @@ export class TournamentServerBookingCoordinator {
             errorCode: fresh.allowed ? admission.otherRefusal!.code : fresh.reasonCode
           });
         }
-        const claimed = await this.transition(doc, { state: 'BOOKING', providerDecision: snapshotDecision(fresh) });
-        if (!claimed) return null;
+        const claimed = this.nextRevision(doc, { state: 'BOOKING', providerDecision: snapshotDecision(fresh) });
+        let dispatch: ServerBookingDispatchClaim;
+        try { dispatch = await this.ports.claimBooking(claimed, doc.revision); }
+        catch { throw new TournamentServerBookingError('SERVER_BOOKING_STORE_CONFLICT', 503, 'Результат требует сверки.'); }
+        if (dispatch === 'STALE') return null;
+        if (dispatch === 'BLOCKED') {
+          return this.recordDispatchResult(claimed, ['BOOKING', 'BOOKING_UNKNOWN'], {
+            state: 'REJECTED', errorCode: 'TOURNAMENT_OPERATION_ALREADY_STARTED'
+          });
+        }
         let result: ProviderBookingResult;
         try {
           result = await this.ports.booking.createBooking({
@@ -404,7 +421,9 @@ export class TournamentServerBookingCoordinator {
         }
         this.log('tournament_server_booking_provider_result', { tournamentId: claimed.tournamentId, generation: claimed.generation, outcome: result.outcome });
         if (result.outcome === 'CREATED' && PROVIDER_ID.test(result.bookingId)) {
-          return this.recordDispatchResult(claimed, ['BOOKING', 'BOOKING_UNKNOWN'], { state: 'BOOKED', bookingId: result.bookingId, errorCode: null });
+          return this.recordDispatchResult(claimed, ['BOOKING', 'BOOKING_UNKNOWN'], {
+            state: 'BOOKED', bookingId: result.bookingId, bookingAcknowledged: true, errorCode: null
+          });
         }
         if (result.outcome === 'REJECTED') {
           return this.transition(claimed, { state: 'FAILED', errorCode: result.reasonCode });
@@ -422,6 +441,8 @@ export class TournamentServerBookingCoordinator {
         return this.leaseExpired(doc)
           ? this.transition(doc, { state: 'PAYMENT_UNKNOWN', errorCode: 'CHECKOUT_RESULT_UNKNOWN' }) : doc;
       case 'BOOKED': {
+        // Historical BOOKED could have come from a roster lookup, without the original POST ACK.
+        if (doc.bookingAcknowledged !== true) return doc;
         const claimed = await this.transition(doc, { state: 'PAYMENT_CREATING' });
         if (!claimed || !claimed.bookingId) return null;
         let result: ProviderCheckoutResult;
@@ -500,7 +521,8 @@ export class TournamentServerBookingCoordinator {
       bookingId: doc.bookingId,
       paymentUrl: doc.payment?.paymentUrl ?? null,
       toPayMinor: doc.payment ? doc.payment.toPayMinor : null,
-      errorCode: doc.errorCode,
+      errorCode: doc.state === 'BOOKED' && doc.bookingAcknowledged !== true
+        ? 'BOOKING_ATTRIBUTION_REQUIRED' : doc.errorCode,
       levelDecision: doc.providerDecision ?? doc.startDecision
     };
   }

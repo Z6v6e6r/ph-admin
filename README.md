@@ -331,6 +331,40 @@ Join-flow внутри виджета делает следующее:
 curl "http://localhost:3000/api/tournaments/public/pervyy-turnir/join?format=json"
 ```
 
+## Расписание ЦУП (нативный блок)
+
+В админ-панели появился раздел `Расписание` (диспетчерская дня). Он работает с собственным API ЦУП и не обращается к Viva/Lunda. Доступ определяется правами:
+
+- `schedule:read` — просмотр дня, истории и сводки;
+- `schedule:write` — создание, изменение и перенос событий;
+- `schedule:cancel` — отмена событий.
+
+Права уже включены в каталог ролей. Для существующих ролей, сохранённых в MongoDB, выдайте их через редактор ролей; `SUPER_ADMIN` получает доступ автоматически.
+
+API (префикс `/api`):
+
+- `GET /admin/scheduling/day?date=YYYY-MM-DD&stationId=...` — корты, события, сводка и доступные действия;
+- `POST /admin/scheduling/occurrences` — создать событие (требуется заголовок `Idempotency-Key`);
+- `PATCH /admin/scheduling/occurrences/:id` — изменить/перенести событие (нужен `expectedVersion` и `Idempotency-Key`);
+- `POST /admin/scheduling/occurrences/:id/cancel` — отменить событие (нужен `expectedVersion` и `Idempotency-Key`);
+- `GET /admin/scheduling/occurrences/:id/events` — история изменений.
+
+Конфликты по корту и времени проверяются на сервере (`409 SCHEDULE_RESOURCE_CONFLICT`), устаревшая версия — `409 SCHEDULE_VERSION_CONFLICT`. Запись события, аудит-событие и запись идемпотентности выполняются одной транзакцией MongoDB; конфликтные изменения по станции+дате сериализуются распределённой блокировкой в коллекции `cup_schedule_locks`. События и история хранятся в MongoDB-коллекциях `cup_schedule_occurrences`, `cup_schedule_events`, `cup_schedule_idempotency` (имена переопределяются переменными ниже). Разовый перенос схемы и backfill не требуются: коллекции создаются при первой записи, уникальность обеспечивается `_id`. Для пилота дополнительных индексов нет; перед ростом нагрузки рекомендуется добавить `{ stationId: 1, date: 1 }` для `occurrences`, `{ occurrenceId: 1, at: 1 }` для `events` и TTL-политику для событий/идемпотентности (идемпотентность ищется по `_id`).
+
+Переменные окружения:
+
+- `SCHEDULING_MONGODB_URI` / `SCHEDULING_MONGODB_DB` — отдельные URI/БД (по умолчанию `MONGODB_URI` / `MONGODB_DB` или `dialog`);
+- `SCHEDULING_MEMORY_STORE=true` — локальный in-memory режим для разработки/предпросмотра без MongoDB (в production игнорируется);
+- `SCHEDULING_OCCURRENCES_COLLECTION`, `SCHEDULING_EVENTS_COLLECTION`, `SCHEDULING_IDEMPOTENCY_COLLECTION`, `SCHEDULING_LOCKS_COLLECTION` — имена коллекций (по умолчанию `cup_schedule_*`);
+- `SCHEDULING_MONGODB_URI` и `MONGODB_URI` не заданы в production — API расписания отвечает `503`;
+- `SCHEDULING_COURTS_JSON` — JSON-массив кортов `[{ "id": "court-1", "name": "Корт №1", "number": 1 }]`;
+- `SCHEDULING_COURTS_BY_STATION_JSON` — JSON-объект `{ "Lyubertsy": [...] }` для кортов конкретной станции;
+- `SCHEDULING_STATIONS_JSON` — JSON-массив станций `[{ "id": "Lyubertsy", "name": "Люберцы" }]`;
+- `SCHEDULING_DEFAULT_STATION` — станция по умолчанию для пользователя без ограничения по станциям (по умолчанию `Terehovo`);
+- `SCHEDULING_WORKDAY_START_HOUR`, `SCHEDULING_WORKDAY_END_HOUR` — границы рабочего дня для сетки (по умолчанию 8 и 23).
+
+Локальная проверка: `npx ts-node test/scheduling.service.test.ts && node --test test/scheduling-admin-ui.test.mjs`.
+
 ## Аутентификация в MVP
 
 Поддерживаются два режима:
@@ -448,6 +482,12 @@ curl http://localhost:3000/api/games \
 - `limit` (по умолчанию 100, максимум 500)
 - `before` (ISO timestamp; возвращает сообщения строго раньше этого времени)
 - `includeService` (`true|false`, по умолчанию `false`)
+
+## Приставки трансляции в Питере
+
+В ЦУП откройте «Настройки», «Станции» и «Системные ID и маршрутизация станции». В карточке «Питер» управляющий или суперадмин может сохранить два разных UUID либо очистить оба поля. Если другое окно изменило пару, перечитайте карточку перед повторным сохранением.
+
+Настройки хранятся отдельной записью `_id: "Piter"` в коллекции `messenger_station_broadcast_settings`. Первая запись использует встроенный уникальный индекс `_id`. Перенос существующих данных и создание дополнительных индексов не нужны. Для проверки после записи перечитайте пару через авторизованный `GET /api/messenger/settings/stations/Piter/broadcast-targets`. Перед включением в ЛК1 опубликуйте серверную проекцию по инструкции ЛК1. При откате сначала остановите трансляции и восстановите предыдущую проекцию ЛК1. Запись ЦУП можно сохранить для повторного включения.
 
 ## Коннекторы мессенджера
 

@@ -13,6 +13,9 @@ import {
 } from 'crypto';
 import { LkIdentityVerificationResult } from './lk-identity.types';
 
+// One reviewed VIVA binding for the LK1 Games bridge. Never accept a target from the request.
+const gamesBinding = { provider: 'iSkq6G', platform: 'local-padel' } as const;
+
 interface JwtParts {
   header: Record<string, unknown>;
   claims: Record<string, unknown>;
@@ -79,6 +82,13 @@ export class LkIdentityService {
   private readonly integrationToken = String(
     process.env.LK_IDENTITY_INTEGRATION_TOKEN ?? ''
   ).trim();
+  private readonly gamesToken = (process.env.LK_GAMES_IDENTITY_INTEGRATION_TOKEN ?? '').trim();
+  private readonly gamesConfigured =
+    process.env.LK_GAMES_IDENTITY_BINDING === `${gamesBinding.provider}:${gamesBinding.platform}`
+    && this.expectedTenantKey === gamesBinding.provider
+    && process.env.PADLHUB_PLAYER_LEVEL_PROJECTION_TENANT_KEY === gamesBinding.platform
+    && this.gamesToken !== this.integrationToken
+    && this.gamesToken !== process.env.PADLHUB_PLAYER_LEVEL_PROJECTION_TOKEN?.trim();
   private readonly requestTimeoutMs = this.readBoundedNumber(
     'LK_IDENTITY_JWKS_TIMEOUT_MS',
     5000,
@@ -119,8 +129,26 @@ export class LkIdentityService {
     authorizationHeader?: string,
     suppliedIntegrationToken?: string
   ): Promise<LkIdentityVerificationResult> {
-    this.assertIntegrationAccess(suppliedIntegrationToken);
+    this.assertIntegrationAccess(suppliedIntegrationToken, this.integrationToken);
     return this.verifyTrustedBearer(authorizationHeader);
+  }
+
+  async verifyGames(
+    authorizationHeader?: string,
+    suppliedIntegrationToken?: string
+  ): Promise<LkIdentityVerificationResult> {
+    if (!this.gamesConfigured) {
+      throw new ServiceUnavailableException({ code: 'LK_GAMES_IDENTITY_NOT_CONFIGURED' });
+    }
+    this.assertIntegrationAccess(suppliedIntegrationToken, this.gamesToken);
+    const verified = await this.verifyTrustedBearer(authorizationHeader);
+    if (verified.actor.tenantKey !== gamesBinding.provider) {
+      throw new ForbiddenException({ code: 'LK_GAMES_IDENTITY_TENANT_MISMATCH' });
+    }
+    return {
+      ...verified,
+      actor: { ...verified.actor, tenantKey: gamesBinding.platform }
+    };
   }
 
   /**
@@ -172,15 +200,15 @@ export class LkIdentityService {
     return this.validateClaims(parts.claims, issuerProfile);
   }
 
-  private assertIntegrationAccess(suppliedToken?: string): void {
-    if (Buffer.byteLength(this.integrationToken, 'utf8') < 32) {
+  private assertIntegrationAccess(suppliedToken: string | undefined, expected: string): void {
+    if (Buffer.byteLength(expected, 'utf8') < 32) {
       throw new ServiceUnavailableException({
         code: 'LK_IDENTITY_NOT_CONFIGURED',
         message: 'LK identity verifier is not configured'
       });
     }
     const supplied = String(suppliedToken ?? '').trim();
-    const expectedBuffer = Buffer.from(this.integrationToken);
+    const expectedBuffer = Buffer.from(expected);
     const suppliedBuffer = Buffer.from(supplied);
     if (
       expectedBuffer.length !== suppliedBuffer.length

@@ -102,7 +102,9 @@ POST остаётся accepted при отказе display grant; raw refs в re
 `prepare-cup-runtime-release.mjs` собирает Linux Node22 candidate и отдельный полный
 `media-recovery-runtime.tgz` из baseline83 с закрытым reviewed source patch.
 Архив включает AWS/sharp native dependencies, SDK и media reader. Source closure:
-21 явно перечисленный файл; executable closure: 19 файлов. В closure включены
+22 явно перечисленных исходных файла и 20 исполняемых модулей. Полный recovery
+сохраняет приём подтверждённого контакта MAX и тот же DTO, что и candidate.
+В closure также включены
 Viva request governor и Viva tournaments service: восстановление чтения фото
 сохраняет ограничение параллельных запросов, общий deadline ожидания и владение
 повторами, выпущенные в PR #123. Расхождение этих исходников или отсутствие
