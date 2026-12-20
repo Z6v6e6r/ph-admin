@@ -36,6 +36,7 @@ export type Binding = {
   cupStation: string;
   key: KeyObject;
   analyticsSites?: { station: string; cupStation: string }[];
+  directoryOnly?: boolean;
   // Independent, server-owned allowlist. No role, even '*', activates this bridge by itself.
   permits: (scope: { tenant: string; station: string; cupStation: string;
     userId: string; action: Command['action']; command: Readonly<Command> }) => Promise<boolean>;
@@ -189,7 +190,9 @@ export async function runCustomerOperation<T>(
     const data = Buffer.from(JSON.stringify({
       aud: 'lk2.customers.v1', purpose: 'customer-support', staff,
       tenant, station, issued, expires: issued + 15000,
-      nonce: randomUUID(), correlation, command: command.action === 'networkAnalytics' ? { ...command, sites: binding.analyticsSites?.map(s => s.station) } : command
+      nonce: randomUUID(), correlation,
+      command: command.action === 'networkAnalytics' ? { ...command, sites: binding.analyticsSites?.map(s => s.station) }
+        : command.action === 'search' && binding.directoryOnly ? { ...command, directoryOnly: true } : command
     })).toString('base64url');
     signed = data + '.' + sign(null, Buffer.from(data), key).toString('base64url');
   } catch {

@@ -517,7 +517,11 @@
     const tools = node('div', null, 'fields');
     tools.append(save, restore);
     extra.append(inputs.level, inputs.channel, inputs.activity, entitlement, tools, status);
-    if (objectRef(options.initialReference)) query.value = options.initialReference;
+    if (actions.has('directoryOnly')) {
+      get('form details').hidden = true;
+      query.placeholder = 'Имя, контакт или ID клиента';
+      get('form small').textContent = 'Пилот · поиск по клиенту или ID источника. Номера платежей и операций недоступны.';
+    } else if (objectRef(options.initialReference)) query.value = options.initialReference;
     if (typeof onReturn === 'function') get('.bar').append(button('← ' + (options.returnLabel || 'В диалог'), onReturn));
 
     if (actions.has('taskQueue') && actions.has('tasks') && actions.has('card'))

@@ -428,6 +428,7 @@ export class UiController {
       customerActions: customerConfig && customerStation && customerStaff
         ? customerConfig.grants.filter(g => g.userId === customerStaff.id).flatMap(g => g.actions)
           .filter(action => canRun(customerConfig, customerStaff.id, action))
+          .map(String).concat(customerConfig.pilot ? ['directoryOnly'] : [])
         : undefined,
       stationIds,
       connectorRoutes,

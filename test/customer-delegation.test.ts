@@ -70,6 +70,13 @@ async function main() {
   const reader = { ...binding, permits: async () => true };
   const card = { id: command.id, source: randomUUID() };
   const rule = randomUUID();
+  const search = {action:'search' as const,query:'PAY-301'};
+  await runCustomerOperation(auth,request,{...reader,directoryOnly:true},search,async signed=>{
+    const claims=JSON.parse(Buffer.from(signed.split('.')[0],'base64url').toString());
+    assert.deepEqual(claims.command,{...search,directoryOnly:true});
+  });
+  await assert.rejects(runCustomerOperation(auth,request,reader,{...search,directoryOnly:false} as typeof search,
+    async()=>assert.fail('untrusted search flag')),/CUSTOMER_ACCESS_DENIED/);
   const spec = { kind:'FAILURE',name:'Сбой записи',assignee:'TEAM',threshold:3,minutes:15,daily:5,delay:0,
     from:'2026-03-01T00:00:00.000Z',until:'2026-03-15T00:00:00.000Z' };
   const draft = { action:'automationSave',rule,version:0,spec,commandKey:randomUUID() };

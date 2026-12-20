@@ -84,7 +84,7 @@ export function canRun(config: Bridge, userId: string, action: Grant): boolean {
 export function bindCustomerBridge(config: Bridge, audit: Binding['audit']): Binding {
   return {
     tenant: config.tenant, station: config.station, cupStation: config.cupStation,
-    analyticsSites: config.analyticsSites,
+    analyticsSites: config.analyticsSites, directoryOnly: !!config.pilot,
     key: createPrivateKey(config.signingKey), audit,
     permits: async scope => {
       // Re-read policy on every challenge. Any change to the trusted endpoint invalidates this call.
@@ -92,6 +92,8 @@ export function bindCustomerBridge(config: Bridge, audit: Binding['audit']): Bin
       if (!current || config.pilot?.run !== current.pilot?.run) return false;
       const allowed = (action: Grant) => canRun(current, scope.userId, action);
       const cmd = scope.command;
+      if (current.pilot && cmd.action === 'search' && (cmd.channel || cmd.level || cmd.activity || cmd.entitlement))
+        return false;
       if (cmd.action.startsWith('automation')) {
         if (!(['automationList','search','card','events','finance','rights','tasks','taskQueue'] as const).every(allowed)) return false;
         if (cmd.action === 'automationSave' && !allowed('automationPreview')) return false;
