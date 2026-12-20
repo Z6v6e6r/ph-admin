@@ -1,5 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { Logger } from '@nestjs/common';
+import { rememberLunda } from '../src/scheduling/lunda-reference';
 import { SchedulingService } from '../src/scheduling/scheduling.service';
 import { MemorySchedulingStore } from '../src/scheduling/scheduling.store';
 import { configuredClubs, freeOfLocal, LundaClub, Slot } from '../src/scheduling/lunda';
@@ -230,6 +231,14 @@ async function main() {
   const oldMove = { ...remove, stationId:'Lyubertsy', lundaJob:{ ...cancelJob, target:newSlot } };
   const owned = { ...empty, uid:'late', externalId:lost.id, status:'NOT_PAID', placeholder:true };
   bookings.set('late', { ...owned, slots:[sample] });
+  const cancel = { ...oldMove, lundaJob:cancelJob };
+  assert.equal((await lyubertsy.reconcile(cancel,mark)).state,'REVIEW');
+  assert.equal(marked,0);
+  assert.equal(posts,count);
+  bookings.set('late', { ...owned, status:'CANCELLED' });
+  assert.equal((await lyubertsy.reconcile(cancel,mark)).state,'SYNCED');
+  assert.equal((await lyubertsy.reconcile({ ...cancel, lundaJob:{ ...cancelJob, sent:true } },mark)).state,'SYNCED');
+  bookings.set('late', { ...owned, slots:[sample] });
   const callsBeforeMove = calls;
   assert.equal((await lyubertsy.reconcile(oldMove,mark)).state,'REVIEW');
   assert.equal(calls,callsBeforeMove);
@@ -240,6 +249,38 @@ async function main() {
   bookings.clear();
   bookings.set('foreign',{ uid: 'foreign', externalId: lost.id, status: 'PAID',
     placeholder: false, customer: {}, slots: [sample] as Slot[] });
+  const revision = '2027-01-03T08:01:00Z';
+  const detail = { ...owned, externalId: active.id, slots:[sample], updatedAt:revision };
+  let listed: object = detail;
+  let loads = 0;
+  let duplicate = false;
+  const reading = new LundaClub('mirror','synthetic',new Map(Object.entries(settings.courts)),'Lyubertsy',
+    undefined, async (url,options) => {
+      assert.equal(options?.method,'GET');
+      const path = new URL(String(url)).pathname;
+      if (path === '/v1/courts') return json([{ uid:sample.courtUid, active:true }]);
+      if (path === '/v1/bookings') return json({ items:duplicate ? [listed,listed] : [listed], hasNext:false });
+      assert.equal(path,'/v1/bookings/load');
+      loads++;
+      return json(detail);
+    });
+  const readDay = () => reading.day(date,[rememberLunda(active,'late')],0,1440);
+  for (const mismatch of [{status:'PAID'},{placeholder:false},{payedSum:30},{externalId:'another'},
+    { updatedAt:'2027-01-03T08:02:00Z' },{ updatedAt:undefined },
+    { begin:date+'T11:00:00' },{ end:date+'T12:00:00' },{ end:'2027-01-02T11:00:00' }]) {
+    listed = detail;
+    assert.ok((await readDay()).verified.has(active.id));
+    const baseline = loads;
+    listed = { ...detail, ...mismatch };
+    await assert.rejects(readDay(), /LUNDA_UNAVAILABLE/);
+    listed = detail;
+    assert.ok((await readDay()).verified.has(active.id));
+    assert.ok(loads > baseline);
+  }
+  listed = { ...detail, begin:date+'T10:00', end:date+'T11:00:00.000' };
+  assert.ok((await readDay()).verified.has(active.id));
+  duplicate = true;
+  await assert.rejects(readDay(), /LUNDA_UNAVAILABLE/);
   const guard = await club.reconcile({ ...replacement, lundaJob: {
     ...replacement.lundaJob, sent: false, target: undefined, previous: sample
   }, lundaUid: 'foreign' },async () => true);

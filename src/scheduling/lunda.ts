@@ -32,6 +32,10 @@ export type Block = { technical?: boolean; courtId: string; startMinute: number;
 type Reservation = {
   uid: string;
   externalId?: string;
+  status: string;
+  placeholder?: boolean;
+  payedSum?: number;
+  updatedAt?: string;
   displayClosure: boolean;
   technical: boolean;
   cancelled: boolean;
@@ -65,7 +69,8 @@ function reservation(raw: any): Reservation {
   const cancelled = raw.status === 'CANCELLED';
   ensure(cancelled || (Array.isArray(raw.slots) && raw.slots.length));
   return {
-    uid: raw.uid,
+    uid: raw.uid, status: raw.status, placeholder: raw.placeholder,
+    payedSum: raw.payedSum, updatedAt: raw.updatedAt,
     externalId: typeof raw.externalId === 'string' ? raw.externalId : undefined,
     // Only classify occupied minutes in the schedule. Never use this for ownership or writes.
     displayClosure: raw.placeholder === true && raw.status === 'NOT_PAID' && raw.customer == null &&
@@ -77,6 +82,17 @@ function reservation(raw: any): Reservation {
       [raw.payments, raw.extraServices].every(x => Array.isArray(x) && !x.length),
     cancelled, slots: cancelled ? [] : raw.slots.map(slot)
   };
+}
+
+// Partner list boundaries are local wall-clock times. Compare them to the single
+// slot without applying the host timezone, including intervals crossing midnight.
+function sameInterval(row: { begin?: unknown; end?: unknown }, slots: Slot[]) {
+  if (slots.length !== 1) return true;
+  const start = slots[0].begin;
+  const end = new Date(Date.parse(start + 'Z') + slots[0].duration * 60000).toISOString().slice(0,19);
+  const agrees = (value: unknown, expected: string) => value === undefined ||
+    (typeof value === 'string' && (value === expected.slice(0,16) || value.replace(/\.0+$/, '') === expected));
+  return agrees(row.begin,start) && agrees(row.end,end);
 }
 
 function matches(item: Reservation, expected?: Slot) {
@@ -199,22 +215,50 @@ export class LundaClub {
     const from = new Date(day - 86400000).toISOString().slice(0,19);
     const to = new Date(day + 86400000).toISOString().slice(0,19);
     const found = new Map<string, Reservation>();
+    const listed = new Set<string>();
     for (let offset = 0; offset < 1000;) {
       ensure(Date.now() < deadline);
       const query = new URLSearchParams({ dateFrom: from, dateTo: to, offset: String(offset), limit: '100' });
       const page = await this.request('bookings?' + query);
       ensure(Array.isArray(page?.items) && typeof page.hasNext === 'boolean' && page.items.length <= 100);
+      ensure(offset === 0 || page.items.length > 0);
       for (const row of page.items) {
+        ensure(identifier(row?.uid));
+        if (row.status === 'CANCELLED' || listed.has(row.uid)) this.details.delete(row.uid);
+        ensure(!listed.has(row.uid));
+        listed.add(row.uid);
+        // Only discard a previous-day row in Lyubertsy if the list gives a coherent
+        // earlier interval. A stale end alone cannot establish that it is out of scope.
+        if (this.station === 'Lyubertsy' && row.status !== 'CANCELLED' &&
+            typeof row.end === 'string' && row.end.slice(0,10) < date) {
+          const previous = this.details.get(row.uid);
+          this.details.delete(row.uid);
+          if (previous && previous.revision === row.updatedAt) ensure(sameInterval(row, previous.item.slots));
+          ensure(typeof row.begin === 'string' && row.begin < row.end &&
+            Number.isFinite(Date.parse(row.begin + 'Z')) && Number.isFinite(Date.parse(row.end + 'Z')));
+        }
         ensure(identifier(row?.uid) && Date.now() < deadline);
         if (row.status === 'CANCELLED' || found.has(row.uid)) continue;
         if (typeof row.end === 'string' && /^\d{4}-\d\d-\d\dT/.test(row.end) && row.end.slice(0,10) < date) continue;
         const cached = this.details.get(row.uid);
         const item = cached && cached.revision === row.updatedAt && cached.until > Date.now()
           ? cached.item : await this.load('uid=' + row.uid);
-        ensure(item && item.uid === row.uid);
+        // A list revision is not proof of the revision returned by load, even on a cache hit.
+        if (!item || item.uid !== row.uid || item.status !== row.status ||
+            (row.placeholder !== undefined && item.placeholder !== row.placeholder) ||
+            (row.payedSum !== undefined && item.payedSum !== row.payedSum) ||
+            (row.externalId !== undefined && (row.externalId ?? undefined) !== item.externalId) ||
+            (row.updatedAt !== undefined && item.updatedAt !== undefined && item.updatedAt !== row.updatedAt) ||
+            (this.station === 'Lyubertsy' && (typeof row.placeholder !== 'boolean' ||
+              typeof row.updatedAt !== 'string' || !row.updatedAt.endsWith('Z') || !Number.isFinite(Date.parse(row.updatedAt)) ||
+              row.updatedAt !== item.updatedAt ||
+              !sameInterval(row, item.slots)))) {
+          this.details.delete(row.uid);
+          throw new LundaError();
+        }
         if (!item.cancelled) {
           found.set(item.uid, item);
-          if (typeof row.updatedAt === 'string' && row.updatedAt && cached?.item !== item) {
+          if (typeof row.updatedAt === 'string' && row.updatedAt && item.updatedAt === row.updatedAt && cached?.item !== item) {
             if (this.details.size >= 500) this.details.delete(this.details.keys().next().value!);
             this.details.set(row.uid, { revision: row.updatedAt, item, until: Date.now() + 60000 });
           }
@@ -302,6 +346,9 @@ export class LundaClub {
       if (job.verifyOnly) return { state: claim.lundaSync === 'CONFLICT' ? 'CONFLICT' : 'REVIEW' };
       if (job.sent) return retry();
       if (job.previous ? !before || before.cancelled || !owned(before) || !matches(before, job.previous) : before) return review;
+      // The public cancel command cannot atomically require an unchanged, unpaid placeholder.
+      // Keep the hold for manual verification. Previously sent operations remain readback-only.
+      if (this.station === 'Lyubertsy' && !job.target) return review;
       if (!await markSent()) return review;
       this.details.clear();
       try {
