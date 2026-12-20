@@ -6,13 +6,7 @@ import type { RequestUser } from '../common/rbac/request-user.interface';
 import type { StationDialogSummary } from '../messenger/messenger.types';
 import { canRun, customerBridge, type Bridge } from './customer-bridge';
 
-// The legacy API presents several distinct support channels as MAX_BOT.
-// Never attach a source to a row whose actual channel was lost during conversion.
-const ambiguousRoutes = new WeakSet<StationDialogSummary>();
-export function preserveDialogRoute(row: StationDialogSummary, connector: string) {
-  if (row.connector !== connector) ambiguousRoutes.add(row);
-  return row;
-}
+type DialogRow = StationDialogSummary & { customerSourceId?: string };
 
 export function dialogBinding(scope: Pick<Bridge, 'tenant' | 'station'>, row: StationDialogSummary) {
   return createHash('sha256').update(JSON.stringify([
@@ -21,13 +15,12 @@ export function dialogBinding(scope: Pick<Bridge, 'tenant' | 'station'>, row: St
 }
 
 // Only decorate already authorized rows. Do not copy identity hints from a message or the connector.
-export async function withDialogSources(rows: StationDialogSummary[], user: RequestUser, request?: Request,
-  auth?: Pick<AuthService, 'resolveCustomerStaff'>) {
+export async function withDialogSources(rows: DialogRow[], user: RequestUser, request: Request,
+  auth: Pick<AuthService, 'resolveCustomerStaff'>, matches: (row: StationDialogSummary, staff: RequestUser) => boolean) {
   const clean = rows.map(row => {
     if (!('customerSourceId' in row)) return row;
     const copy = { ...row };
     delete copy.customerSourceId;
-    if (ambiguousRoutes.has(row)) ambiguousRoutes.add(copy);
     return copy;
   });
   if (user.authSource !== 'token' || !request || !auth || !clean.length || !process.env.CUSTOMER_BRIDGE_FILE) return clean;
@@ -51,11 +44,11 @@ export async function withDialogSources(rows: StationDialogSummary[], user: Requ
       sources.set(entry.binding, valid && !sources.has(entry.binding) ? entry.sourceId : null);
     }
     return clean.map(row => {
-      if (ambiguousRoutes.has(row) || (staff.connectorRoutes.length && !staff.connectorRoutes.includes(row.connector)) ||
+      if ((staff.connectorRoutes.length && !staff.connectorRoutes.includes(row.connector)) ||
           row.stationId !== config.cupStation || !row.threadId || !row.clientId || !row.connector ||
           (row.currentStationId && row.currentStationId !== row.stationId)) return row;
       const customerSourceId = sources.get(dialogBinding(config, row));
-      return customerSourceId ? { ...row, customerSourceId } : row;
+      return customerSourceId && matches(row, staff) ? { ...row, customerSourceId } : row;
     });
   } catch {
     return clean;

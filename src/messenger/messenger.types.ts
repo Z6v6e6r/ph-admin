@@ -141,7 +141,6 @@ export interface StationSummary {
 }
 
 export interface StationDialogSummary {
-  customerSourceId?: string;
   threadId: string;
   connector: ConnectorRoute;
   stationId: string;

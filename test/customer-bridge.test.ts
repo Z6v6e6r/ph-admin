@@ -8,7 +8,10 @@ import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import type { AuthService } from '../src/auth/auth.service';
 import type { AuthPersistenceService } from '../src/auth/auth-persistence.service';
 import { bindCustomerBridge, customerBridge, readCustomerReply } from '../src/customers/customer-bridge';
-import { dialogBinding, preserveDialogRoute, withDialogSources } from '../src/customers/customer-dialogs';
+import { lastValueFrom, of } from 'rxjs';
+import { CustomerDialogInterceptor } from '../src/customers/customer-dialog.interceptor';
+import { MessengerController } from '../src/messenger/messenger.controller';
+import { dialogBinding, withDialogSources } from '../src/customers/customer-dialogs';
 import type { RequestUser } from '../src/common/rbac/request-user.interface';
 import type { StationDialogSummary } from '../src/messenger/messenger.types';
 import { CustomersController } from '../src/customers/customers.controller';
@@ -70,9 +73,9 @@ async function main() {
     const staff: RequestUser = { authSource: 'token', id: 'operator', roles: [], roleIds: ['SUPPORT'], stationIds: ['local'],
       permissions: ['dialogs:read'], connectorRoutes: ['MAX_BOT'] };
     const dialog = { threadId: 'demo', clientId: 'fixture', stationId: 'local', connector: 'MAX_BOT',
-      customerSourceId: randomUUID() } as StationDialogSummary;
-    const decorate = async (viewer: RequestUser | undefined = staff, row = dialog) =>
-      (await withDialogSources([row], staff, request, { resolveCustomerStaff: async () => viewer }))[0]?.customerSourceId;
+      customerSourceId: randomUUID() } as StationDialogSummary & { customerSourceId: string };
+    const decorate = async (viewer: RequestUser | undefined = staff, row = dialog, matches = true) =>
+      (await withDialogSources([row], staff, request, { resolveCustomerStaff: async () => viewer }, () => matches))[0]?.customerSourceId;
     assert.equal(await decorate(), undefined);
     const link = { binding: dialogBinding(config, dialog), sourceId: randomUUID(), expiresAt: Date.now() + 60000 };
     const indexed = { ...config, grants: [{ userId: staff.id, actions: ['card', 'search'] }], dialogSources: [link] };
@@ -81,8 +84,32 @@ async function main() {
     assert.equal(await decorate({ ...staff, id: 'other' }), undefined);
     assert.equal(await decorate({ ...staff, authSource: 'headers' }), undefined);
     assert.equal(await decorate({ ...staff, connectorRoutes: ['TG_BOT'] }), undefined);
-    assert.equal(await decorate(staff, preserveDialogRoute({ ...dialog }, 'EMAIL')), undefined);
-    assert.equal(await decorate(staff, preserveDialogRoute({ ...dialog }, 'MAX_BOT')), link.sourceId);
+    assert.equal(await decorate(staff, dialog, false), undefined);
+    let legacy = false;
+    let route = 'EMAIL';
+    const interceptor = new CustomerDialogInterceptor(
+      { resolveCustomerStaff: async () => staff } as unknown as AuthService,
+      { getThreadById: () => {
+        if (legacy) return { ...dialog, id: dialog.threadId };
+        throw new NotFoundException();
+      } } as never,
+      { getDialogSummary: () => ({ ...dialog, dialogId: dialog.threadId, connector: route }) } as never);
+    const getRows = async (updates: boolean) => {
+      const http = { getRequest: () => ({ ...request, user: staff }),
+        getResponse: () => ({ setHeader: (_: string, value: string) => assert.match(value, /no-store/) }) };
+      const context = { getType: () => 'http', getClass: () => MessengerController, switchToHttp: () => http,
+        getHandler: () => updates ? MessengerController.prototype.listDialogUpdates : MessengerController.prototype.listDialogs };
+      const rows = [dialog];
+      const result = await lastValueFrom(interceptor.intercept(context as never,
+        { handle: () => of(updates ? { dialogs: rows, hasMore: false } : rows) }));
+      return (Array.isArray(result) ? result : (result as { dialogs: typeof rows }).dialogs)[0].customerSourceId;
+    };
+    assert.equal(await getRows(false), undefined);
+    route = 'MAX_BOT';
+    assert.equal(await getRows(false), undefined);
+    legacy = true;
+    assert.equal(await getRows(false), link.sourceId);
+    assert.equal(await getRows(true), link.sourceId);
     assert.equal(await decorate({ ...staff, permissionStationScopes: { 'dialogs:read': [] } }), undefined);
     for (const change of [{ clientId: 'other' }, { stationId: 'other' }, { currentStationId: 'other' }, { threadId: 'other' }])
       assert.equal(await decorate(staff, { ...dialog, ...change }), undefined);
