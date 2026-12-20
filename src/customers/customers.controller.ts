@@ -1,5 +1,5 @@
 import {
-  Body, Controller, ForbiddenException, Header, HttpCode, NotFoundException,
+  Body, ConflictException, Controller, ForbiddenException, Header, HttpCode, NotFoundException,
   Param, Post, Req, ServiceUnavailableException
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -34,7 +34,7 @@ export class CustomersController {
     try {
       const config = await customerBridge();
       if (!config) throw new Error();
-      const mutation = command?.action === 'confirm' || command?.action === 'revoke';
+      const mutation = command && typeof command === 'object' && 'commandKey' in command;
       if (station !== config.cupStation || request.headers.origin !== config.origin ||
           request.headers['x-customer-request'] !== '1' || !request.is('application/json') ||
           (mutation && (!command.commandKey || request.headers['idempotency-key'] !== command.commandKey))) {
@@ -42,10 +42,17 @@ export class CustomersController {
         throw new ForbiddenException();
       }
       const result = await runCustomerOperation(this.auth, request, bindCustomerBridge(config, audit),
-        command, (signed, check) => exchangeCustomerCommand(config, signed, check));
+        command, async (signed, check) => {
+          const reply = await exchangeCustomerCommand(config, signed, check);
+          // A slow read may outlive its grant. Check the original session again before disclosure.
+          if (reply.ok && !mutation && !await check(signed)) throw new ForbiddenException();
+          return reply;
+        });
+      if (!result.ok && result.conflict) throw new ConflictException('CUSTOMER_VERSION_CONFLICT');
       if (!result.ok) throw new ForbiddenException();
       return result;
     } catch (error) {
+      if (error instanceof ConflictException) throw error;
       if (error instanceof ForbiddenException || (error instanceof Error && error.message === 'CUSTOMER_ACCESS_DENIED')) {
         throw new ForbiddenException('CUSTOMER_ACCESS_DENIED');
       }

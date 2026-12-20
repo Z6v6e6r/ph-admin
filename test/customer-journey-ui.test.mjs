@@ -17,6 +17,7 @@ const page = (item, extra = {}) => ({ items: item ? [item] : [], next: null, par
 class Element {
   constructor(tag) {
     this.tag = tag;
+    this.isConnected = true;
     this.children = [];
     this.handlers = {};
     this.classList = { add() {}, remove() {} };
@@ -171,4 +172,41 @@ test('сведения гостя, посторонние типы и непод
     assert.match(article.text, /Не удалось получить данные/);
     assert.doesNotMatch(article.text, /raw|private|Z-590/);
   }
+});
+
+test('сверка журнала требует права на события и показывает отсутствующее решение', async () => {
+  for (const events of [true, false]) {
+    const { click, article, commands } = await start(events ? ['rights', 'events'] : ['rights'], cmd =>
+      cmd.action === 'card' ? card : page({ ...right, data: { ...right.data, traced: false } }));
+    await click('Абонементы');
+    assert.equal(commands.at(-1).checkEvents, events || undefined);
+    assert.equal(article.text.includes('Решение по расчёту отсутствует'), events);
+  }
+});
+
+test('приватные разделы не следуют из одной карточки, данные запрашиваются отдельно', async () => {
+  const hidden = await start([], () => card);
+  for (const name of ['Заметки', 'Обращения', 'Задачи', 'Профиль']) assert.equal(hidden.article.find(name), undefined);
+  const { click, article, commands } = await start(['notes', 'tasks', 'preferences'], cmd => cmd.action === 'card'
+    ? card : { members: [], next: null, items: cmd.action === 'notes' ? [{
+      item: uuid(8), category: 'PRICE', actor: 'SUPPORT', author: 'SUPPORT', visibility: 'TEAM',
+      body: 'Проверить цену', reason: 'noteAdd', at: at(0), version: 1
+    }] : [] });
+  await click('Заметки');
+  assert.match(article.text, /Проверить цену/);
+  assert.equal(article.find('Изменить'), undefined);
+  assert.deepEqual(commands.at(-1), { action: 'notes', id: card.userId, source: card.id });
+  await click('Задачи');
+  assert.doesNotMatch(article.text, /Проверить цену/);
+  assert.match(article.text, /Записей пока нет/);
+  await click('Профиль');
+  assert.equal(article.find('Сохранить профиль'), undefined);
+});
+
+test('отзыв доступа к переписке очищает карточку и результаты', async () => {
+  const { click, grid } = await start([], () => card, {
+    dialogs: async () => { throw Object.assign(new Error(), { status: 403 }); }
+  });
+  await click('Обращения');
+  assert.match(grid.text, /Нет доступа/);
 });

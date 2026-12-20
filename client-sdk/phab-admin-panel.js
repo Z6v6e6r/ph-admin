@@ -18689,6 +18689,7 @@
       if (!dialogId) {
         return;
       }
+      customerThread = null;
       var wasSelected = state.selectedThreadId === dialogId;
       if (!wasSelected) {
         resetPendingMessageAttachments();
@@ -18930,6 +18931,62 @@
       switchTab('playerRatings');
       searchPlayerRatings(false).catch(handleError);
       dom.playerRatingsSearchInput.focus();
+    }
+
+    var customerDialogEpoch = 0;
+    var customerThread = null;
+    // Resolve only rows decorated by the station-scoped messenger interceptor.
+    async function customerDialogs(sourceId, selected, active) {
+      if (!canAccessDialogs(cfg) || !dom.customerConsole.sourceId(sourceId) ||
+          new URL(cfg.apiBaseUrl, window.location.href).href !== window.location.origin + '/api') throw new Error();
+      var list = await api.getLegacyDialogs({ stationId: cfg.customerStation, limit: 100, offset: 0 });
+      if (!Array.isArray(list) || !active() || state.activeTab !== 'customers') throw new Error();
+      var rows = list.filter(function (row) {
+        return row.customerSourceId === sourceId && row.threadId && row.clientId &&
+          row.stationId === cfg.customerStation && (!row.currentStationId || row.currentStationId === row.stationId) &&
+          !shouldHideDialog(normalizeLegacyDialog(row));
+      });
+      var unique = new Map();
+      rows.forEach(function (row) {
+        var previous = unique.get(row.threadId);
+        if (!unique.has(row.threadId)) unique.set(row.threadId, row);
+        else if (!previous || previous.clientId !== row.clientId || previous.connector !== row.connector)
+          unique.set(row.threadId, null);
+      });
+      if (!selected) return Array.from(unique.values()).filter(Boolean).map(function (row) {
+        return { thread: row.threadId, connector: row.connector, resolved: row.isResolved === true,
+          client: row.clientId, last: row.lastMessageAt, response: row.lastStaffResponseTimeMs };
+      });
+      var current = unique.get(selected.thread);
+      if (!current || current.clientId !== selected.client || current.connector !== selected.connector ||
+          list.some(function (row) { return row.threadId === selected.thread && row.customerSourceId !== sourceId; })) throw new Error();
+      var match = normalizeLegacyDialog(current);
+      if (!match || shouldHideDialog(match)) throw new Error();
+      var previous = state.allDialogs.find(function (row) { return row.dialogId === match.dialogId; });
+      if (previous && (previous.clientId !== match.clientId || previous.connector !== match.connector ||
+          previous.stationId !== match.stationId)) throw new Error();
+      if (dialogSearchTimer) window.clearTimeout(dialogSearchTimer);
+      customerDialogEpoch++;
+      state.dialogSearchQuery = '';
+      state.dialogSearchPhoneDigits = '';
+      state.dialogStationFilters = [];
+      dom.dialogSearchInput.value = '';
+      if (state.selectedThreadId !== match.dialogId) {
+        dom.input.value = '';
+        resetPendingMessageAttachments();
+      }
+      customerThread = match;
+      state.selectedThreadId = match.dialogId;
+      applyDialogs(list.map(normalizeLegacyDialog).filter(Boolean), { forceRender: true, silent: true });
+      if (getSelectedDialog()?.dialogId !== match.dialogId) throw new Error();
+      applyMessages([], { forceRender: true, forceScrollBottom: true });
+      switchTab('messages');
+      if (state.activeTab !== 'messages') return;
+      if (isMobileChatMode()) {
+        state.mobileConversationOpen = true;
+        syncResponsiveChatLayout();
+      }
+      await openSelectedDialog().catch(handleError);
     }
 
     function dialogCustomerId() {
@@ -22635,6 +22692,17 @@
         nextSelectedThreadId = null;
       }
 
+      // A filtered refresh must never silently select another recipient after a card jump.
+      if (customerThread && (!state.selectedThreadId ||
+          !list.some(function (row) {
+            return row.dialogId === customerThread.dialogId && row.customerSourceId === customerThread.customerSourceId &&
+              row.clientId === customerThread.clientId && row.stationId === customerThread.stationId &&
+              row.connector === customerThread.connector;
+          }))) {
+        nextSelectedThreadId = null;
+        dom.input.value = '';
+        resetPendingMessageAttachments();
+      }
       var nextSignature = buildDialogsSignature(list);
       var dialogsChanged = nextSignature !== state.dialogsSignature;
       var filtersChanged =
@@ -38362,6 +38430,7 @@
     }
 
     async function loadDialogs(options) {
+      var startEpoch = customerDialogEpoch;
       var opts = options || {};
       var append = opts.append === true;
       var serverStationId = resolveServerDialogStationId(state.dialogStationFilters);
@@ -38384,6 +38453,7 @@
             phone: state.dialogSearchPhoneDigits || undefined,
             stationId: serverStationId || undefined
           })) || [];
+        if (startEpoch !== customerDialogEpoch) return null;
         var normalizedDialogs = legacyDialogs.map(normalizeLegacyDialog).filter(Boolean);
         state.hasMoreDialogs = normalizedDialogs.length >= limit;
         var applyOptions = Object.assign({}, opts, {
@@ -42818,6 +42888,10 @@
     }
 
     function switchTab(nextTab, customerOrigin) {
+      if (customers && customers.busy && customers.busy()) {
+        setStatus('Дождитесь сохранения или сверьте состояние операции.', true);
+        return;
+      }
       if (nextTab === 'customers' && !dom.tabCustomers) return;
       if (nextTab === 'notifications') {
         state.marketingTab = 'notifications';
@@ -42940,6 +43014,7 @@
           customers = dom.customerConsole.mount(dom.customersSection, {
             station: cfg.customerStation,
             actions: cfg.customerActions,
+            dialogs: canAccessDialogs(cfg) ? customerDialogs : undefined,
             openLevels: canOpenCustomerLevels() ? openCustomerLevels : undefined,
             onReturn: customerOrigin && customerOrigin.onReturn,
             returnLabel: customerOrigin && customerOrigin.returnLabel,

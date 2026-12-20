@@ -27,6 +27,9 @@ async function main() {
   const receive = (data: string, current = true) => readCustomerReply(
     chunks(data), () => undefined, 'synthetic', async () => current
   );
+  const conflict = JSON.stringify({ result: { ok: false, error: 'CUSTOMER_VERSION_CONFLICT' } }) + '\n';
+  assert.deepEqual(await receive(first + conflict), { ok: false });
+  assert.deepEqual(await receive(first + second + conflict), { ok: false, conflict: true });
   assert.equal((await receive(first + second + success)).ok, true);
   assert.equal((await receive(first + second + success, false)).ok, false);
   await assert.rejects(receive(first + first + success), /INVALID_REPLY/);
@@ -70,6 +73,19 @@ async function main() {
     await assert.rejects(controller.command(request, 'local', change), ForbiddenException);
     assert.equal(entries.length, 2);
     for (const value of [change.proof, change.commandKey, change.id]) assert.ok(!JSON.stringify(entries).includes(value));
+    const policy = async (actions: string[]) => writeFile(path, JSON.stringify({
+      ...config, grants: [{ userId: grant.userId, actions: ['search', 'card', ...actions] }]
+    }));
+    const write = { ...grant, action: 'noteAdd' as const, command: { action: 'noteAdd' as const, ref: 'Q-17' } };
+    const quote = { ...grant, action: 'rights' as const, command: { action: 'rights' as const, id: randomUUID(), checkEvents: true as const } };
+    await policy(['noteAdd', 'rights']);
+    assert.equal(await binding.permits(write), false);
+    assert.equal(await binding.permits(quote), false);
+    await policy(['noteAdd', 'notes', 'rights', 'events']);
+    assert.equal(await binding.permits(write), true);
+    assert.equal(await binding.permits(quote), true);
+    await policy(['noteAdd', 'notes']);
+    assert.equal(await binding.permits(write), false);
     const staff: RequestUser = { authSource: 'token', id: 'operator', roles: [], roleIds: ['SUPPORT'], stationIds: ['local'],
       permissions: ['dialogs:read'], connectorRoutes: ['MAX_BOT'] };
     const dialog = { threadId: 'demo', clientId: 'fixture', stationId: 'local', connector: 'MAX_BOT',

@@ -1,3 +1,4 @@
+import { isTeamAction, teamReader } from './customer-team';
 import { createPrivateKey } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
@@ -55,7 +56,13 @@ export function bindCustomerBridge(config: Bridge, audit: Binding['audit']): Bin
     permits: async scope => {
       // Re-read policy on every challenge. Any change to the trusted endpoint invalidates this call.
       const current = await customerBridge();
-      return !!current && current.tenant === scope.tenant && current.station === scope.station &&
+      if (!current) return false;
+      const allowed = (action: Command['action']) => canRun(current, scope.userId, action);
+      const cmd = scope.command;
+      if (isTeamAction(scope.action) && (!allowed('search') || !allowed('card') || !allowed(teamReader(scope.action)))) return false;
+      if ((('includeQuotes' in cmd && cmd.includeQuotes) || ('ref' in cmd && cmd.ref)) && !allowed('rights')) return false;
+      if (cmd.action === 'rights' && cmd.checkEvents && !allowed('events')) return false;
+      return current.tenant === scope.tenant && current.station === scope.station &&
         current.cupStation === scope.cupStation && current.peer === config.peer &&
         current.origin === config.origin && current.signingKey === config.signingKey &&
         canRun(current, scope.userId, scope.action);
@@ -63,7 +70,7 @@ export function bindCustomerBridge(config: Bridge, audit: Binding['audit']): Bin
   };
 }
 
-type Reply = { ok: true; data: unknown } | { ok: false };
+type Reply = { ok: true; data: unknown } | { ok: false; conflict?: true };
 export async function exchangeCustomerCommand(
   config: Bridge, signed: string, stillCurrent: (value: string) => Promise<boolean>
 ): Promise<Reply> {
@@ -107,6 +114,7 @@ export async function readCustomerReply(
         if (!current) return { ok: false };
         checks.add(message.check);
       } else if (message?.result?.ok === false) {
+        if (checks.size === 2 && message.result.error === 'CUSTOMER_VERSION_CONFLICT') return { ok: false, conflict: true };
         return { ok: false };
       } else if (message?.result?.ok === true && checks.size === 2 && Object.prototype.hasOwnProperty.call(message.result, 'data')) {
         return { ok: true, data: message.result.data };

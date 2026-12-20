@@ -1,14 +1,17 @@
+import { validTeamCommand, type TeamCommand } from './customer-team';
 import { createHash, KeyObject, randomUUID, sign } from 'node:crypto';
 import type { Request } from 'express';
 import type { AuthService } from '../auth/auth.service';
 
 export type Command =
+  | TeamCommand
   | { action: 'search'; query: string; after?: string; kind?: 'GUEST' | 'LINKED' | 'REVIEW' | 'REVOKED'; provider?: 'VIVA' | 'LUNDA'
       level?: string; entitlement?: string; channel?: string; activity?: 'ACTIVE' | 'INACTIVE' }
   | { action: 'overview' | 'facts'; id: string; days: 7 | 30 | 90 }
   | { action: 'diagnostics' }
   | { action: 'incidents'; id: string }
-  | { action: 'activities' | 'sport' | 'rights' | 'finance'; id: string; after?: string }
+  | { action: 'rights'; id: string; after?: string; checkEvents?: true }
+  | { action: 'activities' | 'sport' | 'finance'; id: string; after?: string }
   | { action: 'events'; id: string; after?: string; filters?: Record<string, string> }
   | { action: 'queue'; after?: string }
   | { action: 'compare' | 'history' | 'card'; id: string }
@@ -64,6 +67,9 @@ function valid(command: Command): boolean {
     case 'sport':
     case 'rights':
     case 'finance':
+      if (command.action === 'rights' && command.checkEvents === true)
+        return isId(command.id) && (keys === 'action,checkEvents,id' || (keys === 'action,after,checkEvents,id' &&
+          typeof command.after === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(command.after)));
       return isId(command.id) && (keys === 'action,id' || (keys === 'action,after,id' &&
         typeof command.after === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(command.after)));
     case 'events':
@@ -89,7 +95,7 @@ function valid(command: Command): boolean {
           ? keys === 'action,candidate,commandKey,id,proof,reason,version' && isId(command.candidate) && command.reason === 'SOURCE_VERIFIED'
           : keys === 'action,commandKey,id,proof,reason,version' && command.reason === 'WRONG_PERSON');
     default:
-      return false;
+      return validTeamCommand(command);
   }
 }
 
