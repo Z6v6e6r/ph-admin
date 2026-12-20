@@ -10,6 +10,14 @@ import { SchedulingService } from './scheduling.service';
 export class ReviewDeskController {
   constructor(private readonly service: SchedulingService) {}
 
+  @Post('simulation')
+  @CurrentAdminSession()
+  @Permissions('schedule:read', 'schedule:write')
+  @Header('Cache-Control', 'private, no-store')
+  simulate(@CurrentUser() user:RequestUser, @Body() input:unknown, @Headers('idempotency-key') key?:string) {
+    return this.service.simulate(user,input,key);
+  }
+
   @Post()
   @CurrentAdminSession()
   @Permissions('schedule:read', 'schedule:write')

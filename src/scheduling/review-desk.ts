@@ -211,6 +211,11 @@ export class ReviewDesk {
     return this.db.prepare('SELECT * FROM desk WHERE date=? AND expires>? AND released IS NULL ORDER BY startMinute').all(date, now);
   }
 
+  // Keep the hold snapshot locked through the synchronous simulation commit. No desk mutation.
+  withHoldSnapshot<T>(date:string,fn:(holds:Interval[])=>T):T {
+    return this.tx(now=>fn(this.active(date,now).map(slot)),false);
+  }
+
   view(user: RequestUser, date: string, canHold: boolean) {
     const actor = owner(user);
     return this.tx(now => {

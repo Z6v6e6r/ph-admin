@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { VivaAdminService, ZAVIDOVO_RENTALS, ZAVIDOVO_STUDIO_ID } from './viva-admin.service';
 import { VivaRequestGovernorService } from './viva-request-governor.service';
@@ -156,7 +157,10 @@ export function closureSlots(raw: unknown, date: string): VivaSlot[] {
   return slots;
 }
 
-async function readDate(date: string, fetchPage: (date: string, page: number) => Promise<unknown>) {
+// Private source identity for the isolated simulator. Never attach it to the day DTO or its cache.
+export type VivaObservation = { key: string; slot: VivaSlot | null };
+async function readDate(date: string, fetchPage: (date: string, page: number) => Promise<unknown>,
+  observations?: VivaObservation[]) {
   const slots: VivaSlot[] = [];
   const seen = new Set<string>();
   let total: number | undefined;
@@ -199,6 +203,12 @@ async function readDate(date: string, fetchPage: (date: string, page: number) =>
       seen.add(id);
       const slot = readSlot(row, date);
       if (slot) slots.push(slot);
+      if (observations && (slot || identity(row.studioId, record(row.studio) ? row.studio.id : null,
+        row.stationId, record(row.station) ? row.station.id : null) === studio)) {
+        // readSlot only returns null for a foreign studio or explicit cancellation.
+        valid(row.date == null || row.date === date);
+        observations.push({ key:createHash('sha256').update('Zavidovo/viva/' + id).digest('hex'), slot });
+      }
     }
     if (last) {
       valid(total == null || total === seen.size);
@@ -276,6 +286,18 @@ export class ZavidovoSchedule {
   private nextRead = 0;
 
   async day(date: string, actor: string, fresh = false, publicOnly = false) {
+    return this.readDay(date,actor,fresh,publicOnly);
+  }
+
+  async simulationDay(date: string) {
+    const observations: VivaObservation[] = [];
+    const snapshot = await this.readDay(date,'zavidovo-simulation',true,false,observations);
+    valid(snapshot.closures !== null);
+    return {snapshot, observations};
+  }
+
+  private async readDay(date: string, actor: string, fresh: boolean, publicOnly: boolean,
+    observations?: VivaObservation[]) {
     const now = Date.now();
     const distance = Date.parse(date + 'T00:00:00+03:00') - now;
     valid(distance >= -32 * 86400000 && distance < 183 * 86400000);
@@ -290,7 +312,7 @@ export class ZavidovoSchedule {
     if (!fresh && cached && now - Date.parse(cached.checkedAt) < 5000) return cached;
     if (fresh) this.cache.delete(key);
     return this.governor.run({
-      bucket: 'viva:zavidovo:schedule', key: 'viva:zavidovo:' + (fresh ? 'check:' : 'day:') + key,
+      bucket: 'viva:zavidovo:schedule', key: observations ? 'viva:zavidovo:simulation:' + randomUUID() : 'viva:zavidovo:' + (fresh ? 'check:' : 'day:') + key,
       timeoutMs: 8500,
       execute: async signal => {
         if (this.reading >= 2) throw new Error('VIVA_SCHEDULE_BUSY');
@@ -311,7 +333,7 @@ export class ZavidovoSchedule {
           };
           const previous = new Date(Date.parse(date + 'T00:00:00Z') - 86400000).toISOString().slice(0, 10);
           const prior = await readDate(previous, read);
-          const today = await readDate(date, read);
+          const today = await readDate(date, read, observations);
           if (!publicOnly) {
             // The public feed can omit studios without studioId. Use it as a lower bound,
             // never splice individual fields from it into the administrative snapshot.

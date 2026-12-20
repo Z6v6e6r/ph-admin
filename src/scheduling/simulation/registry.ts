@@ -1,0 +1,378 @@
+import { BadRequestException, ConflictException, ForbiddenException, HttpException } from '@nestjs/common';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, unlinkSync } from 'node:fs';
+import { dirname, isAbsolute } from 'node:path';
+import type { ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule';
+import type { ScheduleOccurrence } from '../scheduling.types';
+import { Interval, overlaps } from '../viva-grid';
+
+type Frame = Awaited<ReturnType<ZavidovoSchedule['simulationDay']>>;
+type Slot = Interval & {date:string};
+type Target = 'LUNDA' | 'VIVA';
+type Source = Target | 'CUP';
+type Status = 'PENDING' | 'SIMULATED' | 'CONFLICT' | 'MISSING' | 'CANCELLED' | 'REVIEW' | 'PAST';
+type Entry = Slot & {
+  id:string; source:Source; binding:string; owner?:string; revision:number; seen:number;
+  status:Status; cancelled:boolean; missing:boolean; technical:boolean;
+};
+type Copy = {origin:string; target:Target; slot:Slot; revision:number};
+type Day = {checked:number; failed:boolean; blocks:Interval[]; offers:Interval[]; unknown:string[]};
+type State = {entries:Entry[]; copies:Copy[]; days:Record<string,Day>};
+type Statement = {
+  run(...args:(string|number)[]):unknown;
+  get<T>(...args:(string|number)[]):T|undefined;
+  all<T>(...args:(string|number)[]):T[];
+};
+type DB = {exec(q:string):void; prepare(q:string):Statement; close():void};
+type Command = {action:'CREATE'|'MOVE'|'CANCEL'; source:'CUP'|'LUNDA'; date:string; id?:string; revision?:number; slot?:Slot};
+type Log = {at:number; origin:string; source:Source; target:Source|'REGISTRY'; action:string; revision:number};
+const mode = 'SIMULATION' as const;
+const hash = (s:string) => createHash('sha256').update('Zavidovo/simulation/'+s).digest('hex');
+const instant = (s:Slot) => Date.parse(s.date+'T00:00:00+03:00')+s.startMinute*60000;
+const interval = (s:Interval):Interval => ({courtId:s.courtId,startMinute:s.startMinute,durationMinutes:s.durationMinutes});
+const slot = (s:Slot):Slot => ({date:s.date,...interval(s)});
+const same = (a:Slot,b:Slot) => a.date===b.date && a.courtId===b.courtId && a.startMinute===b.startMinute && a.durationMinutes===b.durationMinutes;
+const hits = (a:Slot,b:Slot) => a.date===b.date && overlaps(a,b);
+const destinations = (s:Source):Target[] => s==='CUP' ? ['VIVA','LUNDA'] : [s==='VIVA'?'LUNDA':'VIVA'];
+const fresh = (day:Day|undefined,now:number) => day && !day.failed && now>=day.checked && now-day.checked<=60000;
+function valid(ok:unknown):asserts ok {
+  if (!ok) throw new BadRequestException({code:'SIMULATION_INVALID'});
+}
+function limited():never { throw new HttpException({code:'SIMULATION_LIMIT'},429); }
+function conflict(code:string):never { throw new ConflictException({code}); }
+export function simulationDate(value:unknown):string {
+  valid(typeof value==='string' && /^\d{4}-\d\d-\d\d$/.test(value) && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString().slice(0,10)===value);
+  return value;
+}
+function validateInterval(s:Interval) {
+  valid(/^court-[1-6]$/.test(s.courtId) && Number.isInteger(s.startMinute) && Number.isInteger(s.durationMinutes) &&
+    s.startMinute>=0 && s.startMinute<1440 && s.durationMinutes>0 && s.durationMinutes<=1440);
+}
+export function parseSimulationCommand(raw:unknown):Command {
+  valid(raw && typeof raw==='object' && !Array.isArray(raw));
+  const body=raw as Record<string,unknown>;
+  const {action,source,id,revision}=body;
+  valid(body.stationId==='Zavidovo' && (source==='CUP'||source==='LUNDA') &&
+    (action==='CREATE'||action==='MOVE'||action==='CANCEL'));
+  const date=simulationDate(body.date);
+  const c:Command={action,source,date};
+  let count=4;
+  if (action!=='CREATE') {
+    valid(typeof id==='string' && /^[a-f0-9-]{36}$/.test(id) && typeof revision==='number' && Number.isSafeInteger(revision) && revision>0);
+    c.id=id; c.revision=revision; count+=2;
+  }
+  if (action!=='CANCEL') {
+    const {courtId,startMinute,durationMinutes}=body;
+    valid(typeof courtId==='string' && typeof startMinute==='number' && typeof durationMinutes==='number');
+    c.slot={date,courtId,startMinute,durationMinutes};
+    validateInterval(c.slot);
+    valid(startMinute%30===0 && startMinute>=660 && startMinute+durationMinutes<=1380 && [60,90,120].includes(durationMinutes));
+    count+=3;
+  }
+  valid(Object.keys(body).length===count);
+  return c;
+}
+
+function connect(file:string):DB {
+  const stat=lstatSync(file);
+  if (!isAbsolute(file) || !stat.isFile() || stat.nlink!==1 || (stat.mode&0o777)!==0o600 ||
+    stat.uid!==process.getuid?.()) throw Error('SIMULATION_PRIVATE_FILE');
+  const db:DB=new (require('node:sqlite').DatabaseSync)(file);
+  db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;');
+  return db;
+}
+
+// Explicit preparation of a separate file. Never migrate the review desk or a CUP store.
+export function prepareSimulation(file:string) {
+  if (!isAbsolute(file)) throw Error('SIMULATION_PRIVATE_FILE');
+  if (existsSync(file)) { new SimulationRegistry(file).close(); return; }
+  const tmp=file+'.'+randomUUID()+'.tmp';
+  closeSync(openSync(tmp,'wx',0o600));
+  try {
+    const db=connect(tmp);
+    try {
+      db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE zavidovo_sim (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL) STRICT;
+      INSERT INTO zavidovo_sim VALUES(1,'{"entries":[],"copies":[],"days":{}}');
+      CREATE TABLE attempts (owner TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
+      CREATE TABLE receipts (command TEXT PRIMARY KEY, request TEXT NOT NULL, reply TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
+      CREATE TABLE events (seq INTEGER PRIMARY KEY, date TEXT NOT NULL, at INTEGER NOT NULL, origin TEXT NOT NULL,
+        source TEXT NOT NULL, target TEXT NOT NULL, action TEXT NOT NULL, revision INTEGER NOT NULL) STRICT;
+      CREATE INDEX sim_day ON events(date,seq);
+      PRAGMA application_id=1515408691;
+      PRAGMA user_version=1;
+      COMMIT;`);
+    } finally { db.close(); }
+    new SimulationRegistry(tmp).close();
+    // Publish a fully committed database without ever replacing another writer's file.
+    linkSync(tmp,file);
+  } finally { unlinkSync(tmp); }
+  const dir=openSync(dirname(file),'r');
+  try { fsyncSync(dir); } finally { closeSync(dir); }
+}
+
+type Receipt = {request:string; reply:string};
+type Result = {mode:typeof mode; id:string; revision:number; status:Status};
+export class SimulationRegistry {
+  private db:DB;
+  constructor(file:string) {
+    this.db=connect(file);
+    try {
+      if (this.db.prepare('PRAGMA application_id').get<{application_id:number}>()?.application_id!==1515408691 ||
+        this.db.prepare('PRAGMA user_version').get<{user_version:number}>()?.user_version!==1) throw Error('SIMULATION_SCHEMA');
+      const {entries,copies,days}=this.state();
+      if (!Array.isArray(entries) || !Array.isArray(copies) || !days || typeof days!=='object' ||
+          Array.isArray(days) || new Set(entries.map(e=>e.id)).size!==entries.length ||
+          copies.some(c=>!entries.some(e=>e.id===c.origin && destinations(e.source).includes(c.target))))
+        throw Error('SIMULATION_STATE');
+      for (const e of entries) {
+        simulationDate(e.date); validateInterval(e);
+        valid(['CUP','VIVA','LUNDA'].includes(e.source) && typeof e.binding==='string' && Number.isInteger(e.revision));
+      }
+      for (const c of copies) { simulationDate(c.slot.date); validateInterval(c.slot); }
+      for (const [date,d] of Object.entries(days)) {
+        simulationDate(date); valid(Array.isArray(d.blocks) && Array.isArray(d.offers) && Array.isArray(d.unknown) && Number.isFinite(d.checked));
+      }
+    } catch (e) { this.close(); throw e; }
+  }
+  close(){ this.db.close(); }
+  private state():State {
+    const row=this.db.prepare('SELECT body FROM zavidovo_sim WHERE id=1').get<{body:string}>();
+    if (!row) throw Error('SIMULATION_SCHEMA');
+    return JSON.parse(row.body);
+  }
+  private tx<T>(fn:(state:State,now:number)=>T,write=true):T {
+    this.db.exec(write?'BEGIN IMMEDIATE':'BEGIN');
+    try {
+      const now=Date.now(), state=this.state();
+      const result=fn(state,now);
+      if (write) {
+        const cutoff=now-30*86400000;
+        this.db.prepare('DELETE FROM receipts WHERE at<?').run(cutoff);
+        this.db.prepare('DELETE FROM events WHERE at<?').run(cutoff);
+        const before=new Date(cutoff).toISOString().slice(0,10);
+        for (const date of Object.keys(state.days)) if (date<before) delete state.days[date];
+        state.entries=state.entries.filter(e=>e.date>=before);
+        const ids=new Set(state.entries.map(e=>e.id));
+        state.copies=state.copies.filter(c=>ids.has(c.origin));
+        this.db.prepare('UPDATE zavidovo_sim SET body=? WHERE id=1').run(JSON.stringify(state));
+      }
+      this.db.exec('COMMIT');
+      return result;
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+  private log(e:Entry,at:number,action:string,target:Log['target']='REGISTRY') {
+    this.db.prepare('INSERT INTO events(date,at,origin,source,target,action,revision) VALUES(?,?,?,?,?,?,?)')
+      .run(e.date,at,e.id,e.source,target,action,e.revision);
+  }
+  unavailable(date:string,started:number) {
+    simulationDate(date);
+    this.tx(state=>{
+      const day=state.days[date];
+      if (!day || started>=day.checked) state.days[date]={checked:started,failed:true,blocks:[],offers:[],unknown:[]};
+    });
+  }
+
+  // Reconcile by stable source key. Absence, partial coverage and explicit cancellation are distinct.
+  ingest(date:string,frame:Frame,local:ScheduleOccurrence[]) {
+    simulationDate(date);
+    const {snapshot,observations}=frame;
+    const checked=Date.parse(snapshot.checkedAt);
+    valid(snapshot.closures && Array.isArray(observations) && Number.isFinite(checked));
+    const blocks=[...snapshot.closures,...snapshot.slots.filter(s=>s.kind==='closure'||s.startMinute===0 && !observations.some(o=>o.slot && same({date,...o.slot},{date,...s})))];
+    [...blocks,...snapshot.offers].forEach(validateInterval);
+    valid(snapshot.unverifiedCourts.every(id=>/^court-[1-6]$/.test(id)));
+    return this.tx((state,now)=>{
+      if (state.days[date]?.checked>=checked) return false;
+      valid(checked<=now && now-checked<=60000);
+      const seen=new Set<string>();
+      const take=(source:'VIVA'|'CUP',binding:string,value:Interval|null,technical=false)=>{
+        valid(!seen.has(binding));
+        seen.add(binding);
+        const old=state.entries.find(e=>e.binding===binding);
+        if (old && old.seen>=checked) return;
+        if (!value) {
+          if (old && old.date===date) {
+            old.seen=checked;
+            if (!old.cancelled) { old.cancelled=true; old.missing=false; old.revision++; this.log(old,now,'CANCEL','CUP'); }
+          }
+          return;
+        }
+        validateInterval(value);
+        const next={date,...interval(value)};
+        if (old) {
+          old.seen=checked; old.missing=false;
+          if (!same(old,next) || old.cancelled || old.technical!==technical) {
+            Object.assign(old,next,{cancelled:false,technical,revision:old.revision+1});
+            this.log(old,now,'UPDATE','CUP');
+          }
+        } else {
+          const e:Entry={...next,id:randomUUID(),source,binding,revision:1,seen:checked,technical,
+            cancelled:false,missing:false,status:'PENDING'};
+          state.entries.push(e); this.log(e,now,'IMPORT','CUP');
+        }
+      };
+      for (const {key,slot:s} of observations) {
+        valid(/^[a-f0-9]{64}$/.test(key));
+        take('VIVA','v/'+key,s,s?.kind==='closure');
+      }
+      for (const row of local) {
+        valid(row.stationId==='Zavidovo' && row.source==='CUP' && row.date===date && row.id &&
+          (row.status==='CANCELLED'||row.status==='CONFIRMED'));
+        take('CUP','c/'+hash(row.id),row.status==='CANCELLED'?null:row,row.type==='TECHNICAL_CLOSURE');
+      }
+      for (const e of state.entries) {
+        if (e.date===date && !e.owner && !e.cancelled && !seen.has(e.binding) && checked>e.seen) {
+          e.seen=checked; e.missing=true;
+        }
+      }
+      state.days[date]={checked,failed:false,blocks:blocks.map(interval),offers:snapshot.offers.map(interval),
+        unknown:[...snapshot.unverifiedCourts]};
+      this.reconcile(state,now,date);
+      return true;
+    });
+  }
+
+
+  // Only the simulator owns these copies. They never enter either source feed.
+  // The target pair, source version and journal commit together. No transport is installed.
+  private reconcile(state:State,now:number,date:string) {
+    const day=state.days[date];
+    const rows=state.entries.filter(e=>e.date===date);
+    const mark=(e:Entry,status:Status)=>{
+      if (e.status!==status) { e.status=status; this.log(e,now,status); }
+    };
+    for (const e of rows.filter(r=>r.cancelled)) {
+      for (const copy of state.copies.filter(c=>c.origin===e.id)) this.log(e,now,'REMOVE',copy.target);
+      state.copies=state.copies.filter(c=>c.origin!==e.id);
+      mark(e,'CANCELLED');
+    }
+    const active=rows.filter(e=>!e.cancelled);
+    for (const e of active) {
+      if (e.missing) { mark(e,'MISSING'); continue; }
+      if (instant(e)+e.durationMinutes*60000<=now) { mark(e,'PAST'); continue; }
+      if (!fresh(day,now)) { mark(e,'PENDING'); continue; }
+      if (e.technical || e.startMinute%30 || e.durationMinutes%30 || e.startMinute+e.durationMinutes>1440) {
+        mark(e,'REVIEW'); continue;
+      }
+      if (day.blocks.some(s=>overlaps(e,s)) || active.some(s=>s.id!==e.id && overlaps(e,s)) ||
+          state.copies.some(c=>c.origin!==e.id && hits(c.slot,e))) {
+        mark(e,'CONFLICT'); continue;
+      }
+      const targets=destinations(e.source);
+      if (targets.includes('VIVA') && (day.unknown.includes(e.courtId) ||
+        !day.offers.some(o=>o.courtId===e.courtId && o.startMinute===e.startMinute && o.durationMinutes>=e.durationMinutes))) {
+        mark(e,'REVIEW'); continue;
+      }
+      for (const target of targets) {
+        const previous=state.copies.find(c=>c.origin===e.id && c.target===target);
+        if (!previous) {
+          state.copies.push({origin:e.id,target,slot:slot(e),revision:e.revision});
+          this.log(e,now,'BLOCK',target);
+        } else if (!same(previous.slot,e) || previous.revision!==e.revision) {
+          previous.slot=slot(e); previous.revision=e.revision;
+          this.log(e,now,'MOVE',target);
+        }
+      }
+      mark(e,'SIMULATED');
+    }
+  }
+
+  private receipt(actor:string,key:unknown,c:Command) {
+    valid(typeof key==='string' && /^[a-zA-Z0-9_-]{16,96}$/.test(key));
+    const command=hash(JSON.stringify([actor,key])), request=hash(JSON.stringify(c));
+    const row=this.db.prepare('SELECT request,reply FROM receipts WHERE command=?').get<Receipt>(command);
+    if (row && row.request!==request) conflict('SIMULATION_KEY_REUSED');
+    return {command,request,reply:row ? JSON.parse(row.reply) as Result : undefined};
+  }
+
+  // Commit an attempt before provider I/O, even if freshness or availability later rejects the command.
+  reserve(actor:string,key:unknown,c:Command) {
+    return this.tx((_state,now)=>{
+      const replay=this.receipt(actor,key,c).reply;
+      if (replay) return replay;
+      const owner=hash(actor);
+      this.db.prepare('DELETE FROM attempts WHERE at<=?').run(now-60000);
+      if (this.db.prepare('SELECT 1 FROM attempts WHERE owner=? LIMIT 1 OFFSET 11').get(owner) ||
+          this.db.prepare('SELECT 1 FROM attempts LIMIT 1 OFFSET 23').get()) limited();
+      this.db.prepare('INSERT INTO attempts VALUES(?,?)').run(owner,now);
+    });
+  }
+
+  execute(actor:string,key:unknown,c:Command,holds:Interval[]):Result {
+    return this.tx((state,now)=>{
+      const {command,request,reply}=this.receipt(actor,key,c);
+      if (reply) return reply;
+      const owner=hash(actor);
+      let e=state.entries.find(r=>r.id===c.id);
+      if (c.action!=='CREATE') {
+        if (!e || e.owner!==owner || e.source!==c.source || e.cancelled)
+          throw new ForbiddenException({code:'SIMULATION_OWNER'});
+        if (e.revision!==c.revision) conflict('SIMULATION_VERSION');
+      }
+      const oldDate=e?.date;
+      if (c.action==='CANCEL') {
+        if (!e || e.date!==c.date) conflict('SIMULATION_DATE');
+        e.cancelled=true;
+        e.revision++;
+      } else {
+        const simulated=state.entries.filter(r=>r.owner);
+        if ((!e && simulated.length>=1000) ||
+          simulated.filter(r=>r.date===c.date && r.id!==c.id).length>=100) limited();
+        const next=c.slot!;
+        if (e && same(e,next)) conflict('SIMULATION_NO_CHANGE');
+        const day=state.days[c.date];
+        if (instant(next)<=now || instant(next)-now>183*86400000) conflict('SIMULATION_STALE');
+        if (c.source==='CUP' && !fresh(day,now)) conflict('SIMULATION_STALE');
+        if (c.source==='CUP') {
+          if (day.unknown.includes(next.courtId) || !day.offers.some(o=>o.courtId===next.courtId &&
+            o.startMinute===next.startMinute && o.durationMinutes>=next.durationMinutes)) conflict('SIMULATION_NO_OFFER');
+          if (day.blocks.some(s=>overlaps(s,next)) || holds.some(h=>overlaps(h,next)) ||
+            state.entries.some(s=>s.id!==c.id && !s.cancelled && hits(s,next)) ||
+            state.copies.some(s=>s.origin!==c.id && hits(s.slot,next))) conflict('SIMULATION_BUSY');
+        }
+        // A simulated independent Lunda sale may race a Viva sale. Keep both facts.
+        if (e) Object.assign(e,next,{revision:e.revision+1,seen:now});
+        else {
+          e={...next,id:randomUUID(),source:c.source,binding:'test/'+command,owner,revision:1,seen:now,
+            status:'PENDING',cancelled:false,missing:false,technical:false};
+          state.entries.push(e);
+        }
+      }
+      this.log(e,now,c.action,'CUP');
+      this.reconcile(state,now,c.date);
+      if (oldDate && oldDate!==c.date) this.reconcile(state,now,oldDate);
+      const result={mode,id:e.id,revision:e.revision,status:e.status};
+      this.db.prepare('INSERT INTO receipts VALUES(?,?,?,?)').run(command,request,JSON.stringify(result),now);
+      return result;
+    });
+  }
+
+  // A rotating poll revisits dates beyond the near-term window.
+  trackedDates(today:string) {
+    return this.tx(state=>Array.from(new Set(state.entries.filter(e=>!e.cancelled && e.date>=today)
+      .map(e=>e.date))).sort(),false);
+  }
+
+  view(date:string,actor:string) {
+    simulationDate(date);
+    return this.tx((state,now)=>{
+      const day=state.days[date];
+      const ready=!!fresh(day,now);
+      const rows=state.entries.filter(e=>e.date===date);
+      const entries=rows.sort((a,b)=>Number(!!b.owner)-Number(!!a.owner)).slice(0,300).map(e=>({
+        ...slot(e),id:e.id,source:e.source,status:e.status,revision:e.revision,
+        // The CUP projection is the durable registry entry itself, even if a remote block conflicts.
+        registeredIn:'CUP' as const, simulatedInput:!!e.owner,
+        editable:e.owner===hash(actor) && !e.cancelled,
+        copies:state.copies.filter(c=>c.origin===e.id).map(c=>({
+          target:c.target, ...slot(c.slot), current:same(e,c.slot) && c.revision===e.revision
+        }))
+      }));
+      const journal=this.db.prepare('SELECT at,origin,source,target,action,revision FROM events WHERE date=? ORDER BY seq DESC LIMIT 50')
+        .all<Log>(date);
+      return {mode,ready,total:rows.length,checkedAt:day && !day.failed ? day.checked : null,entries,journal};
+    },false);
+  }
+}
