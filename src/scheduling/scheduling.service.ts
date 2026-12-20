@@ -1,3 +1,5 @@
+import { SimulationMonitor } from './simulation/monitor';
+import { parseSimulationCommand, SimulationRegistry } from './simulation/registry';
 import {
   BadRequestException,
   ConflictException,
@@ -232,6 +234,35 @@ export class SchedulingService implements OnModuleDestroy {
     }
   }
 
+  private simulation?: SimulationMonitor;
+
+  // Explicit opt-in only from the isolated review launcher, never from SchedulingModule.
+  enableSimulation(file:string) {
+    if (!this.desk?.cardsEnabled || this.simulation || !this.viva || this.clubs.size ||
+        !this.vivaPilot || this.vivaPrimary || this.vivaPublic || this.stopping) throw Error('SIMULATION_MODE');
+    this.simulation=new SimulationMonitor(new SimulationRegistry(file),this.viva,
+      date=>this.store.listByDay('Zavidovo',date));
+    this.simulation.start();
+  }
+
+  async simulate(user:RequestUser,body:unknown,key?:string) {
+    const desk=this.deskWriter(user);
+    const monitor=this.simulation;
+    if (!monitor) throw new NotFoundException({code:'SIMULATION_DISABLED'});
+    const command=parseSimulationCommand(body);
+    const replay=monitor.registry.reserve(user.id,key,command);
+    if (replay) return replay;
+    if (command.action!=='CANCEL') {
+      try { await monitor.refresh(command.date); }
+      catch (error) {
+        // A sale in another channel already happened. Retain the fact while Viva is unavailable.
+        if (command.source!=='LUNDA' || !(error instanceof ConflictException) || this.stopping ||
+          (error.getResponse() as {code?:string}).code!=='SIMULATION_UNAVAILABLE') throw error;
+      }
+    }
+    return desk.withHoldSnapshot(command.date,holds=>monitor.registry.execute(user.id,key,command,holds));
+  }
+
   private desk?: ReviewDesk;
   private deskTimer?: NodeJS.Timeout;
   private pendingReview?: Promise<void>;
@@ -316,6 +347,7 @@ export class SchedulingService implements OnModuleDestroy {
     clearInterval(this.timer);
     this.stopping = true;
     clearInterval(this.deskTimer);
+    await this.simulation?.close();
     await this.pendingReview;
     this.desk?.close();
     await this.store.close?.();
@@ -662,6 +694,7 @@ export class SchedulingService implements OnModuleDestroy {
       resources,
       occurrences: active,
       ...(desk ? {desk} : {}),
+      ...(desk?.canHold && this.simulation ? {simulation:this.simulation.registry.view(date,user!.id)} : {}),
       ...(lunda ? { lunda } : {}),
       ...(viva ? { viva } : {}),
       ...(issues ? {reviewIssues:issues} : {}),

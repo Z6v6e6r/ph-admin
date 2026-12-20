@@ -217,6 +217,9 @@
       '.phab-sch-col .phab-sch-not-offered.is-offered{background:rgba(224,246,255,.55);box-shadow:inset 3px 0 #4087a8}',
       '.phab-sch-event.is-overlap{background:#fff0eb;border-left-color:#bd4331;color:#852718}',
       '.phab-sch-hold{background:#fff0d6;border:1px solid #d29838;color:#653d04;border-radius:10px;padding:9px;display:grid;gap:6px;font-size:12px;line-height:1.4}',
+      '.phab-sch-sim{position:absolute;inset-inline:4px;box-sizing:border-box;pointer-events:none;z-index:1;overflow:hidden;padding:7px;border-radius:9px;border:2px dashed #68419b;background:#f1eaff;color:#452274;display:grid;align-content:center;gap:3px;font-size:12px}',
+      '.phab-sch-sim.is-alert{border-color:#b74917;background:#fff2df;color:#852d10}.phab-sch-sim.is-cup{background:#dff7f0;color:#095441;border-color:#13816b}',
+      '.phab-sch-form [data-sim-status]{font-size:13px;font-weight:650}.phab-sch-form [data-sim-status]:empty{display:none}',
       '.phab-sch-col .phab-sch-hold{position:absolute;left:4px;right:4px;pointer-events:none;z-index:2;overflow:hidden;align-content:start;box-sizing:border-box}',
       '.phab-sch-col .phab-sch-hold.is-conflict{background:transparent;border:3px dashed #aa4b00;color:transparent}',
       '.phab-sch-card-slot{display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px;padding:12px;background:#f6eff5;border-radius:12px;font-size:13px}',
@@ -990,6 +993,30 @@
               ((t - start) / 60 * hourHeight) + 'px;height:' + (hourHeight / 2) + 'px"></span>';
           }
         }
+        if (state.simulation && state.drawer && state.drawer.kind === 'simulation') {
+          var tests = [];
+          state.simulation.entries.filter(function (e) {
+            return e.simulatedInput && e.courtId === resource.id && e.status !== 'CANCELLED' && e.status !== 'PAST';
+          }).sort(function (a,b) { return a.startMinute - b.startMinute; }).forEach(function (e) {
+            var last = tests[tests.length - 1];
+            if (last && last.end > e.startMinute) {
+              last.end = Math.max(last.end,e.startMinute + e.durationMinutes);
+              last.sources.add(simNames[e.source]);
+              last.status = 'CONFLICT';
+            } else {
+              tests.push({start:e.startMinute,end:e.startMinute + e.durationMinutes,status:e.status,
+                source:e.source,sources:new Set([simNames[e.source]])});
+            }
+          });
+          tests.forEach(function (e) {
+            var alert = e.status !== 'SIMULATED' || !state.simulation.ready;
+            html += '<div class="phab-sch-sim' + (alert ? ' is-alert' : e.source === 'CUP' ? ' is-cup' : '') +
+              '" style="top:' + ((e.start-start)*hourHeight/60+2) + 'px;height:' + ((e.end-e.start)*hourHeight/60-4) +
+              'px"><strong>Тест · ' + Array.from(e.sources).join(' + ') + '</strong>' + formatRange(e.start,e.end-e.start) +
+              '<span>' + (alert ? (!state.simulation.ready ? 'Нужна сверка' : simLabels[e.status]) :
+                e.source === 'CUP' ? '→ Viva и Лунда' : '→ ЦУП и Viva') + '</span></div>';
+          });
+        }
         if (state.desk) state.desk.holds.forEach(function (h) {
           if (h.courtId !== resource.id) return;
           html += '<div class="phab-sch-hold' + (holdConflict(h) ? ' is-conflict' : '') + '" style="top:' +
@@ -1283,9 +1310,117 @@
     }
 
 
+    var simNames = {CUP:'ЦУП', LUNDA:'Лунда', VIVA:'Viva', REGISTRY:'Реестр'};
+    var simLabels = {PENDING:'Ожидает сверки', SIMULATED:'Имитация выполнена', MISSING:'Исчезла из ответа · нужна сверка',
+      REVIEW:'Нужно проверить', PAST:'Завершено', CONFLICT:'Конфликт', CANCELLED:'Отменено',
+      IMPORT:'Получена запись', UPDATE:'Изменение', CREATE:'Создание', MOVE:'Перенос', CANCEL:'Отмена',
+      BLOCK:'Блокировка', REMOVE:'Снятие блока'};
+    function simButton(action, text, id) {
+      return '<button type="button" class="phab-sch-btn" data-sch-action="sim-' + action +
+        '" data-id="' + escapeHtml(id || '') + '">' + text + '</button>';
+    }
+    function renderSimulation() {
+      var draft = state.drawer, sim = state.simulation;
+      var edit = draft.edit;
+      if (!els.drawer.querySelector('[data-sim-list]') || draft.rebuild) {
+        draft.rebuild = false;
+        var offer = edit || (state.viva.reviewStarts || []).find(function (s) { return s.durationMinutes >= 60; }) || {};
+        var times = '';
+        for (var t = 660; t <= 1320; t += 30) {
+          times += '<option value="' + t + '"' + (t === offer.startMinute ? ' selected' : '') + '>' + formatTime(t) + '</option>';
+        }
+        els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><div><p class="phab-sch-kicker">ЗАВИДОВО · ' +
+          escapeHtml(formatDateLabel(state.date)) + '</p><h2>Проверка синхронизации</h2></div>' +
+          '<button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
+          '<p class="phab-sch-viva-note">Тестовый реестр. Читаем расписание Viva и моделируем Лунду. Тестовые блокировки не закрывают продажу в клубе.</p>' +
+          '<form class="phab-sch-form" data-sch-form="simulation"><div class="phab-sch-form-grid">' +
+          (edit ? '<strong>Перенос · ' + simNames[edit.source] + '</strong>' +
+            '<label class="phab-sch-form-field is-full">Новая дата<input type="date" name="date" required value="' +
+            escapeHtml(state.date) + '"></label>' :
+            '<label class="phab-sch-form-field is-full">Источник брони<select name="source"><option value="CUP">ЦУП → Viva и Лунда</option>' +
+            '<option value="LUNDA">Лунда → ЦУП и Viva</option></select></label>') +
+          '<label class="phab-sch-form-field is-full">Корт<select name="courtId">' + courtOptions(offer.courtId) + '</select></label>' +
+          '<label class="phab-sch-form-field">Начало, МСК<select name="startMinute">' + times + '</select></label>' +
+          '<label class="phab-sch-form-field">Длительность<select name="durationMinutes">' +
+          [60,90,120].map(function (n) { return '<option value="' + n + '"' + (edit && n === edit.durationMinutes ? ' selected' : '') +
+            '>' + n + ' мин</option>'; }).join('') + '</select></label></div>' +
+          '<button type="submit" class="phab-sch-btn is-primary">' + (edit ? 'Проверить перенос' : 'Смоделировать бронь') + '</button>' +
+          (edit ? simButton('reset','Назад') : '') + '<div role="status" data-sim-status></div></form>' +
+          '<div data-sim-list></div>';
+      }
+      var list = els.drawer.querySelector('[data-sim-list]');
+      var rows = sim.entries.slice().reverse().map(function (e) {
+        var links = e.copies.map(function (copy) {
+          return simNames[copy.target] + (copy.current ? '' : ' (прежнее время · ' + escapeHtml(copy.date) + ' · ' + deskSlot(copy) + ')');
+        }).join(', ');
+        return '<li><small>' + simNames[e.source] + (e.source === 'CUP' ? '' : ' → ЦУП') + ' · ' + simLabels[e.status] + '</small><strong>' +
+          deskSlot(e) + '</strong><span>' + (links ? 'Имитация блокировки · ' + links : 'Без блокировок') + '</span>' +
+          (e.editable ? '<div>' + simButton('move','Перенести',e.id) + ' ' + simButton('cancel','Отменить тест',e.id) + '</div>' : '') + '</li>';
+      }).join('');
+      var log = sim.journal.map(function (r) {
+        return '<li>' + deskTime(r.at) + ' · ' + simNames[r.source] + ' → ' + simNames[r.target] + ' · ' + simLabels[r.action] + '</li>';
+      }).join('');
+      var html = '<p class="phab-sch-subtitle">' + (sim.ready ? 'Сверено в ' + deskTime(sim.checkedAt) + ' МСК' :
+        'Свежей сверки нет. Ниже последние сохранённые результаты.') + '</p><ol class="phab-sch-journal">' +
+        (sim.total > sim.entries.length ? '<li>Показано ' + sim.entries.length + ' из ' + Number(sim.total) + '</li>' : '') +
+        (rows || '<li>Записей за день пока нет.</li>') + '</ol>' +
+        (log ? '<details><summary>Журнал имитации</summary><ol class="phab-sch-journal">' + log + '</ol></details>' : '');
+      if (draft.list !== html) { list.innerHTML = html; draft.list = html; }
+    }
+
+    async function runSimulation(form, cancel) {
+      var draft = state.drawer;
+      if (!state.simulation || !draft || draft.kind !== 'simulation' || state.saving) return;
+      var row = cancel || draft.edit;
+      var fields = new FormData(form);
+      var body = {stationId:'Zavidovo',date:state.date,source:row ? row.source : fields.get('source'),
+        action:cancel ? 'CANCEL' : row ? 'MOVE' : 'CREATE'};
+      if (row) { body.id = row.id; body.revision = row.revision; }
+      if (!cancel) {
+        if (draft.edit) body.date = fields.get('date');
+        body.courtId = fields.get('courtId');
+        body.startMinute = Number(fields.get('startMinute'));
+        body.durationMinutes = Number(fields.get('durationMinutes'));
+      }
+      var signature = JSON.stringify(body);
+      if (signature !== draft.signature) { draft.signature = signature; draft.key = randomKey(); }
+      var message = form.querySelector('[data-sim-status]');
+      state.saving = true;
+      message.textContent = cancel ? 'Снимаем тестовые блокировки…' : 'Сверяем с Viva…';
+      var controls = els.drawer.querySelectorAll('button,select');
+      controls.forEach(function (b) { b.disabled = true; });
+      try {
+        var res = await apiRequest('/admin/scheduling/holds/simulation',
+          {method:'POST',body:body,idempotencyKey:draft.key,signal:AbortSignal.timeout(15000)});
+        if (state.drawer !== draft) return;
+        if (res.mode !== 'SIMULATION' || !simLabels[res.status]) throw new Error();
+        draft.signature = null;
+        if (draft.edit && body.date !== state.date) {
+          state.date = body.date;
+          state.drawer = null;
+          showToast('Тестовая запись перенесена. Открываем выбранную дату.');
+          return;
+        }
+        if (draft.edit) { draft.edit = null; draft.rebuild = true; draft.list = null; renderSimulation(); }
+        els.drawer.querySelector('[data-sim-status]').textContent = simLabels[res.status] + ' · только тестовый реестр';
+      } catch (e) {
+        message.textContent = ({SIMULATION_NO_CHANGE:'Выберите другое время или корт.', SIMULATION_LIMIT:'Достигнут лимит тестовых операций.', SIMULATION_BUSY:'Корт уже занят или удерживается.', SIMULATION_STALE:'Время прошло или данные устарели.',
+          SIMULATION_NO_OFFER:'Viva не подтвердила доступность на весь интервал.', SIMULATION_VERSION:'Запись изменилась. Выберите её заново.',
+          SIMULATION_INVALID:'Проверьте время и длительность.', SIMULATION_BUSY_READING:'Идёт сверка другого дня. Повторите через несколько секунд.'
+        })[e.code] || 'Результат не подтверждён. Проверьте журнал и повторите попытку.';
+      } finally {
+        controls.forEach(function (b) { b.disabled = false; });
+        state.saving = false;
+        if (state.drawer === draft) loadDay({silent:true});
+        else if (!state.drawer && state.date === body.date && state.stationId === 'Zavidovo') loadDay();
+      }
+    }
+
+
     function deskPanel() {
       if (!state.desk) return '';
-      return '<button type="button" class="phab-sch-btn" data-sch-action="journal">Журнал проверок</button>' +
+      return (state.simulation ? simButton('open','Синхронизация · тест') : '') +
+        '<button type="button" class="phab-sch-btn" data-sch-action="journal">Журнал проверок</button>' +
         state.desk.holds.map(function (h) {
           return '<div class="phab-sch-hold"><strong>' + deskSlot(h) + '</strong>' +
             '<span>' + (h.mine ? 'Ваше удержание' : 'Удерживает коллега') + ' до ' + deskTime(h.expiresAt) +
@@ -1474,6 +1609,7 @@
         paintCardStatus();
         return;
       }
+      if (state.simulation && state.drawer && state.drawer.kind === 'simulation') { renderSimulation(); return; }
       if (state.desk && state.drawer && state.drawer.kind === 'journal') {
         var journal = journalPanel();
         if (els.drawer.innerHTML !== journal) els.drawer.innerHTML = journal;
@@ -1750,7 +1886,7 @@
         if (state.displayStation !== state.stationId) {
           state.hiddenCourts.clear(); state.source = 'all'; state.mode = 'normal';
         }
-        state.desk = state.holdPick = null;
+        state.simulation = state.desk = state.holdPick = null;
         state.reviewIssues = null;
         state.panelMarkup = null;
         root.classList.remove('is-review');
@@ -1799,6 +1935,8 @@
         state.reviewIssues = state.viva && state.viva.mode === 'review' && state.viva.coverage === 'admin' &&
           Array.isArray(data.reviewIssues) ? data.reviewIssues : null;
         state.desk = state.reviewIssues && !data.lunda && data.stationId === 'Zavidovo' ? data.desk || null : null;
+        state.simulation = state.desk && data.simulation && data.simulation.mode === 'SIMULATION' ? data.simulation : null;
+        if (!state.simulation && state.drawer && state.drawer.kind === 'simulation') state.drawer = null;
         state.deskNow = Date.parse(data.serverTime);
         state.deskReceived = Date.now();
         window.clearTimeout(state.expiryTimer);
@@ -1900,7 +2038,7 @@
           state.reloadQueued = true;
           return;
         }
-        state.desk = state.holdPick = null;
+        state.simulation = state.desk = state.holdPick = null;
         state.error = error && error.message ? error.message : 'Ошибка загрузки расписания';
         renderStatusOnly();
         if (state.viva) {
@@ -2337,6 +2475,19 @@
             target.form.querySelector('[data-card-message]').textContent = 'Есть несохранённые изменения';
             return;
           }
+          if (state.simulation && ['sim-open','sim-move','sim-cancel','sim-reset'].indexOf(action) >= 0) {
+            var simRow = state.simulation.entries.find(function (e) { return e.editable && e.id === target.getAttribute('data-id'); });
+            if (state.saving || (!simRow && (action === 'sim-cancel' || action === 'sim-move'))) return;
+            if (action === 'sim-cancel') {
+              runSimulation(els.drawer.querySelector('[data-sch-form="simulation"]'),simRow); return;
+            }
+            state.drawer = {kind:'simulation', edit:simRow, rebuild:true};
+            renderGrid();
+            renderDrawer();
+            els.drawer.scrollTop = 0;
+            els.drawer.querySelector('select').focus();
+            return;
+          }
           if (action === 'journal' && state.desk) {
             state.drawer = {kind:'journal'};
             renderDrawer();
@@ -2526,6 +2677,7 @@
       event.preventDefault();
       var kind = form.getAttribute('data-sch-form');
       var id = form.getAttribute('data-sch-id') || '';
+      if (kind === 'simulation') { runSimulation(form); return; }
       if (kind === 'card') { saveCard(form); return; }
       if (kind === 'check') { checkViva(form); return; }
       if (state.viva) return;
