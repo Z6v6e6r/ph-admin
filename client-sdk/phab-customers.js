@@ -575,6 +575,7 @@
       cursors = [];
       results.replaceChildren();
       article.replaceChildren();
+      if (restricted) get('.bar').replaceChildren(get('.bar > div'));
       grid.inert = false;
       grid.className = 'locked';
       grid.replaceChildren(notice('Нет доступа к разделу или объекту. Проверьте станцию и права сотрудника.', true));

@@ -67,7 +67,7 @@ async function start(actions, response, options = {}, clock = Date) {
     await settle();
   };
   await settle();
-  return { api, commands, article, click, grid: root['.grid'] };
+  return { api, commands, article, click, grid: root['.grid'], bar: root['.bar'] };
 }
 
 const activity = row('B-401', { service: 'GROUP', session: 'G-1', court: 'C-2', capacity: 8,
@@ -223,16 +223,18 @@ test('пилот закрывает истёкший экран до запро�
 test('поздний ответ по обращениям очищает карточку даже при остановленном таймере вкладки', async () => {
   let now = Date.now(), resolve, active;
   class Clock extends Date { static now() { return now; } }
-  const view = await start(['directoryOnly'], () => card, {
+  const view = await start(['directoryOnly', 'tasks', 'taskQueue'], () => card, {
     pilot: { mode: 'SUPPORT', until: now + 60000 },
     dialogs: (_id, _row, current) => { active = current; return new Promise(done => { resolve = done; }); }
   }, Clock);
   try {
+    assert.ok(view.bar.find('Очередь команды'));
     await view.click('Обращения');
     now += 60000;
     resolve([{ connector: 'PRIVATE' }]);
     await settle();
     assert.equal(active(), false);
+    assert.equal(view.bar.find('Очередь команды'), undefined);
     assert.equal(view.article.text, '');
     assert.match(view.grid.text, /Нет доступа/);
   } finally { view.api.destroy(); }
