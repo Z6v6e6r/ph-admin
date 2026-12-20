@@ -175,3 +175,28 @@ test('group by operation only, never infer a shared operation from redacted rows
   }
   assert.ok(source.includes("run({ action: 'diagnostics' },"));
 });
+
+test('denial after a customer jump clears cached messages and drafts only for the active thread', () => {
+  const block = panel.slice(panel.indexOf('function clearCustomerThreadCache('), panel.indexOf('async function customerDialogs('));
+  const cache = () => ({ 'B|first': 'visible', 'B|next': 'page', 'BB|first': 'another' });
+  for (const status of [401, 403]) {
+    const state = { allDialogs: [{ dialogId: 'A' }, { dialogId: 'B' }], selectedThreadId: 'B',
+      messagesCacheByThreadId: cache(), messagesCacheAtByThreadId: cache(), messagesFetchPromisesByThreadId: cache() };
+    const dom = { input: { value: 'draft' } };
+    let attachments = true;
+    const context = { state, dom, customerThread: { dialogId: 'B' }, customerDialogEpoch: 0,
+      resetPendingMessageAttachments() { attachments = false; },
+      applyDialogs(rows) { assert.deepEqual(rows.map(r => r.dialogId), ['A']); },
+      applyMessages(rows) { assert.equal(rows.length, 0); }, renderDialogHeader() {} };
+    runInNewContext(block, context);
+    assert.equal(context.closeDeniedCustomerThread('A', { status }), false);
+    assert.equal(context.closeDeniedCustomerThread('B', { status: 503 }), false);
+    assert.equal(dom.input.value, 'draft');
+    assert.equal(context.closeDeniedCustomerThread('B', { status }), true);
+    assert.equal(dom.input.value, '');
+    assert.equal(state.selectedThreadId, null);
+    assert.equal(attachments, false);
+    for (const remaining of [state.messagesCacheByThreadId, state.messagesCacheAtByThreadId, state.messagesFetchPromisesByThreadId])
+      assert.deepEqual(remaining, { 'BB|first': 'another' });
+  }
+});

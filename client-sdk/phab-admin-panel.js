@@ -18935,6 +18935,31 @@
 
     var customerDialogEpoch = 0;
     var customerThread = null;
+    function clearCustomerThreadCache(threadId) {
+      [state.messagesCacheByThreadId, state.messagesCacheAtByThreadId, state.messagesFetchPromisesByThreadId].forEach(function (cache) {
+        Object.keys(cache).forEach(function (key) {
+          if (key.indexOf(threadId + '|') === 0) delete cache[key];
+        });
+      });
+    }
+
+    function closeDeniedCustomerThread(threadId, error) {
+      if (!customerThread || customerThread.dialogId !== threadId || state.selectedThreadId !== threadId ||
+          !error || (error.status !== 401 && error.status !== 403)) return false;
+      clearCustomerThreadCache(threadId);
+      customerDialogEpoch++;
+      state.latestMessagesRequestToken = null;
+      state.selectedThreadId = null;
+      state.messagesLoading = false;
+      state.messagesLoadingThreadId = null;
+      dom.input.value = '';
+      resetPendingMessageAttachments();
+      applyDialogs(state.allDialogs.filter(function (row) { return row.dialogId !== threadId; }), { forceRender: true, silent: true });
+      applyMessages([], { forceRender: true });
+      renderDialogHeader();
+      return true;
+    }
+
     // Resolve only rows decorated by the station-scoped messenger interceptor.
     async function customerDialogs(sourceId, selected, active) {
       if (!canAccessDialogs(cfg) || !dom.customerConsole.sourceId(sourceId) ||
@@ -18975,6 +19000,7 @@
         dom.input.value = '';
         resetPendingMessageAttachments();
       }
+      clearCustomerThreadCache(match.dialogId);
       customerThread = match;
       state.selectedThreadId = match.dialogId;
       applyDialogs(list.map(normalizeLegacyDialog).filter(Boolean), { forceRender: true, silent: true });
@@ -22700,6 +22726,8 @@
               row.connector === customerThread.connector;
           }))) {
         nextSelectedThreadId = null;
+        state.latestMessagesRequestToken = null;
+        clearCustomerThreadCache(customerThread.dialogId);
         dom.input.value = '';
         resetPendingMessageAttachments();
       }
@@ -23172,12 +23200,14 @@
       })
         .then(function (payload) {
           var normalized = normalizeLegacyMessages(payload || []);
+          if (state.messagesFetchPromisesByThreadId[cacheKey] !== request) return normalized;
           state.messagesCacheByThreadId[cacheKey] = normalized.slice();
           state.messagesCacheAtByThreadId[cacheKey] = Date.now();
           return normalized;
         })
         .finally(function () {
-          delete state.messagesFetchPromisesByThreadId[cacheKey];
+          if (state.messagesFetchPromisesByThreadId[cacheKey] === request)
+            delete state.messagesFetchPromisesByThreadId[cacheKey];
         });
 
       state.messagesFetchPromisesByThreadId[cacheKey] = request;
@@ -38468,6 +38498,9 @@
         }
 
         return applyDialogs(normalizedDialogs, applyOptions);
+      } catch (error) {
+        if (startEpoch === customerDialogEpoch) closeDeniedCustomerThread(state.selectedThreadId, error);
+        throw error;
       } finally {
         if (append) {
           state.dialogsLoadingMore = false;
@@ -38564,6 +38597,7 @@
         applyMessages(normalized.slice(), opts);
       } catch (error) {
         if (state.latestMessagesRequestToken === requestToken) {
+          if (closeDeniedCustomerThread(threadId, error)) throw error;
           state.messagesLoading = false;
           state.messagesLoadingThreadId = null;
           renderMessages(state.messages, {
