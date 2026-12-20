@@ -372,13 +372,15 @@ export class SchedulingService implements OnModuleDestroy {
     const sources: string[] = [];
     if (result.occurrences.some(item => overlaps(item, interval))) sources.push('CUP');
     if ([...grid.busy, ...grid.conflicts].some(item => overlaps(item, interval))) sources.push('VIVA');
-    const offered = grid.rentalStarts.some(item => item.courtId === courtId && item.startMinute === startMinute &&
+    const closed = grid.busy.some(item => item.kind === 'closure' && overlaps(item, interval));
+    const offered = [...grid.rentalStarts, ...grid.reviewStarts].some(item => item.courtId === courtId && item.startMinute === startMinute &&
       item.durationMinutes >= durationMinutes);
-    const status = sources.length ? 'BUSY' : grid.available && offered ? 'NO_OVERLAP' : 'UNVERIFIED';
+    const status = sources.length ? 'BUSY' : grid.mode === 'primary' && grid.available && offered ? 'NO_OVERLAP' : 'UNVERIFIED';
     const reason = status !== 'UNVERIFIED' ? undefined :
-      !grid.available || grid.unverifiedCourts.includes(courtId) ? 'UNAVAILABLE' :
-      grid.mode === 'review' ? 'REVIEW' : 'NOT_OFFERED';
-    return { status, sources, checkedAt: grid.checkedAt, reserved: false, reason };
+      !grid.available || !grid.closuresVerified || grid.unverifiedCourts.includes(courtId) ||
+      Date.parse(date + 'T00:00:00+03:00') + startMinute * 60000 <= Date.now() ? 'UNAVAILABLE' :
+      offered ? 'REVIEW' : 'NOT_OFFERED';
+    return { status, sources, checkedAt: grid.checkedAt, reserved: false, reason, closed, offered: !sources.length && offered };
   }
 
   async getDay(
@@ -442,7 +444,9 @@ export class SchedulingService implements OnModuleDestroy {
         last.set(start.courtId, start.startMinute);
       }
     }
-    if (viva) summary.attentionCount += active.filter(i => i.vivaOverlap && !i.issue).length +
+    if (viva) summary.attentionCount += viva.offerConflicts.length +
+      (viva.coverage === 'admin' && !viva.closuresVerified ? 1 : 0) +
+      active.filter(i => i.vivaOverlap && !i.issue).length +
       viva.conflicts.filter(i => i.sources[0] === 'VIVA').length;
     const intervals = [...active, ...(busy ?? [])];
     const stations = this.stationsFor(user);

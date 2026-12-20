@@ -1154,6 +1154,21 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  async scheduleBreaks(dateFrom: string, dateTo: string, signal: AbortSignal): Promise<unknown> {
+    if (![dateFrom, dateTo].every(d => /^\d{4}-\d{2}-\d{2}$/.test(d)) ||
+        Date.parse(dateTo) - Date.parse(dateFrom) !== 86400000) throw new Error('VIVA_SCHEDULE_QUERY');
+    const { config } = await this.getResolvedSettings();
+    if (config.baseUrl !== 'https://api.vivacrm.ru') throw new Error('VIVA_SCHEDULE_ORIGIN');
+    const url = new URL('/api/v1/breaks', config.baseUrl);
+    url.search = new URLSearchParams({ studioId: ZAVIDOVO_STUDIO_ID, dateFrom, dateTo, includeCanceled: 'false' }).toString();
+    const response = await fetch(url, {
+      method: 'GET', signal, redirect: 'error',
+      headers: { Accept: 'application/json', 'User-Agent': SCHEDULE_USER_AGENT,
+        Authorization: 'Bearer ' + await this.requireAccessToken() }
+    }).catch(() => { throw Object.assign(new Error('VIVA_SCHEDULE_NETWORK'), { status: 503 }); });
+    return this.schedulePayload(response);
+  }
+
   // Same read-only timeslot search as LK1. Never attach the staff bearer to the widget.
   async scheduleRentalTimes(date: string, format: keyof typeof ZAVIDOVO_RENTALS, signal: AbortSignal) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || (format !== 'panoramic' && format !== 'single')) {
