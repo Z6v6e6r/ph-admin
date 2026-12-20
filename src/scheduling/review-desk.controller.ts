@@ -1,4 +1,4 @@
-import { Body, Controller, Header, Headers, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, Header, Headers, Param, Post } from '@nestjs/common';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { Permissions } from '../common/rbac/permissions.decorator';
 import { RequestUser } from '../common/rbac/request-user.interface';
@@ -16,6 +16,23 @@ export class ReviewDeskController {
   @Header('Cache-Control', 'private, no-store')
   hold(@CurrentUser() user: RequestUser, @Body() input: unknown, @Headers('idempotency-key') key?: string) {
     return this.service.hold(user, input, key);
+  }
+
+  @Get(':id/card')
+  @CurrentAdminSession()
+  @Permissions('schedule:read', 'schedule:write')
+  @Header('Cache-Control', 'private, no-store')
+  card(@CurrentUser() user: RequestUser, @Param('id') id: string) {
+    return this.service.card(user,id);
+  }
+
+  @Post(':id/card')
+  @CurrentAdminSession()
+  @Permissions('schedule:read', 'schedule:write')
+  @Header('Cache-Control', 'private, no-store')
+  saveCard(@CurrentUser() user: RequestUser, @Param('id') id: string,
+    @Body() input: unknown, @Headers('idempotency-key') key?: string) {
+    return this.service.saveCard(user,id,input,key);
   }
 
   @Post(':id/release')

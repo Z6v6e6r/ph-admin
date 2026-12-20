@@ -4,6 +4,7 @@ import { Interval, overlaps, VivaGrid } from './viva-grid';
 type Source = 'CUP' | 'VIVA' | 'LUNDA';
 type IntervalIssue = Interval & { kind: 'overlap' | 'offer'; sources: Source[] };
 export type ReviewIssue = IntervalIssue |
+  (Interval & {kind:'hold';availability:import('./booking-card').Availability}) |
   { kind: 'unavailable' | 'closures' | 'rentals' | 'stale'; source: Source; courtId?: string } |
   (Interval & { kind: 'roster' | 'payment'; eventId: string });
 
