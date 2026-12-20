@@ -69,6 +69,9 @@ async function main() {
     { courts: ['other'] }, { courtIds: ['other'] }, { allocations: [{}] }, { resources: [{}] }
   ].map(patch => [{ ...closure, ...patch }])]) assert.throws(() => parse(bad), /INCOMPLETE/);
   let breaks: unknown = [];
+  const history = new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10);
+  const historyEve = new Date(Date.parse(history) - 86400000).toISOString().slice(0, 10);
+  const completedRequests: string[] = [];
   let calls = 0;
   const formats: string[] = [];
   let data: unknown = [row];
@@ -100,6 +103,7 @@ async function main() {
       assert.equal(init.redirect, 'error');
       assert.ok(init.signal);
       assert.equal(new Headers(init.headers).get('authorization'), 'Bearer synthetic-only');
+      if (data === 'history') return Response.json([]);
       assert.deepEqual(Object.fromEntries(url.searchParams), {
         studioId: studio.id, dateFrom: previous, dateTo: date, includeCanceled: 'false'
       });
@@ -107,6 +111,8 @@ async function main() {
       return Response.json(breaks);
     }
     if (url.pathname === '/end-user/api/v1/iSkq6G/exercises') {
+      assert.equal(url.searchParams.has('includeCompleted'),false);
+      if (data === 'history') return Response.json([]);
       assert.equal(new Headers(init?.headers).get('authorization'),null);
       assert.equal(url.origin,'https://api.vivacrm.ru');
       if (data === 'missing-overnight' && url.searchParams.get('date') !== date) {
@@ -120,7 +126,19 @@ async function main() {
     assert.equal(init.redirect,'error');
     assert.ok(init.signal);
     assert.equal(url.searchParams.get('includeCanceled'),'true');
+    assert.equal(url.searchParams.get('includeCompleted'),'true');
     assert.equal(url.searchParams.get('size'),'1000');
+    if (data === 'history') {
+      const day = url.searchParams.get('date')!;
+      if (url.searchParams.get('includeCompleted') !== 'true') return Response.json([]);
+      completedRequests.push(day);
+      const game = { ...row, date: day, status:'COMPLETED', canceled:false,
+        type:{ name:'Игра 2 на 2' }, timeFrom:'16:00', timeTo:'17:00' };
+      return Response.json(day === historyEve
+        ? [{ ...game, id:'overnight', timeFrom:'23:30', timeTo:history+'T00:30:00+03:00' }]
+        : [game, { ...game, id:'canceled-game', status:'CANCELED', canceled:true,
+          timeFrom:'17:00', timeTo:'18:00' }]);
+    }
     if (url.searchParams.get('date') !== date) {
       return Response.json([{ ...row, date: url.searchParams.get('date'), timeFrom: '23:30',
         timeTo: date + 'T00:30:00+03:00', id: 'previous' }]);
@@ -135,9 +153,21 @@ async function main() {
     return Response.json(data);
   };
   try {
-    process.env.SCHEDULING_VIVA_ZAVIDOVO = 'primary';
     const make = (db = store) => new SchedulingService(db,
       new ZavidovoSchedule(admin, new VivaRequestGovernorService()));
+    process.env.SCHEDULING_VIVA_ZAVIDOVO = 'review';
+    data = 'history';
+    const historyService = make(new MemorySchedulingStore());
+    const past = await historyService.getDay(user,stationId,history);
+    assert.deepEqual(completedRequests,[historyEve,history]);
+    assert.deepEqual(past.viva?.busy.map(x=>[x.courtId,x.startMinute,x.durationMinutes,x.activity]),
+      [['court-1',0,30,'game'],['court-1',960,60,'game']]);
+    assert.equal(past.summary.occupiedMinutes,60);
+    assert.equal(past.permissions.write,false);
+    assert.deepEqual(past.viva?.reviewStarts,[]);
+    assert.deepEqual(formats,[]);
+    calls = 0;
+    process.env.SCHEDULING_VIVA_ZAVIDOVO = 'primary';
     const service = make();
     const wrong = { ...user, permissionStationScopes: { 'schedule:read': ['Lyubertsy'] } };
     await assert.rejects(service.getDay(wrong,stationId,date),error('SCHEDULE_STATION_FORBIDDEN'));

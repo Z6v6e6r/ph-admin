@@ -1145,7 +1145,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       const url = new URL(path, origin);
       url.search = new URLSearchParams({
         date, studioId: ZAVIDOVO_STUDIO_ID, page: String(page), size: '1000',
-        ...(!publicOnly ? { includeCanceled: 'true' } : {})
+        ...(!publicOnly ? { includeCanceled: 'true', includeCompleted: 'true' } : {})
       }).toString();
       const response = await fetch(url, {
         method: 'GET', signal, redirect: 'error', headers
