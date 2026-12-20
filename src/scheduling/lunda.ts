@@ -84,12 +84,12 @@ function reservation(raw: any): Reservation {
   };
 }
 
-// Partner list boundaries are local wall-clock times. Compare them to the single
-// slot without applying the host timezone, including intervals crossing midnight.
+// Compare the entire span of unordered slots in local wall time, including midnight.
 function sameInterval(row: { begin?: unknown; end?: unknown }, slots: Slot[]) {
-  if (slots.length !== 1) return true;
-  const start = slots[0].begin;
-  const end = new Date(Date.parse(start + 'Z') + slots[0].duration * 60000).toISOString().slice(0,19);
+  if (!slots.length) return false;
+  const start = slots.reduce((min,s) => s.begin < min ? s.begin : min,slots[0].begin);
+  const last = slots.reduce((max,s) => Math.max(max,Date.parse(s.begin + 'Z') + s.duration * 60000),-Infinity);
+  const end = new Date(last).toISOString().slice(0,19);
   const agrees = (value: unknown, expected: string) => value === undefined ||
     (typeof value === 'string' && (value === expected.slice(0,16) || value.replace(/\.0+$/, '') === expected));
   return agrees(row.begin,start) && agrees(row.end,end);
@@ -227,6 +227,11 @@ export class LundaClub {
         if (row.status === 'CANCELLED' || listed.has(row.uid)) this.details.delete(row.uid);
         ensure(!listed.has(row.uid));
         listed.add(row.uid);
+        if (this.station === 'Lyubertsy' && row.status === 'CANCELLED') {
+          const detail = await this.load('uid=' + row.uid);
+          ensure(detail?.cancelled && detail.uid === row.uid && typeof row.updatedAt === 'string' &&
+            row.updatedAt.endsWith('Z') && Number.isFinite(Date.parse(row.updatedAt)) && row.updatedAt === detail.updatedAt);
+        }
         // Only discard a previous-day row in Lyubertsy if the list gives a coherent
         // earlier interval. A stale end alone cannot establish that it is out of scope.
         if (this.station === 'Lyubertsy' && row.status !== 'CANCELLED' &&
@@ -327,9 +332,13 @@ export class LundaClub {
     const review = { state: 'REVIEW' } as const;
     if ((!job.previous && !job.target) || this.mode !== 'mirror' || claim.stationId !== this.station || job.binding !== this.binding || !identifier(externalId)) return review;
     if (this.station === 'Lyubertsy' && job.previous && job.target && !job.sent) return review;
+    const requireCreateUid = this.station === 'Lyubertsy' && !job.previous && !!job.target;
+    let createdUid = requireCreateUid && job.sent ? claim.lundaUid : undefined;
+    // A replay without an acknowledged create identity is not proof of ownership.
+    if (requireCreateUid && (job.sent || job.verifyOnly) && !identifier(createdUid)) return review;
     const read = () => this.load('externalId=' + externalId);
     const owned = (r: Reservation) => r.externalId === externalId && r.technical &&
-      (!job.previous || r.uid === claim.lundaUid);
+      (!job.previous || r.uid === claim.lundaUid) && (!requireCreateUid || r.uid === createdUid);
     // A missing lookup (including HTTP 404) cannot establish successful cancellation.
     const confirmed = (r: Reservation | null) => r && owned(r) && (job.target
       ? !r.cancelled && matches(r, job.target)
@@ -356,10 +365,19 @@ export class LundaClub {
         else if (before) await this.request('bookings/update', {
           uid: before.uid, slots: [job.target], slotsPriceAdjustment: 0
         });
-        else await this.request('bookings/create', {
-          externalId, placeholder: true, slots: [job.target], extraServices: [], payments: []
-        });
+        else {
+          const reply = await this.request('bookings/create', {
+            externalId, placeholder: true, slots: [job.target], extraServices: [], payments: []
+          });
+          if (requireCreateUid) {
+            const created = reservation(reply);
+            if (!created.technical || created.cancelled || created.externalId !== externalId ||
+                !matches(created, job.target)) return review;
+            createdUid = created.uid;
+          }
+        }
       } catch (e) {
+        if (requireCreateUid) return review;
         if (e instanceof LundaError && e.status === 409) {
           const latest = await read();
           return confirmed(latest) ? success(latest) : { state: 'CONFLICT' };
@@ -367,8 +385,10 @@ export class LundaClub {
         if (e instanceof LundaError && [400,401,403].includes(e.status)) return review;
       }
       const after = await read();
-      return confirmed(after) ? success(after) : retry();
-    } catch { return retry(); }
+      if (confirmed(after)) return success(after);
+      if (createdUid) return { ...(after ? review : retry()), uid: createdUid };
+      return retry();
+    } catch { return createdUid ? { ...retry(), uid: createdUid } : retry(); }
   }
 }
 

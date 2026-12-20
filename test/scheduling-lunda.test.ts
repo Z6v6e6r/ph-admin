@@ -251,6 +251,55 @@ async function main() {
     placeholder: false, customer: {}, slots: [sample] as Slot[] });
   const revision = '2027-01-03T08:01:00Z';
   const detail = { ...owned, externalId: active.id, slots:[sample], updatedAt:revision };
+  const newClaim = { ...cancel, id:active.id, lundaUid:undefined,
+    lundaJob:lyubertsy.job(active), lundaSync:'PENDING' as const };
+  for (const result of ['exact','different','lost','missing','conflict','paid','slow','bad-lookup']) {
+    let sends=0;
+    let marks=0;
+    const creating = new LundaClub('mirror','synthetic',new Map(Object.entries(settings.courts)),'Lyubertsy',
+      undefined, async (url,options) => {
+        const path = new URL(String(url)).pathname;
+        if (path === '/v1/courts') return json([{ uid:sample.courtUid, active:true }]);
+        if (path === '/v1/bookings/load') {
+          if (!sends) return new Response(null,{status:result === 'bad-lookup' ? 400 : 404});
+          if (result === 'slow' && sends === 1 && marks === 1) return new Response(null,{status:404});
+          return json(result === 'different' ? { ...detail,uid:'other' } : detail);
+        }
+        assert.equal(path,'/v1/bookings/create');
+        assert.equal(options?.method,'POST');
+        sends++;
+        if (result === 'lost') throw Error('timeout');
+        if (result === 'conflict') return new Response(null,{status:409});
+        return json(result === 'missing' ? {} : result === 'paid' ? { ...detail,status:'PAID' } : detail);
+      });
+    const first = await creating.reconcile(newClaim,async () => { marks++;return true; });
+    assert.equal(first.state === 'SYNCED',result === 'exact',result);
+    assert.equal(sends,result === 'bad-lookup' ? 0 : 1);
+    assert.equal(marks,sends);
+    if (!sends) continue;
+    marks++;
+    let replay = { ...newClaim, lundaUid:first.uid,
+      lundaJob:{ ...newClaim.lundaJob,sent:true,verifyOnly:true } };
+    if (result === 'slow') {
+      const delayedStore = new MemorySchedulingStore();
+      const key = { actorId:'staff', key:'delayed', requestHash:'sample' };
+      await delayedStore.commit({ ...key, write:{kind:'insert',occurrence:{...active,lundaSync:'PENDING'}},
+        event:{id:'created',occurrenceId:active.id,stationId:active.stationId,date,type:'CREATED',actorId:key.actorId,
+          at:revision,summary:'Created',before:null,after:active},
+        job:newClaim.lundaJob, idempotency:{...key,result:active,createdAt:revision} });
+      const lease = await delayedStore.claim(['Lyubertsy'],Date.now());
+      assert.ok(lease && await delayedStore.markSent(lease));
+      await delayedStore.resolveJob(lease,first);
+      const restored = await delayedStore.claim(['Lyubertsy'],Date.now()+120000);
+      assert.ok(restored?.lundaJob.sent);
+      assert.equal(restored.lundaUid,detail.uid);
+      replay = {...replay,lundaUid:restored.lundaUid,lundaJob:{...restored.lundaJob,sent:true,verifyOnly:true}};
+    }
+    const again = await creating.reconcile(replay,async()=>assert.fail('replayed POST'));
+    assert.equal(again.state === 'SYNCED',['exact','slow'].includes(result),result);
+    assert.equal(sends,1);
+  }
+  let loaded:object = detail;
   let listed: object = detail;
   let loads = 0;
   let duplicate = false;
@@ -262,7 +311,7 @@ async function main() {
       if (path === '/v1/bookings') return json({ items:duplicate ? [listed,listed] : [listed], hasNext:false });
       assert.equal(path,'/v1/bookings/load');
       loads++;
-      return json(detail);
+      return json(loaded);
     });
   const readDay = () => reading.day(date,[rememberLunda(active,'late')],0,1440);
   for (const mismatch of [{status:'PAID'},{placeholder:false},{payedSum:30},{externalId:'another'},
@@ -279,6 +328,19 @@ async function main() {
   }
   listed = { ...detail, begin:date+'T10:00', end:date+'T11:00:00.000' };
   assert.ok((await readDay()).verified.has(active.id));
+  listed = { ...detail,status:'CANCELLED' };
+  await assert.rejects(readDay(), /LUNDA_UNAVAILABLE/);
+  await assert.rejects(readDay(), /LUNDA_UNAVAILABLE/);
+  loaded = listed;
+  assert.equal((await readDay()).busy.length,0);
+  loaded = { ...detail, slots:[{ ...sample,begin:date+'T23:30:00' },sample] };
+  listed = { ...detail,begin:date+'T09:00',end:'2027-01-04T00:30' };
+  await assert.rejects(readDay(), /LUNDA_UNAVAILABLE/);
+  listed = { ...detail,begin:date+'T10:00',end:'2027-01-04T00:30' };
+  assert.equal((await readDay()).busy.length,2);
+  listed = { ...detail,begin:date+'T10:00',end:'2027-01-04T01:00' };
+  await assert.rejects(readDay(), /LUNDA_UNAVAILABLE/);
+  listed = loaded = detail;
   duplicate = true;
   await assert.rejects(readDay(), /LUNDA_UNAVAILABLE/);
   const guard = await club.reconcile({ ...replacement, lundaJob: {
