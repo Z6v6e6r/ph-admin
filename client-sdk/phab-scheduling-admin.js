@@ -497,6 +497,11 @@
       }, isError ? 5200 : 3000);
     }
 
+    function lundaLabel(item) {
+      return { PENDING: 'Лунда · ожидаем подтверждение', SYNCED: 'Лунда · корт заблокирован',
+        CONFLICT: 'Лунда · конфликт', REVIEW: 'Лунда · нужна сверка' }[item.lundaSync] || 'Лунда · нет связи с бронью';
+    }
+
     function updateStatusLine() {
       if (state.loading) {
         setStatus('Загружаем расписание…', false);
@@ -508,6 +513,10 @@
       }
       if (!state.lastLoadedAt) {
         setStatus('Готово', false);
+        return;
+      }
+      if (state.lunda && !state.lunda.available) {
+        setStatus('Лунда недоступна · запись приостановлена', true);
         return;
       }
       var seconds = Math.max(0, Math.round((Date.now() - state.lastLoadedAt) / 1000));
@@ -551,21 +560,29 @@
       if (summary.attention.roster) attentionParts.push(summary.attention.roster + ' недобор');
       if (summary.attention.payment) attentionParts.push(summary.attention.payment + ' оплат');
       var fresh = Date.now() - state.lastLoadedAt;
-      var stale = fresh > 60000;
+      var link = state.lunda;
+      var offline = link && !link.available;
+      var stale = fresh > 60000 || offline;
+      section.querySelector('.phab-sch-command [data-sch-action="find-slot"]').disabled = Boolean(offline);
+      var source = link ? '<span role="status" class="phab-sch-kpi is-static' +
+        (!link.available || link.review ? ' is-warning' : '') + '"><strong>ЦУП + Лунда' +
+        (link.mode === 'observe' ? ' · просмотр' : '') + '</strong><span>' +
+        (!link.available ? 'Занятость не проверена' : 'В очереди ' + link.pending + ' · На сверку ' + link.review) +
+        '</span></span>' : '<span class="phab-sch-kpi is-static"><strong>Источник</strong><span>ЦУП · слоты 30 минут · Europe/Moscow</span></span>';
       els.kpis.innerHTML =
         '<button type="button" class="phab-sch-kpi" data-sch-action="scroll-top">' +
-          '<strong>Загрузка ' + summary.loadPercent + '%</strong>' +
+          '<strong>' + (offline ? 'Загрузка ЦУП' : 'Загрузка ' + summary.loadPercent + '%') + '</strong>' +
           '<span>' + occupiedHours + ' из ' + sellableHours + ' корт-часов</span>' +
         '</button>' +
         '<button type="button" class="phab-sch-kpi' + (summary.attentionCount ? ' is-warning' : '') + '" data-sch-action="mode" data-mode="attention">' +
-          '<strong>' + (summary.attentionCount ? '⚠ Требуют внимания ' + summary.attentionCount : 'Проблем нет') + '</strong>' +
+          '<strong>' + (summary.attentionCount ? '⚠ Требуют внимания ' + summary.attentionCount : link ? 'Оплаты и составы' : 'Проблем нет') + '</strong>' +
           '<span>' + (attentionParts.length ? attentionParts.join(' · ') : 'Очередь проблем пуста') + '</span>' +
         '</button>' +
-        '<button type="button" class="phab-sch-kpi" data-sch-action="find-slot">' +
-          '<strong>' + summary.freeWindowCount + ' окон от 60 минут</strong>' +
-          '<span>Событий за день: ' + summary.occurrenceCount + '</span>' +
+        '<button type="button" class="phab-sch-kpi" data-sch-action="find-slot"' + (offline ? ' disabled' : '') + '>' +
+          '<strong>' + (offline ? 'Свободные окна неизвестны' : summary.freeWindowCount + ' окон от 60 минут') + '</strong>' +
+          '<span>' + (link ? 'Событий ЦУП' : 'Событий за день') + ': ' + summary.occurrenceCount + '</span>' +
         '</button>' +
-        '<span class="phab-sch-kpi is-static"><strong>Источник</strong><span>ЦУП · слоты 30 минут · Europe/Moscow</span></span>' +
+        source +
         '<span class="phab-sch-fresh' + (stale ? ' is-stale' : '') + '"><i></i>' +
           (state.error ? 'Ошибка загрузки' : stale ? 'Данные устарели' : 'Данные актуальны') +
         '</span>';
@@ -637,14 +654,14 @@
           var height = Math.max(24, (item.durationMinutes / 60) * hourHeight - 4);
           var meta = typeMeta(item.type);
           var classes = ['phab-sch-event', 'is-' + meta.tone];
-          if (item.issue) classes.push('has-issue');
+          if (item.issue || (item.lundaSync && item.lundaSync !== 'SYNCED')) classes.push('has-issue');
           if (item.id === state.selectedId) classes.push('is-selected');
           if (height < 46) classes.push('is-short');
           html += '<button type="button" class="' + classes.join(' ') + '" data-sch-action="open-event" ' +
             'data-event-id="' + escapeHtml(item.id) + '" style="top:' + top + 'px;height:' + height + 'px" ' +
-            'aria-label="' + escapeHtml(meta.label + ' ' + item.title + ' ' + formatRange(item.startMinute, item.durationMinutes)) + '">' +
+            'aria-label="' + escapeHtml((item.source === 'LUNDA' ? '' : meta.label + ' ') + item.title + ' ' + (item.lundaSync ? lundaLabel(item) + ' ' : '') + formatRange(item.startMinute, item.durationMinutes)) + '">' +
             '<span class="phab-sch-event-time">' + formatRange(item.startMinute, item.durationMinutes) + '</span>' +
-            '<span class="phab-sch-event-title">' + escapeHtml(item.title) + '</span>' +
+            '<span class="phab-sch-event-title">' + escapeHtml((item.lundaSync && item.lundaSync !== 'SYNCED' ? lundaLabel(item) + ' · ' : '') + item.title) + '</span>' +
             (item.meta ? '<span class="phab-sch-event-meta">' + escapeHtml(item.meta) + '</span>' : '') +
             (item.issue ? '<span class="phab-sch-event-issue">⚠ ' + escapeHtml(item.issue) + '</span>' : '') +
           '</button>';
@@ -808,8 +825,16 @@
         var item = occurrenceById(state.drawer.id);
         if (!item) { state.drawer = null; renderDrawer(); return; }
         var meta = typeMeta(item.type);
-        var canWrite = state.permissions && state.permissions.write;
-        var canCancel = state.permissions && state.permissions.cancel;
+        if (item.source === 'LUNDA') {
+          els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><h2>Занято в Лунде</h2>' +
+            '<button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
+            '<p>' + escapeHtml(resourceName(item.courtId) + ' · ' + formatRange(item.startMinute, item.durationMinutes)) +
+            '</p><p>Только просмотр. Управление этой бронью доступно в Лунде.</p>';
+          return;
+        }
+        var ready = !item.lundaSync || (state.lunda && item.lundaSync === 'SYNCED');
+        var canWrite = ready && state.permissions && state.permissions.write;
+        var canCancel = ready && state.permissions && state.permissions.cancel;
         var rows = [
           ['Дата', formatDateLabel(item.date)],
           ['Время', formatRange(item.startMinute, item.durationMinutes)],
@@ -819,6 +844,10 @@
           ['Оплата', paymentLabel(item.paymentStatus)],
           ['Версия', 'v' + item.version]
         ];
+        if (state.lunda || item.lundaSync) rows.push(['Синхронизация', lundaLabel(item)]);
+        if (state.lunda && !item.lundaSync && canWrite) {
+          rows.push(['При сохранении', 'ЦУП запросит блокировку в Лунде']);
+        }
         if (item.capacity !== null && item.capacity !== undefined) {
           rows.push(['Состав', item.participants + ' / ' + item.capacity]);
         }
@@ -842,7 +871,7 @@
           escapeHtml(formatDateLabel(item.date) + ' · ' + formatRange(item.startMinute, item.durationMinutes) + ' · ' + resourceName(item.courtId)) +
           '</p></div><button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
           '<div class="phab-sch-actions">' +
-            '<span class="phab-sch-badge is-good">Подтверждено</span>' +
+            '<span class="phab-sch-badge is-good">' + (state.lunda ? 'Сохранено в ЦУП' : 'Подтверждено') + '</span>' +
             '<span class="phab-sch-badge">' + escapeHtml(meta.label) + '</span>' +
             '<span class="phab-sch-badge' + (item.issueType === 'payment' ? ' is-warn' : item.issue ? ' is-bad' : ' is-good') + '">' +
               escapeHtml(paymentLabel(item.paymentStatus)) + '</span>' +
@@ -865,7 +894,7 @@
             ? '<div class="phab-sch-card"><h3>История изменений</h3><div class="phab-sch-history">' + historyHtml + '</div></div>'
             : '') +
           (!canWrite && !canCancel ? '<div class="phab-sch-card"><h3>Только просмотр</h3>' +
-            '<div class="phab-sch-detail"><span>Доступ</span><strong>Нет прав на изменение расписания</strong></div></div>' : '');
+            '<div class="phab-sch-detail"><span>Доступ</span><strong>' + (state.lunda ? 'Изменение недоступно. Проверьте режим и статус Лунды.' : 'Нет прав на изменение расписания') + '</strong></div></div>' : '');
         return;
       }
       if (state.mode === 'attention') {
@@ -936,6 +965,15 @@
         state.stations = Array.isArray(data.stations) ? data.stations : [];
         state.resources = Array.isArray(data.resources) ? data.resources : [];
         state.occurrences = Array.isArray(data.occurrences) ? data.occurrences : [];
+        state.lunda = data.lunda || null;
+        if (state.lunda) {
+          state.lunda.busy.forEach(function (b) {
+            state.occurrences.push(Object.assign({}, b, {
+              id: 'busy-' + data.stationId + '-' + data.date + '-' + b.courtId + '-' + b.startMinute, date: data.date, source: 'LUNDA',
+              type: 'TECHNICAL_CLOSURE', title: 'Занято в Лунде'
+            }));
+          });
+        }
         state.summary = data.summary || null;
         state.workday = data.workday || state.workday;
         state.permissions = data.permissions || state.permissions;
@@ -1096,7 +1134,7 @@
         clearPending();
         state.saving = false;
         state.drawer = null;
-        showToast('Событие создано');
+        showToast(state.lunda ? 'Событие создано в ЦУП. Ждём Лунду.' : 'Событие создано');
         await loadDay({ silent: true });
       } catch (error) {
         state.saving = false;
@@ -1199,7 +1237,7 @@
         state.saving = false;
         state.drawer = { kind: 'event', id: id };
         state.history = null;
-        showToast('Событие перенесено');
+        showToast(state.lunda ? 'Событие перенесено в ЦУП. Ждём Лунду.' : 'Событие перенесено');
         if (date !== state.date) {
           state.date = date;
           state.selectedId = null;
@@ -1246,7 +1284,7 @@
         state.drawer = null;
         state.selectedId = null;
         state.history = null;
-        showToast('Событие отменено');
+        showToast(state.lunda ? 'Событие отменено в ЦУП. Ждём Лунду.' : 'Событие отменено');
         await loadDay({ silent: true });
       } catch (error) {
         state.saving = false;
@@ -1327,6 +1365,7 @@
           return;
         }
         if (action === 'find-slot') {
+          if (state.lunda && !state.lunda.available) { showToast('Не удалось проверить Лунду', true); return; }
           var windowSlot = findNextFreeWindow();
           if (!windowSlot) { showToast('Свободных окон от 60 минут не найдено', true); return; }
           scrollToMinute(windowSlot.startMinute);

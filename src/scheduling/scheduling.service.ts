@@ -5,12 +5,14 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Logger,
   OnModuleDestroy
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { hasAdminPermission, getStationScopeForPermission } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
-import { SCHEDULING_STORE, ScheduleCommitResult, SchedulingStore } from './scheduling.store';
+import { blocked, configuredClubs, freeOfLocal, unavailable, Block } from './lunda';
+import { MongoSchedulingStore, SCHEDULING_STORE, ScheduleCommitResult, SchedulingStore } from './scheduling.store';
 import {
   SCHEDULE_OCCURRENCE_TYPES,
   SCHEDULE_PAYMENT_STATUSES,
@@ -182,9 +184,71 @@ export class SchedulingService implements OnModuleDestroy {
   private readonly config = readConfig();
   private mutationQueue: Promise<void> = Promise.resolve();
 
-  constructor(@Inject(SCHEDULING_STORE) private readonly store: SchedulingStore) {}
+  private readonly clubs: ReturnType<typeof configuredClubs>;
+  private timer?: NodeJS.Timeout;
+  private running = false;
+  private readonly logger = new Logger('LundaSchedule');
+
+  constructor(@Inject(SCHEDULING_STORE) private readonly store: SchedulingStore) {
+    this.clubs = configuredClubs(process.env, store.governLunda?.bind(store));
+    if (this.clubs.has('Zavidovo')) {
+      if (!this.config.stations.some(item => item.id === 'Zavidovo')) {
+        this.config.stations = [...this.config.stations, { id: 'Zavidovo', name: 'Завидово' }];
+      }
+      this.config.resourcesByStation.Zavidovo ??= [DEFAULT_RESOURCES[0]];
+    }
+    for (const [station, club] of this.clubs) {
+      const resources = this.resourcesFor(station);
+      if (resources.length !== club.courts.size || resources.some(r => !club.courts.has(r.id)) ||
+          new Set(resources.map(r => r.id)).size !== resources.length) {
+        throw new Error('SCHEDULING_LUNDA_COURTS_INVALID');
+      }
+    }
+  }
+
+  onModuleInit() {
+    if (![...this.clubs.values()].some(club => club.mode === 'mirror')) return;
+    if (!(this.store instanceof MongoSchedulingStore)) throw new Error('LUNDA_DURABLE_STORE_REQUIRED');
+    this.timer = setInterval(() => {
+      if (this.running) return;
+      this.running = true;
+      this.processLunda().catch(() => this.logger.error('LUNDA_STORE_UNAVAILABLE'))
+        .finally(() => { this.running = false; });
+    }, 2000);
+    this.timer.unref();
+  }
+
+  async processLunda() {
+    const stations = [...this.clubs].filter(([,club]) => club.mode === 'mirror').map(([id]) => id);
+    if (!stations.length) return;
+    const claim = await this.store.claim(stations, Date.now());
+    if (!claim) return;
+    const result = await this.clubs.get(claim.stationId)!.reconcile(claim, () => this.store.markSent(claim));
+    if (['REVIEW', 'CONFLICT'].includes(result.state) && claim.lundaJob.attempts < 24) {
+      // Keep reconciling delayed responses for two hours without ever repeating the write.
+      result.due = Date.now() + 300000;
+    }
+    await this.store.resolveJob(claim, result);
+    const message = { station: claim.stationId, occurrence: claim.id, version: claim.version,
+      attempt: claim.lundaJob.attempts, status: result.state };
+    if (result.state === 'SYNCED') this.logger.log(message);
+    else this.logger.warn(message);
+  }
+
+  private async checkLunda(input: Block & { date: string; stationId: string }, previous?: ScheduleOccurrence) {
+    const club = this.clubs.get(input.stationId);
+    if (!club && !previous?.lundaSync) return;
+    if (!club || club.mode !== 'mirror' || (previous?.lundaSync && previous.lundaSync !== 'SYNCED')) blocked();
+    const snapshot = await club.day(input.date, previous ? [previous] : [],
+      this.config.workdayStartMinute, this.config.workdayEndMinute).catch(() => { throw unavailable(); });
+    if (snapshot.busy.some(b => b.courtId === input.courtId &&
+      b.startMinute < input.startMinute + input.durationMinutes &&
+      input.startMinute < b.startMinute + b.durationMinutes)) blocked();
+    if (previous?.lundaSync && previous.date === input.date && !snapshot.verified.has(previous.id)) blocked();
+  }
 
   async onModuleDestroy(): Promise<void> {
+    clearInterval(this.timer);
     await this.store.close?.();
   }
 
@@ -272,7 +336,28 @@ export class SchedulingService implements OnModuleDestroy {
         const courtB = resources.findIndex((resource) => resource.id === b.courtId);
         return courtA - courtB || a.startMinute - b.startMinute;
       });
-    const summary = this.buildSummary(date, resources, active);
+    const club = this.clubs.get(stationId);
+    let lunda: ScheduleDayView['lunda'];
+    if (club) {
+      const snapshot = await club.day(date, active, this.config.workdayStartMinute,
+        this.config.workdayEndMinute).catch(() => null);
+      for (const item of active) {
+        if (snapshot && item.lundaSync === 'SYNCED' && !snapshot.verified.has(item.id)) item.lundaSync = 'REVIEW';
+        if (snapshot?.busy.some(b => b.courtId === item.courtId &&
+          b.startMinute < item.startMinute + item.durationMinutes &&
+          item.startMinute < b.startMinute + b.durationMinutes)) item.lundaSync = 'CONFLICT';
+      }
+      lunda = {
+        mode: club.mode, available: Boolean(snapshot),
+        pending: stored.filter(item => item.lundaSync === 'PENDING').length,
+        review: [...active, ...stored.filter(o => o.status === 'CANCELLED' && o.lundaSync)]
+          .filter(o => !o.lundaSync || ['REVIEW','CONFLICT'].includes(o.lundaSync)).length,
+        busy: freeOfLocal(snapshot?.busy ?? [], active)
+      };
+    }
+    const writable = !lunda || (lunda.mode === 'mirror' && lunda.available);
+    const summary = this.buildSummary(date, resources, active, lunda?.busy);
+    if (lunda && !lunda.available) summary.freeWindowCount = 0;
     const stations = this.stationsFor(user);
     if (!stations.some((item) => item.id === stationId)) {
       stations.push({ id: stationId, name: this.stationName(stationId) });
@@ -290,11 +375,12 @@ export class SchedulingService implements OnModuleDestroy {
       },
       resources,
       occurrences: active,
+      ...(lunda ? { lunda } : {}),
       summary,
       permissions: {
         read: this.stationAllowed(user, stationId, 'schedule:read'),
-        write: this.stationAllowed(user, stationId, 'schedule:write'),
-        cancel: this.stationAllowed(user, stationId, 'schedule:cancel')
+        write: writable && this.stationAllowed(user, stationId, 'schedule:write'),
+        cancel: writable && this.stationAllowed(user, stationId, 'schedule:cancel')
       },
       serverTime: new Date().toISOString()
     };
@@ -303,11 +389,16 @@ export class SchedulingService implements OnModuleDestroy {
   private buildSummary(
     date: string,
     resources: ScheduleResource[],
-    occurrences: ScheduleOccurrenceView[]
+    occurrences: ScheduleOccurrenceView[],
+    busy: Block[] = []
   ): ScheduleDaySummary {
     const dayMinutes = Math.max(0, this.config.workdayEndMinute - this.config.workdayStartMinute);
     let closureMinutes = 0;
     let occupiedMinutes = 0;
+    for (const block of busy) {
+      if (block.technical) closureMinutes += block.durationMinutes;
+      else occupiedMinutes += block.durationMinutes;
+    }
     let payment = 0;
     let roster = 0;
     for (const occurrence of occurrences) {
@@ -322,7 +413,7 @@ export class SchedulingService implements OnModuleDestroy {
     const sellableMinutes = Math.max(0, resources.length * dayMinutes - closureMinutes);
     let freeWindowCount = 0;
     for (const resource of resources) {
-      const items = occurrences
+      const items = [...occurrences, ...busy]
         .filter((item) => item.courtId === resource.id)
         .map((item) => [item.startMinute, item.startMinute + item.durationMinutes] as [number, number])
         .sort((a, b) => a[0] - b[0]);
@@ -367,6 +458,8 @@ export class SchedulingService implements OnModuleDestroy {
           message: 'Idempotency-Key уже использован для другой команды'
         });
       }
+      const replay = existing.result as ScheduleOccurrence;
+      this.assertStationPermission(user, replay.stationId, operation.startsWith('cancel:') ? 'schedule:cancel' : 'schedule:write');
       return { replay: existing.result };
     }
     return { hash, key };
@@ -541,15 +634,16 @@ export class SchedulingService implements OnModuleDestroy {
     idempotencyKey?: string
   ): Promise<ScheduleOccurrenceView> {
     if (!user) throw new ForbiddenException({ code: 'SCHEDULE_FORBIDDEN', message: 'Нет доступа к расписанию' });
+    const idem = await this.requireIdempotency(user, idempotencyKey, 'create', input);
+    if ('replay' in idem) return idem.replay as ScheduleOccurrenceView;
+    const stationId = String(input.stationId ?? '').trim();
+    if (!stationId) {
+      throw new BadRequestException({ code: 'SCHEDULE_STATION_REQUIRED', message: 'Выберите станцию' });
+    }
+    this.assertStationPermission(user, stationId, 'schedule:write');
+    const normalized = this.normalizeOccurrence(stationId, input, null);
+    await this.checkLunda(normalized);
     return this.exclusive(async () => {
-      const idem = await this.requireIdempotency(user, idempotencyKey, 'create', input);
-      if ('replay' in idem) return idem.replay as ScheduleOccurrenceView;
-      const stationId = String(input.stationId ?? '').trim();
-      if (!stationId) {
-        throw new BadRequestException({ code: 'SCHEDULE_STATION_REQUIRED', message: 'Выберите станцию' });
-      }
-      this.assertStationPermission(user, stationId, 'schedule:write');
-      const normalized = this.normalizeOccurrence(stationId, input, null);
       return this.store.withDayLocks([stationId + ':' + normalized.date], async () => {
         const existing = await this.store.findIdempotency(user.id, idem.key);
         if (existing) return this.idempotencyReplay(existing, idem.hash) as ScheduleOccurrenceView;
@@ -573,6 +667,8 @@ export class SchedulingService implements OnModuleDestroy {
           createdBy: user.id,
           updatedBy: user.id
         };
+        const job = this.clubs.get(stationId)?.job(occurrence);
+        if (job) occurrence.lundaSync = 'PENDING';
         const view = toView(occurrence);
         const event = this.buildEvent(
           occurrence,
@@ -589,6 +685,7 @@ export class SchedulingService implements OnModuleDestroy {
           requestHash: idem.hash,
           write: { kind: 'insert', occurrence },
           event,
+          job,
           idempotency: this.buildIdempotencyRecord(user.id, idem.key, idem.hash, view, now)
         });
         return this.finishCommit(outcome, idem.hash);
@@ -603,18 +700,24 @@ export class SchedulingService implements OnModuleDestroy {
     idempotencyKey?: string
   ): Promise<ScheduleOccurrenceView> {
     if (!user) throw new ForbiddenException({ code: 'SCHEDULE_FORBIDDEN', message: 'Нет доступа к расписанию' });
-    return this.exclusive(async () => {
-      const idem = await this.requireIdempotency(user, idempotencyKey, 'update:' + id, { id, input });
-      if ('replay' in idem) return idem.replay as ScheduleOccurrenceView;
-      const initial = await this.store.getById(id);
-      if (!initial) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
-      this.assertStationPermission(user, initial.stationId, 'schedule:write');
-      if (initial.status === 'CANCELLED') {
-        throw new ConflictException({ code: 'SCHEDULE_OCCURRENCE_CANCELLED', message: 'Отменённое событие нельзя изменить' });
+    const idem = await this.requireIdempotency(user, idempotencyKey, 'update:' + id, { id, input });
+    if ('replay' in idem) return idem.replay as ScheduleOccurrenceView;
+    const initial = await this.store.getById(id);
+    if (!initial) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
+    this.assertStationPermission(user, initial.stationId, 'schedule:write');
+    if (initial.status === 'CANCELLED') {
+      throw new ConflictException({ code: 'SCHEDULE_OCCURRENCE_CANCELLED', message: 'Отменённое событие нельзя изменить' });
+    }
+    const targetDate = input.date !== undefined ? assertDate(String(input.date)) : initial.date;
+    const lockKeys = [initial.stationId + ':' + initial.date];
+    if (targetDate !== initial.date) lockKeys.push(initial.stationId + ':' + targetDate);
+    if (this.clubs.has(initial.stationId) || initial.lundaSync) {
+      if (input.expectedVersion !== initial.version) {
+        throw new ConflictException({ code: 'SCHEDULE_VERSION_CONFLICT', message: 'Событие уже изменено' });
       }
-      const targetDate = input.date !== undefined ? assertDate(String(input.date)) : initial.date;
-      const lockKeys = [initial.stationId + ':' + initial.date];
-      if (targetDate !== initial.date) lockKeys.push(initial.stationId + ':' + targetDate);
+      await this.checkLunda(this.normalizeOccurrence(initial.stationId, input, initial), initial);
+    }
+    return this.exclusive(async () => {
       return this.store.withDayLocks(lockKeys, async () => {
         const existing = await this.store.findIdempotency(user.id, idem.key);
         if (existing) return this.idempotencyReplay(existing, idem.hash) as ScheduleOccurrenceView;
@@ -654,6 +757,10 @@ export class SchedulingService implements OnModuleDestroy {
           current.startMinute !== next.startMinute ||
           current.durationMinutes !== next.durationMinutes;
         const eventType: ScheduleEventType = moved ? 'MOVED' : 'UPDATED';
+        const job = moved || !current.lundaSync
+          ? this.clubs.get(current.stationId)?.job(next, current.lundaSync ? current : undefined)
+          : undefined;
+        if (job) next.lundaSync = 'PENDING';
         const view = toView(next);
         const event = this.buildEvent(
           next,
@@ -675,6 +782,7 @@ export class SchedulingService implements OnModuleDestroy {
             next
           },
           event,
+          job,
           idempotency: this.buildIdempotencyRecord(user.id, idem.key, idem.hash, view, now)
         });
         return this.finishCommit(outcome, idem.hash);
@@ -721,6 +829,8 @@ export class SchedulingService implements OnModuleDestroy {
           });
           return this.finishCommit(outcome, idem.hash);
         }
+        const club = this.clubs.get(current.stationId);
+        if ((current.lundaSync && !club) || club?.mode === 'observe') blocked();
         const reason = String(input.reason ?? '').trim();
         const next: ScheduleOccurrence = {
           ...current,
@@ -730,6 +840,8 @@ export class SchedulingService implements OnModuleDestroy {
           updatedAt: now,
           updatedBy: user.id
         };
+        const job = current.lundaSync ? club?.job(next, current) : undefined;
+        if (job) next.lundaSync = 'PENDING';
         const view = toView(next);
         const event = this.buildEvent(
           next,
@@ -751,6 +863,7 @@ export class SchedulingService implements OnModuleDestroy {
             next
           },
           event,
+          job,
           idempotency: this.buildIdempotencyRecord(user.id, idem.key, idem.hash, view, now)
         });
         return this.finishCommit(outcome, idem.hash);

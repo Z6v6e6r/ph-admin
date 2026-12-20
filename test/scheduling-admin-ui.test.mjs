@@ -84,3 +84,15 @@ test('UI syntax is valid JavaScript', async () => {
   const { fileURLToPath } = await import('node:url');
   execFileSync(process.execPath, ['--check', fileURLToPath(new URL('../client-sdk/phab-scheduling-admin.js', import.meta.url))]);
 });
+
+test('Lunda occupancy stays read-only and unverified availability cannot suggest free slots', () => {
+  const panelStart = ui.indexOf("if (item.source === 'LUNDA') {");
+  assert.ok(panelStart > 0);
+  const external = ui.slice(panelStart, ui.indexOf('var ready =', panelStart));
+  assert.match(external, /Только просмотр/);
+  assert.match(external, /return;/);
+  assert.doesNotMatch(external, /edit-event|move-event|cancel-event|history-event/);
+  assert.match(ui, /Свободные окна неизвестны/);
+  assert.match(ui, /state\.lunda && !state\.lunda\.available/);
+  assert.doesNotMatch(ui, /X-Api-Key|partner-api\.lundapadel|lundaUid|lundaJob/i);
+});

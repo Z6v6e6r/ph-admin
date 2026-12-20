@@ -43,6 +43,7 @@ export interface ScheduleOccurrence {
   notes: string | null;
   cancellationReason: string | null;
   source: 'CUP';
+  lundaSync?: 'PENDING' | 'SYNCED' | 'CONFLICT' | 'REVIEW';
   version: number;
   createdAt: string;
   updatedAt: string;
@@ -85,6 +86,13 @@ export interface ScheduleDayView {
   summary: ScheduleDaySummary;
   permissions: { read: boolean; write: boolean; cancel: boolean };
   serverTime: string;
+  lunda?: {
+    mode: 'observe' | 'mirror';
+    available: boolean;
+    pending: number;
+    review: number;
+    busy: { technical?: boolean; courtId: string; startMinute: number; durationMinutes: number }[];
+  };
 }
 
 export type ScheduleEventType = 'CREATED' | 'UPDATED' | 'MOVED' | 'CANCELLED';
