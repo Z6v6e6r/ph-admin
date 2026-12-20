@@ -17,6 +17,7 @@ export interface Bridge {
   cert: string;
   key: string;
   signingKey: string;
+  dialogSources?: Array<{ binding: string; sourceId: string; expiresAt: number }>;
   grants: Array<{ userId: string; actions: Command['action'][] }>;
 }
 

@@ -8,6 +8,9 @@ import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import type { AuthService } from '../src/auth/auth.service';
 import type { AuthPersistenceService } from '../src/auth/auth-persistence.service';
 import { bindCustomerBridge, customerBridge, readCustomerReply } from '../src/customers/customer-bridge';
+import { dialogBinding, preserveDialogRoute, withDialogSources } from '../src/customers/customer-dialogs';
+import type { RequestUser } from '../src/common/rbac/request-user.interface';
+import type { StationDialogSummary } from '../src/messenger/messenger.types';
 import { CustomersController } from '../src/customers/customers.controller';
 
 async function main() {
@@ -64,6 +67,29 @@ async function main() {
     await assert.rejects(controller.command(request, 'local', change), ForbiddenException);
     assert.equal(entries.length, 2);
     for (const value of [change.proof, change.commandKey, change.id]) assert.ok(!JSON.stringify(entries).includes(value));
+    const staff: RequestUser = { authSource: 'token', id: 'operator', roles: [], roleIds: ['SUPPORT'], stationIds: ['local'],
+      permissions: ['dialogs:read'], connectorRoutes: ['MAX_BOT'] };
+    const dialog = { threadId: 'demo', clientId: 'fixture', stationId: 'local', connector: 'MAX_BOT',
+      customerSourceId: randomUUID() } as StationDialogSummary;
+    const decorate = async (viewer: RequestUser | undefined = staff, row = dialog) =>
+      (await withDialogSources([row], staff, request, { resolveCustomerStaff: async () => viewer }))[0]?.customerSourceId;
+    assert.equal(await decorate(), undefined);
+    const link = { binding: dialogBinding(config, dialog), sourceId: randomUUID(), expiresAt: Date.now() + 60000 };
+    const indexed = { ...config, grants: [{ userId: staff.id, actions: ['card', 'search'] }], dialogSources: [link] };
+    await writeFile(path, JSON.stringify(indexed));
+    assert.equal(await decorate(), link.sourceId);
+    assert.equal(await decorate({ ...staff, id: 'other' }), undefined);
+    assert.equal(await decorate({ ...staff, authSource: 'headers' }), undefined);
+    assert.equal(await decorate({ ...staff, connectorRoutes: ['TG_BOT'] }), undefined);
+    assert.equal(await decorate(staff, preserveDialogRoute({ ...dialog }, 'EMAIL')), undefined);
+    assert.equal(await decorate(staff, preserveDialogRoute({ ...dialog }, 'MAX_BOT')), link.sourceId);
+    assert.equal(await decorate({ ...staff, permissionStationScopes: { 'dialogs:read': [] } }), undefined);
+    for (const change of [{ clientId: 'other' }, { stationId: 'other' }, { currentStationId: 'other' }, { threadId: 'other' }])
+      assert.equal(await decorate(staff, { ...dialog, ...change }), undefined);
+    await writeFile(path, JSON.stringify({ ...indexed, dialogSources: [link, { ...link, sourceId: randomUUID() }] }));
+    assert.equal(await decorate(), undefined);
+    await writeFile(path, JSON.stringify({ ...indexed, dialogSources: [{ ...link, expiresAt: 1 }] }));
+    assert.equal(await decorate(), undefined);
     await writeFile(path, JSON.stringify({ ...config, grants: [] }));
     assert.equal(await binding.permits(grant), false);
     await chmod(path, 0o644);

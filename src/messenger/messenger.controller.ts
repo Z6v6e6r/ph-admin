@@ -11,9 +11,14 @@ import {
   Patch,
   Post,
   Query,
+  Req,
+  Header,
   UnauthorizedException,
   UseInterceptors
 } from '@nestjs/common';
+import type { Request } from 'express';
+import { AuthService } from '../auth/auth.service';
+import { preserveDialogRoute, withDialogSources } from '../customers/customer-dialogs';
 import { SupportMediaInterceptor } from '../support/support-media.interceptor';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { RequestUser } from '../common/rbac/request-user.interface';
@@ -115,7 +120,8 @@ export class MessengerController {
     private readonly messengerService: MessengerService,
     private readonly supportService: SupportService,
     private readonly vivaAdminService: VivaAdminService,
-    private readonly quickRepliesService: QuickRepliesService
+    private readonly quickRepliesService: QuickRepliesService,
+    private readonly customerAuth?: AuthService
   ) {}
 
   @Get('threads')
@@ -189,6 +195,7 @@ export class MessengerController {
   }
 
   @Get('dialogs')
+  @Header('Cache-Control', 'private, no-store')
   @Permissions('dialogs:read')
   @Roles(
     Role.SUPER_ADMIN,
@@ -200,15 +207,18 @@ export class MessengerController {
   )
   listDialogs(
     @CurrentUser() user?: RequestUser,
-    @Query() query: ListThreadsDto = {}
+    @Query() query: ListThreadsDto = {},
+    @Req() request?: Request
   ): Promise<StationDialogSummary[]> {
     if (!user) {
       throw new UnauthorizedException('User context is missing');
     }
-    return this.listCompatibleDialogs(user, query);
+    return this.listCompatibleDialogs(user, query)
+      .then(rows => withDialogSources(rows, user, request, this.customerAuth));
   }
 
   @Get('dialogs/updates')
+  @Header('Cache-Control', 'private, no-store')
   @Permissions('dialogs:read')
   @Roles(
     Role.SUPER_ADMIN,
@@ -221,7 +231,8 @@ export class MessengerController {
   async listDialogUpdates(
     @CurrentUser() user?: RequestUser,
     @Query() query: ListThreadsDto = {},
-    @Query('updatedSince') updatedSince?: string
+    @Query('updatedSince') updatedSince?: string,
+    @Req() request?: Request
   ): Promise<DialogUpdatesResponse> {
     if (!user) {
       throw new UnauthorizedException('User context is missing');
@@ -240,7 +251,7 @@ export class MessengerController {
           (dialog) => this.resolveDialogUpdateTimestamp(dialog) > updatedSinceTs
         )
       : sourceDialogs;
-    const dialogs = changed.slice(0, limit);
+    const dialogs = await withDialogSources(changed.slice(0, limit), user, request, this.customerAuth);
 
     return {
       serverTime: new Date().toISOString(),
@@ -810,7 +821,7 @@ export class MessengerController {
           stationId: query.stationId
         }, targetCount);
     const mappedSupport = this.sortDialogsByRank(
-      supportDialogs.map((dialog) => this.mapSupportDialogToLegacy(dialog))
+      supportDialogs.map((dialog) => preserveDialogRoute(this.mapSupportDialogToLegacy(dialog), dialog.connector))
     );
     const visibleLegacy = legacy.filter((dialog) => this.shouldIncludeDialogInList(dialog));
     const visibleSupport = mappedSupport.filter((dialog) =>
