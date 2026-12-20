@@ -62,7 +62,7 @@ async function main() {
   globalThis.fetch = async (target, init) => {
     const url = new URL(String(target));
     calls++;
-    assert.equal(new Headers(init?.headers).get('user-agent'),'PadlHub-LK-Schedule/1.0');
+    assert.equal(new Headers(init?.headers).get('user-agent'),'PadlHub/1.0');
     if (url.pathname.endsWith('/timeslots')) {
       assert.equal(url.href,'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/products/master-services/26c3e2b0-0269-4404-9a42-037d5d218a2b/timeslots');
       assert.equal(init?.method,'POST');
