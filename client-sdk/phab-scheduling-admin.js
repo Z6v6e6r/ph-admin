@@ -1306,8 +1306,23 @@
           var stamp = JSON.stringify(command);
           if (stamp !== draft.stamp) { draft.stamp = stamp; draft.confirmKey = randomKey(); }
           message.textContent = 'Проверяем время в Viva и подтверждаем в тестовом реестре…';
-          var result = await apiRequest('/admin/scheduling/holds/simulation',
-            {method:'POST',body:command,idempotencyKey:draft.confirmKey,signal:AbortSignal.timeout(18000)});
+          // The server may already have consumed the hold. Replay only this exact
+          // command, once, while the originating card is still open.
+          var submitConfirmation = function () {
+            return apiRequest('/admin/scheduling/holds/simulation',
+              {method:'POST',body:command,idempotencyKey:draft.confirmKey,signal:AbortSignal.timeout(18000)});
+          };
+          var result;
+          try {
+            result = await submitConfirmation();
+          } catch (error) {
+            if (error.status && [408,502,503,504].indexOf(error.status) < 0) throw error;
+            if (state.drawer !== draft || !form.isConnected) return;
+            message.textContent = 'Ответ не получен. Проверяем результат подтверждения…';
+            await new Promise(function (resolve) { window.setTimeout(resolve,350); });
+            if (state.drawer !== draft || !form.isConnected) return;
+            result = await submitConfirmation();
+          }
           if (state.drawer !== draft) return;
           if (result.mode !== 'SIMULATION' || !result.id || !simLabels[result.status]) throw new Error();
           state.drawer = {kind:'simulation',focusId:result.id,rebuild:true};
