@@ -1,11 +1,13 @@
+import { validAutomation, type AutomationCommand } from './customer-automation';
 import { validTeamCommand, type TeamCommand } from './customer-team';
 import { createHash, KeyObject, randomUUID, sign } from 'node:crypto';
 import type { Request } from 'express';
 import type { AuthService } from '../auth/auth.service';
 
 export type OwnerKind = 'CONTACT' | 'LEVEL' | 'CANCEL' | 'MOVE' | 'RESTORE';
-type SegmentRule = { mode: 'all' | 'any'; conditions: Array<{ type: string; days: number; min: number; exclude: boolean }> };
+type SegmentRule = { mode: 'all' | 'any'; conditions: Array<{ type: string; days: number; min: number; exclude: boolean; group?: number }> };
 export type Command =
+  | AutomationCommand
   | { action: 'analytics' | 'networkAnalytics'; period: 7 | 30 | 90 | 365 | 'ALL' | { from: string; until: string };
       client?: string; group?: string; sites?: string[]; seller?: string; product?: string; channel?: string; platform?: string; appVersion?: string; by?: string; offset?: number }
   | { action: 'segmentPreview'; rule: SegmentRule }
@@ -63,6 +65,13 @@ function validFilters(filters: Record<string, string>): boolean {
 function valid(command: Command): boolean {
   const keys = Object.keys(command).sort().join(',');
   switch (command.action) {
+    case 'automationList':
+    case 'automationPreview':
+    case 'automationSave':
+    case 'automationState':
+    case 'automationRun':
+    case 'automationPauseAll':
+      return validAutomation(command);
     case 'analytics':
     case 'networkAnalytics': {
       const p = command.period;
@@ -85,7 +94,8 @@ function valid(command: Command): boolean {
         Number.isSafeInteger(command.version) && command.version >= 0 && typeof command.archive === 'boolean' &&
         typeof command.name === 'string' && /^[\p{L}][\p{L}\p{N} _-]{0,47}$/u.test(command.name) && command.name.replace(/[^\p{N}]/gu,'').length < 6) &&
         r && Object.keys(r).sort().join() === 'conditions,mode' && ['any','all'].includes(r.mode) && Array.isArray(r.conditions) &&
-        r.conditions.length > 0 && r.conditions.length <= 6 && r.conditions.every(c => c && Object.keys(c).sort().join() === 'days,exclude,min,type' &&
+        r.conditions.length > 0 && r.conditions.length <= 6 && r.conditions.every(c => c && (Object.keys(c).sort().join() === 'days,exclude,min,type' ||
+            (Object.keys(c).sort().join() === 'days,exclude,group,min,type' && Number.isInteger(c.group) && c.group! >= 1 && c.group! <= 3)) &&
           ['VISIT','BOOKING','PAYMENT','REFUND'].includes(c.type) && typeof c.exclude === 'boolean' &&
           Number.isInteger(c.days) && c.days >= 1 && c.days <= 3650 && Number.isInteger(c.min) && c.min >= 1 && c.min <= 10000);
     }

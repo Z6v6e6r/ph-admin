@@ -34,6 +34,22 @@ function local(v: unknown) {
   // Lyubertsy only, fixed Moscow offset. The partner uses club local time without a zone.
   return new Date(canonical + '+03:00').toISOString();
 }
+// Validate a snapshot before sending it to the fixed partner origin.
+export function checkLundaQuery(path: Parameters<Read>[0], query: Record<string, string>) {
+  const keys = Object.keys(query);
+  const exact = (...names: string[]) => keys.length === names.length && names.every(k => keys.includes(k));
+  ensure(keys.every(k => typeof query[k] === 'string' && query[k].length <= 128));
+  if (path === '/v1/bookings/load') {
+    ensure(exact('uid') && identifier.test(query.uid));
+  } else if (path === '/v1/bookings/changes') {
+    ensure(query.limit === '25' && (exact('limit') || exact('limit','cursor')));
+    if (keys.includes('cursor')) utc(query.cursor);
+  } else {
+    ensure(path === '/v1/bookings' && exact('dateFrom','dateTo','limit','offset') && query.limit === '25' &&
+      /^(0|[1-9][0-9]{0,9})$/.test(query.offset) && Number(query.offset) <= 2147483647 &&
+      local(query.dateFrom) < local(query.dateTo));
+  }
+}
 function money(row: Record<string, unknown>, unit: Binding['amountUnit'], ledger: boolean) {
   const unknown = { paidMinor: null, refundedMinor: null, netMinor: null };
   if (!unit || row.currency !== 'RUB') return unknown;

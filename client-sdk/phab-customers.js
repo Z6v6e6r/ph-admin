@@ -522,6 +522,8 @@
 
     if (actions.has('taskQueue') && actions.has('tasks') && actions.has('card'))
       get('.bar').append(button('Очередь команды', () => teamQueue()));
+    const canAutomate = ['automationList','search','card','events','finance','rights','tasks','taskQueue'].every(a => actions.has(a));
+    if (canAutomate) get('.bar').append(button('Автоматизации', () => automations()));
     const canAnalyze = ['analytics','finance','activities','events','lunda','search','card'].every(a => actions.has(a));
     if (canAnalyze) get('.bar').append(button('Аналитика', () => analytics()));
     if (actions.has('diagnostics')) get('.bar').append(button('Диагностика станции', diagnostics));
@@ -1030,6 +1032,226 @@
       return metrics;
     }
 
+    function automations(flash) {
+      if (!canAutomate || destroyed || writing || uncertain || blocked) return;
+      selected = { automations:true };
+      grid.classList.add('show');
+      for (const item of results.querySelectorAll('.person')) item.setAttribute('aria-pressed','false');
+      const heading = node('h2','Автоматизации');
+      heading.tabIndex = -1;
+      const body = node('div',null,'stack work');
+      article.replaceChildren(button('← К списку',back),heading,body);
+      heading.focus();
+      const names = { FAILURE:'Сбой записи', UNFULFILLED:'Деньги без услуги', EXPIRY:'Право заканчивается' };
+      const explanation = {
+        FAILURE:'Разные технические ошибки одной операции → задача по записи. Подтверждённая запись останавливает сценарий.',
+        UNFULFILLED:'Подтверждённая оплата PadlHub без выданной услуги → срочная задача после повторной сверки. Выдача или полный возврат останавливают сценарий.',
+        EXPIRY:'Действующее право перед окончанием → включить в группу. Для включения нужна проверка продления. Продление, заморозка или истечение исключают участника.'
+      };
+      const state = { DRAFT:'Черновик', LIVE:'Активно', PAUSED:'На паузе', ARCHIVED:'В архиве' };
+      const statuses = { PENDING:'В очереди', TASK:'Создана задача', MEMBER:'В группе', LEFT:'Вышел из группы', SKIPPED:'Пропуск', REVIEW:'Нужна сверка', CLOSED:'Задача закрыта' };
+      const why = { ...names, THRESHOLD:'Порог не достигнут', MATCH:'Условия выполнены', INACTIVE:'Право не действует',
+        EXPIRING:'Скоро истекает', EARLY:'До окончания больше дней', DECIDED:'Есть итоговое решение', EXPIRED:'Окончился срок',
+        RESOLVED:'Услуга выдана или отозвана', REFUNDED:'Есть возврат', UNVERIFIED:'Расчёты требуют сверки', PENDING_SERVICE:'Выдача не подтверждена',
+        STALE:'Требуется свежий ответ', DUPLICATE:'Задача уже создана', RENEWED:'Продлено', NO_RENEWAL_DATA:'Нет подтверждения о продлении', ASSIGNEE:'Ответственный недоступен', OTHER_SELLER:'Другой продавец',
+        SUPERSEDED:'Условия изменились', LINK_CHANGED:'Изменилась связь с клиентом' };
+      const edit = actions.has('automationSave') && actions.has('automationPreview');
+      const manage = actions.has('automationState');
+      const launch = manage && ['automationRun','taskAdd','taskMove'].every(k => actions.has(k));
+      const reset = () => automations();
+      const box = () => node('div',null,'line');
+      function commit(input) {
+        const cmd = Object.freeze({ ...input, commandKey:window.crypto.randomUUID() });
+        const attempt = () => {
+          if (!body.isConnected || writing) return;
+          body.replaceChildren(notice('Сохраняем результат…'));
+          run(cmd, result => {
+            const message = cmd.action === 'automationRun'
+              ? 'Новые задания · ' + result.queued + ' · задач создано ' + result.tasks + ' · в группу добавлено ' + result.grouped +
+                ' · отложено ' + result.deferred + ' · остановлено ' + result.stopped + ' · требуют сверки ' + result.review
+              : cmd.action === 'automationPauseAll' ? 'Поставлено на паузу · ' + result.paused :
+                state[result.state] + ' · версия ' + result.version;
+            automations(message);
+          }, reason => {
+            body.replaceChildren(notice(reason === conflict ? 'Версия или состояние изменились. Обновите список.' : 'Нет подтверждения. Повторите с тем же ключом или проверьте журнал.',true));
+            if (reason !== conflict) body.append(button('Повторить запрос',attempt));
+            body.append(button('Сверить',reset));
+          });
+        };
+        attempt();
+      }
+      function confirm(title, description, cmd) {
+        clearPending();
+        const actions = box();
+        actions.append(button('Подтвердить', () => commit(cmd),'primary'), button('Назад',reset));
+        body.replaceChildren(node('h3',title), notice(description), actions);
+        heading.focus();
+      }
+      function describe(s) {
+        const condition = s.kind === 'FAILURE' ? s.threshold + ' сбоя за ' + s.minutes + ' мин.' :
+          s.kind === 'EXPIRY' ? 'За ' + s.days + ' дн. до окончания' : 'Оплата без выдачи';
+        return condition + ' · задержка ' + s.delay + ' мин. · до ' + s.daily + ' действий в день · ' + s.assignee;
+      }
+      function editor(data, existing, template = existing?.spec) {
+        clearPending();
+        const form = node('div',null,'stack');
+        const inputs = node('div',null,'sheet'), options = node('div',null,'sheet');
+        const result = node('div',null,'stack');
+        const controls = box();
+        const field = (title,el,where = inputs) => {
+          const label = node('label',title);
+          el.setAttribute('aria-label',title);
+          label.append(el); where.append(label); return el;
+        };
+        const input = (title,type,value,min,max,where) => {
+          const el = node('input');
+          el.type = type; el.value = String(value); el.placeholder = title;
+          if (min != null) el.min = String(min);
+          if (max != null) el.max = String(max);
+          return field(title,el,where);
+        };
+        const pick = (title,labels,value) => {
+          const el = node('select');
+          for (const [k,v] of Object.entries(labels)) el.add(new Option(v,k));
+          el.value = value; return field(title,el);
+        };
+        const date = t => new Date(t+10800000).toISOString().slice(0,16);
+        const kind = pick('Сценарий',names,template?.kind || 'FAILURE');
+        const name = input('Название правила','text',template?.name || names[kind.value]);
+        name.maxLength = 48;
+        const assignee = pick('Ответственный',Object.fromEntries(data.members.map(m => [m,m])),template?.assignee || data.actor);
+        const daily = input('Действий в сутки','number',template?.daily ?? 10,1,100);
+        const from = input('Начало, МСК','datetime-local',date(template ? Date.parse(template.from) : Date.now()));
+        const until = input('Окончание, МСК','datetime-local',date(template ? Date.parse(template.until) : Date.now()+30*86400000));
+        const summary = notice('');
+        let delay, minutes, threshold, days;
+        function configure(saved) {
+          options.replaceChildren();
+          summary.textContent = explanation[kind.value];
+          const min = kind.value === 'UNFULFILLED' ? 5 : 0;
+          delay = input('Задержка, мин.','number',saved?.delay ?? min,min,1440,options);
+          if (kind.value === 'FAILURE') {
+            threshold = input('Количество ошибок','number',saved?.threshold ?? 3,2,10,options);
+            minutes = input('Окно, мин.','number',saved?.minutes ?? 15,1,60,options);
+          }
+          if (kind.value === 'EXPIRY') days = input('Дней до окончания','number',saved?.days ?? 7,1,60,options);
+        }
+        configure(template);
+        const invalidate = () => {
+          requests.get(result)?.abort(); requests.delete(result); result.replaceChildren();
+        };
+        kind.addEventListener('change', () => {
+          if (Object.values(names).includes(name.value)) name.value = names[kind.value];
+          configure(); invalidate();
+        });
+        form.addEventListener('input',invalidate);
+        form.addEventListener('change',invalidate);
+        const history = node('details');
+        history.append(node('summary','Проверить на прошлую дату'));
+        const historical = input('Момент проверки, МСК','datetime-local','',null,date(Date.now()),history);
+        const parse = el => new Date(el.value+':00+03:00').toISOString();
+        function testRule() {
+          invalidate();
+          const fail = message => result.replaceChildren(notice(message,true));
+          if (!/^[\p{L}][\p{L} _-]{2,47}$/u.test(name.value.trim())) return fail('Нужно служебное название от 3 до 48 знаков. Используйте буквы, пробелы, дефис или подчёркивание.');
+          if (!assignee.value || !from.value || !until.value) return fail('Выберите ответственного и обе даты.');
+          if ([daily,delay,...(kind.value === 'FAILURE' ? [threshold,minutes] : kind.value === 'EXPIRY' ? [days] : [])]
+            .some(el => !el.value || !Number.isInteger(Number(el.value)) || Number(el.value) < Number(el.min) || Number(el.value) > Number(el.max)))
+            return fail('Проверьте числовые поля. Нужны целые значения в допустимых пределах.');
+          const spec = { name:name.value.trim(), kind:kind.value, assignee:assignee.value,
+            from:parse(from), until:parse(until), daily:Number(daily.value), delay:Number(delay.value) };
+          if (spec.until <= spec.from || Date.parse(spec.until)-Date.parse(spec.from) > 366*86400000)
+            return fail('Укажите период до 366 дней с окончанием после начала.');
+          if (spec.kind === 'FAILURE') Object.assign(spec,{threshold:Number(threshold.value),minutes:Number(minutes.value)});
+          if (spec.kind === 'EXPIRY') spec.days = Number(days.value);
+          const cmd = {action:'automationPreview', spec};
+          if (historical.value) {
+            cmd.at = parse(historical);
+            if (Date.parse(cmd.at) > Date.now()) return fail('Для проверки выберите прошедший момент.');
+          }
+          result.append(notice('Проверяем условия без запуска…'));
+          run(cmd, out => {
+            result.replaceChildren(node('h3','Предпросмотр'),sheet(['Подходят',number(out.eligible)],['Исключены',number(out.excluded)],
+              ['Доступно объектов',number(out.objects)],['До применения лимитов',number(out.actions)]),
+              notice('Только подтверждённые связи. Оценка по доступным данным на ' + time(out.at) + '. Новые действия начнутся после публикации.'));
+            if (!out.activeWindow) result.append(notice('Момент проверки вне срока действия. Показаны совпадения условий.',true));
+            if (!out.objects) result.append(notice('Для этого сценария ещё нет данных.'));
+            for (const [code,n] of Object.entries(out.reasons)) result.append(detail(why[code] || 'Нужна проверка',number(n)));
+            if (out.sample.length) result.append(detail('Примеры ID клиентов',out.sample.join(' · ')));
+            if (edit) result.append(button('Сохранить черновик', () => commit({action:'automationSave',rule:existing?.rule || window.crypto.randomUUID(),version:existing?.version || 0,spec}),'primary'));
+          }, () => failure(result,testRule), result);
+        }
+        controls.append(button('Предпросмотр',testRule,'primary'),button('Отмена',reset));
+        form.append(node('h3',existing ? 'Изменить правило · версия ' + existing.version : 'Новое правило'),
+          notice('Станция ' + station + ' · автор ' + data.actor + '. Не указывайте имена и контакты.'),
+          inputs, summary, options, notice('Гости и спорные привязки исключены. Сообщения клиентам отключены.'),history,controls,result);
+        body.replaceChildren(form);heading.focus();
+      }
+      function show(data) {
+        check(Array.isArray(data.items) && Array.isArray(data.log) && Array.isArray(data.members));
+        body.replaceChildren();
+        if (flash) body.append(notice(flash));
+        const commands = box();
+        if (actions.has('automationPreview')) commands.append(button(edit ? 'Новое правило' : 'Проверить условия', () => editor(data),'primary'));
+        commands.append(button('Обновить',reset));
+        if (manage && actions.has('automationPauseAll') && data.items.some(x => x.state === 'LIVE'))
+          commands.append(button('Остановить все', () => confirm('Поставить все правила команды на паузу?', 'Новые действия прекратятся. История и созданные задачи сохранятся.',{action:'automationPauseAll'}),'danger'));
+        body.append(notice('Станция ' + station + ' · только внутренние задачи и группы. Суммы, абонементы и доступ клиентов не изменяются.'),commands);
+        if (!data.items.length) body.append(notice('У команды пока нет правил. Соберите первое и проверьте его на истории.'));
+        for (const row of data.items) {
+          const s = row.spec;
+          check(sourceId(row.rule) && version(row.version) && Object.hasOwn(names,s.kind) && Object.hasOwn(state,row.state));
+          const entry = node('section',null,'group');
+          const line = box(), tools = box(), detailArea = node('div',null,'stack');
+          line.append(node('span',state[row.state],row.state === 'LIVE' ? 'badge' : 'compact'),node('h3',s.name));
+          const cmd = {rule:row.rule,version:row.version};
+          const transition = (text,change) => button(text, () => confirm(text + ' · ' + s.name + ' · версия ' + row.version,
+            describe(s) + '. ' + explanation[s.kind],{...cmd,action:'automationState',change}));
+          if (manage) {
+            if (row.state === 'DRAFT') tools.append(transition('Опубликовать','PUBLISH'));
+            if (row.state === 'PAUSED') tools.append(transition('Возобновить','RESUME'));
+            if (row.state === 'LIVE') tools.append(transition('Приостановить','PAUSE'));
+          }
+          if (launch && row.state === 'LIVE') tools.append(button('Выполнить проверку', () => confirm('Обработать новые события?', 'Могут появиться внутренние задачи или участники группы. ' + describe(s), {...cmd,action:'automationRun'})));
+          if (edit && row.state !== 'LIVE') tools.append(button('Изменить', () => editor(data,row)));
+          if (edit) tools.append(button('Копировать', () => editor(data,null,s)));
+          tools.append(button('Версии и группа', () => {
+            detailArea.replaceChildren(notice('Загружаем историю…'));
+            run({action:'automationList',rule:row.rule}, out => {
+              detailArea.replaceChildren(node('strong','История версий'));
+              for (const v of out.versions) {
+                const item = node('div',null,'compact');
+                item.append(node('strong',state[v.state] + ' · ' + v.version + ' · ' + v.author),node('small',time(v.at) + ' · ' + describe(v.spec)));
+                if (edit && row.state !== 'LIVE' && v.version < row.version) item.append(button('Взять за основу', () => editor(data,row,v.spec)));
+                detailArea.append(item);
+              }
+              if (s.kind === 'EXPIRY') {
+                detailArea.append(node('strong','Участники группы'),notice(out.members.length ? 'Показано ' + out.members.length + (out.more ? ' · есть ещё участники' : '') : 'Нет активных участников.'));
+                for (const m of out.members) if (sourceId(m.source)) detailArea.append(button('Открыть карточку · ' + m.source, () => open(m.source)));
+              }
+            }, () => failure(detailArea,reset),detailArea);
+          }));
+          if (manage) tools.append(transition('В архив','ARCHIVE'));
+          entry.append(line,node('small',names[s.kind] + ' · версия ' + row.version + ' · ' + row.author),
+            node('span',describe(s)),notice(explanation[s.kind]),node('small',time(s.from)+' — '+time(s.until)),tools,detailArea);
+          body.append(entry);
+        }
+        body.append(node('h3','Журнал действий'));
+        if (!data.log.length) body.append(notice('Нет выполненных или ожидающих действий.'));
+        for (const j of data.log) {
+          const entry=node('div',null,'event');
+          entry.append(node('strong',names[j.kind] + ' · ' + statuses[j.status]),node('span',why[j.reason] || 'Сверка'),
+            node('small',time(j.at) + ' · версия ' + j.version));
+          if (j.status === 'PENDING') entry.append(node('small','Срок · ' + time(j.due)));
+          if (j.item) entry.append(node('small','Задача · ' + j.item));
+          body.append(entry);
+        }
+      }
+      body.append(notice('Загружаем правила…'));
+      return run({action:'automationList'},show,() => failure(body,reset));
+    }
+
+
     function analytics(target, client) {
       if (!canAnalyze || blocked || destroyed || writing || uncertain) return;
       if (!target) {
@@ -1200,7 +1422,7 @@
           line.append(node('strong', h.name + ' · версия ' + h.version), node('span', h.day + ' · ' + reasons[h.decision] + ' · ' + causes[h.cause]));
           h.counts.forEach((value,i) => {
             const cond = h.rule.conditions[i];
-            line.append(node('small', (cond.exclude ? 'Исключение · ' : '') + factNames[cond.type] + ' за ' + cond.days + ' дн. · ' +
+            line.append(node('small', (cond.group ? 'Группа ' + ['','А','Б','В'][cond.group] + ' · ' : '') + (cond.exclude ? 'Исключение · ' : '') + factNames[cond.type] + ' за ' + cond.days + ' дн. · ' +
               value.count + ' при пороге ' + cond.min + (value.match == null ? ' · неполные данные' : '')));
           });
           content.append(line);
@@ -1228,9 +1450,11 @@
           days.min = min.min = '1';
           days.max = '3650'; min.max = '10000';
           const field = (label, el) => { const box = node('label',label); box.append(el); return box; };
-          const condition = { row, value: () => ({ type:type.value, days:Number(days.value), min:Number(min.value), exclude:op.value === 'no' }), op };
+          const group = choice('Без группы', { 1:'Группа А', 2:'Группа Б', 3:'Группа В' });
+          group.value = String(value.group || '');
+          const condition = { row, value: () => ({ ...(group.value ? {group:Number(group.value)} : {}), type:type.value, days:Number(days.value), min:Number(min.value), exclude:op.value === 'no' }), op };
           conditions.push(condition);
-          row.append(op, type, field('За дней', days), field('Минимум', min), button('Убрать', () => {
+          row.append(group, op, type, field('За дней', days), field('Минимум', min), button('Убрать', () => {
             invalidate(); row.remove(); conditions.splice(conditions.indexOf(condition),1); feedback.replaceChildren();
           }));
           rules.append(row);
@@ -1268,7 +1492,7 @@
         };
         form.append(node('h3', existing && !copy ? (actions.has('segmentSave') ? 'Изменить сегмент' : 'Проверить условия') + ' · версия ' + existing.version : 'Новый сегмент'),
           notice('Используйте служебное название без имён и контактов. Учитываются завершённые дни станции. Гости без связи исключены.'),
-          name, mode, rules, button('Добавить условие', () => { invalidate(); add(); }), button('Предпросмотр', preview), feedback);
+          name, mode, notice('Если выбраны «Все условия», внутри каждой группы достаточно одного совпадения. При выборе «Любое условие» внутри группы нужны все совпадения.'), rules, button('Добавить условие', () => { invalidate(); add(); }), button('Предпросмотр', preview), feedback);
         for (const condition of existing?.rule.conditions || [undefined]) add(condition);
         const invalidate = () => { requests.get(content)?.abort(); requests.delete(content); feedback.replaceChildren(); };
         rules.addEventListener('input', invalidate);
@@ -1895,6 +2119,7 @@
     function reload() {
       if (uncertain || writing) return;
       if (selected?.teamQueue) return teamQueue();
+      if (selected?.automations) return automations();
       if (selected?.analytics) return analytics();
       if (selected?.diagnostics) return diagnostics();
       if (selected) return open(selected.id, selected.compare, selected.eventId);

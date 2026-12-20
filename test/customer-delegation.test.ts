@@ -69,9 +69,17 @@ async function main() {
   for (const action of ['activities', 'sport', 'rights', 'finance']) await reject(request, { action, id: command.id });
   const reader = { ...binding, permits: async () => true };
   const card = { id: command.id, source: randomUUID() };
+  const rule = randomUUID();
+  const spec = { kind:'FAILURE',name:'Сбой записи',assignee:'TEAM',threshold:3,minutes:15,daily:5,delay:0,
+    from:'2026-03-01T00:00:00.000Z',until:'2026-03-15T00:00:00.000Z' };
+  const draft = { action:'automationSave',rule,version:0,spec,commandKey:randomUUID() };
   const add = { ...card, action: 'noteAdd', body: 'Проверить цену', category: 'PRICE', visibility: 'TEAM',
     pin: null, commandKey: randomUUID(), ref: 'Q-17' };
-  for (const data of [...['activities', 'sport', 'rights', 'finance'].map(action => ({ action, id: command.id, after: 'safe_cursor' })),
+  for (const data of [draft,{action:'automationList'},{action:'automationPreview',spec},
+    {action:'automationState',change:'PUBLISH',rule,version:1,commandKey:randomUUID()},
+    {action:'automationRun',rule,version:2,commandKey:randomUUID()},
+    {action:'automationPauseAll',commandKey:randomUUID()},
+    ...['activities', 'sport', 'rights', 'finance'].map(action => ({ action, id: command.id, after: 'safe_cursor' })),
     { action: 'lunda', id: card.source, userId: null, offset: 0, money: true },
     { action: 'offers', ...card, kind: 'CANCEL' },
     { action: 'requestOwner', ...card, kind: 'CONTACT', plan: randomUUID(), commandKey: randomUUID(), reason: 'CUSTOMER_REQUEST' },
@@ -83,7 +91,11 @@ async function main() {
     { action: 'search', query: '', level: 'C+', activity: 'ACTIVE', channel: 'WIDGET' }, { action: 'diagnostics' }]) {
     await runCustomerOperation(auth, request, reader, data as unknown as typeof command, async (value, check) => assert.equal(await check(value), true));
   }
-  for (const data of [{ action: 'overview', id: command.id, days: 365 }, { action: 'facts', id: command.id, days: 30, station },
+  for (const data of [{...draft,spec:{...spec,sql:'private'}},{...draft,spec:{...spec,kind:'REFUND'}},
+    {...draft,spec:{...spec,recipient:'guest'}},{...draft,spec:{...spec,daily:101}},{...draft,station},
+    {action:'automationState',rule,version:0,change:'PUBLISH',commandKey:randomUUID()},
+    {action:'automationPreview',spec,send:true},{action:'automationRun',rule,version:1},
+    { action: 'overview', id: command.id, days: 365 }, { action: 'facts', id: command.id, days: 30, station },
     { action: 'events', id: command.id, filters: { station } }, { action: 'search', query: '', entitlement: ['X'] },
     { action: 'finance', id: command.id, station }, { action: 'sport', id: command.id, after: '!' },
     { action: 'rights', id: command.id, grant: 'staff' }, { action: 'activities', id: command.id, commandKey: command.id },

@@ -67,6 +67,12 @@ export function bindCustomerBridge(config: Bridge, audit: Binding['audit']): Bin
       if (!current) return false;
       const allowed = (action: Grant) => canRun(current, scope.userId, action);
       const cmd = scope.command;
+      if (cmd.action.startsWith('automation')) {
+        if (!(['automationList','search','card','events','finance','rights','tasks','taskQueue'] as const).every(allowed)) return false;
+        if (cmd.action === 'automationSave' && !allowed('automationPreview')) return false;
+        if (cmd.action === 'automationRun' && (!allowed('automationState') || !allowed('taskAdd') || !allowed('taskMove'))) return false;
+        if (cmd.action === 'automationPauseAll' && !allowed('automationState')) return false;
+      }
       if (cmd.action === 'networkAnalytics' && (!current.analyticsSites || JSON.stringify(current.analyticsSites) !== JSON.stringify(config.analyticsSites))) return false;
       if (cmd.action === 'analytics' || cmd.action === 'networkAnalytics' || cmd.action === 'segmentPreview' || cmd.action === 'segmentSave') {
         if (!(['analytics','card','search','finance','activities','lunda','events'] as const).every(allowed)) return false;

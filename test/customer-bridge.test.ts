@@ -76,6 +76,17 @@ async function main() {
     const policy = async (actions: string[]) => writeFile(path, JSON.stringify({
       ...config, grants: [{ userId: grant.userId, actions: ['search', 'card', ...actions] }]
     }));
+    const launch = { ...grant, action: 'automationRun' as const, command: {
+      action: 'automationRun' as const, version: 1, rule: randomUUID(), commandKey: randomUUID()
+    } };
+    const launchPermissions = ['automationList','events','finance','rights','tasks','taskQueue',
+      'automationState','automationRun','taskAdd','taskMove'];
+    await policy(launchPermissions);
+    assert.equal(await binding.permits(launch), true);
+    for (const removed of launchPermissions) {
+      await policy(launchPermissions.filter(k => k !== removed));
+      assert.equal(await binding.permits(launch), false, removed);
+    }
     const write = { ...grant, action: 'noteAdd' as const, command: { action: 'noteAdd' as const, ref: 'Q-17' } };
     const quote = { ...grant, action: 'rights' as const, command: { action: 'rights' as const, id: randomUUID(), checkEvents: true as const } };
     await policy(['noteAdd', 'rights']);
