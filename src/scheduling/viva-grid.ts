@@ -26,7 +26,8 @@ export function overlaps(a: Interval, b: Interval) {
 // One segment per occupied minute range. CUP cards keep their original extent and identity.
 // Overlaps remain observable even when a Viva exercise is completely hidden under a CUP card.
 export function vivaGrid(resources: ScheduleResource[], local: ScheduleOccurrenceView[], snapshot: ZavidovoSnapshot | null,
-  upcomingDays: string[], primary: boolean, publicOnly: boolean, date: string): VivaGrid {
+  upcomingDays: string[], primary: boolean, publicOnly: boolean, date: string,
+  lunda?: { available: boolean; busy: Interval[] }): VivaGrid {
   const rows = snapshot ? [...snapshot.slots, ...(snapshot.closures ?? [])] : null;
   const grid: VivaGrid = {
     coverage: publicOnly ? 'published' : 'admin',
@@ -34,7 +35,7 @@ export function vivaGrid(resources: ScheduleResource[], local: ScheduleOccurrenc
     available: !!rows, checkedAt: snapshot?.checkedAt ?? null,
     busy: [], conflicts: [], exerciseCount: snapshot?.slots.length ?? 0, rentalStarts: [],
     closuresVerified: Array.isArray(snapshot?.closures), reviewStarts: [], offerConflicts: [],
-    unverifiedCourts: snapshot?.unverifiedCourts ?? []
+    unverifiedCourts: lunda?.available === false ? resources.map(c => c.id) : snapshot?.unverifiedCourts ?? []
   };
   if (!rows) return grid;
   for (const { id: courtId } of resources) {
@@ -69,7 +70,7 @@ export function vivaGrid(resources: ScheduleResource[], local: ScheduleOccurrenc
     const starts = grid.mode === 'primary' ? grid.rentalStarts : grid.reviewStarts;
     const now = Date.now();
     const midnight = Date.parse(date + 'T00:00:00+03:00');
-    const blocked = [...rows, ...local];
+    const blocked = [...rows, ...local, ...(lunda?.busy ?? [])];
     for (const offer of snapshot.offers) {
       if (midnight + offer.startMinute * 60000 <= now || grid.unverifiedCourts.includes(offer.courtId)) continue;
       const firstSlot = { ...offer, durationMinutes: 30 };

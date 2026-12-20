@@ -207,6 +207,9 @@
       '.phab-sch-event.is-tournament{background:#e7dcf9;border-left-color:#5b2b9e;color:#25113d}',
       '.phab-sch-event.is-closure{background:repeating-linear-gradient(135deg,rgba(51,0,32,.07) 0 6px,rgba(255,255,255,.8) 6px 12px);border-left-color:#8a6b12;color:#3a2c04}',
       '.phab-sch-event.is-rental{background:#e2ecff;border-left-color:#3865b5;color:#142444}',
+      '.phab-sch-event.is-lunda{background:#eee9ff;border-left-color:#6b49b8;color:#36216c}',
+      '.phab-sch-event.is-lunda.is-closure{background:repeating-linear-gradient(135deg,#f4f1ff 0 7px,#e6def9 7px 10px)}',
+      '.phab-sch-event.is-paired{right:calc(50% + 1px)}.phab-sch-event.is-paired.is-lunda{left:calc(50% + 1px);right:3px}',
       '.phab-sch-event.is-viva{background:#e2f5ee;border-left-color:#12785a;color:#104736}',
       '.phab-sch-event.is-viva.is-closure{background:repeating-linear-gradient(135deg,#edf0f3 0 7px,#e3e7ec 7px 10px);border-left-color:#667085;color:#344054}',
       '.phab-sch-event.is-viva.is-overlap{background:#fff0eb;border-left-color:#bd4331;color:#852718}',
@@ -539,7 +542,7 @@
         return;
       }
       if (state.lunda && !state.lunda.available) {
-        setStatus('Лунда недоступна · запись приостановлена', true);
+        setStatus(state.viva ? 'Лунда недоступна · сверка неполная' : 'Лунда недоступна · запись приостановлена', true);
         return;
       }
       if (state.viva && state.viva.coverage === 'admin' && !state.viva.closuresVerified) {
@@ -547,7 +550,7 @@
         return;
       }
       var seconds = Math.max(0, Math.round((Date.now() - state.lastLoadedAt) / 1000));
-      setStatus((state.viva && state.viva.coverage === 'published' ? 'Только публичные занятия' : 'Данные актуальны') + ' · ' + seconds + ' сек.', false);
+      setStatus((state.viva && state.viva.coverage === 'published' ? 'Только публичные занятия' : state.viva && state.lunda ? 'Viva + ЦУП + Лунда' : 'Данные актуальны') + ' · ' + seconds + ' сек.', false);
     }
 
     function renderStationOptions() {
@@ -642,15 +645,21 @@
 
     function vivaWarnings() {
       if (!state.viva || state.viva.coverage !== 'admin') return [];
-      if (!state.viva.closuresVerified) return ['Закрытия Viva не подтверждены. Проверьте расписание в кабинете клуба.'];
-      return (state.viva.offerConflicts || []).map(function (item) {
+      var warnings = [];
+      if (state.lunda && !state.lunda.available) warnings.push('Занятость в Лунде не проверена. Предложения аренды скрыты.');
+      if (state.lunda && (state.mode === 'attention' || !state.viva.available)) (state.lunda.intersections || []).forEach(function (item) {
+        warnings.push(resourceName(item.courtId) + ' · ' + formatRange(item.startMinute, item.durationMinutes) +
+          ' · Пересечение с Лундой (' + (item.source === 'VIVA' ? 'Viva' : 'ЦУП') + '). Сверьте обе записи.');
+      });
+      if (!state.viva.closuresVerified) warnings.push('Закрытия Viva не подтверждены. Проверьте расписание в кабинете клуба.');
+      return warnings.concat((state.viva.offerConflicts || []).map(function (item) {
         return resourceName(item.courtId) + ' · ' + formatRange(item.startMinute, item.durationMinutes) +
           ' · Viva предлагает аренду в занятое время. Считаем корт занятым.';
-      });
+      }));
     }
 
     function offerList() {
-      if (!state.viva || state.viva.coverage !== 'admin' || !state.viva.closuresVerified ||
+      if (!state.viva || (state.lunda && !state.lunda.available) || state.viva.coverage !== 'admin' || !state.viva.closuresVerified ||
           !state.viva.available || state.error || Date.now() - state.lastLoadedAt > 60000) return '';
       var midnight = Date.parse(state.date + 'T00:00:00+03:00');
       var starts = (state.viva.mode === 'primary' ? state.viva.rentalStarts : state.viva.reviewStarts) || [];
@@ -690,7 +699,7 @@
       var unknown = state.viva && (!state.viva.available || state.error);
       lastAvailabilityMinute = Math.floor(Date.now() / 60000);
       var showRentals = state.viva && !unknown && state.viva.coverage === 'admin';
-      var verified = showRentals && state.viva.closuresVerified && Date.now() - state.lastLoadedAt <= 60000;
+      var verified = showRentals && (!state.lunda || state.lunda.available) && state.viva.closuresVerified && Date.now() - state.lastLoadedAt <= 60000;
       var starts = verified ? (state.viva.mode === 'primary' ? state.viva.rentalStarts : state.viva.reviewStarts) || [] : [];
       var midnight = Date.parse(state.date + 'T00:00:00+03:00');
       var now = Date.now();
@@ -709,12 +718,13 @@
         var count = (state.viva ? state.occurrences : visible).filter(function (item) { return item.courtId === resource.id; }).length;
         var note = unknown ? 'Нет данных Viva' : count ? count + ' событ.' : state.viva ? 'Нет видимых записей' : 'Свободно';
         if (showRentals) {
-          var closed = state.occurrences.filter(function (item) {
+          var closedUntil = 660;
+          state.occurrences.filter(function (item) {
             return item.courtId === resource.id && item.type === 'TECHNICAL_CLOSURE';
-          }).reduce(function (n, item) {
-            return n + Math.max(0, Math.min(1380, item.startMinute + item.durationMinutes) - Math.max(660, item.startMinute));
-          }, 0);
-          if (closed >= 720) note = 'Закрыт весь день';
+          }).sort(function (a,b) { return a.startMinute - b.startMinute; }).forEach(function (item) {
+            if (item.startMinute <= closedUntil) closedUntil = Math.max(closedUntil, item.startMinute + item.durationMinutes);
+          });
+          if (closedUntil >= 1380) note = 'Закрыт весь день';
           else if (!verified || (state.viva.unverifiedCourts || []).indexOf(resource.id) >= 0) note = 'Аренда не проверена';
           else if (!starts.some(function (s) { return s.courtId === resource.id && hasOffer(resource.id, s.startMinute); })) note = 'Нет окон аренды';
           else if (!count) note = 'Есть предложения Viva';
@@ -757,6 +767,8 @@
           var meta = typeMeta(item.type);
           var classes = ['phab-sch-event', 'is-' + meta.tone];
           if (item.source === 'VIVA') classes.push('is-viva');
+          if (state.viva && item.source === 'LUNDA') classes.push('is-lunda');
+          if (item.paired) classes.push('is-paired');
           if (item.issueType === 'overlap') classes.push('is-overlap');
           if (item.issue || (item.lundaSync && item.lundaSync !== 'SYNCED')) classes.push('has-issue');
           if (item.id === state.selectedId) classes.push('is-selected');
@@ -767,7 +779,7 @@
             '<span class="phab-sch-event-time">' + formatRange(item.startMinute, item.durationMinutes) + '</span>' +
             '<span class="phab-sch-event-title">' + escapeHtml((item.lundaSync && item.lundaSync !== 'SYNCED' ? lundaLabel(item) + ' · ' : '') + item.title) + '</span>' +
             (item.meta ? '<span class="phab-sch-event-meta">' + escapeHtml(item.meta) + '</span>' : '') +
-            (item.issue ? '<span class="phab-sch-event-issue">⚠ ' + escapeHtml(item.issue) + '</span>' : '') +
+            (item.issue ? '<span class="phab-sch-event-issue">⚠ ' + escapeHtml(item.paired ? 'Сверить' : item.issue) + '</span>' : '') +
           '</button>';
         });
         if (showNow) {
@@ -850,9 +862,11 @@
         '<label class="phab-sch-form-field">Начало<select data-sch-field="startMinute">' + times + '</select></label>' +
         '<label class="phab-sch-form-field">Длительность<select data-sch-field="durationMinutes">' +
         durationOptions(draft.minute === 1350 ? 30 : 60) + '</select></label></div>' +
-        '<button type="submit" class="phab-sch-btn is-primary" data-sch-submit>Сверить с Viva</button>' +
+        '<button type="submit" class="phab-sch-btn is-primary" data-sch-submit>' +
+        (state.lunda ? 'Сверить с Viva и Лундой' : 'Сверить с Viva') + '</button>' +
         '<p class="phab-sch-viva-note" role="status" data-check-result></p></form>' +
-        '<p class="phab-sch-viva-note">Проверка не резервирует корт. Бронь и оплату подтверждайте в Viva.</p>';
+        '<p class="phab-sch-viva-note">Проверка не резервирует корт. ' +
+        (state.lunda ? 'Брони в ЦУП, Viva и Лунде не создаются.' : 'Бронь и оплату подтверждайте в Viva.') + '</p>';
     }
 
     async function checkViva(form) {
@@ -870,7 +884,10 @@
         if (state.checkToken !== request || !form.isConnected) return;
         if (reply.status === 'BUSY') {
           result.classList.add('is-error');
-          result.textContent = reply.closed ? 'Техническое закрытие · Viva. Аренда недоступна.' : 'Время занято · ' + reply.sources.map(function (s) { return s === 'CUP' ? 'ЦУП' : 'Viva'; }).join(' и ');
+          var sources = reply.sources.map(function (s) { return s === 'LUNDA' ? 'Лунда' : s === 'CUP' ? 'ЦУП' : 'Viva'; }).join(' и ');
+          result.textContent = !reply.closed ? 'Время занято · ' + sources :
+            sources === 'Viva' ? 'Техническое закрытие · Viva. Аренда недоступна.' :
+              'Время занято · ' + sources + '. Есть техническое закрытие.';
         } else if (reply.status === 'NO_OVERLAP' && reply.reserved === false && reply.checkedAt) {
           result.textContent = 'Пересечений в сетке нет · ' + formatDateTime(reply.checkedAt) + '. Корт не забронирован.';
           window.setTimeout(function () {
@@ -879,9 +896,11 @@
         } else if (reply.status === 'UNVERIFIED' && reply.reason === 'NOT_OFFERED') {
           result.textContent = 'Viva не предлагает аренду на этот интервал. Выберите другое время.';
         } else if (reply.status === 'UNVERIFIED' && reply.reason === 'UNAVAILABLE') {
-          result.textContent = 'Доступность не подтверждена. Проверьте расписание в Viva.';
+          result.textContent = state.lunda ? 'Доступность не подтверждена. Проверьте Viva и Лунду.' :
+            'Доступность не подтверждена. Проверьте расписание в Viva.';
         } else if (reply.status === 'UNVERIFIED' && reply.offered === true && reply.reserved === false && reply.checkedAt) {
-          result.textContent = 'Viva предлагает аренду на весь интервал. Корт не забронирован.';
+          result.textContent = state.lunda ? 'Viva предлагает аренду. Пересечений с Лундой и ЦУП нет. Корт не забронирован.' :
+            'Viva предлагает аренду на весь интервал. Корт не забронирован.';
           window.setTimeout(function () {
             if (request === state.checkToken && form.isConnected) result.textContent = 'Обновите проверку перед записью.';
           }, 15000);
@@ -891,7 +910,8 @@
       } catch (error) {
         if (state.checkToken !== request || !form.isConnected) return;
         result.classList.add('is-error');
-        result.textContent = error && error.status === 400 ? 'Выберите интервал с 11:00 до 23:00.' : 'Проверка не завершена. Уточните занятость в Viva.';
+        result.textContent = error && error.status === 400 ? 'Выберите интервал с 11:00 до 23:00.' :
+          state.lunda ? 'Проверка не завершена. Уточните занятость в Viva и Лунде.' : 'Проверка не завершена. Уточните занятость в Viva.';
       } finally {
         if (form.isConnected) submit.disabled = false;
       }
@@ -1016,10 +1036,10 @@
           return;
         }
         if (item.source === 'LUNDA') {
-          els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><h2>Занято в Лунде</h2>' +
+          els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><h2>' + escapeHtml(item.title) + '</h2>' +
             '<button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
             '<p>' + escapeHtml(resourceName(item.courtId) + ' · ' + formatRange(item.startMinute, item.durationMinutes)) +
-            '</p><p>Только просмотр. Управление этой бронью доступно в Лунде.</p>';
+            '</p>' + (item.issue ? '<p class="phab-sch-viva-note is-error">' + escapeHtml(item.issue) + '</p>' : '') + '<p>Только просмотр. Управление этой бронью доступно в Лунде.</p>';
           return;
         }
         var ready = !item.lundaSync || (state.lunda && item.lundaSync === 'SYNCED');
@@ -1034,7 +1054,7 @@
           ['Оплата', paymentLabel(item.paymentStatus)],
           ['Версия', 'v' + item.version]
         ];
-        if (state.lunda || item.lundaSync) rows.push(['Синхронизация', lundaLabel(item)]);
+        if ((state.lunda && !state.viva) || item.lundaSync) rows.push(['Синхронизация', lundaLabel(item)]);
         if (state.lunda && !item.lundaSync && canWrite) {
           rows.push(['При сохранении', 'ЦУП запросит блокировку в Лунде']);
         }
@@ -1106,15 +1126,20 @@
         return;
       }
       if (state.viva) {
+        var conflicts = state.viva.conflicts.concat(state.lunda && state.lunda.intersections || []);
         els.drawer.innerHTML = '<div><p class="phab-sch-kicker">ЗАВИДОВО · 11:00–23:00 МСК</p><h2>Сверка расписания</h2></div>' +
+          (state.lunda && state.lunda.available && !state.error ? '<p class="phab-sch-viva-note">Лунда · только просмотр. Фиолетовым отмечена занятость в Лунде. Интервалов за день — ' +
+            state.lunda.busy.length + '.</p>' : '') +
           warnings + offerList() + '<p class="phab-sch-viva-note">Зелёные карточки показывают занятия, серые — технические закрытия Viva.</p>' +
           (state.viva.closuresVerified ? '<p class="phab-sch-viva-note">Голубой фон означает предложение аренды на 30 минут, жёлтый — нет предложения. Штриховка означает, что время не проверено. Для более долгой аренды проверьте весь интервал.</p>' : '') +
           (!state.viva.available || state.error ? '<p role="alert" class="phab-sch-viva-note is-error">Нет полной сетки Viva. Пустые интервалы могут быть заняты.</p>' :
-            '<div class="phab-sch-card"><h3>Пересечения · ' + state.viva.conflicts.length + '</h3>' +
-            (state.viva.conflicts.map(function (part) {
+            '<div class="phab-sch-card"><h3>Пересечения · ' + conflicts.length + '</h3>' +
+            (conflicts.map(function (part) {
+              var label = part.source ? (part.source === 'CUP' ? 'ЦУП и Лунда' : 'Viva и Лунда') :
+                (part.sources[0] === 'CUP' ? 'ЦУП и Viva' : 'две записи Viva');
               return '<p class="phab-sch-viva-note is-error">' + escapeHtml(resourceName(part.courtId) + ' · ' +
-                formatRange(part.startMinute, part.durationMinutes) + (part.sources[0] === 'CUP' ? ' · ЦУП и Viva' : ' · две записи Viva')) + '</p>';
-            }).join('') || '<span class="phab-sch-viva-note">Пересечений нет</span>') + '</div>') +
+                formatRange(part.startMinute, part.durationMinutes) + ' · ' + label) + '</p>';
+            }).join('') || (state.lunda && !state.lunda.available ? 'Сверка неполная' : '<span class="phab-sch-viva-note">Пересечений нет</span>')) + '</div>') +
           (state.viva.coverage === 'published' ? '<p class="phab-sch-viva-note is-error">Только публичные занятия Viva. Аренды и закрытия могут отсутствовать.</p>' :
             state.viva.mode === 'review' ? '<p class="phab-sch-viva-note">Режим сверки. Пустое время не подтверждает доступность корта.</p>' : '') +
           (state.viva.upcomingDays.length ? '<div class="phab-sch-card"><h3>Сверить записи ЦУП</h3><div class="phab-sch-actions">' +
@@ -1227,9 +1252,18 @@
         state.lunda = data.lunda || null;
         if (state.lunda) {
           state.lunda.busy.forEach(function (b) {
+            var paired = false;
+            if (state.viva) state.occurrences.forEach(function (item) {
+              if (item.source === 'LUNDA' || item.courtId !== b.courtId ||
+                  item.startMinute >= b.startMinute + b.durationMinutes || b.startMinute >= item.startMinute + item.durationMinutes) return;
+              item.paired = paired = true;
+              item.issue = 'Пересечение с Лундой' + (item.issue ? ' · ' + item.issue : '');
+            });
             state.occurrences.push(Object.assign({}, b, {
               id: 'busy-' + data.stationId + '-' + data.date + '-' + b.courtId + '-' + b.startMinute, date: data.date, source: 'LUNDA',
-              type: 'TECHNICAL_CLOSURE', title: 'Занято в Лунде'
+              type: b.technical || !state.viva ? 'TECHNICAL_CLOSURE' : 'COURT_RENTAL',
+              title: !state.viva ? 'Занято в Лунде' : b.technical ? 'Лунда · Техническое закрытие' : 'Лунда · Бронь',
+              paired: paired, issue: paired ? 'Пересечение с другой записью' : null
             }));
           });
         }

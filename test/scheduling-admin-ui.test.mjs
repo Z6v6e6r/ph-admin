@@ -122,3 +122,9 @@ test('review distinguishes closures, partial coverage and non-binding offers', (
   assert.doesNotMatch(ui, /if \(!state\.viva \|\| !state\.loaded \|\| state\.loading\) return;/);
   assert.doesNotMatch(ui, /\.createdBy|\.linkedExerciseId|\.cancellationReason/);
 });
+
+test('joint review keeps both external cards and identifies Lunda in the check result', () => {
+  for (const text of ['Viva + ЦУП + Лунда', 'Лунда · Техническое закрытие', 'Лунда · Бронь',
+    'Пересечение с Лундой', 'Занятость в Лунде не проверена', 'is-paired.is-lunda',
+    "s === 'LUNDA' ? 'Лунда'", '(!state.lunda || state.lunda.available)']) assert.ok(ui.includes(text), text);
+});

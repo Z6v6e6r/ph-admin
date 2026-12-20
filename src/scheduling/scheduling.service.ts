@@ -206,7 +206,10 @@ export class SchedulingService implements OnModuleDestroy {
     this.vivaPublic = mode === 'public';
     this.clubs = configuredClubs(process.env, store.governLunda?.bind(store));
     if (this.vivaPilot) {
-      if (this.clubs.has('Zavidovo')) throw new Error('SCHEDULE_ZAVIDOVO_MULTIPLE_OWNERS');
+      const club = this.clubs.get('Zavidovo');
+      if (club && (mode !== 'review' || club.mode !== 'observe')) {
+        throw new Error('SCHEDULE_ZAVIDOVO_MULTIPLE_OWNERS');
+      }
       this.config.resourcesByStation.Zavidovo = zavidovoCourts;
     }
     if (this.vivaPilot || this.clubs.has('Zavidovo')) {
@@ -372,7 +375,10 @@ export class SchedulingService implements OnModuleDestroy {
     const sources: string[] = [];
     if (result.occurrences.some(item => overlaps(item, interval))) sources.push('CUP');
     if ([...grid.busy, ...grid.conflicts].some(item => overlaps(item, interval))) sources.push('VIVA');
-    const closed = grid.busy.some(item => item.kind === 'closure' && overlaps(item, interval));
+    const remote = result.lunda?.busy.filter(item => overlaps(item, interval)) ?? [];
+    if (remote.length) sources.push('LUNDA');
+    const closed = remote.some(item => item.technical) ||
+      grid.busy.some(item => item.kind === 'closure' && overlaps(item, interval));
     const offered = [...grid.rentalStarts, ...grid.reviewStarts].some(item => item.courtId === courtId && item.startMinute === startMinute &&
       item.durationMinutes >= durationMinutes);
     const status = sources.length ? 'BUSY' : grid.mode === 'primary' && grid.available && offered ? 'NO_OVERLAP' : 'UNVERIFIED';
@@ -393,11 +399,17 @@ export class SchedulingService implements OnModuleDestroy {
     const date = assertDate(dateInput || moscowDateString());
     const resources = this.resourcesFor(stationId);
     const pilot = this.vivaPilot && stationId === 'Zavidovo';
-    const [stored, upcomingDays, external] = await Promise.all([
+    const club = this.clubs.get(stationId);
+    // Compare independent snapshots. Never infer ownership from a matching time or externalId.
+    const [stored, upcomingDays, external, observed] = await Promise.all([
       this.store.listByDay(stationId, date),
       pilot ? this.store.upcomingDays(stationId, moscowDateString()) : [],
       pilot && this.viva ? this.viva.day(date, user!.id, fresh, this.vivaPublic).catch(() => {
         this.logger.warn('VIVA_SCHEDULE_UNAVAILABLE');
+        return null;
+      }) : null,
+      pilot && club ? club.day(date, [], 0, 1440, { fresh }).catch(() => {
+        this.logger.warn('LUNDA_SCHEDULE_UNAVAILABLE');
         return null;
       }) : null
     ]);
@@ -409,9 +421,22 @@ export class SchedulingService implements OnModuleDestroy {
         const courtB = resources.findIndex((resource) => resource.id === b.courtId);
         return courtA - courtB || a.startMinute - b.startMinute;
       });
-    const club = this.clubs.get(stationId);
     let lunda: ScheduleDayView['lunda'];
-    if (club) {
+    if (pilot && club) {
+      const busy = observed?.busy ?? [];
+      const intersections: NonNullable<ScheduleDayView['lunda']>['intersections'] = [];
+      for (const [source, items] of [
+        ['CUP', active], ['VIVA', [...(external?.slots ?? []), ...(external?.closures ?? [])]]
+      ] as const) {
+        for (const block of busy) for (const item of items) {
+          if (!overlaps(block, item)) continue;
+          const startMinute = Math.max(block.startMinute, item.startMinute);
+          const end = Math.min(block.startMinute + block.durationMinutes, item.startMinute + item.durationMinutes);
+          intersections.push({ source, courtId: block.courtId, startMinute, durationMinutes: end - startMinute });
+        }
+      }
+      lunda = { mode: 'observe', available: !!observed, pending: 0, review: intersections.length, busy, intersections };
+    } else if (club) {
       const snapshot = await club.day(date, active, this.config.workdayStartMinute,
         this.config.workdayEndMinute).catch(() => null);
       for (const item of active) {
@@ -428,9 +453,13 @@ export class SchedulingService implements OnModuleDestroy {
         busy: freeOfLocal(snapshot?.busy ?? [], active)
       };
     }
-    const viva = pilot ? vivaGrid(resources, active, external, upcomingDays, this.vivaPrimary, this.vivaPublic, date) : undefined;
+    const viva = pilot ? vivaGrid(resources, active, external, upcomingDays, this.vivaPrimary, this.vivaPublic, date, lunda) : undefined;
     const writable = !pilot && (!lunda || (lunda.mode === 'mirror' && lunda.available));
     const busy = viva ? viva.busy.map(item => ({ ...item, technical: item.kind === 'closure' })) : lunda?.busy;
+    if (viva && lunda && busy) {
+      // Only the summary needs disjoint minutes. Keep both full cards for inspection and checks.
+      busy.push(...freeOfLocal(lunda.busy, [...active, ...busy]));
+    }
     const start = pilot ? 660 : this.config.workdayStartMinute;
     const end = pilot ? 1380 : this.config.workdayEndMinute;
     const summary = this.buildSummary(date, resources, active, busy, start, end);
@@ -444,6 +473,7 @@ export class SchedulingService implements OnModuleDestroy {
         last.set(start.courtId, start.startMinute);
       }
     }
+    if (viva && lunda) summary.attentionCount += lunda.review + (lunda.available ? 0 : 1);
     if (viva) summary.attentionCount += viva.offerConflicts.length +
       (viva.coverage === 'admin' && !viva.closuresVerified ? 1 : 0) +
       active.filter(i => i.vivaOverlap && !i.issue).length +

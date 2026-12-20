@@ -91,6 +91,7 @@ export interface ScheduleDayView {
   lunda?: {
     mode: 'observe' | 'mirror';
     available: boolean;
+    intersections?: (import('./viva-grid').Interval & { source: 'CUP' | 'VIVA' })[];
     pending: number;
     review: number;
     busy: { technical?: boolean; courtId: string; startMinute: number; durationMinutes: number }[];
