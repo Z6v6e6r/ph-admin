@@ -1,0 +1,354 @@
+import { createHmac, randomUUID } from 'node:crypto';
+import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
+import type { ScheduleOccurrence } from './scheduling.types';
+
+export type Slot = { courtUid: string; begin: string; duration: number };
+export type LundaJob = {
+  binding: string;
+  previous?: Slot;
+  target?: Slot;
+  attempts: number;
+  due: number;
+  sent?: boolean;
+  lease?: string;
+  verifyOnly?: boolean;
+};
+export type Claim = {
+  id: string;
+  stationId: string;
+  version: number;
+  lundaJob: LundaJob;
+  lundaSync: 'PENDING' | 'REVIEW' | 'CONFLICT';
+  lundaUid?: string;
+};
+export type Resolution = {
+  state: 'SYNCED' | 'CONFLICT' | 'REVIEW' | 'PENDING';
+  uid?: string;
+  due?: number;
+};
+export type Block = { technical?: boolean; courtId: string; startMinute: number; durationMinutes: number };
+type Reservation = {
+  uid: string;
+  externalId?: string;
+  technical: boolean;
+  cancelled: boolean;
+  slots: Slot[];
+};
+
+export class LundaError extends Error {
+  constructor(readonly status = 0) { super('LUNDA_UNAVAILABLE'); }
+}
+
+function ensure(condition: unknown): asserts condition {
+  if (!condition) throw new LundaError();
+}
+
+function identifier(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
+}
+
+function slot(raw: any): Slot {
+  ensure(identifier(raw?.courtUid) && typeof raw.begin === 'string' &&
+    /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):(?:00|30)(?::00(?:\.0+)?)?$/.test(raw.begin) &&
+    Number.isInteger(raw.duration) && raw.duration > 0 && raw.duration <= 1440 && raw.duration % 30 === 0);
+  const begin = raw.begin.slice(0, 16) + ':00';
+  const instant = Date.parse(begin + 'Z');
+  ensure(Number.isFinite(instant) && new Date(instant).toISOString().startsWith(begin));
+  return { courtUid: raw.courtUid, begin, duration: raw.duration };
+}
+
+function reservation(raw: any): Reservation {
+  ensure(identifier(raw?.uid) && ['NOT_PAID','PAID','DEPOSIT','OVERPAYMENT','CANCELLED'].includes(raw.status));
+  const cancelled = raw.status === 'CANCELLED';
+  ensure(cancelled || (Array.isArray(raw.slots) && raw.slots.length));
+  return {
+    uid: raw.uid,
+    externalId: typeof raw.externalId === 'string' ? raw.externalId : undefined,
+    technical: raw.placeholder === true && raw.customer == null && !raw.forSplitGame &&
+      !raw.cancellation && (raw.payedSum ?? 0) === 0 &&
+      [raw.payments, raw.extraServices].every(x => x == null || (Array.isArray(x) && !x.length)),
+    cancelled, slots: cancelled ? [] : raw.slots.map(slot)
+  };
+}
+
+function matches(item: Reservation, expected?: Slot) {
+  const actual = item.slots[0];
+  return expected && item.slots.length === 1 && actual.begin === expected.begin &&
+    actual.courtUid === expected.courtUid && actual.duration === expected.duration;
+}
+
+export function unavailable() {
+  return new ServiceUnavailableException({
+    code: 'LUNDA_UNAVAILABLE', message: 'Не удалось проверить Лунду. Обновите расписание перед записью.'
+  });
+}
+
+export function blocked(): never {
+  throw new ConflictException({
+    code: 'LUNDA_CONFLICT', message: 'Корт занят или нужна сверка с Лундой. Обновите расписание.'
+  });
+}
+
+const base = 'https://partner-api.lundapadel.app/v1/';
+type Governor = (station: string, pauseUntil?: number) => Promise<void>;
+
+async function boundedJson(response: Response, maxBytes: number) {
+  const reader = response.body?.getReader();
+  ensure(reader);
+  try {
+    ensure(response.headers.get('content-type')?.toLowerCase().includes('application/json'));
+    ensure(Number(response.headers.get('content-length') ?? 0) <= maxBytes);
+    let total = 0;
+    const chunks: Uint8Array[] = [];
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      total += chunk.value.length;
+      ensure(total <= maxBytes);
+      chunks.push(chunk.value);
+    }
+  } finally { await reader.cancel().catch(() => undefined); }
+}
+
+// One client per club. Never forward provider payloads, errors, or identifiers to the browser.
+export class LundaClub {
+  private readonly binding: string;
+  private next = 0;
+  private pauseUntil = 0;
+  private failures = 0;
+  private readonly details = new Map<string, { revision: string; item: Reservation; until: number }>();
+  private readonly reads = new Map<string, Promise<Reservation[]>>();
+
+  constructor(
+    readonly mode: 'observe' | 'mirror',
+    private readonly key: string,
+    readonly courts: Map<string, string>,
+    private readonly station: string,
+    private readonly govern?: Governor,
+    private readonly transport: typeof fetch = fetch
+  ) {
+    this.binding = createHmac('sha256', key).update(JSON.stringify([station, base, [...courts].sort()])).digest('hex');
+  }
+
+  private async request(path: string, parameters?: object): Promise<any> {
+    const now = Date.now();
+    const start = Math.max(now, this.next);
+    if (this.pauseUntil > now || start - now > 1500) throw new LundaError();
+    this.next = start + 125;
+    if (start > now) await new Promise(resolve => setTimeout(resolve, start - now));
+    if (Date.now() < this.pauseUntil) throw new LundaError();
+    await this.govern?.(this.station);
+    try {
+      const response = await this.transport(base + path, {
+        method: parameters ? 'POST' : 'GET',
+        headers: { 'X-Api-Key': this.key, 'X-Correlation-ID': randomUUID(), 'Content-Type': 'application/json' },
+        body: parameters ? JSON.stringify({ parameters }) : undefined,
+        signal: AbortSignal.timeout(3500), redirect: 'error'
+      });
+      if (!response.ok) {
+        if (response.status === 429) {
+          const value = response.headers.get('retry-after') || '60';
+          const wait = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+          this.pauseUntil = Date.now() + Math.max(1000, Number.isFinite(wait) ? wait : 60000);
+          await this.govern?.(this.station, this.pauseUntil);
+        }
+        await response.body?.cancel();
+        throw new LundaError(response.status);
+      }
+      const payload = await boundedJson(response, path === 'courts' ? 1048576 : 262144);
+      ensure(payload && !payload.errorType);
+      this.failures = 0;
+      return 'result' in payload ? payload.result : payload;
+    } catch (error) {
+      const safe = error instanceof LundaError ? error : new LundaError();
+      if (![404,409,400].includes(safe.status) && ++this.failures >= 3) {
+        this.pauseUntil = Math.max(this.pauseUntil, Date.now() + 30000);
+      }
+      throw safe;
+    }
+  }
+
+  private async verifyCourts() {
+    const list = await this.request('courts');
+    ensure(Array.isArray(list));
+    for (const uid of this.courts.values()) ensure(list.some(c => c?.uid === uid && c.active === true));
+  }
+
+  private async load(query: string) {
+    try {
+      return reservation(await this.request('bookings/load?' + query));
+    } catch (e) {
+      if (e instanceof LundaError && e.status === 404) return null;
+      throw e;
+    }
+  }
+
+  private async fetchDay(date: string): Promise<Reservation[]> {
+    const deadline = Date.now() + 22000;
+    await this.verifyCourts();
+    const day = Date.parse(date + 'T00:00:00Z');
+    // Include the previous operational day for slots crossing midnight.
+    const from = new Date(day - 86400000).toISOString().slice(0,19);
+    const to = new Date(day + 86400000).toISOString().slice(0,19);
+    const found = new Map<string, Reservation>();
+    for (let offset = 0; offset < 1000;) {
+      ensure(Date.now() < deadline);
+      const query = new URLSearchParams({ dateFrom: from, dateTo: to, offset: String(offset), limit: '100' });
+      const page = await this.request('bookings?' + query);
+      ensure(Array.isArray(page?.items) && typeof page.hasNext === 'boolean' && page.items.length <= 100);
+      for (const row of page.items) {
+        ensure(identifier(row?.uid) && Date.now() < deadline);
+        if (row.status === 'CANCELLED' || found.has(row.uid)) continue;
+        if (typeof row.end === 'string' && /^\d{4}-\d\d-\d\dT/.test(row.end) && row.end.slice(0,10) < date) continue;
+        const cached = this.details.get(row.uid);
+        const item = cached && cached.revision === row.updatedAt && cached.until > Date.now()
+          ? cached.item : await this.load('uid=' + row.uid);
+        ensure(item && item.uid === row.uid);
+        if (!item.cancelled) {
+          found.set(item.uid, item);
+          if (typeof row.updatedAt === 'string' && row.updatedAt && cached?.item !== item) {
+            if (this.details.size >= 500) this.details.delete(this.details.keys().next().value!);
+            this.details.set(row.uid, { revision: row.updatedAt, item, until: Date.now() + 60000 });
+          }
+        }
+      }
+      if (!page.hasNext) return [...found.values()];
+      ensure(page.items.length);
+      offset += page.items.length;
+    }
+    throw new LundaError();
+  }
+
+  private target(item: ScheduleOccurrence): Slot {
+    const courtUid = this.courts.get(item.courtId);
+    ensure(courtUid);
+    const minute = item.startMinute;
+    const time = [Math.floor(minute / 60), minute % 60].map(n => String(n).padStart(2, '0')).join(':');
+    return slot({ courtUid, begin: item.date + 'T' + time + ':00', duration: item.durationMinutes });
+  }
+
+  async day(date: string, local: ScheduleOccurrence[], start: number, end: number) {
+    const read = this.reads.get(date) ?? this.fetchDay(date).finally(() => this.reads.delete(date));
+    this.reads.set(date, read);
+    const reservations = await read;
+    const busy: Block[] = [];
+    const verified = new Set<string>();
+    for (const item of reservations) {
+      const own = local.find(o => o.lundaSync && o.status === 'CONFIRMED' && o.id === item.externalId);
+      if (own && item.technical && matches(item, this.target(own))) {
+        verified.add(own.id);
+        continue;
+      }
+      for (const s of item.slots) {
+        const courtId = [...this.courts].find(([,uid]) => uid === s.courtUid)?.[0];
+        if (!courtId) continue;
+        const minute = (Date.parse(s.begin + 'Z') - Date.parse(date + 'T00:00:00Z')) / 60000;
+        const left = Math.max(start, minute);
+        const right = Math.min(end, minute + s.duration);
+        if (right > left) busy.push({ courtId, startMinute: left, durationMinutes: right - left, technical: item.technical });
+      }
+    }
+    return { busy, verified };
+  }
+
+  job(next: ScheduleOccurrence, previous?: ScheduleOccurrence): LundaJob {
+    if (this.mode !== 'mirror' || (previous && previous.lundaSync !== 'SYNCED')) blocked();
+    return {
+      binding: this.binding, attempts: 0, due: Date.now(),
+      ...(previous ? { previous: this.target(previous) } : {}),
+      ...(next.status === 'CONFIRMED' ? { target: this.target(next) } : {})
+    };
+  }
+
+  // Persist dispatch before POST. Expired claims and uncertain responses may only read back.
+  async reconcile(claim: Claim, markSent: () => Promise<boolean>): Promise<Resolution> {
+    const job = claim.lundaJob;
+    const externalId = claim.id;
+    const review = { state: 'REVIEW' } as const;
+    if ((!job.previous && !job.target) || this.mode !== 'mirror' || claim.stationId !== this.station || job.binding !== this.binding || !identifier(externalId)) return review;
+    const read = () => this.load('externalId=' + externalId);
+    const owned = (r: Reservation) => r.externalId === externalId && r.technical && !r.cancelled &&
+      (!job.previous || r.uid === claim.lundaUid);
+    const confirmed = (r: Reservation | null) => job.target
+      ? r && owned(r) && matches(r, job.target)
+      : r === null;
+    const success = (r: Reservation | null): Resolution => ({ state: 'SYNCED', uid: r?.uid });
+    const retry = (): Resolution => job.verifyOnly || job.attempts >= 5 ? review : {
+      state: 'PENDING', due: Math.max(this.pauseUntil, Date.now() + 2000 * (2 ** job.attempts))
+    };
+    try {
+      await this.verifyCourts();
+      const before = await read();
+      if (!job.previous && !job.sent && before) return review;
+      if (confirmed(before)) return success(before);
+      if (job.verifyOnly) return { state: claim.lundaSync === 'CONFLICT' ? 'CONFLICT' : 'REVIEW' };
+      if (job.sent) return retry();
+      if (job.previous ? !before || !owned(before) || !matches(before, job.previous) : before) return review;
+      if (!await markSent()) return review;
+      this.details.clear();
+      try {
+        if (!job.target) await this.request('bookings/cancel', { uid: before!.uid });
+        else if (before) await this.request('bookings/update', {
+          uid: before.uid, slots: [job.target], slotsPriceAdjustment: 0
+        });
+        else await this.request('bookings/create', {
+          externalId, placeholder: true, slots: [job.target], extraServices: [], payments: []
+        });
+      } catch (e) {
+        if (e instanceof LundaError && e.status === 409) {
+          const latest = await read();
+          return confirmed(latest) ? success(latest) : { state: 'CONFLICT' };
+        }
+        if (e instanceof LundaError && [400,401,403].includes(e.status)) return review;
+      }
+      const after = await read();
+      return confirmed(after) ? success(after) : retry();
+    } catch { return retry(); }
+  }
+}
+
+export function configuredClubs(env = process.env, govern?: Governor) {
+  const clubs = new Map<string, LundaClub>();
+  const keys = new Set<string>();
+  const raw = env.SCHEDULING_LUNDA_JSON;
+  if (!raw?.trim()) return clubs;
+  try {
+    const config = JSON.parse(raw);
+    ensure(config && typeof config === 'object' && !Array.isArray(config));
+    for (const [station, value] of Object.entries<any>(config)) {
+      ensure(['Zavidovo', 'Lyubertsy'].includes(station) && ['observe','mirror'].includes(value.mode));
+      const key = env['SCHEDULING_LUNDA_KEY_' + station.toUpperCase()]?.trim();
+      ensure(key && !keys.has(key));
+      keys.add(key);
+      const courts = new Map<string,string>(Object.entries(value.courts));
+      ensure(courts.size && new Set(courts.values()).size === courts.size && !Array.isArray(value.courts));
+      for (const [id, uid] of courts) ensure(identifier(id) && identifier(uid));
+      clubs.set(station, new LundaClub(value.mode, key, courts, station, govern));
+    }
+    return clubs;
+  } catch { throw new Error('SCHEDULING_LUNDA_CONFIG_INVALID'); }
+}
+
+// Produce disjoint visible intervals. Local entries stay visible when two systems disagree.
+export function freeOfLocal(busy: Block[], active: ScheduleOccurrence[]) {
+  const result: Block[] = [];
+  for (const block of busy) {
+    let parts = [block];
+    for (const other of [...active, ...result]) {
+      if (other.courtId !== block.courtId) continue;
+      const left = other.startMinute;
+      const right = left + other.durationMinutes;
+      parts = parts.flatMap(part => {
+        const begin = part.startMinute;
+        const end = begin + part.durationMinutes;
+        if (begin >= right || end <= left) return [part];
+        return [
+          ...(begin < left ? [{ ...part, durationMinutes: left - begin }] : []),
+          ...(end > right ? [{ ...part, startMinute: right, durationMinutes: end - right }] : [])
+        ];
+      });
+    }
+    result.push(...parts);
+  }
+  return result;
+}

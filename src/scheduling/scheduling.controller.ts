@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Headers,
+  Header,
   Param,
   Patch,
   Post,
@@ -25,6 +26,7 @@ export class SchedulingController {
   constructor(private readonly service: SchedulingService) {}
 
   @Get('day')
+  @Header('Cache-Control', 'private, no-store')
   @Permissions('schedule:read')
   day(
     @CurrentUser() user: RequestUser | undefined,
@@ -32,6 +34,20 @@ export class SchedulingController {
     @Query('date') date?: string
   ): Promise<ScheduleDayView> {
     return this.service.getDay(user, stationId, date);
+  }
+
+  @Get('check')
+  @Header('Cache-Control', 'private, no-store')
+  @Permissions('schedule:read')
+  check(
+    @CurrentUser() user: RequestUser | undefined,
+    @Query('stationId') stationId: string,
+    @Query('date') date: string,
+    @Query('courtId') courtId: string,
+    @Query('startMinute') startMinute: string,
+    @Query('durationMinutes') durationMinutes: string
+  ) {
+    return this.service.checkInterval(user, stationId, date, courtId, startMinute, durationMinutes);
   }
 
   @Post('occurrences')

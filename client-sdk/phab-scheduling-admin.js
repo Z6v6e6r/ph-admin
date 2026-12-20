@@ -200,12 +200,24 @@
       '.phab-sch-time-label{position:absolute;right:6px;font-size:9px;font-weight:700;color:rgba(51,0,32,.5);transform:translateY(-50%)}',
       '.phab-sch-col{position:relative;border-right:1px solid rgba(51,0,32,.08);background-image:repeating-linear-gradient(to bottom,transparent 0,transparent calc(var(--slot-h) - 1px),rgba(51,0,32,.075) calc(var(--slot-h) - 1px),rgba(51,0,32,.075) var(--slot-h))}',
       '.phab-sch-col:last-child{border-right:0}',
+      '.phab-sch-not-offered{position:absolute;left:0;right:0;pointer-events:none;background:repeating-linear-gradient(135deg,rgba(86,57,79,.04) 0 6px,rgba(86,57,79,.09) 6px 8px)}',
       '.phab-sch-event{position:absolute;left:3px;right:3px;border:1px solid rgba(51,0,32,.16);border-left:4px solid #2f7f83;border-radius:8px;padding:4px 6px;text-align:left;background:#e7f7f7;color:#142d2f;overflow:hidden;display:flex;flex-direction:column;gap:2px;box-shadow:0 2px 6px rgba(51,0,32,.08);z-index:2}',
       '.phab-sch-event:hover{border-color:rgba(51,0,32,.4)}',
       '.phab-sch-event.is-training{background:#f1e8fb;border-left-color:#8055b6;color:#2b1745}',
       '.phab-sch-event.is-tournament{background:#e7dcf9;border-left-color:#5b2b9e;color:#25113d}',
       '.phab-sch-event.is-closure{background:repeating-linear-gradient(135deg,rgba(51,0,32,.07) 0 6px,rgba(255,255,255,.8) 6px 12px);border-left-color:#8a6b12;color:#3a2c04}',
       '.phab-sch-event.is-rental{background:#e2ecff;border-left-color:#3865b5;color:#142444}',
+      '.phab-sch-event.is-viva{background:#e2f5ee;border-left-color:#12785a;color:#104736}',
+      '.phab-sch-event.is-overlap{background:#fff0eb;border-left-color:#bd4331;color:#852718}',
+      '.phab-sch-viva-note{font-size:12px;line-height:1.55;color:#593549;margin:0}',
+      '.phab-sch-viva-note.is-error{color:#932918;font-weight:700}',
+      '.phab-sch-grid.is-viva-grid .phab-sch-now{z-index:1;opacity:.65}',
+      '.phab-sch-grid.is-viva-grid .phab-sch-now span{display:none}',
+      '.phab-sch-grid.is-viva-grid .phab-sch-time-label:first-child{transform:none}',
+      '.phab-sch-grid.is-viva-grid .phab-sch-event-title{font-size:11px}',
+      '.phab-sch-grid.is-viva-grid .phab-sch-event-time{font-size:10px}',
+      '.phab-sch-grid.is-viva-grid .phab-sch-event.is-short{padding:2px 5px;gap:0}',
+      '.phab-sch-grid.is-unknown .phab-sch-col{background-color:#f6f1f3;background-image:repeating-linear-gradient(135deg,transparent 0 7px,rgba(51,0,32,.035) 7px 10px)}',
       '.phab-sch-event.has-issue{border-color:rgba(170,30,45,.55);box-shadow:0 0 0 1px rgba(170,30,45,.16),0 2px 6px rgba(51,0,32,.08)}',
       '.phab-sch-event.is-selected{outline:2px solid #330020;outline-offset:1px}',
       '.phab-sch-event-time{font-size:9px;font-weight:800;line-height:1.1;opacity:.78}',
@@ -366,6 +378,7 @@
       pending: null,
       lastLoadedAt: 0,
       loadToken: 0,
+      checkToken: 0,
       reloadQueued: false,
       toastTimer: null,
       observer: null,
@@ -497,6 +510,11 @@
       }, isError ? 5200 : 3000);
     }
 
+    function lundaLabel(item) {
+      return { PENDING: 'Лунда · ожидаем подтверждение', SYNCED: 'Лунда · корт заблокирован',
+        CONFLICT: 'Лунда · конфликт', REVIEW: 'Лунда · нужна сверка' }[item.lundaSync] || 'Лунда · нет связи с бронью';
+    }
+
     function updateStatusLine() {
       if (state.loading) {
         setStatus('Загружаем расписание…', false);
@@ -510,8 +528,16 @@
         setStatus('Готово', false);
         return;
       }
+      if (state.viva && (!state.viva.available || Date.now() - state.lastLoadedAt > 60000)) {
+        setStatus('Занятость Viva не подтверждена', true);
+        return;
+      }
+      if (state.lunda && !state.lunda.available) {
+        setStatus('Лунда недоступна · запись приостановлена', true);
+        return;
+      }
       var seconds = Math.max(0, Math.round((Date.now() - state.lastLoadedAt) / 1000));
-      setStatus('Данные актуальны · ' + seconds + ' сек.', false);
+      setStatus((state.viva && state.viva.coverage === 'published' ? 'Только публичные занятия' : 'Данные актуальны') + ' · ' + seconds + ' сек.', false);
     }
 
     function renderStationOptions() {
@@ -535,12 +561,14 @@
         button.classList.toggle('is-active', button.getAttribute('data-mode') === state.mode);
       });
       var canWrite = state.permissions && state.permissions.write;
-      els.createButton.style.display = canWrite ? '' : 'none';
+      els.createButton.style.display = canWrite || state.viva ? '' : 'none';
+      els.createButton.textContent = state.viva ? 'Проверить время' : '＋ Создать';
       els.attentionCount.textContent = String(state.summary ? state.summary.attentionCount : 0);
     }
 
     function renderKpis() {
       var summary = state.summary;
+      els.kpis.style.display = state.viva ? 'none' : '';
       if (!summary) {
         els.kpis.innerHTML = '';
         return;
@@ -551,21 +579,32 @@
       if (summary.attention.roster) attentionParts.push(summary.attention.roster + ' недобор');
       if (summary.attention.payment) attentionParts.push(summary.attention.payment + ' оплат');
       var fresh = Date.now() - state.lastLoadedAt;
-      var stale = fresh > 60000;
+      var link = state.lunda;
+      var offline = (link && !link.available) || (state.viva && (!state.viva.available || state.error || fresh > 60000));
+      var reviewing = state.viva && state.viva.mode !== 'primary';
+      var stale = fresh > 60000 || offline;
+      section.querySelector('.phab-sch-command [data-sch-action="find-slot"]').disabled =
+        Boolean(offline || reviewing || (state.viva && !Array.isArray(state.viva.rentalStarts)));
+      if (state.viva) { els.kpis.innerHTML = ''; return; }
+      var source = link ? '<span role="status" class="phab-sch-kpi is-static' +
+        (!link.available || link.review ? ' is-warning' : '') + '"><strong>ЦУП + Лунда' +
+        (link.mode === 'observe' ? ' · просмотр' : '') + '</strong><span>' +
+        (!link.available ? 'Занятость не проверена' : 'В очереди ' + link.pending + ' · На сверку ' + link.review) +
+        '</span></span>' : '<span class="phab-sch-kpi is-static"><strong>Источник</strong><span>ЦУП · слоты 30 минут · Europe/Moscow</span></span>';
       els.kpis.innerHTML =
         '<button type="button" class="phab-sch-kpi" data-sch-action="scroll-top">' +
-          '<strong>Загрузка ' + summary.loadPercent + '%</strong>' +
-          '<span>' + occupiedHours + ' из ' + sellableHours + ' корт-часов</span>' +
+          '<strong>' + (offline ? 'Загрузка ЦУП' : 'Загрузка ' + summary.loadPercent + '%') + '</strong>' +
+          '<span>' + occupiedHours + ' из ' + sellableHours + ' корт-часов' + '</span>' +
         '</button>' +
         '<button type="button" class="phab-sch-kpi' + (summary.attentionCount ? ' is-warning' : '') + '" data-sch-action="mode" data-mode="attention">' +
-          '<strong>' + (summary.attentionCount ? '⚠ Требуют внимания ' + summary.attentionCount : 'Проблем нет') + '</strong>' +
+          '<strong>' + (summary.attentionCount ? '⚠ Требуют внимания ' + summary.attentionCount : link ? 'Оплаты и составы' : 'Проблем нет') + '</strong>' +
           '<span>' + (attentionParts.length ? attentionParts.join(' · ') : 'Очередь проблем пуста') + '</span>' +
         '</button>' +
-        '<button type="button" class="phab-sch-kpi" data-sch-action="find-slot">' +
-          '<strong>' + summary.freeWindowCount + ' окон от 60 минут</strong>' +
-          '<span>Событий за день: ' + summary.occurrenceCount + '</span>' +
+        '<button type="button" class="phab-sch-kpi" data-sch-action="find-slot"' + (offline || reviewing ? ' disabled' : '') + '>' +
+          '<strong>' + (offline ? 'Свободные окна неизвестны' : summary.freeWindowCount + ' окон от 60 минут') + '</strong>' +
+          '<span>' + (link ? 'Событий ЦУП' : 'Событий за день') + ': ' + summary.occurrenceCount + '</span>' +
         '</button>' +
-        '<span class="phab-sch-kpi is-static"><strong>Источник</strong><span>ЦУП · слоты 30 минут · Europe/Moscow</span></span>' +
+        source +
         '<span class="phab-sch-fresh' + (stale ? ' is-stale' : '') + '"><i></i>' +
           (state.error ? 'Ошибка загрузки' : stale ? 'Данные устарели' : 'Данные актуальны') +
         '</span>';
@@ -607,13 +646,22 @@
         renderEmptyState();
         return;
       }
+      var unknown = state.viva && (!state.viva.available || state.error);
+      var showRentals = state.viva && !unknown && state.viva.mode === 'primary';
+      var starts = showRentals && Array.isArray(state.viva.rentalStarts) ? state.viva.rentalStarts : [];
+      els.grid.classList.toggle('is-unknown', Boolean(unknown));
+      els.grid.classList.toggle('is-viva-grid', Boolean(state.viva));
       var columns = '64px repeat(' + resources.length + ', minmax(176px, 1fr))';
       els.grid.style.gridTemplateColumns = columns;
       var html = '<div class="phab-sch-corner">МСК<small>' + workday.slotMinutes + ' мин</small></div>';
       resources.forEach(function (resource) {
-        var count = visible.filter(function (item) { return item.courtId === resource.id; }).length;
+        var count = (state.viva ? state.occurrences : visible).filter(function (item) { return item.courtId === resource.id; }).length;
+        var note = unknown ? 'Нет данных Viva' : count ? count + ' событ.' : state.viva ? 'Нет видимых записей' : 'Свободно';
+        if (showRentals && !starts.some(function (s) { return s.courtId === resource.id; })) {
+          note = (state.viva.unverifiedCourts || []).indexOf(resource.id) >= 0 ? 'Аренда не проверена' : 'Нет окон аренды';
+        }
         html += '<div class="phab-sch-court-head"><strong>' + escapeHtml(resource.name) + '</strong>' +
-          '<small>' + (count ? count + ' событ.' : 'Свободно') + '</small></div>';
+          '<small>' + note + '</small></div>';
       });
       html += '<div class="phab-sch-time-axis" style="height:' + totalHeight + 'px">';
       for (var minute = start; minute <= end; minute += 60) {
@@ -632,19 +680,29 @@
           .sort(function (a, b) { return a.startMinute - b.startMinute; });
         html += '<div class="phab-sch-col" data-court-id="' + escapeHtml(resource.id) + '" ' +
           'style="height:' + totalHeight + 'px;--slot-h:' + (hourHeight / 2) + 'px">';
+        if (showRentals) {
+          for (var t = start; t < end; t += 30) {
+            if (!starts.some(function (s) { return s.courtId === resource.id && s.startMinute === t; })) {
+              html += '<span class="phab-sch-not-offered" aria-hidden="true" style="top:' +
+                ((t - start) / 60 * hourHeight) + 'px;height:' + (hourHeight / 2) + 'px"></span>';
+            }
+          }
+        }
         items.forEach(function (item) {
           var top = ((item.startMinute - start) / 60) * hourHeight + 2;
           var height = Math.max(24, (item.durationMinutes / 60) * hourHeight - 4);
           var meta = typeMeta(item.type);
           var classes = ['phab-sch-event', 'is-' + meta.tone];
-          if (item.issue) classes.push('has-issue');
+          if (item.source === 'VIVA') classes.push('is-viva');
+          if (item.issueType === 'overlap') classes.push('is-overlap');
+          if (item.issue || (item.lundaSync && item.lundaSync !== 'SYNCED')) classes.push('has-issue');
           if (item.id === state.selectedId) classes.push('is-selected');
           if (height < 46) classes.push('is-short');
           html += '<button type="button" class="' + classes.join(' ') + '" data-sch-action="open-event" ' +
             'data-event-id="' + escapeHtml(item.id) + '" style="top:' + top + 'px;height:' + height + 'px" ' +
-            'aria-label="' + escapeHtml(meta.label + ' ' + item.title + ' ' + formatRange(item.startMinute, item.durationMinutes)) + '">' +
+            'aria-label="' + escapeHtml((item.source === 'LUNDA' || item.source === 'VIVA' ? '' : meta.label + ' ') + item.title + ' ' + (item.lundaSync ? lundaLabel(item) + ' ' : '') + formatRange(item.startMinute, item.durationMinutes)) + '">' +
             '<span class="phab-sch-event-time">' + formatRange(item.startMinute, item.durationMinutes) + '</span>' +
-            '<span class="phab-sch-event-title">' + escapeHtml(item.title) + '</span>' +
+            '<span class="phab-sch-event-title">' + escapeHtml((item.lundaSync && item.lundaSync !== 'SYNCED' ? lundaLabel(item) + ' · ' : '') + item.title) + '</span>' +
             (item.meta ? '<span class="phab-sch-event-meta">' + escapeHtml(item.meta) + '</span>' : '') +
             (item.issue ? '<span class="phab-sch-event-issue">⚠ ' + escapeHtml(item.issue) + '</span>' : '') +
           '</button>';
@@ -704,7 +762,78 @@
       }).join('');
     }
 
+    function openVivaCheck(courtId, minute) {
+      if (!state.viva || state.loading || !state.loaded) return;
+      state.selectedId = null;
+      state.drawer = { kind: 'check', courtId: courtId || state.resources[0].id,
+        minute: Math.max(660, Math.min(1350, minute || 660)) };
+      renderDrawer();
+      renderGrid();
+      var first = els.drawer.querySelector('select');
+      if (first) first.focus();
+    }
+
+    function vivaCheckForm() {
+      var draft = state.drawer;
+      var times = '';
+      for (var t = 660; t < 1380; t += 30) {
+        times += '<option value="' + t + '"' + (t === draft.minute ? ' selected' : '') + '>' + formatTime(t) + '</option>';
+      }
+      els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><div><p class="phab-sch-kicker">ЗАВИДОВО · МСК</p>' +
+        '<h2>Проверить время</h2><p class="phab-sch-subtitle">' + escapeHtml(formatDateLabel(state.date)) +
+        '</p></div><button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
+        '<form class="phab-sch-form" data-sch-form="check"><div class="phab-sch-form-grid">' +
+        '<label class="phab-sch-form-field is-full">Корт<select data-sch-field="courtId">' + courtOptions(draft.courtId) + '</select></label>' +
+        '<label class="phab-sch-form-field">Начало<select data-sch-field="startMinute">' + times + '</select></label>' +
+        '<label class="phab-sch-form-field">Длительность<select data-sch-field="durationMinutes">' +
+        durationOptions(draft.minute === 1350 ? 30 : 60) + '</select></label></div>' +
+        '<button type="submit" class="phab-sch-btn is-primary" data-sch-submit>Сверить с Viva</button>' +
+        '<p class="phab-sch-viva-note" role="status" data-check-result></p></form>' +
+        '<p class="phab-sch-viva-note">Проверка не резервирует корт. Бронь и оплату подтверждайте в Viva.</p>';
+    }
+
+    async function checkViva(form) {
+      var fields = readFormValues(form);
+      if (!state.viva || !state.loaded || state.loading) return;
+      var params = new URLSearchParams(Object.assign({ date: state.date, stationId: state.stationId }, fields));
+      var request = ++state.checkToken;
+      var result = form.querySelector('[data-check-result]');
+      var submit = form.querySelector('[data-sch-submit]');
+      result.className = 'phab-sch-viva-note';
+      result.textContent = 'Сверяем расписания…';
+      submit.disabled = true;
+      try {
+        var reply = await apiRequest('/admin/scheduling/check?' + params.toString(), { method: 'GET' });
+        if (state.checkToken !== request || !form.isConnected) return;
+        if (reply.status === 'BUSY') {
+          result.classList.add('is-error');
+          result.textContent = 'Время занято · ' + reply.sources.map(function (s) { return s === 'CUP' ? 'ЦУП' : 'Viva'; }).join(' и ');
+        } else if (reply.status === 'NO_OVERLAP' && reply.reserved === false && reply.checkedAt) {
+          result.textContent = 'Пересечений в сетке нет · ' + formatDateTime(reply.checkedAt) + '. Корт не забронирован.';
+          window.setTimeout(function () {
+            if (request === state.checkToken && form.isConnected) result.textContent = 'Обновите проверку перед записью.';
+          }, 15000);
+        } else if (reply.status === 'UNVERIFIED' && reply.reason === 'NOT_OFFERED') {
+          result.textContent = 'Viva не предлагает аренду на этот интервал. Выберите другое время.';
+        } else if (reply.status === 'UNVERIFIED' && reply.reason === 'UNAVAILABLE') {
+          result.textContent = 'Доступность не подтверждена. Проверьте расписание в Viva.';
+        } else if (reply.status === 'UNVERIFIED' && reply.checkedAt) {
+          result.textContent = 'Видимых пересечений нет. Доступность подтвердите в Viva.';
+        } else throw new Error('unverified');
+      } catch (error) {
+        if (state.checkToken !== request || !form.isConnected) return;
+        result.classList.add('is-error');
+        result.textContent = error && error.status === 400 ? 'Выберите интервал с 11:00 до 23:00.' : 'Проверка не завершена. Уточните занятость в Viva.';
+      } finally {
+        if (form.isConnected) submit.disabled = false;
+      }
+    }
+
     function renderDrawer() {
+      if (state.viva && state.drawer && state.drawer.kind === 'check') {
+        vivaCheckForm();
+        return;
+      }
       if (state.drawer && state.drawer.kind === 'create') {
         var draft = state.drawer.draft;
         var court = resourceById(draft.courtId);
@@ -808,8 +937,25 @@
         var item = occurrenceById(state.drawer.id);
         if (!item) { state.drawer = null; renderDrawer(); return; }
         var meta = typeMeta(item.type);
-        var canWrite = state.permissions && state.permissions.write;
-        var canCancel = state.permissions && state.permissions.cancel;
+        if (item.source === 'VIVA') {
+          els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><div><p class="phab-sch-kicker">VIVA · ТОЛЬКО ПРОСМОТР</p>' +
+            '<h2>' + escapeHtml(item.title) + '</h2></div><button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
+            '<p class="phab-sch-viva-note">' + escapeHtml(formatDateLabel(item.date) + ' · ' + resourceName(item.courtId) + ' · ' +
+              formatRange(item.startMinute, item.durationMinutes)) + '</p>' +
+            (item.issue ? '<p class="phab-sch-viva-note is-error">' + escapeHtml(item.issue) + '</p>' : '') +
+            '<p class="phab-sch-viva-note">Этот интервал занят. Перенос и отмена доступны в Viva.</p>';
+          return;
+        }
+        if (item.source === 'LUNDA') {
+          els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><h2>Занято в Лунде</h2>' +
+            '<button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
+            '<p>' + escapeHtml(resourceName(item.courtId) + ' · ' + formatRange(item.startMinute, item.durationMinutes)) +
+            '</p><p>Только просмотр. Управление этой бронью доступно в Лунде.</p>';
+          return;
+        }
+        var ready = !item.lundaSync || (state.lunda && item.lundaSync === 'SYNCED');
+        var canWrite = ready && state.permissions && state.permissions.write;
+        var canCancel = ready && state.permissions && state.permissions.cancel;
         var rows = [
           ['Дата', formatDateLabel(item.date)],
           ['Время', formatRange(item.startMinute, item.durationMinutes)],
@@ -819,6 +965,10 @@
           ['Оплата', paymentLabel(item.paymentStatus)],
           ['Версия', 'v' + item.version]
         ];
+        if (state.lunda || item.lundaSync) rows.push(['Синхронизация', lundaLabel(item)]);
+        if (state.lunda && !item.lundaSync && canWrite) {
+          rows.push(['При сохранении', 'ЦУП запросит блокировку в Лунде']);
+        }
         if (item.capacity !== null && item.capacity !== undefined) {
           rows.push(['Состав', item.participants + ' / ' + item.capacity]);
         }
@@ -842,7 +992,7 @@
           escapeHtml(formatDateLabel(item.date) + ' · ' + formatRange(item.startMinute, item.durationMinutes) + ' · ' + resourceName(item.courtId)) +
           '</p></div><button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
           '<div class="phab-sch-actions">' +
-            '<span class="phab-sch-badge is-good">Подтверждено</span>' +
+            '<span class="phab-sch-badge is-good">' + (state.lunda ? 'Сохранено в ЦУП' : 'Подтверждено') + '</span>' +
             '<span class="phab-sch-badge">' + escapeHtml(meta.label) + '</span>' +
             '<span class="phab-sch-badge' + (item.issueType === 'payment' ? ' is-warn' : item.issue ? ' is-bad' : ' is-good') + '">' +
               escapeHtml(paymentLabel(item.paymentStatus)) + '</span>' +
@@ -865,7 +1015,7 @@
             ? '<div class="phab-sch-card"><h3>История изменений</h3><div class="phab-sch-history">' + historyHtml + '</div></div>'
             : '') +
           (!canWrite && !canCancel ? '<div class="phab-sch-card"><h3>Только просмотр</h3>' +
-            '<div class="phab-sch-detail"><span>Доступ</span><strong>Нет прав на изменение расписания</strong></div></div>' : '');
+            '<div class="phab-sch-detail"><span>Доступ</span><strong>' + (state.viva ? 'Записями Завидово управляет Viva.' : state.lunda ? 'Изменение недоступно. Проверьте режим и статус Лунды.' : 'Нет прав на изменение расписания') + '</strong></div></div>' : '');
         return;
       }
       if (state.mode === 'attention') {
@@ -881,6 +1031,27 @@
                 '</button>';
               }).join('') + '</div>'
             : '<div class="phab-sch-drawer-empty"><strong>Проблем нет</strong><p>Все события дня без замечаний.</p></div>');
+        return;
+      }
+      if (state.viva) {
+        els.drawer.innerHTML = '<div><p class="phab-sch-kicker">ЗАВИДОВО · 11:00–23:00 МСК</p><h2>Сверка расписания</h2></div>' +
+          '<p class="phab-sch-viva-note">Зелёные интервалы заняты в Viva. ' +
+          (state.viva.mode === 'primary' ? 'Штриховка означает, что аренда не подтверждена. ' : '') +
+          'Выберите время для повторной проверки. Бронь подтверждается в Viva.</p>' +
+          (!state.viva.available || state.error ? '<p role="alert" class="phab-sch-viva-note is-error">Нет полной сетки Viva. Пустые интервалы могут быть заняты.</p>' :
+            '<div class="phab-sch-card"><h3>Пересечения · ' + state.viva.conflicts.length + '</h3>' +
+            (state.viva.conflicts.map(function (part) {
+              return '<p class="phab-sch-viva-note is-error">' + escapeHtml(resourceName(part.courtId) + ' · ' +
+                formatRange(part.startMinute, part.durationMinutes) + (part.sources[0] === 'CUP' ? ' · ЦУП и Viva' : ' · две записи Viva')) + '</p>';
+            }).join('') || '<span class="phab-sch-viva-note">Пересечений нет</span>') + '</div>') +
+          (state.viva.coverage === 'published' ? '<p class="phab-sch-viva-note is-error">Только публичные занятия Viva. Аренды и закрытия могут отсутствовать.</p>' :
+            state.viva.mode === 'review' ? '<p class="phab-sch-viva-note">Режим сверки. Пустое время не подтверждает доступность корта.</p>' : '') +
+          (state.viva.upcomingDays.length ? '<div class="phab-sch-card"><h3>Сверить записи ЦУП</h3><div class="phab-sch-actions">' +
+            state.viva.upcomingDays.map(function (date) {
+              return '<button type="button" class="phab-sch-btn" data-sch-action="review-day" data-day="' +
+                escapeHtml(date) + '">' + escapeHtml(formatDateLabel(date)) + '</button>';
+            }).join('') + '</div></div>' : '') +
+          '<button type="button" class="phab-sch-btn" data-sch-action="check">Проверить интервал</button>';
         return;
       }
       els.drawer.innerHTML =
@@ -908,6 +1079,19 @@
 
     async function loadDay(options) {
       var opts = options || {};
+      if (state.loaded && (state.displayDate !== state.date || state.displayStation !== state.stationId)) {
+        state.checkToken++;
+        state.loaded = false;
+        state.occurrences = [];
+        state.summary = null;
+        state.viva = null;
+        state.lunda = null;
+        state.permissions = { read: false, write: false, cancel: false };
+        els.createButton.style.display = 'none';
+        els.empty.style.display = 'none';
+        els.grid.innerHTML = '<div class="phab-sch-loading">Загружаем расписание…</div>';
+        els.drawer.innerHTML = '';
+      }
       if (state.loading) {
         state.reloadQueued = true;
         return;
@@ -931,15 +1115,53 @@
         }
         state.loaded = true;
         state.error = '';
-        state.stationId = data.stationId;
-        state.date = data.date;
+        state.stationId = state.displayStation = data.stationId;
+        state.date = state.displayDate = data.date;
         state.stations = Array.isArray(data.stations) ? data.stations : [];
         state.resources = Array.isArray(data.resources) ? data.resources : [];
         state.occurrences = Array.isArray(data.occurrences) ? data.occurrences : [];
+        state.viva = data.viva || null;
+        if (state.viva) {
+          state.occurrences.forEach(function (item) {
+            if (!item.vivaOverlap) return;
+            item.issue = 'Пересечение с Viva' + (item.issue ? ' · ' + item.issue : '');
+            item.issueType = 'overlap';
+          });
+          var categories = { rental: ['COURT_RENTAL', 'Аренда'], training: ['GROUP_TRAINING', 'Тренировка'],
+            tournament: ['TOURNAMENT', 'Турнир'], closure: ['TECHNICAL_CLOSURE', 'Закрытие'], busy: ['VIVA', 'Занято'] };
+          state.viva.busy.forEach(function (b) {
+            var category = categories[b.kind] || categories.busy;
+            var overlap = state.viva.conflicts.some(function (c) { return c.courtId === b.courtId && c.startMinute === b.startMinute; });
+            state.occurrences.push(Object.assign({}, b, {
+              id: 'viva-' + data.date + '-' + b.courtId + '-' + b.startMinute, date: data.date, source: 'VIVA',
+              type: category[0], title: 'Viva · ' + category[1], issue: overlap ? 'Пересечение записей Viva' : null,
+              issueType: overlap ? 'overlap' : null
+            }));
+          });
+        }
+        if (state.drawer && state.drawer.kind === 'check' && state.viva && state.viva.available) {
+          var hint = els.drawer.querySelector('[data-check-result]');
+          if (hint && hint.textContent && !els.drawer.querySelector('[data-sch-submit]').disabled) {
+            hint.textContent = 'Сетка обновилась. Повторите проверку.';
+          }
+        }
+        if (state.drawer && state.drawer.kind === 'check' && (!state.viva || !state.viva.available)) {
+          state.checkToken++;
+          state.drawer = null;
+        }
+        state.lunda = data.lunda || null;
+        if (state.lunda) {
+          state.lunda.busy.forEach(function (b) {
+            state.occurrences.push(Object.assign({}, b, {
+              id: 'busy-' + data.stationId + '-' + data.date + '-' + b.courtId + '-' + b.startMinute, date: data.date, source: 'LUNDA',
+              type: 'TECHNICAL_CLOSURE', title: 'Занято в Лунде'
+            }));
+          });
+        }
         state.summary = data.summary || null;
         state.workday = data.workday || state.workday;
         state.permissions = data.permissions || state.permissions;
-        state.lastLoadedAt = Date.now();
+        state.lastLoadedAt = state.viva && state.viva.checkedAt ? Date.parse(state.viva.checkedAt) : Date.now();
         if (state.selectedId && !occurrenceById(state.selectedId)) {
           state.selectedId = null;
           if (state.drawer && state.drawer.kind === 'event') state.drawer = null;
@@ -947,7 +1169,7 @@
         if (state.drawer && (state.drawer.kind === 'edit' || state.drawer.kind === 'move' || state.drawer.kind === 'cancel')) {
           if (!occurrenceById(state.drawer.id)) state.drawer = null;
         }
-        renderAll({ keepDrawer: state.drawer && ['create', 'edit', 'move', 'cancel'].indexOf(state.drawer.kind) >= 0 });
+        renderAll({ keepDrawer: state.drawer && ['create', 'edit', 'move', 'cancel', 'check'].indexOf(state.drawer.kind) >= 0 });
       } catch (error) {
         if (loadToken !== state.loadToken) return;
         if (state.date !== requestedDate || state.stationId !== requestedStation) {
@@ -956,6 +1178,13 @@
         }
         state.error = error && error.message ? error.message : 'Ошибка загрузки расписания';
         renderStatusOnly();
+        if (state.viva) {
+          state.checkToken++;
+          state.drawer = null;
+          state.viva.available = false;
+          renderGrid();
+          renderDrawer();
+        }
         if (!state.loaded) {
           els.kpis.innerHTML = '';
           els.empty.style.display = '';
@@ -1015,6 +1244,7 @@
       state.drawer = { kind: 'event', id: id };
       renderDrawer();
       renderGrid();
+      if (state.viva && window.innerWidth <= 1080) els.drawer.scrollIntoView({ block: 'nearest' });
     }
 
     function readFormValues(form) {
@@ -1096,7 +1326,7 @@
         clearPending();
         state.saving = false;
         state.drawer = null;
-        showToast('Событие создано');
+        showToast(state.lunda ? 'Событие создано в ЦУП. Ждём Лунду.' : 'Событие создано');
         await loadDay({ silent: true });
       } catch (error) {
         state.saving = false;
@@ -1199,7 +1429,7 @@
         state.saving = false;
         state.drawer = { kind: 'event', id: id };
         state.history = null;
-        showToast('Событие перенесено');
+        showToast(state.lunda ? 'Событие перенесено в ЦУП. Ждём Лунду.' : 'Событие перенесено');
         if (date !== state.date) {
           state.date = date;
           state.selectedId = null;
@@ -1246,7 +1476,7 @@
         state.drawer = null;
         state.selectedId = null;
         state.history = null;
-        showToast('Событие отменено');
+        showToast(state.lunda ? 'Событие отменено в ЦУП. Ждём Лунду.' : 'Событие отменено');
         await loadDay({ silent: true });
       } catch (error) {
         state.saving = false;
@@ -1281,6 +1511,14 @@
 
     function findNextFreeWindow() {
       var workday = state.workday || { startMinute: 480, endMinute: 1380, slotMinutes: 30 };
+      if (state.viva) {
+        var today = todayMoscow();
+        if (state.date < today || state.viva.mode !== 'primary' || !Array.isArray(state.viva.rentalStarts)) return null;
+        var after = state.date === today ? moscowNowMinute() : -1;
+        return state.viva.rentalStarts.find(function (slot) {
+          return slot.startMinute > after && slot.durationMinutes >= 60;
+        }) || null;
+      }
       var now = state.date === todayMoscow() ? moscowNowMinute() : workday.startMinute;
       var cursorStart = Math.max(workday.startMinute, Math.ceil(now / workday.slotMinutes) * workday.slotMinutes);
       var best = null;
@@ -1291,7 +1529,7 @@
           .sort(function (a, b) { return a[0] - b[0]; });
         var cursor = cursorStart;
         items.forEach(function (pair) {
-          if (pair[0] - cursor >= 60 && !best) best = { courtId: resource.id, startMinute: cursor };
+          if (Math.min(pair[0], workday.endMinute) - cursor >= 60 && !best) best = { courtId: resource.id, startMinute: cursor };
           cursor = Math.max(cursor, pair[1]);
         });
         if (workday.endMinute - cursor >= 60 && !best) best = { courtId: resource.id, startMinute: cursor };
@@ -1313,6 +1551,13 @@
         if (action === 'next-day') { state.date = addDays(state.date, 1); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); return; }
         if (action === 'today') { state.date = todayMoscow(); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); return; }
         if (action === 'refresh') { loadDay(); return; }
+        if (action === 'review-day' && state.viva) {
+          state.date = target.getAttribute('data-day');
+          state.drawer = null;
+          state.selectedId = null;
+          loadDay();
+          return;
+        }
         if (action === 'mode') {
           state.mode = target.getAttribute('data-mode') === 'attention' ? 'attention' : 'normal';
           state.selectedId = null;
@@ -1321,15 +1566,26 @@
           renderAll();
           return;
         }
+        if (action === 'check' || (state.viva && action === 'create')) { openVivaCheck(); return; }
         if (action === 'create') {
           var nextWindow = findNextFreeWindow();
           openCreate(nextWindow ? nextWindow.courtId : null, nextWindow ? nextWindow.startMinute : state.workday.startMinute);
           return;
         }
         if (action === 'find-slot') {
+          if (!state.loaded || state.loading) return;
+          if (state.viva && (state.viva.mode !== 'primary' || state.error || !state.viva.available || Date.now() - state.lastLoadedAt > 60000)) {
+            showToast('Сначала обновите расписание Viva', true); return;
+          }
+          if (state.lunda && !state.lunda.available) { showToast('Не удалось проверить Лунду', true); return; }
           var windowSlot = findNextFreeWindow();
           if (!windowSlot) { showToast('Свободных окон от 60 минут не найдено', true); return; }
           scrollToMinute(windowSlot.startMinute);
+          if (state.viva) {
+            openVivaCheck(windowSlot.courtId, windowSlot.startMinute);
+            checkViva(els.drawer.querySelector('[data-sch-form="check"]'));
+            return;
+          }
           showToast('Ближайшее окно: ' + formatTime(windowSlot.startMinute) + ' · ' + resourceName(windowSlot.courtId));
           return;
         }
@@ -1343,13 +1599,16 @@
       }
       var column = event.target && event.target.closest ? event.target.closest('.phab-sch-col') : null;
       if (column && !(event.target.closest && event.target.closest('.phab-sch-event'))) {
-        if (!(state.permissions && state.permissions.write)) return;
+        if (!state.viva && !(state.permissions && state.permissions.write)) return;
         var rect = column.getBoundingClientRect();
         var workday = state.workday || { startMinute: 480, endMinute: 1380, slotMinutes: 30 };
         var rawMinute = workday.startMinute + ((event.clientY - rect.top) / state.hourHeight) * 60;
         var minute = Math.floor(rawMinute / workday.slotMinutes) * workday.slotMinutes;
         minute = Math.max(workday.startMinute, Math.min(workday.endMinute - workday.slotMinutes, minute));
-        openCreate(column.getAttribute('data-court-id'), minute);
+        if (state.viva) {
+          if (minute < 660 || minute >= 1380) { showToast('Рабочее время с 11:00 до 23:00', true); return; }
+          openVivaCheck(column.getAttribute('data-court-id'), minute);
+        } else openCreate(column.getAttribute('data-court-id'), minute);
       }
     });
 
@@ -1361,6 +1620,10 @@
       if (target === els.filterSelect) { state.filter = String(target.value || 'all'); renderGrid(); renderEmptyState(); return; }
       if (target === els.scaleSelect) { state.hourHeight = Number(target.value) || 72; renderGrid(); return; }
       var field = target.getAttribute && target.getAttribute('data-sch-field');
+      if (field && state.drawer && state.drawer.kind === 'check') {
+        state.checkToken++;
+        els.drawer.querySelector('[data-check-result]').textContent = '';
+      }
       if (field === 'type' && state.drawer && (state.drawer.kind === 'create' || state.drawer.kind === 'edit')) {
         var form = target.closest('form');
         var type = String(target.value || '');
@@ -1387,6 +1650,8 @@
       event.preventDefault();
       var kind = form.getAttribute('data-sch-form');
       var id = form.getAttribute('data-sch-id') || '';
+      if (kind === 'check') { checkViva(form); return; }
+      if (state.viva) return;
       if (kind === 'create') { submitCreate(form); return; }
       if (kind === 'edit') { submitEdit(form, id); return; }
       if (kind === 'move') { submitMove(form, id); return; }

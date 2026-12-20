@@ -1,0 +1,207 @@
+import * as assert from 'node:assert/strict';
+import { Logger } from '@nestjs/common';
+import { SchedulingService } from '../src/scheduling/scheduling.service';
+import { MemorySchedulingStore } from '../src/scheduling/scheduling.store';
+import { configuredClubs, freeOfLocal, LundaClub, Slot } from '../src/scheduling/lunda';
+import type { RequestUser } from '../src/common/rbac/request-user.interface';
+
+const user: RequestUser = {
+  id: 'test-admin', roles: [], permissions: ['schedule:read','schedule:write','schedule:cancel'],
+  stationIds: ['Zavidovo'], connectorRoutes: []
+};
+const other = { ...user, stationIds: ['Lyubertsy'] };
+const date = '2027-01-03';
+const input = { stationId: 'Zavidovo', date, courtId: 'court-1', startMinute: 600, durationMinutes: 60,
+  type: 'COURT_RENTAL' as const, title: 'Private title', notes: 'Private note' };
+const settings = { mode: 'mirror', courts: { 'court-1': 'remote-court' } };
+const sample = { courtUid: 'remote-court', begin: date + 'T10:00:00', duration: 60 };
+function code(expected: string) {
+  return (error: any) => error.getResponse?.().code === expected;
+}
+function json(result: unknown, status = 200) {
+  return new Response(JSON.stringify({ result }), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+async function main() {
+  Logger.overrideLogger(false);
+  assert.equal(configuredClubs({}).size, 0);
+  assert.throws(() => configuredClubs({ SCHEDULING_LUNDA_JSON: '{"Zavidovo":{"mode":"mirror"}}' }));
+  assert.throws(() => configuredClubs({
+    SCHEDULING_LUNDA_JSON: JSON.stringify({ Zavidovo: settings, Lyubertsy: settings }),
+    SCHEDULING_LUNDA_KEY_ZAVIDOVO: 'synthetic', SCHEDULING_LUNDA_KEY_LYUBERTSY: 'synthetic'
+  }));
+  process.env.SCHEDULING_LUNDA_JSON = JSON.stringify({ Zavidovo: settings });
+  process.env.SCHEDULING_LUNDA_KEY_ZAVIDOVO = 'synthetic';
+  let calls = 0;
+  let down = false;
+  let collision = false;
+  let uncertain = false;
+  let posts = 0;
+  const bookings = new Map<string, any>();
+  const writes: any[] = [];
+  global.fetch = async (target, options) => {
+    const url = new URL(String(target));
+    calls++;
+    assert.equal(url.origin, 'https://partner-api.lundapadel.app');
+    assert.equal(options?.redirect, 'error');
+    assert.equal(new Headers(options?.headers).get('X-Api-Key'), 'synthetic');
+    assert.ok(options?.signal);
+    if (down) return json('Private error', 503);
+    if (url.pathname === '/v1/courts') return json([{ uid: 'remote-court', active: true }]);
+    if (url.pathname === '/v1/bookings') {
+      const offset = Number(url.searchParams.get('offset'));
+      const items = [...bookings.values()].map(({ uid, status }) => ({ uid, status }));
+      return json({ items: items.slice(offset, offset + 1), hasNext: items.length > offset + 1 });
+    }
+    if (url.pathname === '/v1/bookings/load') {
+      const item = [...bookings.values()].find(b => b.uid === url.searchParams.get('uid') ||
+        (b.externalId && b.externalId === url.searchParams.get('externalId')));
+      return item ? json(item) : json({},404);
+    }
+    assert.equal(options?.method, 'POST');
+    const payload = JSON.parse(String(options?.body)).parameters;
+    writes.push(payload);
+    posts++;
+    if (collision) return json({},409);
+    if (uncertain) throw new Error('simulated timeout');
+    if (url.pathname === '/v1/bookings/create') {
+      bookings.set('ours', { ...payload, uid: 'ours', status: 'NOT_PAID' });
+      throw new Error('response lost after apply');
+    }
+    assert.equal(payload.uid, 'ours');
+    if (url.pathname === '/v1/bookings/update') bookings.get('ours').slots = payload.slots;
+    else if (url.pathname === '/v1/bookings/cancel') bookings.delete('ours');
+    else throw new Error('unexpected path');
+    return json({});
+  };
+
+  const store = new MemorySchedulingStore();
+  const service = new SchedulingService(store);
+  const peer = new SchedulingService(store);
+  await assert.rejects(service.getDay(other,'Zavidovo',date), code('SCHEDULE_STATION_FORBIDDEN'));
+  await assert.rejects(service.create(input,other,'key'), code('SCHEDULE_STATION_FORBIDDEN'));
+  assert.equal(calls,0);
+  const day = () => service.getDay(user,'Zavidovo',date);
+  bookings.set('remote', { uid: 'remote', customer: { name: 'Private customer' }, status: 'PAID',
+    slots: [sample, { ...sample, begin: date + 'T12:00:00' }] });
+  bookings.set('other', { uid: 'other', status: 'DEPOSIT', slots: [{ ...sample, begin: date + 'T13:00:00' }] });
+  const first = await day();
+  assert.equal(first.resources.length,1);
+  assert.equal(first.lunda?.busy.length,3);
+  assert.equal(first.summary.occupiedMinutes,180);
+  assert.doesNotMatch(JSON.stringify(first), /Private|remote-court|synthetic/);
+  await assert.rejects(service.create(input,user,'overlap'),code('LUNDA_CONFLICT'));
+  assert.equal(posts,0);
+  bookings.clear();
+  down = true;
+  const failed = await day();
+  assert.equal(failed.permissions.write,false);
+  assert.equal(failed.summary.freeWindowCount,0);
+  await assert.rejects(service.create(input,user,'down'),code('LUNDA_UNAVAILABLE'));
+  down = false;
+  const created = await service.create(input,user,'key');
+  assert.equal(created.lundaSync,'PENDING');
+  assert.equal((await service.create(input,user,'key')).id,created.id);
+  await assert.rejects(service.create(input,other,'key'), code('SCHEDULE_STATION_FORBIDDEN'));
+  await assert.rejects(service.cancel(created.id,{ expectedVersion: 1 },user,'early'),code('LUNDA_CONFLICT'));
+  assert.equal(posts,0);
+  await Promise.all([service.processLunda(), peer.processLunda()]);
+  assert.equal(posts,1);
+  assert.deepEqual(writes[0],{ externalId: created.id, placeholder: true, slots: [sample], extraServices: [], payments: [] });
+  const verified = await day();
+  assert.equal(verified.lunda?.busy.length,0);
+  assert.equal(verified.occurrences[0].lundaSync,'SYNCED');
+  await service.update(created.id,{ expectedVersion: 1,startMinute: 660 },user,'move');
+  await peer.processLunda();
+  assert.equal(writes[1].slots[0].begin,date + 'T11:00:00');
+  assert.equal((await store.getById(created.id))?.lundaSync,'SYNCED');
+  await service.cancel(created.id,{ expectedVersion: 2 },user,'cancel');
+  await peer.processLunda();
+  assert.deepEqual(writes[2],{ uid: 'ours' });
+  assert.equal(bookings.size,0);
+  assert.equal((await day()).lunda?.pending,0);
+  assert.equal((await service.listEvents(created.id,user)).length,3);
+  const conflict = await service.create(input,user,'race');
+  collision = true;
+  await service.processLunda();
+  assert.equal((await store.getById(conflict.id))?.lundaSync,'CONFLICT');
+  assert.equal((await day()).lunda?.review,1);
+  collision = false;
+  const lost = await service.create({ ...input, startMinute: 690 },user,'lost');
+  uncertain = true;
+  await service.processLunda();
+  const count = posts;
+  const stale = await store.claim(['Zavidovo'],Date.now() + 60000);
+  assert.equal(stale?.id,lost.id);
+  assert.equal(stale?.lundaJob.sent,true);
+  const replacement = await store.claim(['Zavidovo'],Date.now() + 120000);
+  assert.ok(replacement && stale);
+  assert.equal(await store.markSent(stale),false);
+  await store.resolveJob(stale,{state:'SYNCED'});
+  assert.equal((await store.getById(lost.id))?.lundaSync,'PENDING');
+  const club = new LundaClub('mirror','synthetic',new Map(Object.entries(settings.courts)),'Zavidovo');
+  const callsBeforeDrift = calls;
+  const rotated = new LundaClub('mirror','rotated',new Map(Object.entries(settings.courts)),'Zavidovo');
+  assert.equal((await rotated.reconcile(replacement,async () => true)).state,'REVIEW');
+  assert.equal((await club.reconcile({ ...replacement,stationId: 'Lyubertsy' },async () => true)).state,'REVIEW');
+  assert.equal(calls,callsBeforeDrift);
+  const retry = await club.reconcile(replacement,async () => { throw new Error('unexpected dispatch'); });
+  assert.equal(retry.state,'PENDING');
+  assert.equal(posts,count);
+  bookings.set('late',{ uid: 'late', externalId: lost.id, status: 'NOT_PAID', placeholder: true,
+    slots: [replacement.lundaJob.target] });
+  const delayed = await club.reconcile({ ...replacement, lundaSync:'REVIEW',
+    lundaJob: { ...replacement.lundaJob, attempts: 6, verifyOnly: true }
+  }, async () => { throw new Error('unexpected dispatch'); });
+  assert.equal(delayed.state,'SYNCED');
+  assert.equal(posts,count);
+  bookings.clear();
+  bookings.set('foreign',{ uid: 'foreign', externalId: lost.id, status: 'PAID',
+    placeholder: false, customer: {}, slots: [sample] as Slot[] });
+  const guard = await club.reconcile({ ...replacement, lundaJob: {
+    ...replacement.lundaJob, sent: false, target: undefined, previous: sample
+  }, lundaUid: 'foreign' },async () => true);
+  assert.equal(guard.state,'REVIEW');
+  assert.equal(posts,count);
+  process.env.SCHEDULING_LUNDA_JSON = JSON.stringify({ Zavidovo: { ...settings, mode: 'observe' } });
+  const observe = new SchedulingService(store);
+  assert.equal((await observe.getDay(user,'Zavidovo',date)).permissions.write,false);
+  await assert.rejects(observe.create(input,user,'observe'),code('LUNDA_CONFLICT'));
+  assert.deepEqual(freeOfLocal([{ courtId:'court-1',startMinute:570,durationMinutes:120 }],[created]),[
+    { courtId:'court-1',startMinute:570,durationMinutes:30 },{ courtId:'court-1',startMinute:660,durationMinutes:30 }
+  ]);
+  const map = new Map(Object.entries(settings.courts));
+  let rateCalls = 0;
+  const limited = new LundaClub('observe','synthetic',map,'Zavidovo',undefined,async () => {
+    rateCalls++;
+    return new Response(null,{ status:429, headers:{ 'retry-after':'90' } });
+  });
+  await assert.rejects(limited.day(date,[],0,1440));
+  await assert.rejects(limited.day(date,[],0,1440));
+  assert.equal(rateCalls,1);
+  for (const response of [
+    new Response(' '.repeat(1048577),{headers:{'content-type':'application/json','content-length':'10'}}),
+    new Response('[]',{ headers:{'content-type':'text/html'} }),
+    json([{ uid:'remote-court', active:false }]),
+    json({},401),json({},403)
+  ]) {
+    const invalid = new LundaClub('observe','synthetic',map,'Zavidovo',undefined,async () => response);
+    await assert.rejects(invalid.day(date,[],0,1440),/LUNDA_UNAVAILABLE/);
+  }
+  const clean = new MemorySchedulingStore();
+  delete process.env.SCHEDULING_LUNDA_JSON;
+  const old = new SchedulingService(clean);
+  const legacy = await old.create(input,user,'legacy');
+  const unlinked = await old.create({ ...input,startMinute:780 },user,'legacy-cancel');
+  process.env.SCHEDULING_LUNDA_JSON = JSON.stringify({ Zavidovo: settings });
+  const adopted = new SchedulingService(clean);
+  bookings.clear();
+  assert.equal((await adopted.getDay(user,'Zavidovo',date)).lunda?.review,2);
+  assert.equal((await adopted.update(legacy.id,{expectedVersion:1},user,'link')).lundaSync,'PENDING');
+  assert.equal((await adopted.cancel(unlinked.id,{expectedVersion:1},user,'remove')).lundaSync,undefined);
+  assert.equal(posts,count);
+  assert.throws(() => adopted.onModuleInit(), /DURABLE_STORE_REQUIRED/);
+  console.log('scheduling-lunda: ok');
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

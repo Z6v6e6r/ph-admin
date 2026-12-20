@@ -7,6 +7,21 @@ import {
   ScheduleOccurrence
 } from './scheduling.types';
 
+import type { LundaJob, Claim, Resolution } from './lunda';
+
+type OccurrenceDocument = ScheduleOccurrence & {
+  _id: string;
+  lundaJob?: LundaJob;
+  lundaUid?: string;
+  lundaReceipts?: Array<{
+    version: number;
+    attempt: number;
+    at: Date;
+    operation: string;
+    state: Resolution['state'];
+  }>;
+};
+
 export const SCHEDULING_STORE = Symbol('SCHEDULING_STORE');
 
 export type ScheduleOccurrenceWrite =
@@ -19,6 +34,7 @@ export interface ScheduleCommitInput {
   key: string;
   requestHash: string;
   write: ScheduleOccurrenceWrite;
+  job?: LundaJob;
   event: ScheduleEvent | null;
   idempotency: ScheduleIdempotencyRecord;
 }
@@ -29,12 +45,17 @@ export type ScheduleCommitResult =
   | { status: 'version_conflict' };
 
 export interface SchedulingStore {
+  upcomingDays(stationId: string, from: string): Promise<string[]>;
   listByDay(stationId: string, date: string): Promise<ScheduleOccurrence[]>;
   getById(id: string): Promise<ScheduleOccurrence | null>;
   listEvents(occurrenceId: string): Promise<ScheduleEvent[]>;
   findIdempotency(actorId: string, key: string): Promise<ScheduleIdempotencyRecord | null>;
   commit(input: ScheduleCommitInput): Promise<ScheduleCommitResult>;
   withDayLocks<T>(keys: string[], fn: () => Promise<T>): Promise<T>;
+  governLunda?(station: string, pauseUntil?: number): Promise<void>;
+  claim(stations: string[], now: number): Promise<Claim | null>;
+  markSent(claim: Claim): Promise<boolean>;
+  resolveJob(claim: Claim, result: Resolution): Promise<void>;
   close?(): Promise<void>;
 }
 
@@ -50,10 +71,49 @@ function stripId<T extends Record<string, unknown>>(value: T | null): ScheduleId
 }
 
 export class MemorySchedulingStore implements SchedulingStore {
+  private readonly jobs = new Map<string, LundaJob>();
+  private readonly uids = new Map<string, string>();
+
+  async claim(stations: string[], now: number): Promise<Claim | null> {
+    for (const [id, job] of this.jobs) {
+      const row = this.occurrences.get(id)!;
+      if (!stations.includes(row.stationId) || !row.lundaSync || row.lundaSync === 'SYNCED' || job.due > now) continue;
+      job.lease = randomUUID();
+      job.due = now + 30000;
+      job.attempts++;
+      return { id, version: row.version, lundaSync: row.lundaSync, stationId: row.stationId, lundaJob: clone(job), lundaUid: this.uids.get(id) };
+    }
+    return null;
+  }
+
+  async markSent({ id, lundaJob }: Claim) {
+    const job = this.jobs.get(id);
+    if (!job || job.lease !== lundaJob.lease || job.sent || job.due <= Date.now()) return false;
+    job.sent = true;
+    return true;
+  }
+
+  async resolveJob({ id, lundaJob, version }: Claim, result: Resolution) {
+    const row = this.occurrences.get(id);
+    const job = this.jobs.get(id);
+    if (!row || row.version !== version || !job || job.lease !== lundaJob.lease) return;
+    row.lundaSync = result.state;
+    if (result.uid) this.uids.set(id, result.uid);
+    job.due = result.due ?? Number.MAX_SAFE_INTEGER;
+    if (result.state !== 'PENDING') job.verifyOnly = true;
+    delete job.lease;
+  }
+
   private readonly occurrences = new Map<string, ScheduleOccurrence>();
   private readonly events = new Map<string, ScheduleEvent[]>();
   private readonly idempotency = new Map<string, ScheduleIdempotencyRecord>();
   private lockQueue: Promise<void> = Promise.resolve();
+
+  async upcomingDays(stationId: string, from: string) {
+    const dates = [...this.occurrences.values()].filter(item => item.stationId.toLowerCase() === stationId.toLowerCase() &&
+      item.status === 'CONFIRMED' && item.date >= from).map(item => item.date);
+    return [...new Set(dates)].sort().slice(0, 32);
+  }
 
   async listByDay(stationId: string, date: string): Promise<ScheduleOccurrence[]> {
     return Array.from(this.occurrences.values())
@@ -96,6 +156,7 @@ export class MemorySchedulingStore implements SchedulingStore {
     } else if (input.write.kind === 'replace') {
       this.occurrences.set(input.write.id, clone(input.write.next));
     }
+    if (input.job && input.event) this.jobs.set(input.event.occurrenceId, clone(input.job));
     if (input.event) {
       const list = this.events.get(input.event.occurrenceId) ?? [];
       list.push(clone(input.event));
@@ -121,6 +182,11 @@ export class MemorySchedulingStore implements SchedulingStore {
 }
 
 export class UnavailableSchedulingStore implements SchedulingStore {
+  async upcomingDays(): Promise<never> { return this.unavailable(); }
+  async claim(): Promise<never> { return this.unavailable(); }
+  async markSent(): Promise<never> { return this.unavailable(); }
+  async resolveJob(): Promise<never> { return this.unavailable(); }
+
   private unavailable(): never {
     throw new ServiceUnavailableException({
       code: 'SCHEDULING_PERSISTENCE_UNAVAILABLE',
@@ -225,9 +291,9 @@ export class MongoSchedulingStore implements SchedulingStore {
     return this.client;
   }
 
-  private async occurrences(): Promise<Collection<Record<string, unknown>>> {
+  private async occurrences(): Promise<Collection<OccurrenceDocument>> {
     const db = await this.getDb();
-    return db.collection<Record<string, unknown>>(
+    return db.collection<OccurrenceDocument>(
       this.collectionName('SCHEDULING_OCCURRENCES_COLLECTION', 'cup_schedule_occurrences')
     );
   }
@@ -253,11 +319,21 @@ export class MongoSchedulingStore implements SchedulingStore {
     );
   }
 
+  async upcomingDays(stationId: string, from: string) {
+    return this.guard(async () => {
+      const rows = await (await this.occurrences()).aggregate<{ _id: string }>([
+        { $match: { stationId, status: 'CONFIRMED', date: { $gte: from } } },
+        { $group: { _id: '$date' } }, { $sort: { _id: 1 } }, { $limit: 32 }
+      ], { maxTimeMS: 2000, collation: { locale: 'en', strength: 2 } }).toArray();
+      return rows.map(row => row._id);
+    });
+  }
+
   async listByDay(stationId: string, date: string): Promise<ScheduleOccurrence[]> {
     return this.guard(async () => {
       const collection = await this.occurrences();
       const rows = await collection
-        .find({ stationId, date }, { projection: { _id: 0 } })
+        .find({ stationId, date }, { projection: { _id: 0, lundaJob: 0, lundaUid: 0, lundaReceipts: 0 } })
         .sort({ courtId: 1, startMinute: 1 })
         .toArray();
       return rows as unknown as ScheduleOccurrence[];
@@ -267,7 +343,7 @@ export class MongoSchedulingStore implements SchedulingStore {
   async getById(id: string): Promise<ScheduleOccurrence | null> {
     return this.guard(async () => {
       const collection = await this.occurrences();
-      const row = await collection.findOne({ _id: id as never }, { projection: { _id: 0 } });
+      const row = await collection.findOne({ _id: id as never }, { projection: { _id: 0, lundaJob: 0, lundaUid: 0, lundaReceipts: 0 } });
       return (row as unknown as ScheduleOccurrence) ?? null;
     });
   }
@@ -314,18 +390,20 @@ export class MongoSchedulingStore implements SchedulingStore {
             return { status: 'replayed', existing: stripId(existing) as ScheduleIdempotencyRecord };
           }
           const occurrencesCollection = await this.occurrences();
+          const outbox = input.job ? { lundaJob: input.job } : {};
           if (input.write.kind === 'insert') {
             await occurrencesCollection.insertOne(
-              { ...input.write.occurrence, _id: input.write.occurrence.id as never },
+              { ...input.write.occurrence, ...outbox, _id: input.write.occurrence.id as never },
               { session }
             );
           } else if (input.write.kind === 'replace') {
             const result = await occurrencesCollection.updateOne(
               {
                 _id: input.write.id as never,
-                version: input.write.expectedVersion
+                version: input.write.expectedVersion,
+                ...(input.job?.previous ? { 'lundaJob.binding': input.job.binding, lundaSync: 'SYNCED' } : {})
               },
-              { $set: { ...input.write.next } },
+              { $set: { ...input.write.next, ...outbox } },
               { session }
             );
             if (result.modifiedCount !== 1) return { status: 'version_conflict' };
@@ -412,6 +490,78 @@ export class MongoSchedulingStore implements SchedulingStore {
         await lockCollection.deleteOne({ _id: key as never, owner }).catch(() => undefined);
       }
     }
+  }
+
+  // The quota applies to a whole club, including all web and dispatcher replicas.
+  async governLunda(station: string, pauseUntil?: number) {
+    await this.guard(async () => {
+      const locks = await this.locks();
+      const _id = ('lunda-rate/' + station) as never;
+      if (pauseUntil) {
+        await locks.updateOne({ _id }, { $max: { expiresAt: new Date(pauseUntil) } }, { upsert: true });
+        return;
+      }
+      const deadline = Date.now() + 1500;
+      do {
+        const now = new Date();
+        try {
+          const slot = await locks.findOneAndUpdate(
+            { _id, expiresAt: { $lte: now } },
+            { $set: { expiresAt: new Date(now.getTime() + 125) } },
+            { upsert: true, returnDocument: 'after' }
+          );
+          if (slot) return;
+        } catch (e) {
+          if (!(e instanceof MongoServerError) || e.code !== 11000) throw e;
+        }
+        await new Promise(resolve => setTimeout(resolve, 65));
+      } while (Date.now() < deadline);
+      throw this.storageError();
+    });
+  }
+
+  async claim(stations: string[], now: number): Promise<Claim | null> {
+    return this.guard(async () => {
+      const row = await (await this.occurrences()).findOneAndUpdate(
+        { stationId: { $in: stations }, lundaSync: { $in: ['PENDING','REVIEW','CONFLICT'] }, 'lundaJob.due': { $lte: now } },
+        { $set: { 'lundaJob.due': now + 30000, 'lundaJob.lease': randomUUID() }, $inc: { 'lundaJob.attempts': 1 } },
+        { returnDocument: 'after', sort: { 'lundaJob.due': 1 }, writeConcern: { w: 'majority' },
+          projection: { _id: 0, stationId: 1, id: 1, version: 1, lundaJob: 1, lundaUid: 1, lundaSync: 1 } }
+      );
+      return row as unknown as Claim | null;
+    });
+  }
+
+  private lease(claim: Claim) {
+    return { _id: claim.id as never, stationId: claim.stationId, version: claim.version,
+      lundaSync: claim.lundaSync, 'lundaJob.lease': claim.lundaJob.lease };
+  }
+
+  async markSent(claim: Claim): Promise<boolean> {
+    return this.guard(async () => {
+      const result = await (await this.occurrences()).updateOne(
+        { ...this.lease(claim), lundaSync: 'PENDING', 'lundaJob.verifyOnly': { $ne: true }, 'lundaJob.sent': { $ne: true }, 'lundaJob.due': { $gt: Date.now() } },
+        { $set: { 'lundaJob.sent': true } }, { writeConcern: { w: 'majority' } }
+      );
+      return result.modifiedCount === 1;
+    });
+  }
+
+  async resolveJob(claim: Claim, result: Resolution): Promise<void> {
+    await this.guard(async () => {
+      const fields: Record<string, unknown> = { lundaSync: result.state };
+      if (result.uid) fields.lundaUid = result.uid;
+      if (result.state !== 'PENDING') fields['lundaJob.verifyOnly'] = true;
+      fields['lundaJob.due'] = result.due ?? Number.MAX_SAFE_INTEGER;
+      const receipt = {
+        version: claim.version, attempt: claim.lundaJob.attempts, at: new Date(),
+        operation: !claim.lundaJob.target ? 'cancel' : claim.lundaJob.previous ? 'move' : 'create',
+        state: result.state
+      };
+      await (await this.occurrences()).updateOne(this.lease(claim), {
+        $set: fields, $unset: { 'lundaJob.lease': '' }, $push: { lundaReceipts: receipt }
+      }, { writeConcern: { w: 'majority' } });
+    });
   }
 
   async close(): Promise<void> {

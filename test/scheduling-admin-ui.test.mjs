@@ -84,3 +84,32 @@ test('UI syntax is valid JavaScript', async () => {
   const { fileURLToPath } = await import('node:url');
   execFileSync(process.execPath, ['--check', fileURLToPath(new URL('../client-sdk/phab-scheduling-admin.js', import.meta.url))]);
 });
+
+test('Lunda occupancy stays read-only and unverified availability cannot suggest free slots', () => {
+  const panelStart = ui.indexOf("if (item.source === 'LUNDA') {");
+  assert.ok(panelStart > 0);
+  const external = ui.slice(panelStart, ui.indexOf('var ready =', panelStart));
+  assert.match(external, /Только просмотр/);
+  assert.match(external, /return;/);
+  assert.doesNotMatch(external, /edit-event|move-event|cancel-event|history-event/);
+  assert.match(ui, /Свободные окна неизвестны/);
+  assert.match(ui, /state\.lunda && !state\.lunda\.available/);
+  assert.doesNotMatch(ui, /X-Api-Key|partner-api\.lundapadel|lundaUid|lundaJob/i);
+});
+
+test('Zavidovo uses a staff-scoped read check and never treats the snapshot as a reservation', () => {
+  assert.match(controller, /@Get\('check'\)\s+@Header\('Cache-Control', 'private, no-store'\)\s+@Permissions\('schedule:read'\)/);
+  assert.match(ui, /apiRequest\('\/admin\/scheduling\/check\?' \+ params.toString\(\), \{ method: 'GET' \}\)/);
+  assert.match(ui, /reply.status === 'NO_OVERLAP' && reply.reserved === false/);
+  assert.match(ui, /Проверка не резервирует корт/);
+  assert.match(ui, /state.viva.mode !== 'primary'/);
+  assert.match(ui, /els\.kpis\.style\.display = state\.viva \? 'none' : ''/);
+  assert.match(ui, /return state\.viva\.rentalStarts\.find/);
+  assert.match(ui, /slot\.startMinute > after && slot\.durationMinutes >= 60/);
+  assert.match(ui, /checkViva\(els\.drawer\.querySelector/);
+  assert.match(ui, /Viva не предлагает аренду/);
+  assert.match(ui, /Аренда не проверена/);
+  assert.match(ui, /Нет данных Viva/);
+  assert.match(ui, /if \(state.viva\) return;\s+if \(kind === 'create'\)/);
+  assert.doesNotMatch(ui, /api\.vivacrm|VIVA_ADMIN_API_TOKEN|35a83a42/);
+});
