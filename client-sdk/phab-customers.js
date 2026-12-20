@@ -23,6 +23,7 @@
   const known = (labels, key) => typeof key === 'string' && Object.hasOwn(labels, key);
   const version = value => Number.isSafeInteger(value) && value > 0;
   const denied = Symbol('denied');
+  const unavailable = Symbol('unavailable');
   const conflict = Symbol('conflict');
 
   function check(valid) {
@@ -140,7 +141,7 @@
     return Object.freeze({ ...common, action: 'revoke', reason: 'WRONG_PERSON' });
   }
 
-  async function send(fetcher, station, command, signal) {
+  async function send(fetcher, station, command, signal, restricted = false) {
     check(validStation(station));
     const headers = { 'Content-Type': 'application/json', 'X-Customer-Request': '1' };
     if (command.commandKey) headers['Idempotency-Key'] = command.commandKey;
@@ -149,6 +150,7 @@
       cache: 'no-store', redirect: 'error', headers, body: JSON.stringify(command), signal
     });
     if (response.status === 401 || response.status === 403) throw denied;
+    if (restricted && (response.status === 404 || response.status === 503)) throw unavailable;
     if (response.status === 409) throw conflict;
     check(response.ok);
     const result = await response.json();
@@ -572,7 +574,7 @@
       requests.clear();
     }
 
-    function lock() {
+    function lock(message) {
       stopExpiry();
       clearPending();
       blocked = true;
@@ -584,7 +586,8 @@
       if (restricted) get('.bar').replaceChildren(get('.bar > div'));
       grid.inert = false;
       grid.className = 'locked';
-      grid.replaceChildren(notice('Нет доступа к разделу или объекту. Проверьте станцию и права сотрудника.', true));
+      grid.replaceChildren(notice(typeof message === 'string' ? message :
+        'Нет доступа к разделу или объекту. Проверьте станцию и права сотрудника.', true));
     }
 
     // Only the active view may consume a result. Navigation never resubmits a write.
@@ -601,7 +604,7 @@
       let result;
       let error;
       try {
-        result = await send(fetcher, station, command, controller.signal);
+        result = await send(fetcher, station, command, controller.signal, restricted);
       } catch (reason) {
         error = reason;
       } finally {
@@ -611,6 +614,9 @@
       requests.delete(section);
       writing = false;
       grid.inert = false;
+      if (restricted && error === unavailable) return lock(command.commandKey
+        ? 'Раздел недоступен. Результат действия неизвестен. Сверьте его перед повтором.'
+        : 'Раздел недоступен. Данные скрыты. Проверьте доступ и обновите панель.');
       if (expired() || error === denied) return lock();
       try {
         if (error || controller.signal.aborted) throw new Error();

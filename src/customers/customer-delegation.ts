@@ -200,6 +200,11 @@ export async function runCustomerOperation<T>(
     throw new Error('CUSTOMER_ACCESS_DENIED');
   }
   await audit({ result: 'issued', correlation, staff, action, station });
+  // Issuance audit can overlap a revocation. Do not start transport on a stale grant.
+  if (await current().catch(() => undefined) !== staff) {
+    await audit({ result: 'denied', correlation, staff, action, station });
+    throw new Error('CUSTOMER_ACCESS_DENIED');
+  }
   return receive(signed, async (value) => {
     if (value === signed && await current().catch(() => undefined) === staff) return true;
     await audit({ result: 'denied', correlation, staff, action, station });

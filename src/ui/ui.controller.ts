@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { canRun, customerBridge } from '../customers/customer-bridge';
 import { Controller, Get, Logger, Query, Req, Res } from '@nestjs/common';
 import { Request, Response } from 'express';
@@ -413,8 +414,10 @@ export class UiController {
     const customerStaff = customerConfig
       ? await this.authService.resolveCustomerStaff(request).catch(() => undefined)
       : undefined;
+    // Loading current roles can outlive a pilot or a configuration change.
     const customerStation = customerConfig && customerStaff?.roleIds?.length &&
-      customerStaff.stationIds.includes(customerConfig.cupStation) &&
+      customerStaff.id === authContext.user?.id && customerStaff.stationIds.includes(customerConfig.cupStation) &&
+      isDeepStrictEqual(customerConfig, await customerBridge().catch(() => undefined)) &&
       canRun(customerConfig, customerStaff.id, 'search') ? customerConfig.cupStation : undefined;
     const giftAccess = giftCatalogAccess(giftUser);
     const giftOperations = giftUser ? giftCertificateAccess(giftUser) : undefined;

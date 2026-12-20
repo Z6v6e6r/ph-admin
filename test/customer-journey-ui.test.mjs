@@ -55,7 +55,7 @@ async function start(actions, response, options = {}, clock = Date, BroadcastCha
       const command = JSON.parse(init.body);
       commands.push(command);
       const data = await response(command);
-      return data === 403 ? { status: 403 } : { status: 200, ok: true, json: async () => ({ ok: true, data }) };
+      return [403,404,503].includes(data) ? { status: data } : { status: 200, ok: true, json: async () => ({ ok: true, data }) };
     }, ...options
   });
   const root = host.children[0].root;
@@ -217,6 +217,22 @@ test('пилот закрывает истёкший экран до запро�
       assert.equal(view.commands.length, 1);
       assert.equal(!!view.article.find('Обращения'), mode === 'SUPPORT');
       assert.equal(/Только чтение до .*МСК.*Записи, платежи и обращения/.test(view.article.text), mode === 'READ');
+    } finally { view.api.destroy(); }
+  }
+});
+
+test('отключение моста и недоступная политика закрывают пилот до перезагрузки', async () => {
+  for (const status of [404, 503]) {
+    let count = 0;
+    const view = await start(['directoryOnly'], () => ++count === 1 ? card : status,
+      { pilot: { mode: 'READ', until: Date.now() + 60000 } });
+    try {
+      assert.match(view.article.text, /Только чтение/);
+      await view.api.open(card.id);
+      assert.equal(view.article.text, '');
+      assert.match(view.grid.text, /Данные скрыты/);
+      await view.api.reload();
+      assert.equal(count, 2);
     } finally { view.api.destroy(); }
   }
 });

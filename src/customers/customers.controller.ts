@@ -21,7 +21,7 @@ export class CustomersController {
   @Header('Cache-Control', 'no-store')
   @HttpCode(200)
   async command(@Req() request: Request, @Param('station') station: string, @Body() command: Command) {
-    if (!process.env.CUSTOMER_BRIDGE_FILE) throw new NotFoundException();
+    if (!process.env.CUSTOMER_BRIDGE_FILE || process.env.CUSTOMER_PILOT_RUN === 'STOP') throw new NotFoundException();
     const audit: Binding['audit'] = async entry => {
       if (!this.store.isEnabled()) throw new Error('CUSTOMER_AUDIT_UNAVAILABLE');
       await this.store.appendAudit({

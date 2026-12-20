@@ -57,7 +57,8 @@ function pinned(config: Bridge, expected: string | undefined) {
 
 export async function customerBridge(): Promise<Bridge | undefined> {
   const path = process.env.CUSTOMER_BRIDGE_FILE;
-  if (!path) return;
+  // Installation STOP needs no roster, signing material or receiver.
+  if (!path || process.env.CUSTOMER_PILOT_RUN === 'STOP') return;
   try {
     const file = await stat(path);
     if (!isAbsolute(path) || !file.isFile() || (file.mode & 0o077) || file.size > 262144) throw new Error();

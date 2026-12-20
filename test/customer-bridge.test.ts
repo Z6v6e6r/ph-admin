@@ -66,6 +66,14 @@ async function main() {
     const grant = { tenant: config.tenant, station: config.station, cupStation: 'local', userId: 'operator',
       action: 'queue' as const, command: { action: 'queue' as const } };
     assert.equal(await binding.permits(grant), true);
+    process.env.CUSTOMER_PILOT_RUN = 'STOP';
+    try {
+      assert.equal(await customerBridge(), undefined);
+      assert.equal(await binding.permits(grant), false);
+      assert.equal(canRun(settings,grant.userId,'queue'), false);
+      await assert.rejects(controller.command(request, 'local', grant.command), NotFoundException);
+      assert.equal(entries.length, 0);
+    } finally { delete process.env.CUSTOMER_PILOT_RUN; }
     assert.equal(await binding.permits({ ...grant, station: randomUUID() }), false);
     await assert.rejects(controller.command(request, 'other', grant.command), ForbiddenException);
     const change = { action: 'revoke' as const, id: randomUUID(), commandKey: randomUUID(),

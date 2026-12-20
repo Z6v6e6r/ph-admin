@@ -64,6 +64,12 @@ async function main() {
     assert.equal(await check(signed), false);
   });
   assert.equal(log.length, 11);
+  const audited: string[] = [];
+  allowed = true;
+  await assert.rejects(runCustomerOperation(auth, request, {
+    ...binding, audit: async entry => { audited.push(entry.result); allowed = false; }
+  }, command, async () => assert.fail('transport after revocation')), /CUSTOMER_ACCESS_DENIED/);
+  assert.deepEqual(audited, ['issued', 'denied']);
   allowed = true;
   await reject(request, { action: 'diagnostics' });
   for (const action of ['activities', 'sport', 'rights', 'finance']) await reject(request, { action, id: command.id });
