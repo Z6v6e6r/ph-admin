@@ -1,9 +1,9 @@
 import * as assert from 'node:assert/strict';
 import { Logger } from '@nestjs/common';
 import type { RequestUser } from '../src/common/rbac/request-user.interface';
-import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
+import { VivaAdminService, ZAVIDOVO_RENTALS } from '../src/integrations/viva/viva-admin.service';
 import { VivaRequestGovernorService } from '../src/integrations/viva/viva-request-governor.service';
-import { ZavidovoSchedule } from '../src/integrations/viva/zavidovo-schedule';
+import { rentalStarts, ZavidovoSchedule } from '../src/integrations/viva/zavidovo-schedule';
 import { SchedulingService } from '../src/scheduling/scheduling.service';
 import { MemorySchedulingStore } from '../src/scheduling/scheduling.store';
 
@@ -13,6 +13,12 @@ const room = { id: '82bae79d-8df6-4690-a8af-41264f0b7117' };
 const single = { id: '7240febc-d242-4735-b90c-8c8770d842fc' };
 const user: RequestUser = { id: 'demo', roles: [], stationIds: [stationId], permissions: ['*'], connectorRoutes: [] };
 const date = new Date(Date.now() + 86400000 * 3).toISOString().slice(0, 10);
+const rental = {
+  studioId: studio.id, subServiceId: ZAVIDOVO_RENTALS.panoramic, roomId: room.id, availableDuration: 'PT2H',
+  timeFrom: date + 'T13:00:00+03:00', timeTo: date + 'T13:30:00+03:00', price: { from: 12345 }
+};
+const next = { ...rental, timeFrom: rental.timeTo, timeTo: date + 'T14:00:00+03:00', availableDuration: 'PT30M' };
+const packed = (...rows: unknown[]) => ({byTrainer:{NO_TRAINER:{trainer:null,slots:rows.map(r=>[r])}}});
 const row = { id: 'fixture', studio, room, status: 'ACTIVE', date, type: { name: 'Аренда' },
   timeFrom: date + 'T09:00:00Z', timeTo: date + 'T13:00:00+03:00', clients: [{ name: 'Sensitive' }] };
 const input = { stationId, date, courtId: 'court-1', startMinute: 750, durationMinutes: 60,
@@ -23,6 +29,22 @@ function error(code: string) {
 
 async function main() {
   Logger.overrideLogger(false);
+  const search = (raw: unknown) => rentalStarts(raw, date, 'panoramic');
+  assert.deepEqual(search(packed(rental,next)), [
+    {courtId:'court-1',startMinute:780,durationMinutes:60},
+    {courtId:'court-1',startMinute:810,durationMinutes:30}
+  ]);
+  assert.equal(search(packed(rental))[0].durationMinutes,30);
+  assert.equal(search(packed({...rental,availableDuration:'PT30M'},next))[0].durationMinutes,30);
+  assert.equal(search(packed(rental,{...next,available:false}))[0].durationMinutes,30);
+  assert.deepEqual(search(packed()),[]);
+  for (const bad of [packed(rental,rental), {}, ...[
+    {studioId:'unrelated'}, {roomId:single.id}, {subServiceId:ZAVIDOVO_RENTALS.single},
+    {timeFrom:'2020-01-01T13:00:00+03:00'}, {timeTo:next.timeTo}, {timeFrom:'13:00'},
+    {availableDuration:'PT0M'}, {roomPartGroupId:'split'}, {trainerId:'trainer'}, {available:'true'},
+    {studio:{id:'other'}}, {subService:{id:'other'}}, {roomPartGroup:{}}, {trainer:{}},
+    {room:{id:single.id}}, {roomFormat:'PART'}, {courtId:single.id}
+  ].map(patch=>packed({...rental,...patch}))]) assert.throws(()=>search(bad),/INCOMPLETE/);
   delete process.env.SCHEDULING_LUNDA_JSON;
   delete process.env.SCHEDULING_VIVA_ZAVIDOVO;
   const store = new MemorySchedulingStore();
@@ -34,11 +56,29 @@ async function main() {
     requireAccessToken: async () => 'synthetic-only'
   }) as VivaAdminService;
   let calls = 0;
+  const formats: string[] = [];
   let data: unknown = [row];
   const before = globalThis.fetch;
   globalThis.fetch = async (target, init) => {
     const url = new URL(String(target));
     calls++;
+    assert.equal(new Headers(init?.headers).get('user-agent'),'PadlHub-LK-Schedule/1.0');
+    if (url.pathname.endsWith('/timeslots')) {
+      assert.equal(url.href,'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/products/master-services/26c3e2b0-0269-4404-9a42-037d5d218a2b/timeslots');
+      assert.equal(init?.method,'POST');
+      assert.equal(init?.redirect,'error');
+      assert.ok(init?.signal);
+      assert.equal(new Headers(init?.headers).get('authorization'),null);
+      const body=JSON.parse(String(init?.body));
+      const serviceId=body.subServiceIds[0];
+      assert.deepEqual(body,{date,trainers:{type:'NO_TRAINER'},roomFormat:'FULL_ROOM',subServiceIds:[serviceId]});
+      formats.push(serviceId);
+      if (serviceId===ZAVIDOVO_RENTALS.single) {
+        return Response.json(packed({...rental,roomId:single.id,subServiceId:serviceId,timeFrom:'2030-01-01T13:00:00+03:00'}));
+      }
+      if (data==='search-down') return Response.json({}, {status:429,headers:{'Retry-After':'180'}});
+      return Response.json(packed(rental,next));
+    }
     assert.equal(url.searchParams.get('studioId'),studio.id);
     if (url.pathname === '/end-user/api/v1/iSkq6G/exercises') {
       assert.equal(new Headers(init?.headers).get('authorization'),null);
@@ -59,7 +99,7 @@ async function main() {
       return Response.json([{ ...row, date: url.searchParams.get('date'), timeFrom: '23:30',
         timeTo: date + 'T00:30:00+03:00', id: 'previous' }]);
     }
-    if (data === 'partial' || data === 'missing-overnight') return Response.json([]);
+    if (data === 'partial' || data === 'missing-overnight' || data === 'search-down') return Response.json([]);
     if (data === 'down') return Response.json({message:'Sensitive'},{status:503});
     if (data === 'paged') {
       const number = Number(url.searchParams.get('page'));
@@ -84,7 +124,9 @@ async function main() {
       { ...row, id:'technical', room:single, type:{ name:'Техническое закрытие' } }];
     const [day, peer] = await Promise.all([service.getDay(user,stationId,date), service.getDay(user,stationId,date)]);
     assert.deepEqual(day.viva, peer.viva);
-    assert.equal(calls,4);
+    assert.equal(calls,6);
+    assert.deepEqual(formats,[ZAVIDOVO_RENTALS.panoramic,ZAVIDOVO_RENTALS.single]);
+    assert.deepEqual(day.viva?.rentalStarts,[]);
     assert.equal(day.viva?.mode,'review');
     assert.deepEqual(day.viva?.upcomingDays,[date]);
     assert.equal(day.viva?.exerciseCount,3);
@@ -104,7 +146,7 @@ async function main() {
       assert.ok(!JSON.stringify(day).includes(privateValue));
     }
     const cached = await service.getDay(user,stationId,date);
-    assert.equal(calls,4);
+    assert.equal(calls,6);
     assert.equal(cached.viva?.checkedAt,day.viva?.checkedAt);
     const check = (s: SchedulingService, start = '750', duration = '30') =>
       s.checkInterval(user,stationId,date,'court-1',start,duration);
@@ -120,13 +162,34 @@ async function main() {
     const paged = await empty.getDay(user,stationId,date);
     assert.equal(paged.viva?.mode,'primary');
     assert.equal(paged.viva?.exerciseCount,3);
+    assert.deepEqual(paged.viva?.unverifiedCourts,['court-6']);
+    assert.deepEqual(paged.viva?.rentalStarts,search(packed(rental,next)));
+    assert.equal(paged.summary.freeWindowCount,1);
+    assert.ok(!JSON.stringify(paged).includes('12345'));
     const adjacent = await check(empty,'780','60');
     assert.equal(adjacent.status,'NO_OVERLAP');
     assert.equal(adjacent.reserved,false);
+    assert.equal((await check(empty,'780','90')).reason,'NOT_OFFERED');
+    assert.equal((await empty.checkInterval(user,stationId,date,'court-6','780','30')).reason,'UNAVAILABLE');
+    data = 'search-down';
+    const governor = new VivaRequestGovernorService();
+    const limited = new SchedulingService(new MemorySchedulingStore(),new ZavidovoSchedule(admin,governor));
+    const down = await check(limited,'780','30');
+    assert.equal(down.status,'UNVERIFIED');
+    assert.equal(down.reason,'UNAVAILABLE');
+    assert.equal(down.reserved,false);
+    const pause = governor.getDiagnostics().circuits.find(c=>c.bucket.endsWith(':panoramic'));
+    assert.ok(pause?.openUntil && Date.parse(pause.openUntil) > Date.now() + 150000);
+    const beforePause = formats.length;
+    assert.equal((await check(limited,'780','30')).status,'UNVERIFIED');
+    assert.deepEqual(formats.slice(beforePause),[ZAVIDOVO_RENTALS.single]);
     data = [{ ...row, id:'late', timeFrom:'13:00:00',timeTo:'14:30:00' }];
     assert.equal((await check(empty,'780','60')).status,'BUSY');
     data = 'down';
     assert.equal((await check(empty)).status,'UNVERIFIED');
+    const localBusy = await check(service);
+    assert.equal(localBusy.status,'BUSY');
+    assert.deepEqual(localBusy.sources,['CUP']);
     const beforeOther = calls;
     const different = await empty.getDay({...user,stationIds:['Lyubertsy']},'Lyubertsy',date);
     assert.equal(different.permissions.write,true);

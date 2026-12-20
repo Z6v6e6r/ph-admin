@@ -1,4 +1,4 @@
-import type { VivaSlot } from '../integrations/viva/zavidovo-schedule';
+import type { VivaSlot, ZavidovoSnapshot } from '../integrations/viva/zavidovo-schedule';
 import type { ScheduleOccurrenceView, ScheduleResource } from './scheduling.types';
 
 export type Interval = Pick<VivaSlot, 'courtId' | 'startMinute' | 'durationMinutes'>;
@@ -11,6 +11,8 @@ export type VivaGrid = {
   busy: VivaSlot[];
   conflicts: (Interval & { sources: string[] })[];
   exerciseCount: number;
+  rentalStarts: Interval[];
+  unverifiedCourts: string[];
 };
 
 export function overlaps(a: Interval, b: Interval) {
@@ -20,14 +22,15 @@ export function overlaps(a: Interval, b: Interval) {
 
 // One segment per occupied minute range. CUP cards keep their original extent and identity.
 // Overlaps remain observable even when a Viva exercise is completely hidden under a CUP card.
-export function vivaGrid(resources: ScheduleResource[], local: ScheduleOccurrenceView[], snapshot: { slots: VivaSlot[]; checkedAt: string } | null,
-  upcomingDays: string[], primary: boolean, publicOnly: boolean): VivaGrid {
+export function vivaGrid(resources: ScheduleResource[], local: ScheduleOccurrenceView[], snapshot: ZavidovoSnapshot | null,
+  upcomingDays: string[], primary: boolean, publicOnly: boolean, date: string): VivaGrid {
   const rows = snapshot?.slots;
   const grid: VivaGrid = {
     coverage: publicOnly ? 'published' : 'admin',
     mode: primary && !publicOnly && !upcomingDays.length ? 'primary' : 'review', upcomingDays,
     available: !!rows, checkedAt: snapshot?.checkedAt ?? null,
-    busy: [], conflicts: [], exerciseCount: rows?.length ?? 0
+    busy: [], conflicts: [], exerciseCount: rows?.length ?? 0, rentalStarts: [],
+    unverifiedCourts: snapshot?.unverifiedCourts ?? []
   };
   if (!rows) return grid;
   for (const { id: courtId } of resources) {
@@ -56,6 +59,22 @@ export function vivaGrid(resources: ScheduleResource[], local: ScheduleOccurrenc
         grid.busy.push({ ...part, kind: external.length > 1 ? 'busy' : external[0].kind });
       }
     }
+  }
+  if (grid.mode === 'primary' && snapshot) {
+    const now = Date.now();
+    const midnight = Date.parse(date + 'T00:00:00+03:00');
+    const blocked = [...rows, ...local];
+    for (const offer of snapshot.offers) {
+      if (midnight + offer.startMinute * 60000 <= now || grid.unverifiedCourts.includes(offer.courtId)) continue;
+      let durationMinutes = offer.durationMinutes;
+      for (const item of blocked) {
+        if (overlaps(offer, item)) {
+          durationMinutes = Math.min(durationMinutes, Math.floor((item.startMinute - offer.startMinute) / 30) * 30);
+        }
+      }
+      if (durationMinutes >= 30) grid.rentalStarts.push({ ...offer, durationMinutes });
+    }
+    grid.rentalStarts.sort((a,b) => a.startMinute - b.startMinute || a.courtId.localeCompare(b.courtId));
   }
   return grid;
 }

@@ -372,8 +372,13 @@ export class SchedulingService implements OnModuleDestroy {
     const sources: string[] = [];
     if (result.occurrences.some(item => overlaps(item, interval))) sources.push('CUP');
     if ([...grid.busy, ...grid.conflicts].some(item => overlaps(item, interval))) sources.push('VIVA');
-    const status = !grid.available ? 'UNVERIFIED' : sources.length ? 'BUSY' : grid.mode === 'primary' ? 'NO_OVERLAP' : 'UNVERIFIED';
-    return { status, sources, checkedAt: grid.checkedAt, reserved: false };
+    const offered = grid.rentalStarts.some(item => item.courtId === courtId && item.startMinute === startMinute &&
+      item.durationMinutes >= durationMinutes);
+    const status = sources.length ? 'BUSY' : grid.available && offered ? 'NO_OVERLAP' : 'UNVERIFIED';
+    const reason = status !== 'UNVERIFIED' ? undefined :
+      !grid.available || grid.unverifiedCourts.includes(courtId) ? 'UNAVAILABLE' :
+      grid.mode === 'review' ? 'REVIEW' : 'NOT_OFFERED';
+    return { status, sources, checkedAt: grid.checkedAt, reserved: false, reason };
   }
 
   async getDay(
@@ -421,13 +426,22 @@ export class SchedulingService implements OnModuleDestroy {
         busy: freeOfLocal(snapshot?.busy ?? [], active)
       };
     }
-    const viva = pilot ? vivaGrid(resources, active, external, upcomingDays, this.vivaPrimary, this.vivaPublic) : undefined;
+    const viva = pilot ? vivaGrid(resources, active, external, upcomingDays, this.vivaPrimary, this.vivaPublic, date) : undefined;
     const writable = !pilot && (!lunda || (lunda.mode === 'mirror' && lunda.available));
     const busy = viva ? viva.busy.map(item => ({ ...item, technical: item.kind === 'closure' })) : lunda?.busy;
     const start = pilot ? 660 : this.config.workdayStartMinute;
     const end = pilot ? 1380 : this.config.workdayEndMinute;
     const summary = this.buildSummary(date, resources, active, busy, start, end);
-    if ((lunda && !lunda.available) || (viva && (!viva.available || viva.mode === 'review'))) summary.freeWindowCount = 0;
+    if (lunda && !lunda.available) summary.freeWindowCount = 0;
+    if (viva) {
+      const last = new Map<string, number>();
+      summary.freeWindowCount = 0;
+      for (const start of viva.rentalStarts) {
+        if (start.durationMinutes < 60) continue;
+        if (last.get(start.courtId) !== start.startMinute - 30) summary.freeWindowCount++;
+        last.set(start.courtId, start.startMinute);
+      }
+    }
     if (viva) summary.attentionCount += active.filter(i => i.vivaOverlap && !i.issue).length +
       viva.conflicts.filter(i => i.sources[0] === 'VIVA').length;
     const intervals = [...active, ...(busy ?? [])];

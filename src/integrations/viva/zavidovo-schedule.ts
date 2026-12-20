@@ -1,5 +1,5 @@
-import { Injectable } from '@nestjs/common';
-import { VivaAdminService, ZAVIDOVO_STUDIO_ID } from './viva-admin.service';
+import { Injectable, Logger } from '@nestjs/common';
+import { VivaAdminService, ZAVIDOVO_RENTALS, ZAVIDOVO_STUDIO_ID } from './viva-admin.service';
 import { VivaRequestGovernorService } from './viva-request-governor.service';
 
 const studio = ZAVIDOVO_STUDIO_ID;
@@ -87,6 +87,7 @@ function readSlot(row: Row, date: string): VivaSlot | null {
   }
   valid(!row.cancellationDate && !row.cancelledAt && !row.canceledAt && !row.deletedAt);
   valid(row.date == null || row.date === date);
+  valid(row.roomPartGroup == null && row.roomPartGroupId == null);
   for (const key of ['rooms','courts','roomIds','courtIds','allocations','resources']) {
     const value = row[key];
     valid(value == null || (Array.isArray(value) && value.length === 0));
@@ -153,11 +154,68 @@ async function readDate(date: string, fetchPage: (date: string, page: number) =>
   throw new Error('VIVA_SCHEDULE_INCOMPLETE');
 }
 
+export type RentalStart = Pick<VivaSlot, 'courtId' | 'startMinute' | 'durationMinutes'>;
+type RentalFormat = keyof typeof ZAVIDOVO_RENTALS;
+export type ZavidovoSnapshot = {
+  slots: VivaSlot[];
+  checkedAt: string;
+  offers: RentalStart[];
+  unverifiedCourts: string[];
+};
+
+// Viva may advance to the next available date. Never shift those times back onto the requested day.
+export function rentalStarts(raw: unknown, date: string, format: RentalFormat): RentalStart[] {
+  valid(record(raw) && record(raw.byTrainer) && Object.keys(raw.byTrainer).length === 1);
+  const group = raw.byTrainer.NO_TRAINER;
+  valid(record(group) && group.trainer == null && Array.isArray(group.slots) && group.slots.length <= 48);
+  const entries = new Map<string, RentalStart>();
+  const seen = new Set<string>();
+  for (const line of group.slots) {
+    valid(Array.isArray(line) && line.length <= rooms.length);
+    for (const row of line) {
+      valid(record(row) && row.studioId === studio && row.subServiceId === ZAVIDOVO_RENTALS[format]);
+      for (const [nested, id] of [[row.studio, row.studioId], [row.subService, row.subServiceId], [row.room, row.roomId]] as const) {
+        valid(nested == null || (record(nested) && nested.id === id));
+      }
+      const index = rooms.indexOf(identity(row.roomId, row.courtId, record(row.court) ? row.court.id : null));
+      valid(index >= 0 && (index === 5) === (format === 'single'));
+      valid(row.roomPartGroupId == null && row.roomPartGroup == null && row.roomPartGroupName == null &&
+        row.trainerId == null && row.trainer == null && (row.date == null || row.date === date));
+      valid(row.roomFormat == null || row.roomFormat === 'FULL_ROOM');
+      const courtId = zavidovoCourts[index].id;
+      const times = [row.timeFrom, row.timeTo].map(value => {
+        valid(typeof value === 'string' && value.startsWith(date + 'T') && value.endsWith('+03:00'));
+        return minute(value, date);
+      });
+      const [startMinute, end] = times;
+      valid(startMinute % 30 === 0 && end === startMinute + 30);
+      const key = courtId + '/' + startMinute;
+      valid(!seen.has(key));
+      seen.add(key);
+      if (startMinute < 660 || end > 1380 || row.available === false || row.isAvailable === false) continue;
+      valid((row.available == null || row.available === true) && (row.isAvailable == null || row.isAvailable === true));
+      const match = typeof row.availableDuration === 'string' && /^PT(?:(\d{1,2})H)?(?:(\d{1,2})M)?$/.exec(row.availableDuration);
+      valid(match && Number(match[2] ?? 0) < 60);
+      const max = Number(match[1] ?? 0) * 60 + Number(match[2] ?? 0);
+      valid(max >= 30 && max <= 1440);
+      entries.set(key, { courtId, startMinute, durationMinutes: max });
+    }
+  }
+  // Both the advertised duration and every consecutive half-hour must cover the interval.
+  return [...entries.values()].map(item => {
+    let durationMinutes = 30;
+    while (durationMinutes + 30 <= item.durationMinutes &&
+        entries.has(item.courtId + '/' + (item.startMinute + durationMinutes))) durationMinutes += 30;
+    return { ...item, durationMinutes };
+  });
+}
+
 @Injectable()
 export class ZavidovoSchedule {
   constructor(private readonly admin: VivaAdminService, private readonly governor: VivaRequestGovernorService) {}
 
-  private readonly cache = new Map<string, { checkedAt: string; slots: VivaSlot[] }>();
+  private readonly cache = new Map<string, ZavidovoSnapshot>();
+  private readonly logger = new Logger('ZavidovoSchedule');
   private readonly limits = new Map<string, { since: number; count: number }>();
   private reading = 0;
   private nextRead = 0;
@@ -185,12 +243,15 @@ export class ZavidovoSchedule {
         try {
           const checkedAt = new Date().toISOString();
           let fetchPage = await this.admin.scheduleExercisesReader(signal, publicOnly);
-          const read = async (target: string, page: number) => {
+          const pace = async () => {
             const start = Math.max(this.nextRead, Date.now());
             this.nextRead = start + 500;
             const delay = start - Date.now();
             if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
             signal.throwIfAborted();
+          };
+          const read = async (target: string, page: number) => {
+            await pace();
             return fetchPage(target, page);
           };
           const previous = new Date(Date.parse(date + 'T00:00:00Z') - 86400000).toISOString().slice(0, 10);
@@ -224,8 +285,27 @@ export class ZavidovoSchedule {
           const slots = [...carry, ...today.map(item => ({
             ...item, durationMinutes: Math.min(item.durationMinutes, 1440 - item.startMinute)
           }))];
+          const offers: RentalStart[] = [];
+          const unverifiedCourts: string[] = [];
+          if (!publicOnly && Date.parse(date + 'T23:00:00+03:00') > Date.now()) {
+            for (const format of ['panoramic', 'single'] as const) {
+              await pace();
+              try {
+                const bucket = 'viva:zavidovo:rentals:' + format;
+                const raw = await this.governor.run({
+                  bucket, key: bucket + (fresh ? ':check:' : ':day:') + date, timeoutMs: 2600,
+                  execute: inner => this.admin.scheduleRentalTimes(date, format, AbortSignal.any([signal, inner]))
+                });
+                offers.push(...rentalStarts(raw, date, format));
+              } catch {
+                signal.throwIfAborted();
+                this.logger.warn('VIVA_RENTALS_UNVERIFIED ' + format);
+                unverifiedCourts.push(...zavidovoCourts.filter(c => (c.number === 6) === (format === 'single')).map(c => c.id));
+              }
+            }
+          }
           signal.throwIfAborted();
-          const snapshot = { slots, checkedAt };
+          const snapshot = { slots, checkedAt, offers, unverifiedCourts };
           if (this.cache.size >= 24) this.cache.delete(this.cache.keys().next().value!);
           const recent = this.cache.get(key);
           if (!recent || recent.checkedAt <= checkedAt) this.cache.set(key, snapshot);

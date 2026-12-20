@@ -22,6 +22,11 @@ import { VIVA_RESIDENT_DAY_SERVICE } from '../../tournaments/residency-7291-viva
 export const STOREFRONT_USER_AGENT = 'PadlHub-LK-Subscription-Checkout/1.0';
 
 export const ZAVIDOVO_STUDIO_ID = '35a83a42-cf68-4c1c-ba1a-7fb5f1c744e9';
+const SCHEDULE_USER_AGENT = 'PadlHub-LK-Schedule/1.0';
+export const ZAVIDOVO_RENTALS = {
+  panoramic: '24e07dde-f232-4a5a-a030-24813b1b81f7',
+  single: '2618226d-2478-4b4a-9018-631416c7c66e'
+} as const;
 
 type ResidencyAdminReader = (path: string) => Promise<Record<string, unknown>>;
 
@@ -1121,7 +1126,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   // The reader is scoped to the existing Viva admin connection. Never hand a credential to a caller.
   async scheduleExercisesReader(signal: AbortSignal, publicOnly = false) {
     const origin = 'https://api.vivacrm.ru';
-    const headers: Record<string, string> = { Accept: 'application/json' };
+    const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': SCHEDULE_USER_AGENT };
     if (!publicOnly) {
       const { config } = await this.getResolvedSettings();
       if (config.baseUrl !== origin) throw new Error('VIVA_SCHEDULE_ORIGIN');
@@ -1140,27 +1145,51 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       const response = await fetch(url, {
         method: 'GET', signal, redirect: 'error', headers
       }).catch(() => { throw Object.assign(new Error('VIVA_SCHEDULE_NETWORK'), { status: 503 }); });
-      const reader = response.body?.getReader();
-      if (!response.ok || !response.headers.get('content-type')?.includes('application/json') || !reader) {
-        await reader?.cancel().catch(() => undefined);
-        throw Object.assign(new Error('VIVA_SCHEDULE_READ'), { status: response.status || 503 });
-      }
-      const chunks: Uint8Array[] = [];
-      let length = 0;
-      try {
-        for (;;) {
-          const part = await reader.read();
-          if (part.done) return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          length += part.value.length;
-          if (length > 8 * 1024 * 1024) throw new Error('VIVA_SCHEDULE_SIZE');
-          chunks.push(part.value);
-        }
-      } catch {
-        throw Object.assign(new Error('VIVA_SCHEDULE_PAYLOAD'), { status: 502 });
-      } finally {
-        await reader.cancel().catch(() => undefined);
-      }
+      return this.schedulePayload(response);
     };
+  }
+
+  // Same read-only timeslot search as LK1. Never attach the staff bearer to the widget.
+  async scheduleRentalTimes(date: string, format: keyof typeof ZAVIDOVO_RENTALS, signal: AbortSignal) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || (format !== 'panoramic' && format !== 'single')) {
+      throw new Error('VIVA_SCHEDULE_QUERY');
+    }
+    const url = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/products/master-services/26c3e2b0-0269-4404-9a42-037d5d218a2b/timeslots';
+    const response = await fetch(url, {
+      method: 'POST', signal, redirect: 'error',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': SCHEDULE_USER_AGENT },
+      body: JSON.stringify({ date, trainers: { type: 'NO_TRAINER' }, roomFormat: 'FULL_ROOM',
+        subServiceIds: [ZAVIDOVO_RENTALS[format]] })
+    }).catch(() => { throw Object.assign(new Error('VIVA_SCHEDULE_NETWORK'), { status: 503 }); });
+    return this.schedulePayload(response);
+  }
+
+  private async schedulePayload(response: Response): Promise<unknown> {
+    const reader = response.body?.getReader();
+    if (!response.ok || !response.headers.get('content-type')?.includes('application/json') || !reader) {
+      await reader?.cancel().catch(() => undefined);
+      const after = response.headers.get('retry-after')?.trim() ?? '';
+      const delay = /^\d+$/.test(after) ? Number(after) * 1000 : Date.parse(after) - Date.now();
+      const retryAfterMs = Number.isFinite(delay) && delay > 0 ? Math.min(delay, 86400000) : undefined;
+      throw Object.assign(new Error('VIVA_SCHEDULE_READ'), {
+        status: response.ok ? 502 : response.status || 503, retryAfterMs
+      });
+    }
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    try {
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        length += part.value.length;
+        if (length > 8 * 1024 * 1024) throw new Error('VIVA_SCHEDULE_SIZE');
+        chunks.push(part.value);
+      }
+    } catch {
+      throw Object.assign(new Error('VIVA_SCHEDULE_PAYLOAD'), { status: 502 });
+    } finally {
+      await reader.cancel().catch(() => undefined);
+    }
   }
 
   async getExerciseStatus(

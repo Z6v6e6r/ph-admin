@@ -200,6 +200,7 @@
       '.phab-sch-time-label{position:absolute;right:6px;font-size:9px;font-weight:700;color:rgba(51,0,32,.5);transform:translateY(-50%)}',
       '.phab-sch-col{position:relative;border-right:1px solid rgba(51,0,32,.08);background-image:repeating-linear-gradient(to bottom,transparent 0,transparent calc(var(--slot-h) - 1px),rgba(51,0,32,.075) calc(var(--slot-h) - 1px),rgba(51,0,32,.075) var(--slot-h))}',
       '.phab-sch-col:last-child{border-right:0}',
+      '.phab-sch-not-offered{position:absolute;left:0;right:0;pointer-events:none;background:repeating-linear-gradient(135deg,rgba(86,57,79,.04) 0 6px,rgba(86,57,79,.09) 6px 8px)}',
       '.phab-sch-event{position:absolute;left:3px;right:3px;border:1px solid rgba(51,0,32,.16);border-left:4px solid #2f7f83;border-radius:8px;padding:4px 6px;text-align:left;background:#e7f7f7;color:#142d2f;overflow:hidden;display:flex;flex-direction:column;gap:2px;box-shadow:0 2px 6px rgba(51,0,32,.08);z-index:2}',
       '.phab-sch-event:hover{border-color:rgba(51,0,32,.4)}',
       '.phab-sch-event.is-training{background:#f1e8fb;border-left-color:#8055b6;color:#2b1745}',
@@ -567,6 +568,7 @@
 
     function renderKpis() {
       var summary = state.summary;
+      els.kpis.style.display = state.viva ? 'none' : '';
       if (!summary) {
         els.kpis.innerHTML = '';
         return;
@@ -579,38 +581,32 @@
       var fresh = Date.now() - state.lastLoadedAt;
       var link = state.lunda;
       var offline = (link && !link.available) || (state.viva && (!state.viva.available || state.error || fresh > 60000));
-      if (state.viva && state.viva.conflicts.length) attentionParts.push('Пересечений ' + state.viva.conflicts.length);
       var reviewing = state.viva && state.viva.mode !== 'primary';
-      var partial = state.viva && state.viva.coverage === 'published';
       var stale = fresh > 60000 || offline;
-      section.querySelector('.phab-sch-command [data-sch-action="find-slot"]').disabled = Boolean(offline || reviewing);
+      section.querySelector('.phab-sch-command [data-sch-action="find-slot"]').disabled =
+        Boolean(offline || reviewing || (state.viva && !Array.isArray(state.viva.rentalStarts)));
+      if (state.viva) { els.kpis.innerHTML = ''; return; }
       var source = link ? '<span role="status" class="phab-sch-kpi is-static' +
         (!link.available || link.review ? ' is-warning' : '') + '"><strong>ЦУП + Лунда' +
         (link.mode === 'observe' ? ' · просмотр' : '') + '</strong><span>' +
         (!link.available ? 'Занятость не проверена' : 'В очереди ' + link.pending + ' · На сверку ' + link.review) +
         '</span></span>' : '<span class="phab-sch-kpi is-static"><strong>Источник</strong><span>ЦУП · слоты 30 минут · Europe/Moscow</span></span>';
-      if (state.viva) {
-        source = '<span role="status" class="phab-sch-kpi is-static' +
-          (offline || state.viva.conflicts.length ? ' is-warning' : '') + '"><strong>ЦУП + Viva' + (reviewing ? ' · сверка' : '') + '</strong><span>' +
-          (offline ? 'Занятость неизвестна' : 'Viva · ' + state.viva.exerciseCount + '  /  ЦУП · ' + summary.occurrenceCount) +
-          '</span></span>';
-      }
       els.kpis.innerHTML =
         '<button type="button" class="phab-sch-kpi" data-sch-action="scroll-top">' +
-          '<strong>' + (offline ? 'Загрузка ЦУП' : partial ? 'Видимая занятость' : 'Загрузка ' + summary.loadPercent + '%') + '</strong>' +
-          '<span>' + occupiedHours + (partial ? ' ч · часть записей' : ' из ' + sellableHours + ' корт-часов') + '</span>' +
+          '<strong>' + (offline ? 'Загрузка ЦУП' : 'Загрузка ' + summary.loadPercent + '%') + '</strong>' +
+          '<span>' + occupiedHours + ' из ' + sellableHours + ' корт-часов' + '</span>' +
         '</button>' +
         '<button type="button" class="phab-sch-kpi' + (summary.attentionCount ? ' is-warning' : '') + '" data-sch-action="mode" data-mode="attention">' +
-          '<strong>' + (summary.attentionCount ? '⚠ Требуют внимания ' + summary.attentionCount : link || state.viva ? 'Оплаты и составы' : 'Проблем нет') + '</strong>' +
+          '<strong>' + (summary.attentionCount ? '⚠ Требуют внимания ' + summary.attentionCount : link ? 'Оплаты и составы' : 'Проблем нет') + '</strong>' +
           '<span>' + (attentionParts.length ? attentionParts.join(' · ') : 'Очередь проблем пуста') + '</span>' +
         '</button>' +
         '<button type="button" class="phab-sch-kpi" data-sch-action="find-slot"' + (offline || reviewing ? ' disabled' : '') + '>' +
-          '<strong>' + (offline ? 'Свободные окна неизвестны' : reviewing ? 'Окна на сверке' : summary.freeWindowCount + ' окон от 60 минут') + '</strong>' +
-          '<span>' + (link || state.viva ? 'Событий ЦУП' : 'Событий за день') + ': ' + summary.occurrenceCount + '</span>' +
+          '<strong>' + (offline ? 'Свободные окна неизвестны' : summary.freeWindowCount + ' окон от 60 минут') + '</strong>' +
+          '<span>' + (link ? 'Событий ЦУП' : 'Событий за день') + ': ' + summary.occurrenceCount + '</span>' +
         '</button>' +
         source +
-        '<span class="phab-sch-fresh' + (stale || partial ? ' is-stale' : '') + '"><i></i>' +
-          (state.error ? 'Ошибка загрузки' : stale ? 'Данные устарели' : state.viva && state.viva.coverage === 'published' ? 'Частичная сетка' : 'Данные актуальны') +
+        '<span class="phab-sch-fresh' + (stale ? ' is-stale' : '') + '"><i></i>' +
+          (state.error ? 'Ошибка загрузки' : stale ? 'Данные устарели' : 'Данные актуальны') +
         '</span>';
     }
 
@@ -651,6 +647,8 @@
         return;
       }
       var unknown = state.viva && (!state.viva.available || state.error);
+      var showRentals = state.viva && !unknown && state.viva.mode === 'primary';
+      var starts = showRentals && Array.isArray(state.viva.rentalStarts) ? state.viva.rentalStarts : [];
       els.grid.classList.toggle('is-unknown', Boolean(unknown));
       els.grid.classList.toggle('is-viva-grid', Boolean(state.viva));
       var columns = '64px repeat(' + resources.length + ', minmax(176px, 1fr))';
@@ -658,8 +656,12 @@
       var html = '<div class="phab-sch-corner">МСК<small>' + workday.slotMinutes + ' мин</small></div>';
       resources.forEach(function (resource) {
         var count = (state.viva ? state.occurrences : visible).filter(function (item) { return item.courtId === resource.id; }).length;
+        var note = unknown ? 'Нет данных Viva' : count ? count + ' событ.' : state.viva ? 'Нет видимых записей' : 'Свободно';
+        if (showRentals && !starts.some(function (s) { return s.courtId === resource.id; })) {
+          note = (state.viva.unverifiedCourts || []).indexOf(resource.id) >= 0 ? 'Аренда не проверена' : 'Нет окон аренды';
+        }
         html += '<div class="phab-sch-court-head"><strong>' + escapeHtml(resource.name) + '</strong>' +
-          '<small>' + (unknown ? 'Нет данных Viva' : count ? count + ' событ.' : state.viva ? 'Нет видимых записей' : 'Свободно') + '</small></div>';
+          '<small>' + note + '</small></div>';
       });
       html += '<div class="phab-sch-time-axis" style="height:' + totalHeight + 'px">';
       for (var minute = start; minute <= end; minute += 60) {
@@ -678,6 +680,14 @@
           .sort(function (a, b) { return a.startMinute - b.startMinute; });
         html += '<div class="phab-sch-col" data-court-id="' + escapeHtml(resource.id) + '" ' +
           'style="height:' + totalHeight + 'px;--slot-h:' + (hourHeight / 2) + 'px">';
+        if (showRentals) {
+          for (var t = start; t < end; t += 30) {
+            if (!starts.some(function (s) { return s.courtId === resource.id && s.startMinute === t; })) {
+              html += '<span class="phab-sch-not-offered" aria-hidden="true" style="top:' +
+                ((t - start) / 60 * hourHeight) + 'px;height:' + (hourHeight / 2) + 'px"></span>';
+            }
+          }
+        }
         items.forEach(function (item) {
           var top = ((item.startMinute - start) / 60) * hourHeight + 2;
           var height = Math.max(24, (item.durationMinutes / 60) * hourHeight - 4);
@@ -803,6 +813,10 @@
           window.setTimeout(function () {
             if (request === state.checkToken && form.isConnected) result.textContent = 'Обновите проверку перед записью.';
           }, 15000);
+        } else if (reply.status === 'UNVERIFIED' && reply.reason === 'NOT_OFFERED') {
+          result.textContent = 'Viva не предлагает аренду на этот интервал. Выберите другое время.';
+        } else if (reply.status === 'UNVERIFIED' && reply.reason === 'UNAVAILABLE') {
+          result.textContent = 'Доступность не подтверждена. Проверьте расписание в Viva.';
         } else if (reply.status === 'UNVERIFIED' && reply.checkedAt) {
           result.textContent = 'Видимых пересечений нет. Доступность подтвердите в Viva.';
         } else throw new Error('unverified');
@@ -1021,7 +1035,9 @@
       }
       if (state.viva) {
         els.drawer.innerHTML = '<div><p class="phab-sch-kicker">ЗАВИДОВО · 11:00–23:00 МСК</p><h2>Сверка расписания</h2></div>' +
-          '<p class="phab-sch-viva-note">Зелёные интервалы заняты в Viva. Выберите время в сетке для повторной проверки. Бронь подтверждается в Viva.</p>' +
+          '<p class="phab-sch-viva-note">Зелёные интервалы заняты в Viva. ' +
+          (state.viva.mode === 'primary' ? 'Штриховка означает, что аренда не подтверждена. ' : '') +
+          'Выберите время для повторной проверки. Бронь подтверждается в Viva.</p>' +
           (!state.viva.available || state.error ? '<p role="alert" class="phab-sch-viva-note is-error">Нет полной сетки Viva. Пустые интервалы могут быть заняты.</p>' :
             '<div class="phab-sch-card"><h3>Пересечения · ' + state.viva.conflicts.length + '</h3>' +
             (state.viva.conflicts.map(function (part) {
@@ -1495,8 +1511,14 @@
 
     function findNextFreeWindow() {
       var workday = state.workday || { startMinute: 480, endMinute: 1380, slotMinutes: 30 };
-      if (state.viva && state.date < todayMoscow()) return null;
-      if (state.viva) workday = { startMinute: 660, endMinute: 1380, slotMinutes: 30 };
+      if (state.viva) {
+        var today = todayMoscow();
+        if (state.date < today || state.viva.mode !== 'primary' || !Array.isArray(state.viva.rentalStarts)) return null;
+        var after = state.date === today ? moscowNowMinute() : -1;
+        return state.viva.rentalStarts.find(function (slot) {
+          return slot.startMinute > after && slot.durationMinutes >= 60;
+        }) || null;
+      }
       var now = state.date === todayMoscow() ? moscowNowMinute() : workday.startMinute;
       var cursorStart = Math.max(workday.startMinute, Math.ceil(now / workday.slotMinutes) * workday.slotMinutes);
       var best = null;
@@ -1507,10 +1529,10 @@
           .sort(function (a, b) { return a[0] - b[0]; });
         var cursor = cursorStart;
         items.forEach(function (pair) {
-          if (Math.min(pair[0], workday.endMinute) - cursor >= 60 && (!best || (state.viva && cursor < best.startMinute))) best = { courtId: resource.id, startMinute: cursor };
+          if (Math.min(pair[0], workday.endMinute) - cursor >= 60 && !best) best = { courtId: resource.id, startMinute: cursor };
           cursor = Math.max(cursor, pair[1]);
         });
-        if (workday.endMinute - cursor >= 60 && (!best || (state.viva && cursor < best.startMinute))) best = { courtId: resource.id, startMinute: cursor };
+        if (workday.endMinute - cursor >= 60 && !best) best = { courtId: resource.id, startMinute: cursor };
       });
       return best;
     }
@@ -1559,7 +1581,11 @@
           var windowSlot = findNextFreeWindow();
           if (!windowSlot) { showToast('Свободных окон от 60 минут не найдено', true); return; }
           scrollToMinute(windowSlot.startMinute);
-          if (state.viva) { openVivaCheck(windowSlot.courtId, windowSlot.startMinute); return; }
+          if (state.viva) {
+            openVivaCheck(windowSlot.courtId, windowSlot.startMinute);
+            checkViva(els.drawer.querySelector('[data-sch-form="check"]'));
+            return;
+          }
           showToast('Ближайшее окно: ' + formatTime(windowSlot.startMinute) + ' · ' + resourceName(windowSlot.courtId));
           return;
         }

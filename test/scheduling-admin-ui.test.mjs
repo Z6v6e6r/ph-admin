@@ -103,6 +103,12 @@ test('Zavidovo uses a staff-scoped read check and never treats the snapshot as a
   assert.match(ui, /reply.status === 'NO_OVERLAP' && reply.reserved === false/);
   assert.match(ui, /Проверка не резервирует корт/);
   assert.match(ui, /state.viva.mode !== 'primary'/);
+  assert.match(ui, /els\.kpis\.style\.display = state\.viva \? 'none' : ''/);
+  assert.match(ui, /return state\.viva\.rentalStarts\.find/);
+  assert.match(ui, /slot\.startMinute > after && slot\.durationMinutes >= 60/);
+  assert.match(ui, /checkViva\(els\.drawer\.querySelector/);
+  assert.match(ui, /Viva не предлагает аренду/);
+  assert.match(ui, /Аренда не проверена/);
   assert.match(ui, /Нет данных Viva/);
   assert.match(ui, /if \(state.viva\) return;\s+if \(kind === 'create'\)/);
   assert.doesNotMatch(ui, /api\.vivacrm|VIVA_ADMIN_API_TOKEN|35a83a42/);
