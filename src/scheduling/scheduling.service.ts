@@ -12,6 +12,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { hasAdminPermission, getStationScopeForPermission } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
 import { zavidovoCourts, ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
+import { assessHold } from './booking-card';
 import { ReviewDesk } from './review-desk';
 import { reviewIssues } from './schedule-review';
 import { overlaps, vivaGrid } from './viva-grid';
@@ -232,11 +233,42 @@ export class SchedulingService implements OnModuleDestroy {
   }
 
   private desk?: ReviewDesk;
+  private deskTimer?: NodeJS.Timeout;
+  private pendingReview?: Promise<void>;
+  private stopping = false;
 
   enableReviewDesk(file: string) {
     if (this.desk || !this.vivaPilot || this.vivaPrimary || this.vivaPublic || this.clubs.size || !this.viva)
       throw Error('SCHEDULE_DESK_MODE');
     this.desk = new ReviewDesk(file);
+    if (this.desk.cardsEnabled) {
+      this.deskTimer = setInterval(()=>void this.reviewHeldCourts(),5000);
+      this.deskTimer.unref();
+    }
+  }
+
+  // One bounded, fresh Viva read for all active holds on the oldest due day.
+  // This runs independently of the UI, including after an isolated process restart.
+  private reviewHeldCourts(priorityDate?: string) {
+    if (this.stopping || !this.desk?.cardsEnabled) return;
+    if (this.pendingReview) return this.pendingReview;
+    const desk = this.desk;
+    this.pendingReview = (async()=>{
+      const rows = desk.due(priorityDate);
+      if (!rows.length) return;
+      const date = rows[0].date;
+      const started = Date.now();
+      try {
+        const snapshot = await this.viva!.day(date,'zavidovo-desk-monitor',true);
+        const local = (await this.store.listByDay('Zavidovo',date)).filter(x=>x.status==='CONFIRMED').map(toView);
+        const grid = vivaGrid(zavidovoCourts,local,snapshot,[],false,false,date);
+        if (!this.stopping) desk.reconcile(rows,started,s=>assessHold(s,grid,local));
+      } catch {
+        this.logger.warn('SCHEDULE_HOLD_RECHECK_UNAVAILABLE');
+        if (!this.stopping) desk.reconcile(rows,started,()=> 'UNAVAILABLE');
+      }
+    })().catch(()=>this.logger.error('SCHEDULE_HOLD_MONITOR_FAILED')).finally(()=>{ this.pendingReview=undefined; });
+    return this.pendingReview;
   }
 
   onModuleInit() {
@@ -282,6 +314,9 @@ export class SchedulingService implements OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     clearInterval(this.timer);
+    this.stopping = true;
+    clearInterval(this.deskTimer);
+    await this.pendingReview;
     this.desk?.close();
     await this.store.close?.();
   }
@@ -391,6 +426,14 @@ export class SchedulingService implements OnModuleDestroy {
       const result = await this.inspectSlot(user,s,false);
       return {outcome:result.outcome,checkedAt:result.reply.checkedAt};
     });
+  }
+
+  card(user: RequestUser, id: string) {
+    return this.deskWriter(user).card(user,id);
+  }
+
+  saveCard(user: RequestUser, id: string, input: unknown, key?: string) {
+    return this.deskWriter(user).saveCard(user,id,input,key);
   }
 
   releaseHold(user: RequestUser, id: string, key?: string) {
@@ -575,12 +618,31 @@ export class SchedulingService implements OnModuleDestroy {
     const desk = pilot && this.desk && !fresh
       ? this.desk.view(user!,date,this.stationAllowed(user,stationId,'schedule:write')) : undefined;
     if (desk && viva) {
+      let changed = false;
+      for (const h of desk.holds) {
+        if (!h.availability) continue;
+        const observed = assessHold(h,viva,active);
+        if (observed !== h.availability) {
+          changed = true;
+          // A tentative change may remove availability, never clear a warning.
+          if (observed !== 'OFFER') {
+            h.availability = observed;
+            h.checkedAt = 0;
+          }
+        }
+      }
+      if (changed) void this.reviewHeldCourts(date);
       for (const offer of viva.reviewStarts) {
         for (const h of desk.holds) {
           if (overlaps(offer,h)) offer.durationMinutes = Math.max(0,h.startMinute-offer.startMinute);
         }
       }
       viva.reviewStarts = viva.reviewStarts.filter(r => r.durationMinutes >= 30);
+    }
+    const issues = viva?.mode==='review' && viva.coverage==='admin' ? reviewIssues(viva,active,lunda) : undefined;
+    for (const h of desk?.holds ?? []) {
+      if (h.availability && h.availability!=='OFFER') issues?.push({kind:'hold',availability:h.availability,
+        courtId:h.courtId,startMinute:h.startMinute,durationMinutes:h.durationMinutes});
     }
     const stations = this.stationsFor(user);
     if (!stations.some((item) => item.id === stationId)) {
@@ -602,8 +664,7 @@ export class SchedulingService implements OnModuleDestroy {
       ...(desk ? {desk} : {}),
       ...(lunda ? { lunda } : {}),
       ...(viva ? { viva } : {}),
-      ...(viva?.mode === 'review' && viva.coverage === 'admin'
-        ? { reviewIssues: reviewIssues(viva, active, lunda) } : {}),
+      ...(issues ? {reviewIssues:issues} : {}),
       summary,
       permissions: {
         read: this.stationAllowed(user, stationId, 'schedule:read'),
