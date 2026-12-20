@@ -113,3 +113,12 @@ test('Zavidovo uses a staff-scoped read check and never treats the snapshot as a
   assert.match(ui, /if \(state.viva\) return;\s+if \(kind === 'create'\)/);
   assert.doesNotMatch(ui, /api\.vivacrm|VIVA_ADMIN_API_TOKEN|35a83a42/);
 });
+
+test('review distinguishes closures, partial coverage and non-binding offers', () => {
+  for (const marker of ['Техническое закрытие · Viva', 'Нет данных о закрытиях Viva',
+    'Закрыт весь день', 'state.viva.reviewStarts', 'state.viva.offerConflicts',
+    'Предложения Viva по 30 мин', 'has-verified-slots', 'reply.offered === true && reply.reserved === false',
+    'Время занято', 'Видимых пересечений нет']) assert.ok(ui.includes(marker), marker);
+  assert.doesNotMatch(ui, /if \(!state\.viva \|\| !state\.loaded \|\| state\.loading\) return;/);
+  assert.doesNotMatch(ui, /\.createdBy|\.linkedExerciseId|\.cancellationReason/);
+});

@@ -23,6 +23,7 @@ export type VivaSlot = {
   courtId: string;
   startMinute: number;
   durationMinutes: number;
+  activity?: 'game' | 'group' | 'promoGroup' | 'personal' | 'split' | 'coached';
   kind: 'training' | 'tournament' | 'rental' | 'closure' | 'busy';
 };
 
@@ -40,6 +41,19 @@ function identity(...values: unknown[]): string {
   });
   valid(new Set(ids).size === 1);
   return ids[0];
+}
+
+// Only a fixed classification crosses into the schedule, never a provider title or comment.
+function activity(row: Row): VivaSlot['activity'] {
+  const direction = record(row.direction) ? row.direction.name : null;
+  const category = record(row.type) ? row.type.name : row.typeName;
+  const name = [direction, category].filter(value => typeof value === 'string').join(' ');
+  if (!name) return;
+  if (/игра\s*\+\s*трен/i.test(name)) return 'coached';
+  if (/игра\s*2\s*на\s*2/i.test(name)) return 'game';
+  if (/сплит/i.test(name)) return 'split';
+  if (/групповая тренировка/i.test(name)) return /акция/i.test(name) ? 'promoGroup' : 'group';
+  if (/(персональная|индивидуальная) тренировка/i.test(name)) return 'personal';
 }
 
 function kind(row: Row): VivaSlot['kind'] {
@@ -99,7 +113,47 @@ function readSlot(row: Row, date: string): VivaSlot | null {
   const end = typeof rawEnd === 'string' && /^00:00(:00)?$/.test(rawEnd) && start > 0
     ? 1440 : minute(rawEnd, date);
   valid(start >= 0 && start < 1440 && end > start && end - start <= 1440);
-  return { courtId: zavidovoCourts[index].id, startMinute: start, durationMinutes: end - start, kind: kind(row) };
+  return { courtId: zavidovoCourts[index].id, startMinute: start, durationMinutes: end - start, kind: kind(row), activity: activity(row) };
+}
+
+// The cabinet has a separate, non-paginated break list. Read the previous day too for midnight carry.
+export function closureSlots(raw: unknown, date: string): VivaSlot[] {
+  valid(Array.isArray(raw) && raw.length < 1000);
+  const seen = new Set<string>();
+  const slots: VivaSlot[] = [];
+  for (const row of raw) {
+    valid(record(row));
+    const id = identity(row.id);
+    valid(!seen.has(id));
+    seen.add(id);
+    valid(identity(row.studioId, record(row.studio) ? row.studio.id : null, row.stationId) === studio);
+    valid(typeof row.canceled === 'boolean');
+    const flags = [row.cancelled, row.isCancelled, row.isCanceled, row.deleted].filter(x => x != null);
+    valid(flags.every(x => typeof x === 'boolean' && x === row.canceled));
+    const statuses = [row.status, row.state, row.breakStatus].filter(x => x != null);
+    valid(statuses.every(x => typeof x === 'string' && (row.canceled
+      ? ['CANCELED', 'CANCELLED', 'DELETED'].includes(x.toUpperCase()) : x.toUpperCase() === 'ACTIVE')));
+    if (row.canceled) continue;
+    valid(!row.canceledAt && !row.cancelledAt && !row.cancellationDate && !row.deletedAt &&
+      row.roomPartGroup == null && row.roomPartGroupId == null);
+    for (const key of ['rooms', 'courts', 'roomIds', 'courtIds', 'allocations', 'resources']) {
+      const value = row[key];
+      valid(value == null || (Array.isArray(value) && value.length === 0));
+    }
+    const index = rooms.indexOf(identity(row.roomId, record(row.room) ? row.room.id : null, row.courtId,
+      record(row.court) ? row.court.id : null));
+    valid(index >= 0);
+    const parse = (value: unknown) => {
+      valid(typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value) && /(Z|[+-]\d\d:\d\d)$/.test(value));
+      return minute(value, date);
+    };
+    const start = parse(row.timeFrom), end = parse(row.timeTo);
+    valid(start >= -1440 && start < 1440 && end > start);
+    if (end <= 0) continue;
+    slots.push({ courtId: zavidovoCourts[index].id, startMinute: Math.max(0, start),
+      durationMinutes: Math.min(1440, end) - Math.max(0, start), kind: 'closure' });
+  }
+  return slots;
 }
 
 async function readDate(date: string, fetchPage: (date: string, page: number) => Promise<unknown>) {
@@ -158,6 +212,7 @@ export type RentalStart = Pick<VivaSlot, 'courtId' | 'startMinute' | 'durationMi
 type RentalFormat = keyof typeof ZAVIDOVO_RENTALS;
 export type ZavidovoSnapshot = {
   slots: VivaSlot[];
+  closures: VivaSlot[] | null;
   checkedAt: string;
   offers: RentalStart[];
   unverifiedCourts: string[];
@@ -285,9 +340,24 @@ export class ZavidovoSchedule {
           const slots = [...carry, ...today.map(item => ({
             ...item, durationMinutes: Math.min(item.durationMinutes, 1440 - item.startMinute)
           }))];
+          let closures: VivaSlot[] | null = null;
+          if (!publicOnly) {
+            await pace();
+            try {
+              const bucket = 'viva:zavidovo:breaks';
+              closures = await this.governor.run({
+                bucket, key: bucket + (fresh ? ':check:' : ':day:') + date, timeoutMs: 2600,
+                execute: async inner => closureSlots(
+                  await this.admin.scheduleBreaks(previous, date, AbortSignal.any([signal, inner])), date)
+              });
+            } catch {
+              signal.throwIfAborted();
+              this.logger.warn('VIVA_CLOSURES_UNVERIFIED');
+            }
+          }
           const offers: RentalStart[] = [];
           const unverifiedCourts: string[] = [];
-          if (!publicOnly && Date.parse(date + 'T23:00:00+03:00') > Date.now()) {
+          if (closures && Date.parse(date + 'T23:00:00+03:00') > Date.now()) {
             for (const format of ['panoramic', 'single'] as const) {
               await pace();
               try {
@@ -305,7 +375,7 @@ export class ZavidovoSchedule {
             }
           }
           signal.throwIfAborted();
-          const snapshot = { slots, checkedAt, offers, unverifiedCourts };
+          const snapshot = { slots, closures, checkedAt, offers, unverifiedCourts };
           if (this.cache.size >= 24) this.cache.delete(this.cache.keys().next().value!);
           const recent = this.cache.get(key);
           if (!recent || recent.checkedAt <= checkedAt) this.cache.set(key, snapshot);
