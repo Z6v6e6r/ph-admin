@@ -89,6 +89,15 @@ async function main() {
       {...slot('court-1',750,60), source:'VIVA'},
       {...slot('court-2',660,60), source:'VIVA'}
     ]);
+    assert.deepEqual(grid.reviewIssues?.filter(i=>i.kind==='offer'), [
+      {...slot('court-1',870,60),kind:'offer',sources:['LUNDA']}
+    ]);
+    assert.deepEqual(grid.reviewIssues?.filter(i=>i.kind==='overlap'), [
+      {...slot('court-2',660,60), kind:'overlap', sources:['VIVA','LUNDA']},
+      {...slot('court-1',750,30), kind:'overlap', sources:['CUP','VIVA']},
+      {...slot('court-1',750,30), kind:'overlap', sources:['CUP','LUNDA']},
+      {...slot('court-1',750,60), kind:'overlap', sources:['VIVA','LUNDA']}
+    ]);
     assert.equal(grid.summary.occupiedMinutes,180);
     assert.equal(grid.summary.sellableMinutes,6*720-120);
     assert.equal(grid.summary.freeWindowCount,0);
@@ -100,6 +109,7 @@ async function main() {
     assert.equal((await check(840,60)).status,'BUSY');
     assert.deepEqual((await check(870)).sources,['LUNDA']);
     const offer = await check(840);
+    assert.equal(offer.lundaCoverage,'OBSERVED');
     assert.equal(offer.offered,true);
     assert.equal(offer.reserved,false);
     assert.equal(offer.reason,'REVIEW');
@@ -111,6 +121,8 @@ async function main() {
     for (fault of ['down','inactive','unknown','duplicate','overlap']) {
       const partial = await make().getDay(user,station,date);
       assert.equal(partial.lunda?.available,false);
+      assert.ok(partial.reviewIssues?.some(i=>i.kind==='unavailable' && i.source==='LUNDA'));
+      assert.ok(!partial.reviewIssues?.some(i=>i.kind==='rentals'));
       assert.ok(partial.viva?.busy.length);
       assert.deepEqual(partial.viva?.reviewStarts,[]);
       assert.equal(partial.viva?.unverifiedCourts.length,6);
@@ -118,6 +130,7 @@ async function main() {
     fault='down';
     const unknown=await check(840);
     assert.equal(unknown.reason,'UNAVAILABLE');
+    assert.equal(unknown.lundaCoverage,'UNAVAILABLE');
     assert.equal(unknown.offered,false);
     assert.equal((await check(780)).status,'BUSY');
     vivaDown=true;

@@ -8,8 +8,9 @@ export type VivaGrid = {
   upcomingDays: string[];
   available: boolean;
   checkedAt: string | null;
+  stale?: boolean;
   busy: VivaSlot[];
-  conflicts: (Interval & { sources: string[] })[];
+  conflicts: (Interval & { sources: string[]; closed?: boolean })[];
   exerciseCount: number;
   closuresVerified: boolean;
   reviewStarts: Interval[];
@@ -38,6 +39,11 @@ export function vivaGrid(resources: ScheduleResource[], local: ScheduleOccurrenc
     unverifiedCourts: lunda?.available === false ? resources.map(c => c.id) : snapshot?.unverifiedCourts ?? []
   };
   if (!rows) return grid;
+  const age = Date.now() - Date.parse(grid.checkedAt ?? '');
+  if (!Number.isFinite(age) || age < 0 || age > 60000) {
+    grid.stale = true;
+    grid.unverifiedCourts = resources.map(r => r.id);
+  }
   for (const { id: courtId } of resources) {
     const cup = local.filter(x => x.courtId === courtId);
     const viva = rows.filter(x => x.courtId === courtId);
@@ -55,7 +61,7 @@ export function vivaGrid(resources: ScheduleResource[], local: ScheduleOccurrenc
       const internal = cup.filter(x => overlaps(x, part));
       if (internal.length || external.length > 1) {
         const sources = internal.length ? ['CUP', 'VIVA'] : ['VIVA', 'VIVA'];
-        grid.conflicts.push({ ...part, sources });
+        grid.conflicts.push({ ...part, sources, ...(external.some(x => x.kind === 'closure') ? { closed: true } : {}) });
         for (const item of internal) {
           item.vivaOverlap = true;
         }

@@ -128,3 +128,19 @@ test('joint review keeps both external cards and identifies Lunda in the check r
     'Пересечение с Лундой', 'Занятость в Лунде не проверена', 'is-paired.is-lunda',
     "s === 'LUNDA' ? 'Лунда'", '(!state.lunda || state.lunda.available)']) assert.ok(ui.includes(text), text);
 });
+
+test('review desk separates display filters, fresh interval checks and the cross-source queue', () => {
+  for (const text of ['Центр расхождений', 'Поиск окон', 'Все источники', 'Видимые корты', 'Сверка неполная',
+    'Лунда не подключена', 'Занято · вне фильтра', 'Повторите сверку', 'reply.concurrentCheck',
+    'state.reviewIssues.length', 'state.viva.unverifiedCourts.indexOf(slot.courtId)', '[60,90,120]']) {
+    assert.ok(ui.includes(text), text);
+  }
+  const windows = ui.slice(ui.indexOf('function reviewWindows()'), ui.indexOf('function selectable('));
+  assert.match(windows, /!reviewReady\(\)/);
+  assert.match(windows, /!state\.occurrences\.some/);
+  assert.doesNotMatch(windows, /visibleOccurrences|apiRequest|fetch\(/);
+  const reveal = ui.slice(ui.indexOf('function revealInterval('), ui.indexOf('function visibleOccurrences('));
+  assert.match(reveal, /openVivaCheck\(slot.courtId, slot.startMinute, slot.durationMinutes\)/);
+  assert.match(reveal, /checkViva\(/);
+  assert.doesNotMatch(reveal, /openCreate|submitCreate|POST/);
+});

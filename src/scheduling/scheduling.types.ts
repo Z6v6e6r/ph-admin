@@ -88,6 +88,7 @@ export interface ScheduleDayView {
   permissions: { read: boolean; write: boolean; cancel: boolean };
   serverTime: string;
   viva?: import('./viva-grid').VivaGrid;
+  reviewIssues?: import('./schedule-review').ReviewIssue[];
   lunda?: {
     mode: 'observe' | 'mirror';
     available: boolean;

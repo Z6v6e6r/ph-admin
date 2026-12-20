@@ -276,6 +276,24 @@
       '.phab-sch-toast.is-error{background:#8f1f1f}',
       '.phab-sch-loading{padding:26px 16px;text-align:center;font-size:12px;color:rgba(51,0,32,.62)}',
       '.phab-sch-error{padding:16px;border:1px solid rgba(190,40,40,.32);border-radius:12px;background:rgba(255,238,238,.8);font-size:12px;color:#8f1f1f;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}',
+      '#phab-schedule-section:fullscreen{background:#fbf9fa;padding:14px;box-sizing:border-box}',
+      '.phab-sch button:focus-visible,.phab-sch select:focus-visible,.phab-sch-search:focus-within{outline:2px solid #88416e;outline-offset:2px}',
+      '.phab-sch [hidden]{display:none!important}.phab-sch-tools,.phab-sch-window-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+      '.phab-sch-tools{border-top:1px solid var(--sch-line);padding-top:10px}.phab-sch-tools>div,.phab-sch-durations{display:flex;gap:4px;align-items:center;flex-wrap:wrap}',
+      '.phab-sch-tools button,.phab-sch-durations button{border:1px solid transparent;background:transparent;border-radius:8px;font-size:12px;font-weight:650;min-height:32px;padding:5px 9px}',
+      '.phab-sch-tools button:hover,.phab-sch-durations button:hover{border-color:var(--sch-wine)}.phab-sch-tools [aria-pressed=true],.phab-sch-durations [aria-pressed=true]{background:var(--sch-wine);color:white}',
+      '.phab-sch-tools>div+div [aria-pressed=true]{background:#e8dfea;color:#45173b}.phab-sch-durations{background:#f4eff3;padding:4px;border-radius:12px}.phab-sch-durations button{flex:1}',
+      '.phab-sch-window-head{font-size:11px;color:#664b5f}.phab-sch-windows,.phab-sch-cases{display:grid;gap:6px}',
+      '.phab-sch-windows button,.phab-sch-review-link,.phab-sch-case{display:flex;align-items:center;justify-content:space-between;text-align:left;gap:8px;border:1px solid #d5e6e3;background:#f3fbf9;color:#12534a;font-size:12px;padding:10px 12px;border-radius:10px}',
+      '.phab-sch-windows button:hover,.phab-sch-case:hover,.phab-sch-review-link:hover{border-color:currentColor}.phab-sch-windows b{font-size:13px;font-variant-numeric:tabular-nums}.phab-sch-windows i{font-style:normal;font-size:16px}',
+      '.phab-sch-review-link{background:#fff5ee;color:#8e3418;border-color:#f1d4c2;font-weight:750}.phab-sch-case{background:#fff;border-color:var(--sch-line);color:#441537}.phab-sch-case b{white-space:nowrap}.phab-sch-case small{display:block;color:#825367;font-size:11px;line-height:1.45;margin-top:3px}',
+      '.phab-sch-cases h3{margin:4px 0;font-size:12px}.phab-sch-event.is-past:not(.has-issue){opacity:.76}.phab-sch-event.is-muted{opacity:.52;background:#e9e6e8;color:#330020;border-left-color:#7b6377}',
+      '.phab-sch-selection{position:absolute;inset-inline:1px;z-index:3;pointer-events:none;background:#64335d22;border:2px dashed #64335d;box-sizing:border-box;border-radius:8px}',
+      '.phab-sch-grid.is-viva-grid .phab-sch-time-axis{position:sticky;left:0;z-index:3;background:white}.phab-sch-grid.is-viva-grid .phab-sch-court-head{z-index:4}.phab-sch-grid.is-viva-grid .phab-sch-corner{z-index:5}',
+      '.phab-sch [data-sch-action="filters"]{display:none}.phab-sch .phab-sch-btn{font-size:12px;font-weight:700}',
+      '@media(max-width:640px){.phab-sch.is-review [data-sch-action="filters"]{display:inline-block}.phab-sch.is-review:not(.filters-open) .phab-sch-filters>:is(label,select),.phab-sch.is-review:not(.filters-open) [data-sch-action="zoom"]{display:none}.phab-sch.is-review .phab-sch-command{gap:7px}.phab-sch.is-review .phab-sch-command-row{gap:6px}.phab-sch.is-review .phab-sch-btn{font-size:11px;padding:8px}.phab-sch.is-review .phab-sch-title{width:auto;margin:0}.phab-sch.is-review .phab-sch-mode button{font-size:10px;padding:7px}}',
+      '@media(max-width:640px){.phab-sch-tools>div{flex:1 1 100%;justify-content:space-between;gap:2px}.phab-sch-tools button{font-size:11px;padding:4px;min-height:36px}.phab-sch-status{white-space:normal}.phab-sch-command .phab-sch-search{min-width:120px}.phab-sch-search input{min-width:0}.phab-sch-tools>div:first-child button{max-width:11%;line-height:1.3}.phab-sch-durations button{min-height:38px}}',
+
       '@media (max-width: 1080px){.phab-sch-workspace{grid-template-columns:1fr}.phab-sch-drawer{position:static;max-height:none}}',
       '@media (max-width: 640px){.phab-sch-command{padding:12px}.phab-sch-command-row{gap:8px}.phab-sch-title{width:100%}.phab-sch-spacer{display:none}.phab-sch-form-grid{grid-template-columns:1fr}.phab-sch-grid-scroll{max-height:62vh}.phab-sch-drawer{padding:12px}}'
     ].join('\n');
@@ -379,6 +397,11 @@
       filter: 'all',
       search: '',
       hourHeight: 72,
+      reviewIssues: null,
+      windowMinutes: 60,
+      afterMinute: 660,
+      hiddenCourts: new Set(),
+      source: 'all',
       selectedId: null,
       drawer: null,
       history: null,
@@ -406,7 +429,7 @@
           '<div class="phab-sch-title"><span>РАСПИСАНИЕ</span><strong data-sch-station-title>—</strong></div>' +
           '<div class="phab-sch-mode" role="group" aria-label="Режим расписания">' +
             '<button type="button" data-sch-action="mode" data-mode="normal">Расписание</button>' +
-            '<button type="button" data-sch-action="mode" data-mode="attention">Проблемы <b data-sch-attention-count>0</b></button>' +
+            '<button type="button" data-sch-action="mode" data-mode="attention"><span data-sch-mode-label>Проблемы</span> <b data-sch-attention-count>0</b></button>' +
           '</div>' +
           '<div class="phab-sch-date-nav">' +
             '<button type="button" data-sch-action="prev-day" aria-label="Предыдущий день">←</button>' +
@@ -417,8 +440,10 @@
           '<div class="phab-sch-spacer"></div>' +
           '<span class="phab-sch-status" data-sch-status role="status">Готово</span>' +
           '<button type="button" class="phab-sch-btn" data-sch-action="refresh">Обновить</button>' +
+          '<button type="button" class="phab-sch-btn" data-sch-action="zoom" hidden>На весь экран</button>' +
         '</div>' +
-        '<div class="phab-sch-command-row">' +
+        '<div class="phab-sch-command-row phab-sch-filters">' +
+          '<button type="button" class="phab-sch-btn" aria-expanded="false" data-sch-action="filters">Фильтры</button>' +
           '<label class="phab-sch-field">Станция<select data-sch-station aria-label="Станция расписания"></select></label>' +
           '<label class="phab-sch-field">Тип<select data-sch-filter aria-label="Фильтр по типу события">' +
             '<option value="all">Все события</option>' +
@@ -428,6 +453,9 @@
             '<option value="tournament">Турниры</option>' +
             '<option value="closure">Технические закрытия</option>' +
           '</select></label>' +
+          '<select class="phab-sch-btn" data-sch-source aria-label="Источник записей" hidden>' +
+            '<option value="all">Все источники</option><option value="CUP">ЦУП</option>' +
+            '<option value="VIVA">Viva</option><option value="LUNDA">Лунда</option></select>' +
           '<label class="phab-sch-search"><span aria-hidden="true">⌕</span><input type="search" data-sch-search placeholder="Найти запись" aria-label="Поиск по расписанию"></label>' +
           '<label class="phab-sch-field">Масштаб<select data-sch-scale aria-label="Масштаб сетки">' +
             '<option value="56">Компактно</option>' +
@@ -437,6 +465,7 @@
           '<button type="button" class="phab-sch-btn" data-sch-action="find-slot">Найти слот</button>' +
           '<button type="button" class="phab-sch-btn is-primary" data-sch-action="create" data-sch-create-button>＋ Создать</button>' +
         '</div>' +
+        '<div class="phab-sch-tools" data-sch-tools hidden></div>' +
       '</section>' +
       '<section class="phab-sch-kpis" data-sch-kpis aria-label="Сводка дня"></section>' +
       '<section class="phab-sch-workspace">' +
@@ -451,6 +480,11 @@
       '<div class="phab-sch-toast" data-sch-toast role="status"></div>';
 
     var els = {
+      tools: root.querySelector('[data-sch-tools]'),
+      zoom: root.querySelector('[data-sch-action="zoom"]'),
+      source: root.querySelector('[data-sch-source]'),
+      find: root.querySelector('[data-sch-action="find-slot"]'),
+      modeLabel: root.querySelector('[data-sch-mode-label]'),
       stationTitle: root.querySelector('[data-sch-station-title]'),
       stationSelect: root.querySelector('[data-sch-station]'),
       dateInput: root.querySelector('[data-sch-date]'),
@@ -491,9 +525,184 @@
       return state.occurrences.find(function (item) { return item.id === id; }) || null;
     }
 
+    // Only the administrative review response has the cross-source issue list.
+    function reviewReady() {
+      return !!(state.reviewIssues && state.loaded && !state.error && state.viva.available &&
+        state.viva.closuresVerified && !state.viva.stale && (!state.lunda || state.lunda.available) &&
+        Number.isFinite(state.lastLoadedAt) && Math.abs(Date.now() - state.lastLoadedAt) <= 60000);
+    }
+
+    function shownCourts() {
+      return state.resources.filter(function (c) { return !state.hiddenCourts.has(c.id); });
+    }
+
+    function reviewWindows() {
+      if (!reviewReady()) return [];
+      var midnight = Date.parse(state.date + 'T00:00:00+03:00');
+      var duration = state.windowMinutes;
+      return state.viva.reviewStarts.filter(function (slot) {
+        var start = slot.startMinute;
+        if (state.hiddenCourts.has(slot.courtId) || state.viva.unverifiedCourts.indexOf(slot.courtId) >= 0 ||
+            start < state.afterMinute || start + duration > 1380 || slot.durationMinutes < duration ||
+            midnight + start * 60000 <= Date.now()) return false;
+        // A display filter must never hide busy time from the availability check.
+        return !state.occurrences.some(function (item) {
+          return item.courtId === slot.courtId && item.startMinute < start + duration &&
+            start < item.startMinute + item.durationMinutes;
+        });
+      });
+    }
+
+    function selectable(action, value, label, active) {
+      return '<button type="button" data-sch-action="' + action + '" data-value="' + escapeHtml(value) +
+        '" aria-pressed="' + active + '">' + escapeHtml(label) + '</button>';
+    }
+
+    function reviewControls() {
+      root.classList.toggle('is-review', !!state.reviewIssues);
+      els.tools.hidden = !state.reviewIssues;
+      els.source.hidden = !state.reviewIssues;
+      els.zoom.hidden = !state.reviewIssues || !section.requestFullscreen;
+      if (!state.reviewIssues) return;
+      var monday = addDays(state.date, -((new Date(state.date + 'T12:00Z').getUTCDay() + 6) % 7));
+      var dates = ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map(function (weekday, index) {
+        var date = addDays(monday, index);
+        return selectable('review-date', date, weekday + ' ' + Number(date.slice(-2)), date === state.date);
+      }).join('');
+      var markup = '<div role="group" aria-label="Неделя"><button type="button" data-sch-action="week-back" aria-label="Предыдущая неделя">‹</button>' +
+        dates + '<button type="button" data-sch-action="week-next" aria-label="Следующая неделя">›</button></div>' +
+        '<div role="group" aria-label="Видимые корты">' + selectable('court', '', 'Все корты', !state.hiddenCourts.size) +
+        state.resources.map(function (c) {
+          return selectable('court', c.id, c.name.replace('Корт №', '№'), !state.hiddenCourts.has(c.id));
+        }).join('') + '</div>';
+      if (els.tools.innerHTML !== markup) {
+        var focused = els.tools.contains(document.activeElement) ? document.activeElement : null;
+        els.tools.innerHTML = markup;
+        if (focused) {
+          var replacement = Array.prototype.find.call(els.tools.querySelectorAll('button'), function (b) {
+            return b.dataset.schAction === focused.dataset.schAction && b.dataset.value === focused.dataset.value;
+          });
+          if (replacement) replacement.focus({preventScroll:true});
+        }
+      }
+      els.source.querySelector('[value="LUNDA"]').disabled = !state.lunda;
+      els.source.value = state.source;
+    }
+
+    function sourceName(source) {
+      return source === 'CUP' ? 'ЦУП' : source === 'LUNDA' ? 'Лунда' : 'Viva';
+    }
+
+    function issueLabel(issue) {
+      switch (issue.kind) {
+        case 'overlap': return issue.sources[0] === issue.sources[1] ? 'Две записи Viva' : issue.sources.map(sourceName).join(' и ');
+        case 'offer': return 'Viva предлагает занятое время · ' + issue.sources.map(sourceName).join(' и ');
+        case 'unavailable': return 'Нет связи · ' + sourceName(issue.source);
+        case 'stale': return 'Данные устарели';
+        case 'closures': return 'Закрытия Viva не подтверждены';
+        case 'rentals': return 'Аренда не проверена';
+        case 'payment': return 'Проверить оплату';
+        case 'roster': return 'Проверить состав';
+      }
+      return 'Проверить данные';
+    }
+
+    function reviewQueue() {
+      var issues = state.reviewIssues;
+      var groups = [
+        ['Пересечения', ['overlap']], ['Риск двойной продажи', ['offer']],
+        ['Неполные данные', ['unavailable','closures','rentals','stale']], ['Оплаты и составы', ['payment','roster']]
+      ];
+      var html = groups.map(function (group) {
+        var rows = issues.map(function (issue, i) {
+          if (group[1].indexOf(issue.kind) < 0) return '';
+          var time = issue.durationMinutes ? formatRange(issue.startMinute, issue.durationMinutes) : '';
+          var label = issue.courtId ? resourceName(issue.courtId) : 'Все корты';
+          var action = issue.eventId ? 'Открыть' : canRecheck(issue) ? 'Сверить' : 'Обновить';
+          return '<button type="button" class="phab-sch-case" data-sch-action="case" data-index="' + i + '">' +
+            '<span><strong>' + escapeHtml(label + (time ? ' · ' + time : '')) + '</strong><small>' +
+            escapeHtml(issueLabel(issue)) + '</small></span><b>' + action + ' →</b></button>';
+        }).join('');
+        return rows ? '<div class="phab-sch-cases"><h3>' + group[0] + '</h3>' + rows + '</div>' : '';
+      }).join('');
+      return '<div><p class="phab-sch-kicker">' + escapeHtml(formatDateLabel(state.date)) + ' · ВСЕ КОРТЫ</p>' +
+        '<h2>Центр расхождений · ' + issues.length + '</h2></div>' +
+        (state.error || !state.viva.available || state.viva.stale || !Number.isFinite(state.lastLoadedAt) || Date.now() - state.lastLoadedAt > 60000 ?
+          '<p class="phab-sch-viva-note is-error">Сверка неполная. Обновите сетку.</p>' : '') +
+        (html || (reviewReady() ? '<p class="phab-sch-viva-note">Расхождений в подключённых источниках нет.</p>' : '')) +
+        '<p class="phab-sch-viva-note">Список обновляется вместе с сеткой. Совпадение времени требует проверки в кабинетах клубов.</p>' +
+        '<button type="button" class="phab-sch-btn" data-sch-action="refresh">Обновить сверку</button>';
+    }
+
+    function canRecheck(issue) {
+      return issue.durationMinutes > 0 && issue.startMinute >= 660 && issue.startMinute + issue.durationMinutes <= 1380 &&
+        issue.startMinute % 30 === 0 && issue.durationMinutes % 30 === 0 && issue.durationMinutes <= 480;
+    }
+
+    function windowPanel() {
+      var windows = reviewWindows();
+      var after = '';
+      for (var t = 660; t <= 1320; t += 30) {
+        after += '<option value="' + t + '"' + (t === state.afterMinute ? ' selected' : '') + '>' + formatTime(t) + '</option>';
+      }
+      var parts = [];
+      if (state.error || !state.viva.available) parts.push('Нет данных Viva');
+      else if (!state.viva.closuresVerified) parts.push('Нет данных о закрытиях Viva');
+      else if (state.viva.stale || !Number.isFinite(state.lastLoadedAt) || Math.abs(Date.now() - state.lastLoadedAt) > 60000) {
+        parts.push('Данные устарели');
+      }
+      if (state.lunda && !state.lunda.available) parts.push('Нет данных Лунды');
+      var list = windows.map(function (s) {
+        var range = formatRange(s.startMinute, state.windowMinutes);
+        return '<button type="button" data-sch-action="candidate" data-court-id="' + escapeHtml(s.courtId) +
+          '" data-start="' + s.startMinute + '" aria-label="Проверить ' + escapeHtml(resourceName(s.courtId) + ' ' + range) + '">' +
+          '<b>' + range + '</b><span>' + escapeHtml(resourceName(s.courtId)) + '</span><i aria-hidden="true">→</i></button>';
+      }).join('');
+      return '<div><p class="phab-sch-kicker">СВЕРКА · ' + escapeHtml(formatDateLabel(state.date)) + ' · МСК</p>' +
+        '<h2>Поиск окон</h2><p class="phab-sch-subtitle">' +
+        (state.lunda ? 'ЦУП, Viva и Лунда' : 'ЦУП и Viva · Лунда не подключена') + '</p></div>' +
+        '<div class="phab-sch-durations" role="group" aria-label="Длительность окна">' +
+        [60,90,120].map(function (n) { return selectable('minutes', n, n + ' мин', n === state.windowMinutes); }).join('') + '</div>' +
+        '<div class="phab-sch-window-head"><label class="phab-sch-field">Не раньше<select data-sch-after>' + after +
+        '</select></label><span>Кортов · ' + shownCourts().length + '</span></div>' +
+        (state.reviewIssues.length ? '<button type="button" class="phab-sch-review-link" data-sch-action="issues">Расхождения · ' +
+          state.reviewIssues.length + ' <span>Разобрать →</span></button>' : '') +
+        (parts.length ? '<p class="phab-sch-viva-note is-error">' + parts.join('. ') + '. Предложения скрыты.</p>' :
+          state.viva.unverifiedCourts.length ? '<p class="phab-sch-viva-note">Пропущены непроверенные корты · ' +
+          escapeHtml(state.viva.unverifiedCourts.map(resourceName).join(', ')) + '</p>' : '') +
+        '<p class="phab-sch-viva-note">Только предложения Viva. Выберите время для повторной сверки. Бронь не создаётся.</p>' +
+        (list ? '<div class="phab-sch-windows">' + list + '</div>' :
+          '<p class="phab-sch-subtitle">' + (parts.length ? 'Обновите данные для поиска.' :
+            state.date < todayMoscow() ? 'Выбран прошедший день.' : 'Нет подходящих предложений. Измените длительность, корты или дату.') + '</p>') +
+        '<button type="button" class="phab-sch-btn" data-sch-action="check">Проверить другой интервал</button>' +
+        (state.viva.upcomingDays.length ? '<div class="phab-sch-card"><h3>Дни с записями ЦУП</h3>' +
+          state.viva.upcomingDays.map(function (date) {
+            return '<button type="button" class="phab-sch-btn" data-sch-action="review-day" data-day="' +
+              escapeHtml(date) + '">' + escapeHtml(formatDateLabel(date)) + '</button>';
+          }).join('') + '</div>' : '');
+    }
+
+    function revealInterval(slot) {
+      state.hiddenCourts.delete(slot.courtId);
+      state.source = 'all';
+      state.filter = 'all';
+      state.search = '';
+      state.mode = 'normal';
+      renderStationOptions();
+      openVivaCheck(slot.courtId, slot.startMinute, slot.durationMinutes);
+      scrollToMinute(slot.startMinute);
+      var col = Array.prototype.find.call(els.grid.querySelectorAll('.phab-sch-col'), function (c) {
+        return c.getAttribute('data-court-id') === slot.courtId;
+      });
+      if (col) els.gridScroll.scrollLeft += col.getBoundingClientRect().left - els.gridScroll.getBoundingClientRect().left - 70;
+      checkViva(els.drawer.querySelector('[data-sch-form="check"]'));
+    }
+
+
     function visibleOccurrences() {
       return state.occurrences.filter(function (item) {
-        if (state.mode === 'attention' && !item.issue) return false;
+        if (state.reviewIssues && state.source !== 'all' && item.source !== state.source) return false;
+        if (state.mode === 'attention' && !item.issue && !item.reviewFlag) return false;
         if (state.filter !== 'all' && typeMeta(item.type).group !== state.filter) return false;
         if (state.search) {
           var haystack = [item.title, item.meta, typeMeta(item.type).label, item.notes].join(' ').toLowerCase();
@@ -537,7 +746,7 @@
         setStatus('Готово', false);
         return;
       }
-      if (state.viva && (!state.viva.available || Date.now() - state.lastLoadedAt > 60000)) {
+      if (state.viva && (!state.viva.available || state.viva.stale || !Number.isFinite(state.lastLoadedAt) || Math.abs(Date.now() - state.lastLoadedAt) > 60000)) {
         setStatus('Занятость Viva не подтверждена', true);
         return;
       }
@@ -572,11 +781,15 @@
       if (document.activeElement !== els.scaleSelect) els.scaleSelect.value = String(state.hourHeight);
       els.modeButtons.forEach(function (button) {
         button.classList.toggle('is-active', button.getAttribute('data-mode') === state.mode);
+        button.setAttribute('aria-pressed', String(button.getAttribute('data-mode') === state.mode));
       });
       var canWrite = state.permissions && state.permissions.write;
       els.createButton.style.display = canWrite || state.viva ? '' : 'none';
       els.createButton.textContent = state.viva ? 'Проверить время' : '＋ Создать';
-      els.attentionCount.textContent = String(state.summary ? state.summary.attentionCount : 0);
+      els.attentionCount.textContent = String(state.reviewIssues ? state.reviewIssues.length : state.summary ? state.summary.attentionCount : 0);
+      els.modeLabel.textContent = state.reviewIssues ? 'Расхождения' : 'Проблемы';
+      els.find.textContent = state.reviewIssues ? 'Найти окно' : 'Найти слот';
+      reviewControls();
     }
 
     function renderKpis() {
@@ -596,7 +809,7 @@
       var offline = (link && !link.available) || (state.viva && (!state.viva.available || state.error || fresh > 60000));
       var reviewing = state.viva && state.viva.mode !== 'primary';
       var stale = fresh > 60000 || offline;
-      section.querySelector('.phab-sch-command [data-sch-action="find-slot"]').disabled =
+      els.find.disabled = state.reviewIssues ? false :
         Boolean(offline || reviewing || (state.viva && !Array.isArray(state.viva.rentalStarts)));
       if (state.viva) { els.kpis.innerHTML = ''; return; }
       var source = link ? '<span role="status" class="phab-sch-kpi is-static' +
@@ -625,6 +838,11 @@
 
     function renderEmptyState() {
       var visible = visibleOccurrences();
+      if (state.reviewIssues && (state.source !== 'all' || state.filter !== 'all' || state.search || state.mode === 'attention')) {
+        els.empty.innerHTML = '<div class="phab-sch-empty">Серым отмечено занятое время вне фильтра. Проверка учитывает все источники.</div>';
+        els.empty.style.display = '';
+        return;
+      }
       if (state.mode === 'attention' && visible.length === 0 && !vivaWarnings().length) {
         els.empty.innerHTML = '<div>Событий, требующих внимания, нет.</div>';
         els.empty.style.display = '';
@@ -686,8 +904,11 @@
       var end = workday.endMinute;
       var hourHeight = state.hourHeight;
       var totalHeight = ((end - start) / 60) * hourHeight;
-      var resources = state.resources;
+      clearDrag();
+      var resources = state.reviewIssues ? shownCourts() : state.resources;
       var visible = visibleOccurrences();
+      var matches = new Set(visible);
+      if (state.reviewIssues) visible = state.occurrences;
       var scrollTop = els.gridScroll.scrollTop;
       var scrollLeft = els.gridScroll.scrollLeft;
       if (!resources.length) {
@@ -699,7 +920,7 @@
       var unknown = state.viva && (!state.viva.available || state.error);
       lastAvailabilityMinute = Math.floor(Date.now() / 60000);
       var showRentals = state.viva && !unknown && state.viva.coverage === 'admin';
-      var verified = showRentals && (!state.lunda || state.lunda.available) && state.viva.closuresVerified && Date.now() - state.lastLoadedAt <= 60000;
+      var verified = showRentals && (!state.reviewIssues || reviewReady()) && (!state.lunda || state.lunda.available) && state.viva.closuresVerified && Date.now() - state.lastLoadedAt <= 60000;
       var starts = verified ? (state.viva.mode === 'primary' ? state.viva.rentalStarts : state.viva.reviewStarts) || [] : [];
       var midnight = Date.parse(state.date + 'T00:00:00+03:00');
       var now = Date.now();
@@ -764,13 +985,18 @@
           if (visibleEnd <= visibleStart) return;
           var top = ((visibleStart - start) / 60) * hourHeight + 2;
           var height = Math.max(24, ((visibleEnd - visibleStart) / 60) * hourHeight - 4);
+          var muted = state.reviewIssues && !matches.has(item);
+          if (muted) item = {id:item.id, title:'Занято · вне фильтра', source:item.source, paired:item.paired,
+            startMinute:item.startMinute, durationMinutes:item.durationMinutes, type:item.type};
           var meta = typeMeta(item.type);
           var classes = ['phab-sch-event', 'is-' + meta.tone];
-          if (item.source === 'VIVA') classes.push('is-viva');
+          if (!muted && item.source === 'VIVA') classes.push('is-viva');
           if (state.viva && item.source === 'LUNDA') classes.push('is-lunda');
           if (item.paired) classes.push('is-paired');
+          if (muted) classes.push('is-muted');
+          if (state.reviewIssues && midnight + visibleEnd * 60000 <= now) classes.push('is-past');
           if (item.issueType === 'overlap') classes.push('is-overlap');
-          if (item.issue || (item.lundaSync && item.lundaSync !== 'SYNCED')) classes.push('has-issue');
+          if (item.issue || item.reviewFlag || (item.lundaSync && item.lundaSync !== 'SYNCED')) classes.push('has-issue');
           if (item.id === state.selectedId) classes.push('is-selected');
           if (height < 46) classes.push('is-short');
           html += '<button type="button" class="' + classes.join(' ') + '" data-sch-action="open-event" ' +
@@ -837,15 +1063,16 @@
       }).join('');
     }
 
-    function openVivaCheck(courtId, minute) {
+    function openVivaCheck(courtId, minute, duration) {
       if (!state.viva || !state.loaded) return;
       state.selectedId = null;
-      state.drawer = { kind: 'check', courtId: courtId || state.resources[0].id,
+      state.drawer = { kind: 'check', courtId: courtId || shownCourts()[0].id, duration: duration,
         minute: Math.max(660, Math.min(1350, minute || 660)) };
       renderDrawer();
       renderGrid();
       var first = els.drawer.querySelector('select');
       if (first) first.focus();
+      if (window.innerWidth <= 1080) els.drawer.scrollIntoView({block:'nearest'});
     }
 
     function vivaCheckForm() {
@@ -861,17 +1088,19 @@
         '<label class="phab-sch-form-field is-full">Корт<select data-sch-field="courtId">' + courtOptions(draft.courtId) + '</select></label>' +
         '<label class="phab-sch-form-field">Начало<select data-sch-field="startMinute">' + times + '</select></label>' +
         '<label class="phab-sch-form-field">Длительность<select data-sch-field="durationMinutes">' +
-        durationOptions(draft.minute === 1350 ? 30 : 60) + '</select></label></div>' +
+        durationOptions(draft.duration || (draft.minute === 1350 ? 30 : 60)) + '</select></label></div>' +
         '<button type="submit" class="phab-sch-btn is-primary" data-sch-submit>' +
         (state.lunda ? 'Сверить с Viva и Лундой' : 'Сверить с Viva') + '</button>' +
         '<p class="phab-sch-viva-note" role="status" data-check-result></p></form>' +
         '<p class="phab-sch-viva-note">Проверка не резервирует корт. ' +
-        (state.lunda ? 'Брони в ЦУП, Viva и Лунде не создаются.' : 'Бронь и оплату подтверждайте в Viva.') + '</p>';
+        (state.lunda ? 'Брони в ЦУП, Viva и Лунде не создаются.' : state.reviewIssues ?
+          'Лунда не подключена. Проверьте её расписание отдельно.' : 'Бронь и оплату подтверждайте в Viva.') + '</p>';
     }
 
     async function checkViva(form) {
       var fields = readFormValues(form);
       if (!state.viva || !state.loaded || !form.isConnected) return;
+      if (form.querySelector('[data-sch-submit]').disabled) return;
       var params = new URLSearchParams(Object.assign({ date: state.date, stationId: state.stationId }, fields));
       var request = ++state.checkToken;
       var result = form.querySelector('[data-check-result]');
@@ -882,6 +1111,31 @@
       try {
         var reply = await apiRequest('/admin/scheduling/check?' + params.toString(), { method: 'GET' });
         if (state.checkToken !== request || !form.isConnected) return;
+        if (state.reviewIssues) {
+          var wasOffered = state.viva.reviewStarts.some(function (s) {
+            return s.courtId === fields.courtId && s.startMinute === Number(fields.startMinute) &&
+              s.durationMinutes >= Number(fields.durationMinutes);
+          });
+          var age = Math.abs(Date.now() - Date.parse(reply.checkedAt || ''));
+          var expired = !Number.isFinite(age) || age > 60000;
+          var wrongCoverage = reply.lundaCoverage !== (state.lunda ? 'OBSERVED' : 'NOT_CONNECTED');
+          if (reply.concurrentCheck && reply.status !== 'BUSY') {
+            result.classList.add('is-error');
+            result.textContent = 'Это время проверяют одновременно. Корт не удерживается. Повторите сверку.';
+            return;
+          }
+          if ((wasOffered && (reply.status === 'BUSY' || reply.offered !== true)) ||
+              reply.reason === 'UNAVAILABLE' || (reply.offered && (expired || wrongCoverage))) {
+            state.viva.stale = true;
+            renderGrid();
+            updateStatusLine();
+          }
+          if (reply.status !== 'BUSY' && (reply.status !== 'UNVERIFIED' || reply.reserved !== false ||
+              (reply.offered && (expired || wrongCoverage || reply.reason !== 'REVIEW' || (reply.sources || []).length)))) {
+            result.textContent = 'Ответ изменился или устарел. Повторите сверку.';
+            return;
+          }
+        }
         if (reply.status === 'BUSY') {
           result.classList.add('is-error');
           var sources = reply.sources.map(function (s) { return s === 'LUNDA' ? 'Лунда' : s === 'CUP' ? 'ЦУП' : 'Viva'; }).join(' и ');
@@ -900,7 +1154,8 @@
             'Доступность не подтверждена. Проверьте расписание в Viva.';
         } else if (reply.status === 'UNVERIFIED' && reply.offered === true && reply.reserved === false && reply.checkedAt) {
           result.textContent = state.lunda ? 'Viva предлагает аренду. Пересечений с Лундой и ЦУП нет. Корт не забронирован.' :
-            'Viva предлагает аренду на весь интервал. Корт не забронирован.';
+            state.reviewIssues ? 'Viva предлагает аренду на весь интервал. Лунда не проверена. Корт не забронирован.' :
+              'Viva предлагает аренду на весь интервал. Корт не забронирован.';
           window.setTimeout(function () {
             if (request === state.checkToken && form.isConnected) result.textContent = 'Обновите проверку перед записью.';
           }, 15000);
@@ -909,6 +1164,11 @@
         } else throw new Error('unverified');
       } catch (error) {
         if (state.checkToken !== request || !form.isConnected) return;
+        if (state.reviewIssues && (!error || error.status !== 400)) {
+          state.viva.stale = true;
+          renderGrid();
+          updateStatusLine();
+        }
         result.classList.add('is-error');
         result.textContent = error && error.status === 400 ? 'Выберите интервал с 11:00 до 23:00.' :
           state.lunda ? 'Проверка не завершена. Уточните занятость в Viva и Лунде.' : 'Проверка не завершена. Уточните занятость в Viva.';
@@ -918,6 +1178,7 @@
     }
 
     function renderDrawer() {
+      if (state.drawer) state.panelMarkup = null;
       if (state.viva && state.drawer && state.drawer.kind === 'check') {
         vivaCheckForm();
         return;
@@ -1107,6 +1368,14 @@
             '<div class="phab-sch-detail"><span>Доступ</span><strong>' + (state.viva ? 'Записями Завидово управляет Viva.' : state.lunda ? 'Изменение недоступно. Проверьте режим и статус Лунды.' : 'Нет прав на изменение расписания') + '</strong></div></div>' : '');
         return;
       }
+      if (state.reviewIssues) {
+        var next = state.mode === 'attention' ? reviewQueue() : windowPanel();
+        if (state.panelMarkup !== next || !els.drawer.firstChild) {
+          state.panelMarkup = next;
+          els.drawer.innerHTML = next;
+        }
+        return;
+      }
       var warnings = vivaWarnings().map(function (message) {
         return '<p class="phab-sch-viva-note is-error" role="alert">' + escapeHtml(message) + '</p>';
       }).join('');
@@ -1178,6 +1447,15 @@
       if (state.loaded && (state.displayDate !== state.date || state.displayStation !== state.stationId)) {
         state.checkToken++;
         state.loaded = false;
+        if (state.displayStation !== state.stationId) {
+          state.hiddenCourts.clear(); state.source = 'all'; state.mode = 'normal';
+        }
+        state.reviewIssues = null;
+        state.panelMarkup = null;
+        root.classList.remove('is-review');
+        clearDrag();
+        els.source.hidden = els.tools.hidden = els.zoom.hidden = true;
+        els.find.disabled = true;
         state.occurrences = [];
         state.summary = null;
         state.viva = null;
@@ -1197,7 +1475,7 @@
       var loadToken = ++state.loadToken;
       var requestedDate = state.date;
       var requestedStation = state.stationId;
-      if (!opts.silent) state.error = '';
+      if (!opts.silent && !state.loaded) state.error = '';
       renderStatusOnly();
       try {
         var params = new URLSearchParams();
@@ -1217,6 +1495,10 @@
         state.resources = Array.isArray(data.resources) ? data.resources : [];
         state.occurrences = Array.isArray(data.occurrences) ? data.occurrences : [];
         state.viva = data.viva || null;
+        state.reviewIssues = state.viva && state.viva.mode === 'review' && state.viva.coverage === 'admin' &&
+          Array.isArray(data.reviewIssues) ? data.reviewIssues : null;
+        if (!state.reviewIssues) { state.panelMarkup = null; state.source = 'all'; state.hiddenCourts.clear(); }
+        if (!data.lunda && state.source === 'LUNDA') state.source = 'all';
         if (state.viva) {
           state.occurrences.forEach(function (item) {
             if (!item.vivaOverlap) return;
@@ -1241,7 +1523,8 @@
         }
         if (state.drawer && state.drawer.kind === 'check' && state.viva && state.viva.available) {
           var hint = els.drawer.querySelector('[data-check-result]');
-          if (hint && hint.textContent && !els.drawer.querySelector('[data-sch-submit]').disabled) {
+          if (hint && hint.textContent) {
+            state.checkToken++;
             hint.textContent = 'Сетка обновилась. Повторите проверку.';
           }
         }
@@ -1267,6 +1550,12 @@
             }));
           });
         }
+        if (state.reviewIssues) state.occurrences.forEach(function (item) {
+          item.reviewFlag = state.reviewIssues.some(function (issue) {
+            return issue.courtId === item.courtId && issue.startMinute < item.startMinute + item.durationMinutes &&
+              item.startMinute < issue.startMinute + issue.durationMinutes;
+          });
+        });
         state.summary = data.summary || null;
         state.workday = data.workday || state.workday;
         if (state.viva && state.workday) {
@@ -1666,10 +1955,119 @@
       els.gridScroll.scrollTop = Math.max(0, top - state.hourHeight);
     }
 
+    // Mouse drag is optional. Taps and keyboard users can enter the same range in the form.
+    var drag;
+    function dragMinute(event) {
+      var minute = state.workday.startMinute + (event.clientY - drag.top) * 60 / state.hourHeight;
+      return Math.max(660, Math.min(1350, Math.floor(minute / 30) * 30));
+    }
+    function clearDrag() {
+      if (drag && drag.band) drag.band.remove();
+      drag = null;
+    }
+    root.addEventListener('pointerdown', function (event) {
+      if (!state.reviewIssues || event.pointerType !== 'mouse' || event.button !== 0 ||
+          event.target.closest('button') || state.mode !== 'normal') return;
+      var col = event.target.closest('.phab-sch-col');
+      if (!col) return;
+      var top = col.getBoundingClientRect().top;
+      var raw = state.workday.startMinute + (event.clientY - top) * 60 / state.hourHeight;
+      if (raw < 660 || raw >= 1380) return;
+      drag = { top:top, col:col, pointer:event.pointerId, start:Math.floor(raw/30)*30 };
+      col.setPointerCapture(event.pointerId);
+    });
+    root.addEventListener('pointermove', function (event) {
+      if (!drag || drag.pointer !== event.pointerId) return;
+      var minute = dragMinute(event);
+      if (minute === drag.start && !drag.band) return;
+      if (!drag.band) {
+        drag.band = document.createElement('span');
+        drag.band.className = 'phab-sch-selection';
+        drag.col.appendChild(drag.band);
+      }
+      var from = Math.min(drag.start, minute);
+      var length = Math.abs(minute - drag.start) + 30;
+      drag.band.style.top = (from - state.workday.startMinute) * state.hourHeight / 60 + 'px';
+      drag.band.style.height = length * state.hourHeight / 60 + 'px';
+      drag.band.style.borderColor = length > 480 ? '#a31f28' : '';
+    });
+    root.addEventListener('pointercancel', clearDrag);
+    root.addEventListener('lostpointercapture', clearDrag);
+    root.addEventListener('pointerup', function (event) {
+      if (!drag || event.pointerId !== drag.pointer) return;
+      var slot = {courtId:drag.col.getAttribute('data-court-id'),startMinute:Math.min(drag.start,dragMinute(event)),
+        durationMinutes:Math.abs(drag.start - dragMinute(event)) + 30};
+      var moved = !!drag.band;
+      clearDrag();
+      if (!moved) return;
+      if (slot.durationMinutes > 480) { showToast('Выберите не более 8 часов', true); renderGrid(); return; }
+      openVivaCheck(slot.courtId,slot.startMinute,slot.durationMinutes);
+    });
+    document.addEventListener('fullscreenchange', function () {
+      els.zoom.textContent = document.fullscreenElement === section ? 'Свернуть' : 'На весь экран';
+    });
+
+
     root.addEventListener('click', function (event) {
       var target = event.target && event.target.closest ? event.target.closest('[data-sch-action]') : null;
       if (target) {
         var action = target.getAttribute('data-sch-action');
+        if (state.reviewIssues) {
+          var value = target.getAttribute('data-value');
+          if (action === 'review-date' || action === 'week-back' || action === 'week-next') {
+            state.date = value || addDays(state.date, action === 'week-back' ? -7 : 7);
+            state.drawer = null; state.selectedId = null; state.history = null;
+            loadDay(); return;
+          }
+          if (action === 'filters') {
+            target.setAttribute('aria-expanded', String(root.classList.toggle('filters-open')));
+            return;
+          }
+          if (action === 'zoom') {
+            var zoom = document.fullscreenElement === section ? document.exitFullscreen() : section.requestFullscreen();
+            zoom.catch(function () { showToast('Полный экран недоступен', true); });
+            return;
+          }
+          if (action === 'court') {
+            if (!value) state.hiddenCourts.clear();
+            else if (state.hiddenCourts.has(value)) state.hiddenCourts.delete(value);
+            else if (shownCourts().length > 1) state.hiddenCourts.add(value);
+            else { showToast('Оставьте хотя бы один корт', true); return; }
+            state.selectedId = null; state.drawer = null;
+            renderAll(); return;
+          }
+          if (action === 'minutes') {
+            state.windowMinutes = Number(value);
+            renderDrawer();
+            els.drawer.querySelector('[aria-pressed="true"]').focus({preventScroll:true});
+            return;
+          }
+          if (action === 'find-slot' || action === 'issues') {
+            state.mode = action === 'issues' ? 'attention' : 'normal';
+            state.drawer = null; state.selectedId = null;
+            renderAll();
+            els.drawer.scrollTop = 0;
+            els.drawer.querySelector('button').focus();
+            return;
+          }
+          if (action === 'candidate') {
+            var slot = reviewWindows().find(function (s) {
+              return s.courtId === target.getAttribute('data-court-id') && s.startMinute === Number(target.getAttribute('data-start'));
+            });
+            if (!slot) { renderDrawer(); showToast('Список изменился. Обновите сетку', true); return; }
+            revealInterval({courtId:slot.courtId, startMinute:slot.startMinute, durationMinutes:state.windowMinutes});
+            return;
+          }
+          if (action === 'case') {
+            var issue = state.reviewIssues[Number(target.getAttribute('data-index'))];
+            if (!issue) return;
+            if (issue.eventId) { openEvent(issue.eventId); return; }
+            if (canRecheck(issue)) revealInterval(issue);
+            else loadDay();
+            return;
+          }
+        }
+
         if (action === 'prev-day') { state.date = addDays(state.date, -1); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); return; }
         if (action === 'next-day') { state.date = addDays(state.date, 1); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); return; }
         if (action === 'today') { state.date = todayMoscow(); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); return; }
@@ -1687,6 +2085,10 @@
           state.history = null;
           state.drawer = null;
           renderAll();
+          if (state.reviewIssues) {
+            els.drawer.scrollTop = 0;
+            if (state.mode === 'attention' && window.innerWidth <= 1080) els.drawer.scrollIntoView({block:'start'});
+          }
           return;
         }
         if (action === 'check' || (state.viva && action === 'create')) { openVivaCheck(); return; }
@@ -1740,6 +2142,11 @@
       if (!target) return;
       if (target === els.stationSelect) { state.stationId = String(target.value || ''); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); return; }
       if (target === els.dateInput) { if (target.value) { state.date = String(target.value); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); } return; }
+      if (target === els.source) { state.source = target.value; renderGrid(); return; }
+      if (target.hasAttribute('data-sch-after')) {
+        state.afterMinute = Number(target.value); renderDrawer();
+        els.drawer.querySelector('[data-sch-after]').focus({preventScroll:true}); return;
+      }
       if (target === els.filterSelect) { state.filter = String(target.value || 'all'); renderGrid(); renderEmptyState(); return; }
       if (target === els.scaleSelect) { state.hourHeight = Number(target.value) || 72; renderGrid(); return; }
       var field = target.getAttribute && target.getAttribute('data-sch-field');
@@ -1825,7 +2232,7 @@
           if (state.viva && els.grid.classList.contains('has-verified-slots') &&
               (Date.now() - state.lastLoadedAt > 60000 || lastAvailabilityMinute !== Math.floor(Date.now() / 60000))) {
             renderGrid();
-            if (!state.drawer && state.mode !== 'attention') renderDrawer();
+            if (!state.drawer && (state.reviewIssues || state.mode !== 'attention')) renderDrawer();
           }
         }
       }, 5000);
