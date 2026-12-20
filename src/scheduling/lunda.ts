@@ -64,9 +64,10 @@ function reservation(raw: any): Reservation {
   return {
     uid: raw.uid,
     externalId: typeof raw.externalId === 'string' ? raw.externalId : undefined,
-    technical: raw.placeholder === true && raw.customer == null && !raw.forSplitGame &&
-      !raw.cancellation && (raw.payedSum ?? 0) === 0 &&
-      [raw.payments, raw.extraServices].every(x => x == null || (Array.isArray(x) && !x.length)),
+    // Missing payment or participant fields are not evidence of an empty technical block.
+    technical: raw.placeholder === true && raw.customer === null && raw.forSplitGame === false &&
+      (cancelled || (raw.status === 'NOT_PAID' && raw.cancellation === null)) && raw.payedSum === 0 &&
+      [raw.payments, raw.extraServices].every(x => Array.isArray(x) && !x.length),
     cancelled, slots: cancelled ? [] : raw.slots.map(slot)
   };
 }
@@ -253,6 +254,8 @@ export class LundaClub {
 
   job(next: ScheduleOccurrence, previous?: ScheduleOccurrence): LundaJob {
     if (this.mode !== 'mirror' || (previous && previous.lundaSync !== 'SYNCED')) blocked();
+    // For Lyubertsy the partner contract does not yet establish atomic placeholder moves.
+    if (this.station === 'Lyubertsy' && previous && next.status !== 'CANCELLED') blocked();
     return {
       binding: this.binding, attempts: 0, due: Date.now(),
       ...(previous ? { previous: this.target(previous) } : {}),
@@ -266,12 +269,14 @@ export class LundaClub {
     const externalId = claim.id;
     const review = { state: 'REVIEW' } as const;
     if ((!job.previous && !job.target) || this.mode !== 'mirror' || claim.stationId !== this.station || job.binding !== this.binding || !identifier(externalId)) return review;
+    if (this.station === 'Lyubertsy' && job.previous && job.target && !job.sent) return review;
     const read = () => this.load('externalId=' + externalId);
-    const owned = (r: Reservation) => r.externalId === externalId && r.technical && !r.cancelled &&
+    const owned = (r: Reservation) => r.externalId === externalId && r.technical &&
       (!job.previous || r.uid === claim.lundaUid);
-    const confirmed = (r: Reservation | null) => job.target
-      ? r && owned(r) && matches(r, job.target)
-      : r === null;
+    // A missing lookup (including HTTP 404) cannot establish successful cancellation.
+    const confirmed = (r: Reservation | null) => r && owned(r) && (job.target
+      ? !r.cancelled && matches(r, job.target)
+      : r.cancelled);
     const success = (r: Reservation | null): Resolution => ({ state: 'SYNCED', uid: r?.uid });
     const retry = (): Resolution => job.verifyOnly || job.attempts >= 5 ? review : {
       state: 'PENDING', due: Math.max(this.pauseUntil, Date.now() + 2000 * (2 ** job.attempts))
@@ -283,7 +288,7 @@ export class LundaClub {
       if (confirmed(before)) return success(before);
       if (job.verifyOnly) return { state: claim.lundaSync === 'CONFLICT' ? 'CONFLICT' : 'REVIEW' };
       if (job.sent) return retry();
-      if (job.previous ? !before || !owned(before) || !matches(before, job.previous) : before) return review;
+      if (job.previous ? !before || before.cancelled || !owned(before) || !matches(before, job.previous) : before) return review;
       if (!await markSent()) return review;
       this.details.clear();
       try {

@@ -39,6 +39,7 @@ async function main() {
   let posts = 0;
   const bookings = new Map<string, any>();
   const writes: any[] = [];
+  const empty = { customer: null, cancellation: null, forSplitGame: false, payedSum: 0, payments: [], extraServices: [] };
   global.fetch = async (target, options) => {
     const url = new URL(String(target));
     calls++;
@@ -65,12 +66,12 @@ async function main() {
     if (collision) return json({},409);
     if (uncertain) throw new Error('simulated timeout');
     if (url.pathname === '/v1/bookings/create') {
-      bookings.set('ours', { ...payload, uid: 'ours', status: 'NOT_PAID' });
+      bookings.set('ours', { ...empty, ...payload, uid: 'ours', status: 'NOT_PAID' });
       throw new Error('response lost after apply');
     }
     assert.equal(payload.uid, 'ours');
     if (url.pathname === '/v1/bookings/update') bookings.get('ours').slots = payload.slots;
-    else if (url.pathname === '/v1/bookings/cancel') bookings.delete('ours');
+    else if (url.pathname === '/v1/bookings/cancel') bookings.get('ours').status = 'CANCELLED';
     else throw new Error('unexpected path');
     return json({});
   };
@@ -118,7 +119,9 @@ async function main() {
   await service.cancel(created.id,{ expectedVersion: 2 },user,'cancel');
   await peer.processLunda();
   assert.deepEqual(writes[2],{ uid: 'ours' });
-  assert.equal(bookings.size,0);
+  assert.equal(bookings.get('ours').status,'CANCELLED');
+  assert.equal((await store.getById(created.id))?.lundaSync,'SYNCED');
+  bookings.clear();
   assert.equal((await day()).lunda?.pending,0);
   assert.equal((await service.listEvents(created.id,user)).length,3);
   const conflict = await service.create(input,user,'race');
@@ -148,12 +151,48 @@ async function main() {
   const retry = await club.reconcile(replacement,async () => { throw new Error('unexpected dispatch'); });
   assert.equal(retry.state,'PENDING');
   assert.equal(posts,count);
-  bookings.set('late',{ uid: 'late', externalId: lost.id, status: 'NOT_PAID', placeholder: true,
+  for (const damage of [{ status: 'PAID' }, { status: 'DEPOSIT' }, { status: 'OVERPAYMENT' },
+    { customer: undefined }, { forSplitGame: undefined }, { payedSum: undefined },
+    { payments: undefined }, { extraServices: undefined }, { payedSum: 50 }]) {
+    bookings.set('late', { ...empty, uid: 'late', externalId: lost.id, status: 'NOT_PAID', placeholder: true,
+      slots: [replacement.lundaJob.target], ...damage });
+    const check = await club.reconcile({ ...replacement, lundaJob: { ...replacement.lundaJob, verifyOnly: true } },
+      async () => { throw new Error('unexpected dispatch'); });
+    assert.equal(check.state,'REVIEW');
+  }
+  bookings.set('late',{ ...empty, uid: 'late', externalId: lost.id, status: 'NOT_PAID', placeholder: true,
     slots: [replacement.lundaJob.target] });
   const delayed = await club.reconcile({ ...replacement, lundaSync:'REVIEW',
     lundaJob: { ...replacement.lundaJob, attempts: 6, verifyOnly: true }
   }, async () => { throw new Error('unexpected dispatch'); });
   assert.equal(delayed.state,'SYNCED');
+  assert.equal(posts,count);
+  bookings.clear();
+  const remove = { ...replacement, lundaUid:'late', lundaJob: {
+    ...replacement.lundaJob, previous: sample, target: undefined, sent: false
+  } };
+  let marked = 0;
+  const mark = async () => { marked++; return true; };
+  assert.equal((await club.reconcile(remove,mark)).state,'REVIEW');
+  assert.notEqual((await club.reconcile({ ...remove, lundaJob: { ...remove.lundaJob, sent:true } },mark)).state,'SYNCED');
+  bookings.set('late',{ ...empty, uid:'different', externalId:lost.id, status:'CANCELLED', placeholder:true });
+  assert.equal((await club.reconcile(remove,mark)).state,'REVIEW');
+  bookings.set('late',{ ...empty, uid:'late', externalId:lost.id, status:'CANCELLED', placeholder:true });
+  assert.equal((await club.reconcile(remove,mark)).state,'SYNCED');
+  const lyubertsy = new LundaClub('mirror','synthetic',new Map(Object.entries(settings.courts)),'Lyubertsy');
+  const active = { ...created, stationId:'Lyubertsy', lundaSync:'SYNCED' as const };
+  assert.throws(() => lyubertsy.job({ ...active, startMinute:660 }, active),code('LUNDA_CONFLICT'));
+  const cancelJob = lyubertsy.job({ ...active, status:'CANCELLED' },active);
+  const newSlot = { ...sample, begin:date + 'T11:00:00' };
+  const oldMove = { ...remove, stationId:'Lyubertsy', lundaJob:{ ...cancelJob, target:newSlot } };
+  const owned = { ...empty, uid:'late', externalId:lost.id, status:'NOT_PAID', placeholder:true };
+  bookings.set('late', { ...owned, slots:[sample] });
+  const callsBeforeMove = calls;
+  assert.equal((await lyubertsy.reconcile(oldMove,mark)).state,'REVIEW');
+  assert.equal(calls,callsBeforeMove);
+  bookings.set('late', { ...owned, slots:[newSlot] });
+  assert.equal((await lyubertsy.reconcile({ ...oldMove, lundaJob:{ ...oldMove.lundaJob, sent:true } },mark)).state,'SYNCED');
+  assert.equal(marked,0);
   assert.equal(posts,count);
   bookings.clear();
   bookings.set('foreign',{ uid: 'foreign', externalId: lost.id, status: 'PAID',
