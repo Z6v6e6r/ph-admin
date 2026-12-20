@@ -144,3 +144,18 @@ test('review desk separates display filters, fresh interval checks and the cross
   assert.match(reveal, /checkViva\(/);
   assert.doesNotMatch(reveal, /openCreate|submitCreate|POST/);
 });
+
+test('card confirmation stays opt-in, sends only the saved reference and exposes recovery', () => {
+  const section = ui.slice(ui.indexOf('async function saveCard('), ui.indexOf('function deskPanel('));
+  const command = section.slice(section.indexOf('var command ='), section.indexOf('var stamp ='));
+  for (const field of ["action:'CONFIRM'", "source:'CUP'", 'holdId:draft.id', 'cardVersion:draft.version']) {
+    assert.ok(command.includes(field), field);
+  }
+  assert.doesNotMatch(command, /customer|phone|coach|note|price|payment|startMinute|courtId/);
+  assert.match(section, /confirm && state\.simulation && state\.simulation\.confirmation/);
+  assert.match(section, /idempotencyKey:draft\.confirmKey/);
+  assert.match(section, /pending\.canRetry/);
+  assert.match(section, /retry \? 'RETRY'/);
+  assert.match(ui, /ownedCard\(response\.id\)\) await openCard\(response\.id\)/);
+  assert.ok(ui.indexOf('data-card-save>') < ui.indexOf('data-card-confirm>'));
+});

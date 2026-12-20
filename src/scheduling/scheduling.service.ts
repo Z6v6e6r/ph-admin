@@ -252,11 +252,17 @@ export class SchedulingService implements OnModuleDestroy {
     const command=parseSimulationCommand(body);
     const replay=monitor.registry.reserve(user.id,key,command);
     if (replay) return replay;
-    if (command.action!=='CANCEL') {
+    if (command.action==='CONFIRM') {
+      desk.assertConfirmable(user,command.holdId!,command.cardVersion!,command.date);
+      await monitor.refresh(command.date);
+      return monitor.registry.confirm(user.id,key,command,desk);
+    }
+    const removing=command.action==='RETRY' && monitor.registry.removalRetry(user.id,command);
+    if (command.action!=='CANCEL' && !removing) {
       try { await monitor.refresh(command.date); }
       catch (error) {
         // A sale in another channel already happened. Retain the fact while Viva is unavailable.
-        if (command.source!=='LUNDA' || !(error instanceof ConflictException) || this.stopping ||
+        if (command.action==='RETRY' || command.source!=='LUNDA' || !(error instanceof ConflictException) || this.stopping ||
           (error.getResponse() as {code?:string}).code!=='SIMULATION_UNAVAILABLE') throw error;
       }
     }

@@ -9,6 +9,7 @@ export class SimulationMonitor {
   private running?: Promise<void>;
   private reading?: string;
   private cursor=0;
+  private recoveryTurn=true;
   private future=0;
   private stopped=false;
   private failures=0;
@@ -27,9 +28,15 @@ export class SimulationMonitor {
   }
 
   async poll() {
-    if (this.stopped || this.running || Date.now()<this.next) return;
+    if (this.stopped) return;
+    this.registry.retryRemovals();
+    if (this.running || Date.now()<this.next) return;
     const now=Date.now();
     const day=(offset:number)=>new Date(now+10800000+offset*86400000).toISOString().slice(0,10);
+    // Keep at least every other turn for normal coverage, even under failures.
+    const retry=this.recoveryTurn && this.registry.dueRecovery(day(0));
+    this.recoveryTurn=!retry;
+    if (retry) { await this.refresh(retry); return; }
     const offset=this.cursor++%5;
     let date=day(offset);
     if (offset===4) {

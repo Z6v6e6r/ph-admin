@@ -222,6 +222,9 @@
       '.phab-sch-form [data-sim-status]{font-size:13px;font-weight:650}.phab-sch-form [data-sim-status]:empty{display:none}',
       '.phab-sch-col .phab-sch-hold{position:absolute;left:4px;right:4px;pointer-events:none;z-index:2;overflow:hidden;align-content:start;box-sizing:border-box}',
       '.phab-sch-col .phab-sch-hold.is-conflict{background:transparent;border:3px dashed #aa4b00;color:transparent}',
+      '.phab-sch-form details summary,.phab-sch-drawer details summary{font-size:12px;font-weight:650;cursor:pointer;padding:6px 0;color:#6b3654}.phab-sch-form details[open] summary{margin-bottom:5px}',
+      '.phab-sch-drawer [data-sim-focus] li{border:1px solid var(--sch-line);padding:12px;border-radius:12px;background:#fcfafb;gap:8px;margin-bottom:8px}.phab-sch-drawer [data-sim-focus] li>strong{font-size:15px}',
+      '.phab-sch-dest{display:flex;justify-content:space-between;font-size:12px;gap:10px;padding:8px 10px;border-radius:7px;background:#e6f6f0;color:#075e48}.phab-sch-dest.is-wait{color:#883313;background:#fff0df}',
       '.phab-sch-card-slot{display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px;padding:12px;background:#f6eff5;border-radius:12px;font-size:13px}',
       '.phab-sch-card-slot b{font-variant-numeric:tabular-nums;font-size:16px;grid-row:span 2;color:#772647}.phab-sch-card-slot small{font-size:11px}',
       '.phab-sch-watch{border-left:3px solid #188064;background:#edf8f3;padding:9px;color:#0c5d48;font-size:12px;font-weight:650}.phab-sch-watch.is-alert{border-color:#ad3e24;background:#fff0eb;color:#8b2d16}',
@@ -1122,7 +1125,7 @@
     var deskLabels = {
       SAVED:'Сохранён черновик',
       LIMIT:'У вас уже два удержания. Снимите одно или дождитесь окончания',
-      HELD:'Удержание создано', RELEASED:'Удержание снято', ENDED:'Удержание завершено',
+      CONFIRMED:'Из карточки создана тестовая бронь', HELD:'Удержание создано', RELEASED:'Удержание снято', ENDED:'Удержание завершено',
       OFFER:'Есть предложение Viva', BUSY:'Занято', CLOSED:'Техническое закрытие', CONCURRENT:'Одновременная проверка',
       NOT_OFFERED:'Нет предложения Viva', IN_USE:'Уже удерживается в ЦУП', UNAVAILABLE:'Доступность не подтверждена'
     };
@@ -1180,6 +1183,8 @@
       if (status.textContent !== label) status.textContent = label;
       var left = Math.max(0,Math.ceil((draft.until-Date.now())/1000));
       els.drawer.querySelector('[data-card-clock]').textContent = Math.floor(left/60) + ':' + ('0'+left%60).slice(-2);
+      var confirm = els.drawer.querySelector('[data-card-confirm]');
+      if (confirm) confirm.disabled = draft.saving || !state.simulation || h.cardVersion > draft.version;
       if (draft.version != null && h.cardVersion > draft.version && !draft.saving) {
         els.drawer.querySelector('[data-card-message]').textContent = 'Есть новая версия. Откройте карточку заново.';
         els.drawer.querySelector('[data-card-save]').disabled = true;
@@ -1216,7 +1221,10 @@
         '<option value="PARTIAL">Частично</option><option value="PAID">Оплачено</option><option value="FREE">Бесплатно</option></select></label>' +
         '<label class="phab-sch-form-field is-full">Комментарий<input name="note" maxlength="300" placeholder="Пожелания к занятию"></label>' +
         '</div><p class="phab-sch-viva-note">Только для вас до конца удержания. Сохранение не бронирует корт и не проводит оплату. Сверяем только корт, без тренера и тарифа.</p>' +
-        '<button type="submit" class="phab-sch-btn is-primary" data-card-save>Сохранить черновик</button>' +
+        '<button type="submit" class="phab-sch-btn" data-card-save>Сохранить черновик</button>' +
+        (state.simulation && state.simulation.confirmation ?
+          '<div class="phab-sch-watch">Тест · после подтверждения удержание закончится. В реестре останутся только корт и время. Данные клиента будут удалены.</div>' +
+          faultOptions() + '<button type="submit" class="phab-sch-btn is-primary" data-card-confirm>Подтвердить в тестовом ЦУП</button>' : '') +
         '<span class="phab-sch-viva-note" role="status" data-card-message></span></form>';
       var fields = els.drawer.querySelector('form').elements;
       ['customer','phone','coach','activity','participants','payment','note'].forEach(function (k) { fields[k].value = f[k]; });
@@ -1253,7 +1261,7 @@
       }
     }
 
-    async function saveCard(form) {
+    async function saveCard(form, confirm) {
       var draft = state.drawer;
       if (!draft || draft.kind !== 'card' || !ownedCard(draft.id) || draft.saving || Date.now() >= draft.until) return;
       var fields = form.elements;
@@ -1280,18 +1288,53 @@
       var controls = Array.from(form.elements);
       controls.forEach(function (el) { el.disabled = true; });
       try {
-        var reply = await apiRequest('/admin/scheduling/holds/' + encodeURIComponent(draft.id) + '/card',
-          {method:'POST',body:body,idempotencyKey:draft.key,signal:AbortSignal.timeout(12000)});
-        if (state.drawer !== draft || !form.isConnected) return;
-        if (reply.outcome !== 'SAVED' || reply.version !== draft.version+1) throw new Error();
-        draft.version = reply.version;
-        draft.data.version = reply.version;
-        draft.data.fields = body;
-        draft.signature = null;
+        if (!confirm || draft.saved !== signature) {
+          var reply = await apiRequest('/admin/scheduling/holds/' + encodeURIComponent(draft.id) + '/card',
+            {method:'POST',body:body,idempotencyKey:draft.key,signal:AbortSignal.timeout(12000)});
+          if (state.drawer !== draft || !form.isConnected) return;
+          if (reply.outcome !== 'SAVED' || reply.version !== draft.version+1) throw new Error();
+          draft.version = reply.version;
+          draft.data.version = reply.version;
+          draft.data.fields = body;
+          draft.saved = JSON.stringify(Object.assign({},body,{version:reply.version}));
+          draft.signature = null;
+        }
+        if (confirm && state.simulation && state.simulation.confirmation && ownedCard(draft.id)) {
+          var command = {stationId:'Zavidovo',action:'CONFIRM',source:'CUP',date:draft.data.date,
+            holdId:draft.id,cardVersion:draft.version};
+          if (fields.fault.value) command.fault = fields.fault.value;
+          var stamp = JSON.stringify(command);
+          if (stamp !== draft.stamp) { draft.stamp = stamp; draft.confirmKey = randomKey(); }
+          message.textContent = 'Проверяем время в Viva и подтверждаем в тестовом реестре…';
+          var result = await apiRequest('/admin/scheduling/holds/simulation',
+            {method:'POST',body:command,idempotencyKey:draft.confirmKey,signal:AbortSignal.timeout(18000)});
+          if (state.drawer !== draft) return;
+          if (result.mode !== 'SIMULATION' || !result.id || !simLabels[result.status]) throw new Error();
+          state.drawer = {kind:'simulation',focusId:result.id,rebuild:true};
+          state.panelMarkup = null;
+          els.drawer.innerHTML = '<p role="status">Обновляем синхронизацию…</p>';
+          if (window.innerWidth <= 1080) els.drawer.scrollIntoView({block:'start'});
+          els.drawer.scrollTop = 0;
+          showToast('Бронь в тестовом ЦУП · ' + simLabels[result.status]);
+          await loadDay({silent:true});
+          return;
+        }
         message.textContent = 'Черновик сохранён до конца удержания.';
         loadDay({silent:true});
       } catch (e) {
         if (state.drawer !== draft || !form.isConnected) return;
+        if (confirm && command) {
+          message.textContent = ({SIMULATION_BUSY:'Время уже занято. Проверьте расписание.',
+            SIMULATION_NO_OFFER:'Viva не подтвердила доступность. Черновик сохранён до конца удержания.',
+            SIMULATION_BUSY_READING:'Идёт сверка другого дня. Повторите через несколько секунд.',
+            SIMULATION_UNAVAILABLE:'Нет ответа Viva. Повторите до конца удержания.',
+            SIMULATION_RETRY:'Пауза после сбоя Viva. Повторите через минуту.',
+            SIMULATION_LIMIT:'Слишком много попыток. Повторите через минуту.',
+            SCHEDULE_CARD_VERSION:'Карточка изменилась. Откройте её заново.'})[e.code] ||
+            'Проверьте журнал синхронизации. Если удержание действует, повторите подтверждение.';
+          loadDay({silent:true});
+          return;
+        }
         if (e.status === 401 || e.status === 403) {
           state.drawer = null;
           state.desk = null;
@@ -1314,7 +1357,35 @@
     var simLabels = {PENDING:'Ожидает сверки', SIMULATED:'Имитация выполнена', MISSING:'Исчезла из ответа · нужна сверка',
       REVIEW:'Нужно проверить', PAST:'Завершено', CONFLICT:'Конфликт', CANCELLED:'Отменено',
       IMPORT:'Получена запись', UPDATE:'Изменение', CREATE:'Создание', MOVE:'Перенос', CANCEL:'Отмена',
-      BLOCK:'Блокировка', REMOVE:'Снятие блока'};
+      BLOCK:'Блокировка', REMOVE:'Снятие блока', CONFIRM:'Подтверждение из карточки',
+      PARTIAL:'Синхронизация не завершена', VERIFY:'Проверяем ответ', MANUAL:'Нужно вмешательство',
+      FAILED:'Сбой при синхронизации', UNCERTAIN:'Ответ потерян', RECOVERED:'Подтверждено после сверки', RETRY:'Ручная проверка'};
+
+    function faultOptions() {
+      if (!state.simulation || !state.simulation.confirmation) return '';
+      return '<details><summary>Проверить сбой</summary><label class="phab-sch-form-field">Следующая операция' +
+        '<select name="fault"><option value="">Без сбоя</option>' +
+        ['VIVA','LUNDA'].map(function (target) {
+          return '<option value="' + target + '_DOWN">' + simNames[target] + ' · временный отказ</option>' +
+            '<option value="' + target + '_LOST">' + simNames[target] + ' · потеря ответа</option>' +
+            '<option value="' + target + '_STOP">' + simNames[target] + ' · длительный отказ</option>';
+        }).join('') + '</select></label></details>';
+    }
+
+    function recoveryInfo(row) {
+      var pending = row.recovery;
+      if (!pending) return '';
+      var note = pending.removing ? 'Снятие блокировки' : 'Подтверждение блокировки';
+      var next = row.status === 'PAST' ? 'Время прошло. Отмените тест.' :
+        row.status === 'CONFLICT' || row.status === 'REVIEW' ?
+        'Устраните пересечение и повторите сверку или отмените тест.' :
+        pending.nextAt == null ? 'Автоповторы остановлены. Нужна ручная сверка.' :
+        'Автосверка с ' + deskTime(pending.nextAt) + ' МСК.';
+      return '<div class="phab-sch-watch is-alert">' + simNames[pending.target] + ' · ' + note +
+        ' · попыток ' + Number(pending.attempts) + '. ' + next + '</div>' +
+        (pending.canRetry ? simButton('retry','Сверить и повторить',row.id) : '');
+    }
+
     function simButton(action, text, id) {
       return '<button type="button" class="phab-sch-btn" data-sch-action="sim-' + action +
         '" data-id="' + escapeHtml(id || '') + '">' + text + '</button>';
@@ -1333,7 +1404,7 @@
           escapeHtml(formatDateLabel(state.date)) + '</p><h2>Проверка синхронизации</h2></div>' +
           '<button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
           '<p class="phab-sch-viva-note">Тестовый реестр. Читаем расписание Viva и моделируем Лунду. Тестовые блокировки не закрывают продажу в клубе.</p>' +
-          '<form class="phab-sch-form" data-sch-form="simulation"><div class="phab-sch-form-grid">' +
+          '<div data-sim-focus></div><form class="phab-sch-form" data-sch-form="simulation"><div class="phab-sch-form-grid">' +
           (edit ? '<strong>Перенос · ' + simNames[edit.source] + '</strong>' +
             '<label class="phab-sch-form-field is-full">Новая дата<input type="date" name="date" required value="' +
             escapeHtml(state.date) + '"></label>' :
@@ -1344,37 +1415,60 @@
           '<label class="phab-sch-form-field">Длительность<select name="durationMinutes">' +
           [60,90,120].map(function (n) { return '<option value="' + n + '"' + (edit && n === edit.durationMinutes ? ' selected' : '') +
             '>' + n + ' мин</option>'; }).join('') + '</select></label></div>' +
+          faultOptions() +
           '<button type="submit" class="phab-sch-btn is-primary">' + (edit ? 'Проверить перенос' : 'Смоделировать бронь') + '</button>' +
           (edit ? simButton('reset','Назад') : '') + '<div role="status" data-sim-status></div></form>' +
           '<div data-sim-list></div>';
       }
       var list = els.drawer.querySelector('[data-sim-list]');
-      var rows = sim.entries.slice().reverse().map(function (e) {
+      function renderRow(e) {
         var links = e.copies.map(function (copy) {
           return simNames[copy.target] + (copy.current ? '' : ' (прежнее время · ' + escapeHtml(copy.date) + ' · ' + deskSlot(copy) + ')');
         }).join(', ');
-        return '<li><small>' + simNames[e.source] + (e.source === 'CUP' ? '' : ' → ЦУП') + ' · ' + simLabels[e.status] + '</small><strong>' +
-          deskSlot(e) + '</strong><span>' + (links ? 'Имитация блокировки · ' + links : 'Без блокировок') + '</span>' +
-          (e.editable ? '<div>' + simButton('move','Перенести',e.id) + ' ' + simButton('cancel','Отменить тест',e.id) + '</div>' : '') + '</li>';
-      }).join('');
+        var targets = e.source === 'CUP' ? ['VIVA','LUNDA'] : [e.source === 'VIVA' ? 'LUNDA' : 'VIVA'];
+        var details = targets.map(function (target) {
+          var copy = e.copies.find(function (c) { return c.target === target; });
+          var waiting = e.recovery && e.recovery.target === target;
+          var removed = e.status === 'CANCELLED' || (e.recovery && e.recovery.removing && !copy);
+          var label = removed ? 'Снято' : waiting && e.recovery.removing ? 'Снятие не подтверждено' :
+            waiting && copy && copy.current ? 'Нет ответа' : copy && copy.current ? 'Блокировка подтверждена' :
+            copy ? 'Прежнее время · ' + escapeHtml(copy.date) + ' · ' + deskSlot(copy) : 'Нет блокировки';
+          return '<div class="phab-sch-dest' + (waiting || (!removed && (!copy || !copy.current)) ? ' is-wait' : '') +
+            '"><b>' + simNames[target] + '</b><span>' + label + '</span></div>';
+        }).join('');
+        return '<li><small>' + (e.fromCard ? 'Из карточки · ' : '') + simNames[e.source] + (e.source === 'CUP' ? '' : ' → ЦУП') + ' · ' + simLabels[e.status] + '</small><strong>' +
+          deskSlot(e) + '</strong>' + (attention(e) ? details :
+            '<span>' + (links ? 'Имитация блокировки · ' + links : 'Без блокировок') + '</span>') +
+          recoveryInfo(e) + (e.editable ? '<div>' + (e.recovery ? '' : simButton('move','Перенести',e.id) + ' ') +
+            simButton('cancel','Отменить тест',e.id) + '</div>' : '') + '</li>';
+      }
+      var attention = function (e) { return !edit && (e.id === draft.focusId || e.recovery); };
+      var focus = sim.entries.filter(attention).map(renderRow).join('');
+      var important = els.drawer.querySelector('[data-sim-focus]');
+      if (draft.focus !== focus || important.innerHTML === '') {
+        important.innerHTML = focus ? '<ol class="phab-sch-journal" aria-live="polite">' + focus + '</ol>' : '';
+        draft.focus = focus;
+      }
+      var rows = sim.entries.slice().reverse().filter(function(e){return !attention(e);}).map(renderRow).join('');
       var log = sim.journal.map(function (r) {
         return '<li>' + deskTime(r.at) + ' · ' + simNames[r.source] + ' → ' + simNames[r.target] + ' · ' + simLabels[r.action] + '</li>';
       }).join('');
       var html = '<p class="phab-sch-subtitle">' + (sim.ready ? 'Сверено в ' + deskTime(sim.checkedAt) + ' МСК' :
         'Свежей сверки нет. Ниже последние сохранённые результаты.') + '</p><ol class="phab-sch-journal">' +
         (sim.total > sim.entries.length ? '<li>Показано ' + sim.entries.length + ' из ' + Number(sim.total) + '</li>' : '') +
-        (rows || '<li>Записей за день пока нет.</li>') + '</ol>' +
+        (rows || (focus ? '' : '<li>Записей за день пока нет.</li>')) + '</ol>' +
         (log ? '<details><summary>Журнал имитации</summary><ol class="phab-sch-journal">' + log + '</ol></details>' : '');
       if (draft.list !== html) { list.innerHTML = html; draft.list = html; }
     }
 
-    async function runSimulation(form, cancel) {
+    async function runSimulation(form, cancel, retry) {
       var draft = state.drawer;
       if (!state.simulation || !draft || draft.kind !== 'simulation' || state.saving) return;
       var row = cancel || draft.edit;
       var fields = new FormData(form);
       var body = {stationId:'Zavidovo',date:state.date,source:row ? row.source : fields.get('source'),
-        action:cancel ? 'CANCEL' : row ? 'MOVE' : 'CREATE'};
+        action:retry ? 'RETRY' : cancel ? 'CANCEL' : row ? 'MOVE' : 'CREATE'};
+      if (!retry && fields.get('fault')) body.fault = fields.get('fault');
       if (row) { body.id = row.id; body.revision = row.revision; }
       if (!cancel) {
         if (draft.edit) body.date = fields.get('date');
@@ -1386,7 +1480,7 @@
       if (signature !== draft.signature) { draft.signature = signature; draft.key = randomKey(); }
       var message = form.querySelector('[data-sim-status]');
       state.saving = true;
-      message.textContent = cancel ? 'Снимаем тестовые блокировки…' : 'Сверяем с Viva…';
+      message.textContent = retry ? 'Повторно сверяем…' : cancel ? 'Снимаем тестовые блокировки…' : 'Сверяем с Viva…';
       var controls = els.drawer.querySelectorAll('button,select');
       controls.forEach(function (b) { b.disabled = true; });
       try {
@@ -1395,6 +1489,8 @@
         if (state.drawer !== draft) return;
         if (res.mode !== 'SIMULATION' || !simLabels[res.status]) throw new Error();
         draft.signature = null;
+        if (form.elements.fault && !retry) form.elements.fault.value = '';
+        if (retry || draft.focusId === res.id) draft.focusId = res.id;
         if (draft.edit && body.date !== state.date) {
           state.date = body.date;
           state.drawer = null;
@@ -1406,7 +1502,7 @@
       } catch (e) {
         message.textContent = ({SIMULATION_NO_CHANGE:'Выберите другое время или корт.', SIMULATION_LIMIT:'Достигнут лимит тестовых операций.', SIMULATION_BUSY:'Корт уже занят или удерживается.', SIMULATION_STALE:'Время прошло или данные устарели.',
           SIMULATION_NO_OFFER:'Viva не подтвердила доступность на весь интервал.', SIMULATION_VERSION:'Запись изменилась. Выберите её заново.',
-          SIMULATION_INVALID:'Проверьте время и длительность.', SIMULATION_BUSY_READING:'Идёт сверка другого дня. Повторите через несколько секунд.'
+          SIMULATION_UNRESOLVED:'Сначала завершите синхронизацию.', SIMULATION_INVALID:'Проверьте время, длительность и направление сбоя.', SIMULATION_BUSY_READING:'Идёт сверка другого дня. Повторите через несколько секунд.'
         })[e.code] || 'Результат не подтверждён. Проверьте журнал и повторите попытку.';
       } finally {
         controls.forEach(function (b) { b.disabled = false; });
@@ -1419,7 +1515,7 @@
 
     function deskPanel() {
       if (!state.desk) return '';
-      return (state.simulation ? simButton('open','Синхронизация · тест') : '') +
+      return (state.simulation ? simButton('open','Синхронизация · тест' + (state.simulation.unresolved ? ' · требуют сверки ' + Number(state.simulation.unresolved) : '')) : '') +
         '<button type="button" class="phab-sch-btn" data-sch-action="journal">Журнал проверок</button>' +
         state.desk.holds.map(function (h) {
           return '<div class="phab-sch-hold"><strong>' + deskSlot(h) + '</strong>' +
@@ -1489,6 +1585,8 @@
           state.desk = null;
           renderAll();
           await loadDay({silent:true});
+          if (state.date === date && !releaseId && response && response.outcome === 'HELD' && state.simulation &&
+              state.simulation.confirmation && !state.drawer && ownedCard(response.id)) await openCard(response.id);
         }
       }
     }
@@ -2475,11 +2573,11 @@
             target.form.querySelector('[data-card-message]').textContent = 'Есть несохранённые изменения';
             return;
           }
-          if (state.simulation && ['sim-open','sim-move','sim-cancel','sim-reset'].indexOf(action) >= 0) {
-            var simRow = state.simulation.entries.find(function (e) { return e.editable && e.id === target.getAttribute('data-id'); });
-            if (state.saving || (!simRow && (action === 'sim-cancel' || action === 'sim-move'))) return;
-            if (action === 'sim-cancel') {
-              runSimulation(els.drawer.querySelector('[data-sch-form="simulation"]'),simRow); return;
+          if (state.simulation && ['sim-open','sim-move','sim-cancel','sim-reset','sim-retry'].indexOf(action) >= 0) {
+            var simRow = state.simulation.entries.find(function (e) { return (action === 'sim-retry' ? e.recovery && e.recovery.canRetry : e.editable) && e.id === target.getAttribute('data-id'); });
+            if (state.saving || (!simRow && (action === 'sim-retry' || action === 'sim-cancel' || action === 'sim-move'))) return;
+            if (action === 'sim-retry' || action === 'sim-cancel') {
+              runSimulation(els.drawer.querySelector('[data-sch-form="simulation"]'),simRow,action === 'sim-retry'); return;
             }
             state.drawer = {kind:'simulation', edit:simRow, rebuild:true};
             renderGrid();
@@ -2678,7 +2776,7 @@
       var kind = form.getAttribute('data-sch-form');
       var id = form.getAttribute('data-sch-id') || '';
       if (kind === 'simulation') { runSimulation(form); return; }
-      if (kind === 'card') { saveCard(form); return; }
+      if (kind === 'card') { saveCard(form, event.submitter && event.submitter.hasAttribute('data-card-confirm')); return; }
       if (kind === 'check') { checkViva(form); return; }
       if (state.viva) return;
       if (kind === 'create') { submitCreate(form); return; }
@@ -2727,7 +2825,7 @@
       }, 1000);
       state.pollTimer = window.setInterval(function () {
         if (!isVisible() || document.visibilityState === 'hidden') return;
-        if (state.loading || state.saving) return;
+        if (state.loading || state.saving || (state.drawer && state.drawer.saving)) return;
         if (state.drawer && state.drawer.kind === 'check' && els.drawer.querySelector('[data-sch-submit]:disabled')) return;
         if (state.drawer && ['create', 'edit', 'move', 'cancel'].indexOf(state.drawer.kind) >= 0) return;
         loadDay({ silent: true });
