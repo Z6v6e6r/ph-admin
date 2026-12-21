@@ -2079,3 +2079,188 @@ test('a fresh OS process reopens a withdrawn FPR guard and another recovers afte
       assert.equal((await persistence.listPendingFprPayments(0, 10)).length, 0);
     });
   });
+
+test('FPR reconciles a paid Viva seat without treating a manual discount as an LK invoice',
+  { skip: !fixture }, async () => {
+    await withFprFixture(async ({ persistence, effective, makeService, setPublication, call, changeAmount }) => {
+      const { exerciseId, studioId, tournamentId } = event;
+      const bookingId = 'paid-seat', transactionId = 'sale-paid', clientId = 'client-a';
+      const key = { operationId: 'original-claim', clientSubscriptionId: 'fixture-owned-right' };
+      const booking: Record<string, any> = { id: bookingId, exerciseId, studioId, clientId, isCancelled: false };
+      let posts = 0, invalidations = 0;
+      let active = [booking], bills: Record<string, any>[] = [];
+      let tx: Record<string, any> = {};
+      let organization = organizationId;
+      const provider: Partial<VivaAdminService> = {
+        createExerciseBooking: async () => { posts++; return { outcome: 'CREATED', bookingId }; },
+        createBookingPaymentCheckout: async () => { posts++; throw new Error('no confirmed invoice'); },
+        readClientBookingHistory: async () => new Map([[bookingId, booking]]),
+        readTournamentCopayTransaction: async id => { assert.equal(id, transactionId); return tx; },
+        readActiveExerciseBookings: async id => { assert.equal(id, exerciseId); return active; },
+        readResidency7291Studio: async id => {
+          assert.equal(id, studioId); return { organizationId: organization, onlinePaymentEnabled: true };
+        },
+        readFprBookingPayments: async (...ids) => {
+          assert.deepEqual(ids, [clientId, studioId, 'authoritative-tariff', bookingId]); return bills;
+        }
+      };
+      const service = makeService(persistence, provider);
+      const tournaments = (service as any).tournaments;
+      tournaments.invalidatePaidTournamentRoster = (id: string) => { assert.equal(id, exerciseId); invalidations++; };
+      tournaments.readCheckoutTarget = async () => ({
+        ...event, tournament: { id: tournamentId }, mappingChecks: [{ $eq: ['$exerciseId', exerciseId] }],
+        fprRegistration: { startsAt: at(1), checks: [{ $eq: ['$startsAt', at(1)] }] }
+      });
+      setPublication(true);
+      changeAmount(550000);
+      const filter = { id: tournamentId };
+      await effective.updateOne(filter, { $set: { status: 'REGISTRATION', startsAt: at(1) } });
+      const quote = await service.residencyFprV5(exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, key, false, true);
+      assert.ok('quoteDigest' in quote);
+      assert.equal((await call(service, key.operationId)).state, 'RESERVED');
+      const dispatch = (phase: string) => service.dispatchFprV5(exerciseId, 'fixture-bearer', 'fixture-writer',
+        FPR_V5_COMPATIBILITY_DIGEST, { ...key, quoteDigest: quote.quoteDigest, phase });
+      const read = () => service.reconcileFprV5(exerciseId, 'fixture-bearer', 'fixture-writer', key);
+      const pending = async () => assert.equal((await read()).state, 'PENDING_CONFIRMATION');
+      await dispatch('BOOKING');
+      await dispatch('PAYMENT');
+      assert.equal(posts, 2);
+      await pending();
+      const when = new Date().toISOString();
+      Object.assign(booking, { transactionId, settled: true, bookingSettlement: { status: 'PAID' } });
+      const product = { id: 'authoritative-tariff', type: 'SERVICE', cost: 550000, count: 1,
+        discount: 275000, refundStatus: 'NONE', paymentBookingIds: [bookingId] };
+      const sale = { id: transactionId, status: 'PAID', organization: { id: organizationId },
+        client: { id: clientId }, paymentStudio: { id: studioId }, paymentMethod: 'SMS',
+        sum: 550000, toPay: 275000, discount: 275000, discountReason: 'Резидент', possibleDoublePayment: false,
+        products: [product], createDate: when, paymentDate: when, cardPaymentInfo: { status: 'CONFIRMED' } };
+      const unpaid = { ...sale, id: 'older-unpaid', status: 'UNPAID', cardPaymentInfo: { status: 'REJECTED' }, paymentDate: null };
+      bills = [unpaid, sale];
+      tx = sale;
+      await pending();
+      process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_RECOVERY_ENABLED = 'true';
+      try {
+        for (const mismatch of [
+          { currency: 'USD' }, { organization: { id: 'other' } }, { paymentStudio: { id: 'wrong' } },
+          { toPay: 1 }, { clientId: 'other' }, { discountReason: 'PH-FPR:' + '0'.repeat(64) },
+          { status: 'WAITING' }, { paymentDate: undefined }, { paymentDate: at(-3) },
+          { possibleDoublePayment: true }, { refundSum: 1 }, { transactionRefunds: [{}] },
+          { cardPaymentInfo: { status: 'PENDING' } }, { products: [{ ...product, paymentBookingIds: ['other'] }] },
+          { products: [{ ...product, id: 'other' }] }, { products: [{ ...product, refundStatus: 'FULL' }] }
+        ]) {
+          tx = { ...sale, ...mismatch };
+          await pending();
+        }
+        tx = sale;
+        organization = 'other'; await pending(); organization = organizationId;
+        bills = [sale, { ...sale, id: 'second-paid' }]; await pending();
+        for (const paidSignal of [{ cardPaymentInfo: { status: 'CONFIRMED' } }, { paid: true },
+          { cardPaymentInfo: { status: 'PENDING' } },
+          { bookingSettlement: { status: 'PAID' } }, { paymentDate: when }]) {
+          bills = [sale, { ...unpaid, ...paidSignal }]; await pending();
+        }
+        bills = []; await pending(); bills = [unpaid, sale];
+        booking.settled = false; await pending(); booking.settled = true;
+        booking.isCancelled = true; await pending(); booking.isCancelled = false;
+        active = [{ ...booking, id: 'replacement' }]; await pending();
+        active = [booking, { ...booking, id: 'second' }]; await pending();
+        for (const conflict of [{ settled: false }, { bookingSettlement: { status: 'UNPAID' } },
+          { transactionStatus: { transactionStatus: 'REFUND' } }, { isCanceled: true }]) {
+          active = [{ ...booking, ...conflict }]; await pending();
+        }
+        active = [booking];
+        for (const conflict of [{ refundSum: 1 }, { transactionRefunds: [{ status: 'COMPLETED' }] },
+          { currency: 'USD' }, { paymentStatus: 'REFUND' }, { refundStatus: 'PARTIAL' }]) {
+          bills = [{ ...sale, ...conflict }]; await pending();
+        }
+        bills = [sale, unpaid];
+        for (const patch of [{ archived: true }, { status: 'CANCELED' }, { status: 'FINISHED' },
+          { startsAt: at(-1) }, { participants: [{ id: 'another', vivaBookingId: bookingId }] }]) {
+          await effective.updateOne(filter, { $set: patch }); await pending();
+          await effective.updateOne(filter, { $set: { archived: false, status: 'REGISTRATION',
+            startsAt: at(1), participants: [] } });
+        }
+        const before = await effective.findOne(filter);
+        assert.equal(before?.participants.length, 0);
+        assert.equal(before?.details.booking.pendingJoinPayments[0].providerTransactionId, undefined);
+        assert.equal(invalidations, 0);
+        const results = await Promise.all([service.reconcilePendingFprPayments(), read(), read()]);
+        assert.ok(results.slice(1).every(r => 'state' in r && r.state === 'COMPLETED'));
+        assert.deepEqual(await read(), { state: 'COMPLETED', bookingId, transactionId });
+        assert.deepEqual(await service.reconcilePendingFprPayments(), { checked: 0, completed: 0 });
+        const row = await effective.findOne(filter);
+        assert.equal(row?.participants.length, 1);
+        assert.equal(row?.participants[0].vivaBookingId, bookingId);
+        assert.equal(row?.participants[0].paymentStatus, 'PAID');
+        const op = row?.details.booking.pendingJoinPayments[0];
+        assert.equal(op.fprSettlementSource, 'VIVA_PAID_BOOKING');
+        assert.equal(op.ownerReceipt, undefined);
+        assert.equal(invalidations, 1);
+        assert.equal(posts, 2);
+        const view = Object.create(TournamentsService.prototype);
+        assert.equal(view.completedFprBookings(row).get(row?.participants[0].id), bookingId);
+        assert.equal(view.completedCopayBookings(row).size, 0, 'public registration contract is unchanged');
+        const countOnly = { source: 'VIVA', participantsCount: 1 };
+        assert.equal(view.mergeCustomWithSourceTournament(row, countOnly).participants[0].paymentStatus, 'PAID');
+        const empty = { ...countOnly, participants: [], participantsCount: 0 };
+        assert.equal(view.mergeCustomWithSourceTournament(row, empty).participants.length, 0);
+        const stale = { ...countOnly, participants: [{ id: clientId, vivaBookingId: bookingId,
+          name: 'Existing', status: 'REGISTERED', paymentStatus: 'UNPAID' }] };
+        const merged = view.mergeCustomWithSourceTournament(row, stale);
+        assert.equal(merged.participants.length, 1);
+        assert.equal(merged.participants[0].paymentStatus, 'PAID');
+        for (const vivaBookingId of [undefined, 'replacement']) {
+          const different = { ...countOnly, participants: [{ id: 'foreign-client', name: 'Other',
+            phone: op.phone, vivaBookingId, status: 'REGISTERED' }] };
+          const replaced: { participants: { paymentStatus?: string }[] } = view.mergeCustomWithSourceTournament(row, different);
+          assert.equal(replaced.participants.length, 1);
+          assert.equal(replaced.participants[0].paymentStatus, undefined);
+        }
+        const old = { exerciseId, fetchedAt: at(-1), participants: [] };
+        let refreshes = 0;
+        Object.assign(view, {
+          tournamentsPersistence: { readVivaMechanicsRoster: async () => old },
+          vivaMechanicsRosterCache: new Map([[exerciseId, old]]),
+          vivaMechanicsRosterInFlight: new Map(),
+          vivaAdminService: { readMechanicsParticipants: async () => { refreshes++; return [{ id: clientId,
+            name: 'Existing', vivaBookingId: bookingId }]; } }
+        });
+        const older = Promise.resolve(old).finally(() => view.vivaMechanicsRosterInFlight.delete(exerciseId));
+        view.vivaMechanicsRosterInFlight.set(exerciseId, older);
+        const live = await view.loadVivaMechanicsRoster(row, exerciseId, true);
+        assert.equal(view.withRosterPaymentState(row, live, []).participants[0].paymentStatus, 'PAID');
+        assert.equal(refreshes, 1);
+        assert.equal(view.rosterIncludesSettlements(row, old), false);
+        assert.equal(view.rosterIncludesSettlements(row, { ...old, fetchedAt: at(1) }), true);
+        assert.equal(view.occupiedTournamentSeats(row), 1);
+      } finally { delete process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_RECOVERY_ENABLED; }
+    });
+  });
+
+test('FPR payment pages require a complete, unambiguous client history and include top-level booking links', async () => {
+  const viva = Object.create(VivaAdminService.prototype);
+  const items = [
+    { id: 'one', products: [{ paymentBookingIds: ['booking'] }] },
+    { id: 'two', products: [], bookingId: 'booking' },
+    { id: 'three', products: [{ clientBookingId: 'other' }] }
+  ];
+  let total = 3;
+  viva.residencyAdminReader = async () => async (path: string) => {
+    const url = new URL(path, 'https://fixture.invalid');
+    assert.equal(url.pathname, '/api/v1/transactions');
+    assert.equal(url.searchParams.get('clientIds'), 'client');
+    assert.equal(url.searchParams.get('productIds'), 'tariff');
+    assert.equal(url.searchParams.get('studioId'), 'studio');
+    const page = Number(url.searchParams.get('page'));
+    return { number: page, totalPages: 2, totalElements: total, last: page === 1,
+      numberOfElements: page ? 2 : 1, content: page ? items.slice(1) : items.slice(0, 1) };
+  };
+  const read = () => viva.readFprBookingPayments('client', 'studio', 'tariff', 'booking');
+  assert.deepEqual(await read(), items.slice(0, 2));
+  total = 4;
+  await assert.rejects(read());
+  total = 3;
+  items[1].id = items[0].id;
+  await assert.rejects(read());
+});
