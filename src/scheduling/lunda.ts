@@ -1,3 +1,4 @@
+import { ChangePage, cursorValue, ObservedBooking } from './simulation/observed';
 import { createHmac, randomUUID } from 'node:crypto';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { ScheduleOccurrence } from './scheduling.types';
@@ -42,9 +43,15 @@ type Reservation = {
   slots: Slot[];
 };
 
+export class ChangeReadError extends Error {
+  constructor(readonly reason:'CURSOR'|'DETAIL') { super('LUNDA_CHANGE_INVALID'); }
+}
+
 export class LundaError extends Error {
   constructor(readonly status = 0) { super('LUNDA_UNAVAILABLE'); }
 }
+
+class LundaTransportError extends LundaError {}
 
 function ensure(condition: unknown): asserts condition {
   if (!condition) throw new LundaError();
@@ -155,6 +162,7 @@ export class LundaClub {
   }
 
   private async request(path: string, parameters?: object): Promise<any> {
+    if (parameters && this.mode !== 'mirror') blocked();
     const now = Date.now();
     const start = Math.max(now, this.next);
     if (this.pauseUntil > now || start - now > 1500) throw new LundaError();
@@ -184,7 +192,7 @@ export class LundaClub {
       this.failures = 0;
       return 'result' in payload ? payload.result : payload;
     } catch (error) {
-      const safe = error instanceof LundaError ? error : new LundaError();
+      const safe = error instanceof LundaError ? error : new LundaTransportError();
       if (![404,409,400].includes(safe.status) && ++this.failures >= 3) {
         this.pauseUntil = Math.max(this.pauseUntil, Date.now() + 30000);
       }
@@ -192,9 +200,14 @@ export class LundaClub {
     }
   }
 
-  private async verifyCourts() {
+  private async verifyCourts(joint = false) {
     const list = await this.request('courts');
     ensure(Array.isArray(list));
+    if (joint) {
+      ensure(list.every(c => identifier(c?.uid) && typeof c.active === 'boolean'));
+      ensure(new Set(list.map(c => c.uid)).size === list.length);
+      ensure(list.filter(c => c.active).length === this.courts.size);
+    }
     for (const uid of this.courts.values()) ensure(list.some(c => c?.uid === uid && c.active === true));
   }
 
@@ -207,9 +220,9 @@ export class LundaClub {
     }
   }
 
-  private async fetchDay(date: string): Promise<Reservation[]> {
+  private async fetchDay(date: string, joint?: { fresh: boolean }, cancelled?: Reservation[]): Promise<Reservation[]> {
     const deadline = Date.now() + 22000;
-    await this.verifyCourts();
+    await this.verifyCourts(!!joint);
     const day = Date.parse(date + 'T00:00:00Z');
     // Include the previous operational day for slots crossing midnight.
     const from = new Date(day - 86400000).toISOString().slice(0,19);
@@ -223,7 +236,7 @@ export class LundaClub {
       ensure(Array.isArray(page?.items) && typeof page.hasNext === 'boolean' && page.items.length <= 100);
       ensure(offset === 0 || page.items.length > 0);
       for (const row of page.items) {
-        ensure(identifier(row?.uid));
+        ensure(identifier(row?.uid) && Date.now() < deadline);
         if (row.status === 'CANCELLED' || listed.has(row.uid)) this.details.delete(row.uid);
         ensure(!listed.has(row.uid));
         listed.add(row.uid);
@@ -232,22 +245,28 @@ export class LundaClub {
           ensure(detail?.cancelled && detail.uid === row.uid && typeof row.updatedAt === 'string' &&
             row.updatedAt.endsWith('Z') && Number.isFinite(Date.parse(row.updatedAt)) && row.updatedAt === detail.updatedAt);
         }
-        // Only discard a previous-day row in Lyubertsy if the list gives a coherent
-        // earlier interval. A stale end alone cannot establish that it is out of scope.
-        if (this.station === 'Lyubertsy' && row.status !== 'CANCELLED' &&
-            typeof row.end === 'string' && row.end.slice(0,10) < date) {
-          const previous = this.details.get(row.uid);
-          this.details.delete(row.uid);
-          if (previous && previous.revision === row.updatedAt) ensure(sameInterval(row, previous.item.slots));
-          ensure(typeof row.begin === 'string' && row.begin < row.end &&
-            Number.isFinite(Date.parse(row.begin + 'Z')) && Number.isFinite(Date.parse(row.end + 'Z')));
+        if (joint) ensure(['NOT_PAID','PAID','DEPOSIT','OVERPAYMENT','CANCELLED'].includes(row.status));
+        if (row.status === 'CANCELLED') {
+          if (cancelled) cancelled.push(reservation(row));
+          continue;
         }
-        ensure(identifier(row?.uid) && Date.now() < deadline);
-        if (row.status === 'CANCELLED' || found.has(row.uid)) continue;
-        if (typeof row.end === 'string' && /^\d{4}-\d\d-\d\dT/.test(row.end) && row.end.slice(0,10) < date) continue;
-        const cached = this.details.get(row.uid);
+        // A previous-day summary may be stale after a move. Lyubertsy must check the detail.
+        if (this.station !== 'Lyubertsy' && typeof row.end === 'string' && /^\d{4}-\d\d-\d\dT/.test(row.end) && row.end.slice(0,10) < date) continue;
+        if (this.station === 'Lyubertsy' && typeof row.end === 'string' && row.end.slice(0,10) < date) {
+          this.details.delete(row.uid);
+          ensure(typeof row.begin === 'string' && row.begin < row.end);
+        }
+        const cached = joint?.fresh ? undefined : this.details.get(row.uid);
         const item = cached && cached.revision === row.updatedAt && cached.until > Date.now()
           ? cached.item : await this.load('uid=' + row.uid);
+        // The observation feed needs the latest detail, including a cancellation after listing.
+        if (cancelled && joint?.fresh && this.mode === 'observe' && this.station === 'Zavidovo') {
+          this.details.delete(row.uid);
+          ensure(item && item.uid === row.uid);
+          if (item.cancelled) cancelled.push(item);
+          else found.set(item.uid, item);
+          continue;
+        }
         // A list revision is not proof of the revision returned by load, even on a cache hit.
         if (!item || item.uid !== row.uid || item.status !== row.status ||
             (row.placeholder !== undefined && item.placeholder !== row.placeholder) ||
@@ -276,6 +295,81 @@ export class LundaClub {
     throw new LundaError();
   }
 
+  // Key rotation or a different mapping requires a fresh, explicitly prepared registry.
+  get observationBinding() {
+    ensure(this.station==='Zavidovo' && this.mode==='observe' && this.courts.size===6);
+    return this.binding;
+  }
+
+  private observed(item:Reservation):ObservedBooking {
+    const key=createHmac('sha256',this.observationBinding).update(item.uid).digest('hex');
+    ensure(item.slots.length<=100);
+    const slots=item.slots.flatMap(s=>{
+      const courtId=[...this.courts].find(([,uid])=>uid===s.courtUid)?.[0];
+      ensure(courtId);
+      const startMinute=Number(s.begin.slice(11,13))*60+Number(s.begin.slice(14,16));
+      const date=s.begin.slice(0,10);
+      const durationMinutes=Math.min(1440-startMinute,s.duration);
+      // Never mirror a placeholder or someone else's ambiguous external copy.
+      const technical=item.placeholder === true || !!item.externalId;
+      const first={courtId,date,startMinute,durationMinutes,technical};
+      return durationMinutes===s.duration ? [first] : [first,{courtId,
+        date:new Date(Date.parse(date)+86400000).toISOString().slice(0,10),
+        startMinute:0,durationMinutes:s.duration-durationMinutes,technical}];
+    });
+    slots.sort((a,b)=>a.date.localeCompare(b.date)||a.courtId.localeCompare(b.courtId)||a.startMinute-b.startMinute);
+    return {key,cancelled:item.cancelled,slots};
+  }
+
+  async observedDay(date:string) {
+    ensure(this.observationBinding);
+    const cancelled:Reservation[]=[];
+    const rows=await this.fetchDay(date,{fresh:true},cancelled);
+    return [...rows,...cancelled].map(item=>this.observed(item))
+      .filter(b=>b.cancelled || b.slots.some(s=>s.date===date));
+  }
+
+  // One bounded page per pass. Fetch the latest detail, never apply a stale summary
+  // over a newer move or turn an absent /load response into a cancellation.
+  async changes(cursor?:string):Promise<ChangePage> {
+    ensure(this.observationBinding);
+    if (cursor!==undefined) cursorValue(cursor);
+    await this.verifyCourts(true);
+    const query=new URLSearchParams({limit:'10'});
+    if (cursor) query.set('cursor',cursor);
+    const page=await this.request('bookings/changes?'+query);
+    ensure(Array.isArray(page?.items) && page.items.length<=10 && typeof page.hasNext==='boolean');
+    try {
+      const next=cursorValue(page.nextCursor);
+      ensure(!cursor || next>cursorValue(cursor) ||
+        (next===cursorValue(cursor) && !page.hasNext && !page.items.length));
+      ensure(!page.hasNext || page.items.length);
+    } catch { throw new ChangeReadError('CURSOR'); }
+    const bookings:ObservedBooking[]=[];
+    const ids=new Set<string>();
+    const deadline=Date.now()+22000;
+    for (const row of page.items) {
+      ensure(identifier(row?.uid) && Date.now()<deadline);
+      if (ids.has(row.uid)) continue;
+      ids.add(row.uid);
+      try {
+        const current=await this.load('uid='+row.uid);
+        if (!current && row.status==='CANCELLED' && typeof row.updatedAt==='string' &&
+            cursorValue(row.updatedAt)<=cursorValue(page.nextCursor) &&
+            (!cursor || cursorValue(row.updatedAt)>=cursorValue(cursor))) {
+          bookings.push(this.observed(reservation(row)));
+          continue;
+        }
+        ensure(current && current.uid===row.uid);
+        bookings.push(this.observed(current));
+      } catch (error) {
+        if (error instanceof LundaTransportError || (error instanceof LundaError && error.status)) throw error;
+        throw new ChangeReadError('DETAIL');
+      }
+    }
+    return {cursor,next:page.nextCursor,more:page.hasNext,bookings};
+  }
+
   private target(item: ScheduleOccurrence): Slot {
     const courtUid = this.courts.get(item.courtId);
     ensure(courtUid);
@@ -284,9 +378,17 @@ export class LundaClub {
     return slot({ courtUid, begin: item.date + 'T' + time + ':00', duration: item.durationMinutes });
   }
 
-  async day(date: string, local: ScheduleOccurrence[], start: number, end: number) {
-    const read = this.reads.get(date) ?? this.fetchDay(date).finally(() => this.reads.delete(date));
-    this.reads.set(date, read);
+  async day(date: string, local: ScheduleOccurrence[], start: number, end: number,
+    joint?: { fresh: boolean }) {
+    const fresh = joint?.fresh ?? false;
+    const key = fresh ? 'check:' + date : date;
+    if (joint) {
+      const distance = Date.parse(date + 'T00:00:00+03:00') - Date.now();
+      ensure(distance >= -32 * 86400000 && distance < 183 * 86400000);
+      ensure(this.reads.has(key) || this.reads.size < 2);
+    }
+    const read = this.reads.get(key) ?? this.fetchDay(date, joint).finally(() => this.reads.delete(key));
+    this.reads.set(key, read);
     const reservations = await read;
     const busy: Block[] = [];
     const verified = new Set<string>();
@@ -304,11 +406,20 @@ export class LundaClub {
       }
       for (const s of item.slots) {
         const courtId = [...this.courts].find(([,uid]) => uid === s.courtUid)?.[0];
+        if (joint) ensure(courtId);
         if (!courtId) continue;
         const minute = (Date.parse(s.begin + 'Z') - Date.parse(date + 'T00:00:00Z')) / 60000;
         const left = Math.max(start, minute);
         const right = Math.min(end, minute + s.duration);
         if (right > left) busy.push({ courtId, startMinute: left, durationMinutes: right - left, technical: item.displayClosure });
+      }
+    }
+    if (joint) {
+      busy.sort((a,b) => a.courtId.localeCompare(b.courtId) || a.startMinute - b.startMinute);
+      for (let i = 1; i < busy.length; i++) {
+        const previous = busy[i - 1];
+        ensure(previous.courtId !== busy[i].courtId ||
+          previous.startMinute + previous.durationMinutes <= busy[i].startMinute);
       }
     }
     return { busy, verified };
@@ -415,7 +526,7 @@ export function configuredClubs(env = process.env, govern?: Governor) {
 }
 
 // Produce disjoint visible intervals. Local entries stay visible when two systems disagree.
-export function freeOfLocal(busy: Block[], active: ScheduleOccurrence[]) {
+export function freeOfLocal(busy: Block[], active: Block[]) {
   const result: Block[] = [];
   for (const block of busy) {
     let parts = [block];

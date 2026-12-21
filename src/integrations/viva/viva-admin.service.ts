@@ -1145,7 +1145,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       const url = new URL(path, origin);
       url.search = new URLSearchParams({
         date, studioId: ZAVIDOVO_STUDIO_ID, page: String(page), size: '1000',
-        ...(!publicOnly ? { includeCanceled: 'true' } : {})
+        ...(!publicOnly ? { includeCanceled: 'true', includeCompleted: 'true' } : {})
       }).toString();
       const response = await fetch(url, {
         method: 'GET', signal, redirect: 'error', headers
@@ -1384,6 +1384,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const facts = normalizeResidencyProviderFacts({ providerClientId: input.clientId, clientSubscriptionId,
       subscription, transaction, observedAt: new Date().toISOString() });
     return { ...payment, clientSubscriptionId, eligible: facts.eligible,
+      ...(facts.providerStatus === 'EXPIRED' && facts.denialReason === 'NOT_ACTIVE'
+        ? { expiredDigest: facts.sourceDigest } : {}),
       reversed: ['CANCELLED', 'REFUND_OR_PENDING_REFUND'].includes(facts.denialReason ?? '')
         || ['REFUNDED'].includes(facts.providerStatus) };
   }

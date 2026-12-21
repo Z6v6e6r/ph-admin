@@ -333,6 +333,12 @@ async function main() {
   await assert.rejects(readDay(), /LUNDA_UNAVAILABLE/);
   loaded = listed;
   assert.equal((await readDay()).busy.length,0);
+  listed = { ...detail, status:'PAID' };
+  await assert.rejects(readDay(), /LUNDA_UNAVAILABLE/);
+  // A stale summary from yesterday must not hide a move into the requested day.
+  loaded = detail;
+  listed = { ...detail,begin:'2027-01-02T10:00',end:'2027-01-02T11:00' };
+  await assert.rejects(readDay(), /LUNDA_UNAVAILABLE/);
   loaded = { ...detail, slots:[{ ...sample,begin:date+'T23:30:00' },sample] };
   listed = { ...detail,begin:date+'T09:00',end:'2027-01-04T00:30' };
   await assert.rejects(readDay(), /LUNDA_UNAVAILABLE/);

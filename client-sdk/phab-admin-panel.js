@@ -16,6 +16,9 @@
     authHeaders: {},
     authToken: '',
     cookieAuthOnly: false,
+    customerPreview: false,
+    customerStation: '',
+    customerActions: [],
     playerRatingAdminEnabled: false,
     subscriptionAdminEnabled: false,
     subscriptionTestRuntimeEnabled: false,
@@ -10461,6 +10464,22 @@
     });
 
     var content = document.createElement('div');
+    // Never mix the synthetic preview and the station-scoped console.
+    var customerConsole = cfg.customerPreview !== true && window.PHABCustomers &&
+      window.PHABCustomers.enabled(cfg.customerStation, cfg.customerActions) ? window.PHABCustomers : null;
+    var tabCustomers = null;
+    var customersSection = null;
+    if (customerConsole || (cfg.customerPreview === true && window.PHABCustomersPreview &&
+        window.PHABCustomersPreview.enabled(cfg.customerPreview))) {
+      tabCustomers = document.createElement('button');
+      tabCustomers.type = 'button';
+      tabCustomers.className = 'phab-admin-tab';
+      tabCustomers.textContent = 'Клиенты';
+      tabs.insertBefore(tabCustomers, tabSchedule);
+      customersSection = document.createElement('div');
+      customersSection.className = 'phab-admin-hidden';
+      content.appendChild(customersSection);
+    }
     content.className = 'phab-admin-content';
     root.appendChild(content);
 
@@ -11066,6 +11085,17 @@
     var dialogTags = document.createElement('div');
     dialogTags.className = 'phab-admin-dialog-tags';
     dialogHead.appendChild(dialogTags);
+
+    var customerLink = null;
+    if (customerConsole && cfg.customerActions.includes('card')) {
+      customerLink = document.createElement('button');
+      customerLink.type = 'button';
+      customerLink.className = 'phab-admin-btn phab-admin-hidden';
+      customerLink.style.gridColumn = '1 / -1';
+      customerLink.style.justifySelf = 'start';
+      customerLink.textContent = 'Карточка клиента';
+      dialogHead.appendChild(customerLink);
+    }
 
     var dialogOptions = document.createElement('div');
     dialogOptions.className = 'phab-admin-dialog-options';
@@ -14424,6 +14454,10 @@
       tabMessages: tabMessages,
       tabGames: tabGames,
       tabSchedule: tabSchedule,
+      tabCustomers: tabCustomers,
+      customerConsole: customerConsole,
+      customerLink: customerLink,
+      customersSection: customersSection,
       tabPlayerRatings: tabPlayerRatings,
       tabTraffic: tabTraffic,
       trafficSection: trafficSection,
@@ -16142,6 +16176,8 @@
 
     var root = createRoot(cfg);
     var dom = createLayout(root, cfg);
+    var customersPreview = null;
+    var customers = null;
     var api = createApi(cfg);
     var trafficPane = createTrafficPane(dom.trafficSection, api, cfg);
     var notificationApi = cfg.notificationApiBaseUrl ? createNotificationAdminApi(cfg) : null;
@@ -18363,6 +18399,7 @@
         !hasPlayerRatingPermission(cfg, 'audit:read') || !hasPlayerRatingPermission(cfg, 'player-ratings:read'));
       [
         { value: 'messages', label: 'Диалоги', hidden: !canAccessDialogs(cfg) },
+        { value: 'customers', label: 'Клиенты', hidden: !dom.tabCustomers },
         { value: 'schedule', label: 'Расписание', hidden: !canAccessSchedule(cfg) },
         { value: 'games', label: 'Игры', hidden: !canAccessGames(cfg) },
         { value: 'tournaments', label: 'Турниры', hidden: !canAccessTournaments(cfg) },
@@ -18652,6 +18689,7 @@
       if (!dialogId) {
         return;
       }
+      customerThread = null;
       var wasSelected = state.selectedThreadId === dialogId;
       if (!wasSelected) {
         resetPendingMessageAttachments();
@@ -18832,7 +18870,216 @@
       applyDialogHeader(dialog);
     }
 
+    // A verified source opens one card. Object references always start a scoped search.
+    function showCustomerFrom(trigger, source, reference, label) {
+      if (!dom.customerConsole || state.activeTab === 'customers') return;
+      var previous = state.activeTab;
+      var modal = [dom.gameModal, dom.tournamentEditorModal].find(function (node) {
+        return node && node.contains(trigger) && !node.classList.contains('phab-admin-hidden');
+      });
+      var scrollParent = dom.customersSection.parentNode;
+      var position = scrollParent.scrollTop;
+      if (modal) modal.classList.add('phab-admin-hidden');
+      switchTab('customers', {
+        id: source, reference: reference, returnLabel: label,
+        onReturn: function () {
+          switchTab(previous, { returning: true });
+          if (state.activeTab !== previous) return;
+          if (modal && trigger.isConnected) modal.classList.remove('phab-admin-hidden');
+          scrollParent.scrollTop = position;
+          if (trigger.isConnected) trigger.focus({ preventScroll: true });
+        }
+      });
+      scrollParent.scrollTop = 0;
+    }
+
+    function customerJump(container, row, reference, label) {
+      if (!dom.customerConsole || !row || (row.stationId && row.stationId !== cfg.customerStation)) return;
+      var source = row.stationId === cfg.customerStation && cfg.customerActions.includes('card')
+        ? dom.customerConsole.sourceId(row.customerSourceId) : null;
+      var object = dom.customerConsole.objectRef(row.customerObjectId) || dom.customerConsole.objectRef(reference);
+      if (!source && !object) return;
+      var trigger = document.createElement('button');
+      trigger.className = 'phab-admin-btn-secondary';
+      trigger.type = 'button';
+      trigger.textContent = source ? 'Карточка клиента' : 'Найти клиента';
+      trigger.addEventListener('click', function () {
+        showCustomerFrom(trigger, source, source ? null : object, label);
+      });
+      container.appendChild(trigger);
+    }
+
+    function canOpenCustomerLevels() {
+      var scope = playerRatingPermissionScope(cfg, 'player-ratings:read');
+      return canAccessPlayerRatings(cfg) && (scope === null || (Array.isArray(scope) && scope.includes(cfg.customerStation)));
+    }
+
+    function openCustomerLevels() {
+      if (!canOpenCustomerLevels() || state.playerRatingEditSubmitting) return;
+      if (playerRatingsSearchTimer) window.clearTimeout(playerRatingsSearchTimer);
+      if (playerRatingsSearchAbort) playerRatingsSearchAbort.abort();
+      playerRatingCandidateCheck = null;
+      state.selectedPlayerRatingKey = null;
+      state.selectedPlayerRating = null;
+      state.selectedPlayerRatingEvents = [];
+      state.playerRatingEventsCursor = null;
+      state.playerRatingAssignmentPrevious = null;
+      state.playerRatingEditReturnFocus = null;
+      closePlayerRatingEdit();
+      if (dom.playerRatingAssignmentCandidates) clearNode(dom.playerRatingAssignmentCandidates);
+      dom.playerRatingsSearchInput.value = '';
+      switchTab('playerRatings');
+      searchPlayerRatings(false).catch(handleError);
+      dom.playerRatingsSearchInput.focus();
+    }
+
+    var customerDialogEpoch = 0;
+    var customerThread = null;
+    function clearCustomerThreadCache(threadId) {
+      [state.messagesCacheByThreadId, state.messagesCacheAtByThreadId, state.messagesFetchPromisesByThreadId].forEach(function (cache) {
+        Object.keys(cache).forEach(function (key) {
+          if (key.indexOf(threadId + '|') === 0) delete cache[key];
+        });
+      });
+    }
+
+    function closeDeniedCustomerThread(threadId, error) {
+      if (!customerThread || customerThread.dialogId !== threadId || state.selectedThreadId !== threadId ||
+          !error || (error.status !== 401 && error.status !== 403)) return false;
+      clearCustomerThreadCache(threadId);
+      customerDialogEpoch++;
+      state.latestMessagesRequestToken = null;
+      state.selectedThreadId = null;
+      state.messagesLoading = false;
+      state.messagesLoadingThreadId = null;
+      dom.input.value = '';
+      resetPendingMessageAttachments();
+      applyDialogs(state.allDialogs.filter(function (row) { return row.dialogId !== threadId; }), { forceRender: true, silent: true });
+      applyMessages([], { forceRender: true });
+      renderDialogHeader();
+      return true;
+    }
+
+    function sameCustomerBinding(a, b) {
+      return a && b && a.customerSourceId === b.customerSourceId && a.clientId === b.clientId &&
+        a.stationId === b.stationId && a.connector === b.connector &&
+        (a.currentStationId || a.stationId) === (b.currentStationId || b.stationId);
+    }
+
+    // Offset pages can overlap as new messages arrive. A conflicting identity poisons
+    // the whole thread for this scan, even if a later page repeats the first binding.
+    async function customerDialogWindow(active, selected) {
+      var unique = new Map(), partial = false, selectedOffset = null;
+      var limit = 100;
+      for (var offset = 0; offset < 500; offset += limit) {
+        if (!active()) throw new Error();
+        var rows;
+        try {
+          rows = await api.getLegacyDialogs({ stationId: cfg.customerStation, limit: limit, offset: offset });
+        } catch (error) {
+          if (!offset || selected || error?.status === 401 || error?.status === 403) throw error;
+          partial = true;
+          break;
+        }
+        if (!Array.isArray(rows) || rows.length > limit || !active()) throw new Error();
+        var before = unique.size;
+        rows.forEach(function (row) {
+          if (!row || typeof row.threadId !== 'string' || !row.threadId) throw new Error();
+          var thread = row.threadId;
+          if (unique.has(thread)) {
+            partial = true;
+            if (!sameCustomerBinding(unique.get(thread), row)) {
+              unique.set(thread, null);
+              return;
+            }
+          }
+          unique.set(thread, row);
+          if (selected && thread === selected.thread) selectedOffset = offset;
+        });
+        if (rows.length < limit) break;
+        if (offset + limit >= 500 || unique.size === before) {
+          partial = true;
+          break;
+        }
+      }
+      // A long scan may have outlived the chosen binding or the staff permission.
+      if (selected && unique.get(selected.thread) && selectedOffset < offset) {
+        var latest = await api.getLegacyDialogs({ stationId: cfg.customerStation, limit: limit, offset: selectedOffset });
+        if (!Array.isArray(latest) || latest.length > limit || !active()) throw new Error();
+        var matches = latest.filter(function (row) { return row.threadId === selected.thread; });
+        if (matches.length !== 1 || !sameCustomerBinding(unique.get(selected.thread), matches[0])) throw new Error();
+        unique.set(selected.thread, matches[0]);
+      }
+      return { list: Array.from(unique.values()).filter(Boolean), partial: partial };
+    }
+
+    // Resolve only rows decorated by the station-scoped messenger interceptor.
+    async function customerDialogs(sourceId, selected, active) {
+      if (!canAccessDialogs(cfg) || !dom.customerConsole.sourceId(sourceId) ||
+          new URL(cfg.apiBaseUrl, window.location.href).href !== window.location.origin + '/api') throw new Error();
+      var valid = function () { return active() && state.activeTab === 'customers' && canAccessDialogs(cfg); };
+      var result = await customerDialogWindow(valid, selected);
+      if (!valid()) throw new Error();
+      var list = result.list.filter(function (row) {
+        return row.stationId === cfg.customerStation && (!row.currentStationId || row.currentStationId === row.stationId);
+      });
+      var rows = list.filter(function (row) {
+        return row.customerSourceId === sourceId && row.clientId && row.connector &&
+          !shouldHideDialog(normalizeLegacyDialog(row));
+      });
+      if (!selected) {
+        var cases = rows.map(function (row) {
+          return { thread: row.threadId, connector: row.connector, resolved: row.isResolved === true,
+            client: row.clientId, last: row.lastMessageAt, response: row.lastStaffResponseTimeMs,
+            resolvedBy: row.isResolved === true && cfg.userId && row.resolvedByUserId === cfg.userId ? 'Вы' : null,
+            operationId: null };
+        });
+        cases.partial = result.partial;
+        return cases;
+      }
+      var current = rows.find(function (row) { return row.threadId === selected.thread; });
+      if (!current || current.clientId !== selected.client || current.connector !== selected.connector) throw new Error();
+      var match = normalizeLegacyDialog(current);
+      if (!match || shouldHideDialog(match)) throw new Error();
+      if (state.allDialogs.some(function (previous) {
+        return previous.dialogId === match.dialogId && !sameCustomerBinding(previous, match);
+      })) throw new Error();
+      if (dialogSearchTimer) window.clearTimeout(dialogSearchTimer);
+      customerDialogEpoch++;
+      state.dialogSearchQuery = '';
+      state.dialogSearchPhoneDigits = '';
+      state.dialogStationFilters = [];
+      dom.dialogSearchInput.value = '';
+      if (state.selectedThreadId !== match.dialogId) {
+        dom.input.value = '';
+        resetPendingMessageAttachments();
+      }
+      clearCustomerThreadCache(match.dialogId);
+      customerThread = match;
+      state.selectedThreadId = match.dialogId;
+      applyDialogs(list.map(normalizeLegacyDialog).filter(Boolean), { forceRender: true, silent: true });
+      if (getSelectedDialog()?.dialogId !== match.dialogId) throw new Error();
+      applyMessages([], { forceRender: true, forceScrollBottom: true });
+      switchTab('messages');
+      if (state.activeTab !== 'messages') return;
+      if (isMobileChatMode()) {
+        state.mobileConversationOpen = true;
+        syncResponsiveChatLayout();
+      }
+      await openSelectedDialog().catch(handleError);
+    }
+
+    function dialogCustomerId() {
+      var selected = getSelectedDialog();
+      if (!dom.customerConsole || !selected || selected.dataSource !== 'messenger' ||
+          selected.stationId !== cfg.customerStation || !canAccessDialogs(cfg)) return null;
+      return dom.customerConsole.sourceId(selected.customerSourceId);
+    }
+
     function applyDialogHeader(dialog) {
+      if (dom.customerLink) {
+        dom.customerLink.classList.toggle('phab-admin-hidden', !dialog || !dialogCustomerId());
+      }
       renderMessageModeToggle();
       renderDialogSourceRow(dialog);
       if (!dialog) {
@@ -20947,6 +21194,10 @@
       var actions = document.createElement('div');
       actions.className = 'phab-admin-game-card-actions';
       card.body.appendChild(actions);
+      var bookingRefs = normalizeArray(booking.bookingIds);
+      if (!game.stationId || game.stationId === cfg.customerStation) {
+        customerJump(actions, booking, bookingRefs.length === 1 ? bookingRefs[0] : null, 'К брони');
+      }
       if (booking.vivaExerciseId) {
         var viva = document.createElement('a');
         viva.className = 'phab-admin-btn-secondary';
@@ -20983,6 +21234,9 @@
       var actions = document.createElement('div');
       actions.className = 'phab-admin-game-card-actions';
       card.body.appendChild(actions);
+      if (!game.stationId || game.stationId === cfg.customerStation) {
+        customerJump(actions, payment, payment.paymentRef, 'К платежу');
+      }
       if (payment.paymentUrl) {
         var open = document.createElement('a');
         open.className = 'phab-admin-btn-secondary';
@@ -22308,6 +22562,7 @@
       return {
         dialogId: String(item.threadId),
         dataSource: 'messenger',
+        customerSourceId: dom.customerConsole ? dom.customerConsole.sourceId(item.customerSourceId) : null,
         connector: item.connector || '',
         stationId: item.stationId || '',
         stationName: item.stationName || item.stationId || 'Без станции',
@@ -22418,6 +22673,7 @@
         (Array.isArray(dialogs) ? dialogs : []).map(function (dialog) {
           return [
             String(dialog && dialog.dialogId || ''),
+            dom.customerConsole && dialog ? dom.customerConsole.sourceId(dialog.customerSourceId) : null,
             String(dialog && dialog.stationId || ''),
             String(dialog && dialog.stationName || ''),
             String(dialog && dialog.currentStationId || ''),
@@ -22516,6 +22772,18 @@
         nextSelectedThreadId = null;
       }
 
+      // A filtered refresh must never silently select another recipient after a card jump.
+      if (customerThread && (!state.selectedThreadId ||
+          !list.some(function (row) { return row.dialogId === customerThread.dialogId; }) ||
+          list.some(function (row) {
+            return row.dialogId === customerThread.dialogId && !sameCustomerBinding(row, customerThread);
+          }))) {
+        nextSelectedThreadId = null;
+        state.latestMessagesRequestToken = null;
+        clearCustomerThreadCache(customerThread.dialogId);
+        dom.input.value = '';
+        resetPendingMessageAttachments();
+      }
       var nextSignature = buildDialogsSignature(list);
       var dialogsChanged = nextSignature !== state.dialogsSignature;
       var filtersChanged =
@@ -22985,12 +23253,14 @@
       })
         .then(function (payload) {
           var normalized = normalizeLegacyMessages(payload || []);
+          if (state.messagesFetchPromisesByThreadId[cacheKey] !== request) return normalized;
           state.messagesCacheByThreadId[cacheKey] = normalized.slice();
           state.messagesCacheAtByThreadId[cacheKey] = Date.now();
           return normalized;
         })
         .finally(function () {
-          delete state.messagesFetchPromisesByThreadId[cacheKey];
+          if (state.messagesFetchPromisesByThreadId[cacheKey] === request)
+            delete state.messagesFetchPromisesByThreadId[cacheKey];
         });
 
       state.messagesFetchPromisesByThreadId[cacheKey] = request;
@@ -28841,6 +29111,7 @@
         name.className = 'phab-admin-tournament-person-name';
         name.textContent = displayName;
         main.appendChild(name);
+        if (config.customerParticipants) customerJump(main, person, person.bookingId, 'К турниру');
 
         var metaParts = [];
         if (person.phone) {
@@ -29246,11 +29517,13 @@
       appendCommunityFormField(form, 'Публикация в сообщества', publicationControl.root, true);
 
       var participantsList = createTournamentPersonList(buildTournamentEditorParticipants(model), {
+        customerParticipants: true,
         emptyText: 'Записанных участников пока нет.',
         showRegisteredAt: true,
         showNotes: true,
         compactList: true
       });
+      if (dom.customerConsole) customerJump(participantsList, model, model && (model.tournamentId || model.id), 'К турниру');
       var participantsLabel = Array.isArray(model && model.mechanicsParticipants)
         ? 'Участники (' + model.mechanicsParticipants.length + ')'
         : 'Участники';
@@ -38240,6 +38513,7 @@
     }
 
     async function loadDialogs(options) {
+      var startEpoch = customerDialogEpoch;
       var opts = options || {};
       var append = opts.append === true;
       var serverStationId = resolveServerDialogStationId(state.dialogStationFilters);
@@ -38262,8 +38536,26 @@
             phone: state.dialogSearchPhoneDigits || undefined,
             stationId: serverStationId || undefined
           })) || [];
+        if (startEpoch !== customerDialogEpoch) return null;
+        // The general list caps each request at 200. Follow a deep customer selection
+        // through a bounded refresh without keeping stale rows when it disappears.
+        var more = legacyDialogs.length >= limit;
+        if (!append && customerThread && state.selectedThreadId === customerThread.dialogId &&
+            !state.dialogSearchQuery && !serverStationId) {
+          var selected = customerThread;
+          more = legacyDialogs.length >= Math.min(limit, 200);
+          while (more && legacyDialogs.length < 500 &&
+              !legacyDialogs.some(function (row) { return row.threadId === selected.dialogId; })) {
+            var size = Math.min(100, 500 - legacyDialogs.length);
+            var next = await api.getLegacyDialogs({ limit: size, offset: legacyDialogs.length });
+            if (startEpoch !== customerDialogEpoch || customerThread !== selected || state.selectedThreadId !== selected.dialogId) return null;
+            if (!Array.isArray(next) || next.length > size) throw new Error();
+            legacyDialogs = legacyDialogs.concat(next);
+            more = next.length === size;
+          }
+        }
         var normalizedDialogs = legacyDialogs.map(normalizeLegacyDialog).filter(Boolean);
-        state.hasMoreDialogs = normalizedDialogs.length >= limit;
+        state.hasMoreDialogs = more;
         var applyOptions = Object.assign({}, opts, {
           preserveFilterOptions: Boolean(serverStationId)
         });
@@ -38276,6 +38568,9 @@
         }
 
         return applyDialogs(normalizedDialogs, applyOptions);
+      } catch (error) {
+        if (startEpoch === customerDialogEpoch) closeDeniedCustomerThread(state.selectedThreadId, error);
+        throw error;
       } finally {
         if (append) {
           state.dialogsLoadingMore = false;
@@ -38372,6 +38667,7 @@
         applyMessages(normalized.slice(), opts);
       } catch (error) {
         if (state.latestMessagesRequestToken === requestToken) {
+          if (closeDeniedCustomerThread(threadId, error)) throw error;
           state.messagesLoading = false;
           state.messagesLoadingThreadId = null;
           renderMessages(state.messages, {
@@ -38989,6 +39285,7 @@
       history.appendChild(filters);
       var timeline = document.createElement('div');
       timeline.className = 'phab-admin-player-rating-timeline';
+      customerJump(actions, player, null, 'К уровню');
       if (!state.selectedPlayerRatingEvents.length) timeline.textContent = 'История пока пуста.';
       state.selectedPlayerRatingEvents.forEach(function (event) {
         var row = document.createElement('div');
@@ -39008,6 +39305,7 @@
           reason.textContent = source.reason;
           row.appendChild(reason);
         }
+        customerJump(row, event, event.id, 'К уровню');
         if (source.resultRef && hasPlayerRatingPermission(cfg, 'player-ratings:read')) {
           var link = document.createElement('a');
           var url = new URL(window.location.pathname, window.location.origin);
@@ -42693,7 +42991,12 @@
       notifyMarketing(true);
     }
 
-    function switchTab(nextTab) {
+    function switchTab(nextTab, customerOrigin) {
+      if (customers && customers.busy && customers.busy()) {
+        setStatus('Дождитесь сохранения или сверьте состояние операции.', true);
+        return;
+      }
+      if (nextTab === 'customers' && !dom.tabCustomers) return;
       if (nextTab === 'notifications') {
         state.marketingTab = 'notifications';
         nextTab = 'marketing';
@@ -42704,7 +43007,10 @@
         nextTab = 'settings';
       }
       if (!canAccessDialogs(cfg) && nextTab === 'messages') {
-        nextTab = canAccessGames(cfg) ? 'games' : canAccessTournaments(cfg) ? 'tournaments' : canAccessSettingsRoot(cfg) ? 'settings' : canAccessMarketing(cfg) ? 'marketing' : 'messages';
+        nextTab = dom.customerConsole && cfg.customerPilot ? 'customers' :
+          canAccessGames(cfg) ? 'games' : canAccessTournaments(cfg) ? 'tournaments' :
+          canAccessSettingsRoot(cfg) ? 'settings' : canAccessMarketing(cfg) ? 'marketing' :
+          dom.mobileTabSelect.options[0]?.value || 'none';
       }
       if (!canAccessGames(cfg) && nextTab === 'games') {
         nextTab = canAccessDialogs(cfg) ? 'messages' : 'tournaments';
@@ -42733,6 +43039,7 @@
       if (!canOpenSubscriptionsTab(cfg) && nextTab === 'subscriptions') {
         nextTab = 'messages';
       }
+      if (nextTab === 'messages' && !canAccessDialogs(cfg)) nextTab = dom.mobileTabSelect.options[0]?.value || 'none';
       state.activeTab = nextTab;
       dom.tabTraffic.className = 'phab-admin-tab' + (nextTab === 'traffic' ? ' phab-admin-tab-active' : '') + (canAccessTraffic(cfg) ? '' : ' phab-admin-hidden');
       var isMessages = nextTab === 'messages';
@@ -42803,6 +43110,31 @@
       dom.messagesSection.className = isMessages ? '' : 'phab-admin-hidden';
       dom.gamesSection.className = isGames ? '' : 'phab-admin-hidden';
       dom.scheduleSection.className = isSchedule ? '' : 'phab-admin-hidden';
+      if (dom.tabCustomers) {
+        var isCustomers = nextTab === 'customers';
+        dom.tabCustomers.classList.toggle('phab-admin-tab-active', isCustomers);
+        dom.customersSection.className = isCustomers ? '' : 'phab-admin-hidden';
+        if (!isCustomers && customers) {
+          customers.destroy();
+          customers = null;
+        }
+        if (isCustomers && dom.customerConsole && !customers) {
+          customers = dom.customerConsole.mount(dom.customersSection, {
+            station: cfg.customerStation,
+            actions: cfg.customerActions,
+            pilot: cfg.customerPilot,
+            dialogs: canAccessDialogs(cfg) ? customerDialogs : undefined,
+            openLevels: canOpenCustomerLevels() ? openCustomerLevels : undefined,
+            onReturn: customerOrigin && customerOrigin.onReturn,
+            returnLabel: customerOrigin && customerOrigin.returnLabel,
+            initialReference: customerOrigin && customerOrigin.reference,
+            initialEvent: customerOrigin && customerOrigin.eventId,
+            initialId: customerOrigin && customerOrigin.id
+          });
+        } else if (isCustomers && !dom.customerConsole && !customersPreview) {
+          customersPreview = window.PHABCustomersPreview.mount(dom.customersSection, cfg.customerPreview);
+        }
+      }
       dom.playerRatingsSection.className = isPlayerRatings ? '' : 'phab-admin-hidden';
       dom.tournamentsSection.className = isTournaments ? '' : 'phab-admin-hidden';
       dom.communitiesSection.className = isCommunities ? '' : 'phab-admin-hidden';
@@ -42811,7 +43143,8 @@
         ? 'phab-marketing-section'
         : 'phab-marketing-section phab-admin-hidden';
       if (isSettings) {
-        showSettingsSubtab(state.settingsSubtab);
+        if (customerOrigin && customerOrigin.returning) setSettingsSubtab(state.settingsSubtab);
+        else showSettingsSubtab(state.settingsSubtab);
       } else {
         trafficPane.setActive(false);
       }
@@ -42846,6 +43179,11 @@
           throw error;
         }
       } finally {
+        try {
+          var channel = new window.BroadcastChannel('phab-admin-session');
+          channel.postMessage('changed');
+          channel.close();
+        } catch (_error) { /* Session checks remain authoritative. */ }
         scenarioPane.suspend();
         cfg.authToken = '';
         storeNotificationToken('');
@@ -42873,6 +43211,9 @@
           await loadCommunities();
         } else if (state.activeTab === 'tournaments') {
           await openTournamentsSchedule();
+        } else if (state.activeTab === 'customers') {
+          if (customers) customers.reload();
+          if (customersPreview) customersPreview.reload();
       } else if (state.activeTab === 'schedule') {
         if (window.PHABScheduleAdmin && typeof window.PHABScheduleAdmin.reload === 'function') {
           await window.PHABScheduleAdmin.reload();
@@ -42920,7 +43261,7 @@
           loadGames().catch(handleError);
           return;
         }
-        if (nextTab === 'schedule') {
+        if (nextTab === 'schedule' || nextTab === 'customers') {
           return;
         }
         if (nextTab === 'playerRatings') {
@@ -42947,6 +43288,49 @@
       dom.tabSchedule.addEventListener('click', function () {
         switchTab('schedule');
       });
+      if (dom.customerConsole && canAccessSubscriptions(cfg) && hasPermission(cfg, 'subscriptions:instances:read')) {
+        var customerLookup = document.createElement('form');
+        customerLookup.autocomplete = 'off';
+        var reference = document.createElement('input');
+        reference.className = 'phab-admin-input';
+        reference.maxLength = 96;
+        reference.placeholder = 'Номер или ID подписки';
+        reference.setAttribute('aria-label', 'Номер или ID подписки');
+        reference.required = true;
+        var findCustomer = document.createElement('button');
+        findCustomer.type = 'submit';
+        findCustomer.className = 'phab-admin-btn-secondary';
+        findCustomer.textContent = 'Найти клиента по подписке';
+        customerLookup.append(reference, findCustomer);
+        customerLookup.addEventListener('submit', function (event) {
+          event.preventDefault();
+          var ref = dom.customerConsole.objectRef(reference.value.trim());
+          if (!ref) return setStatus('Проверьте номер подписки', true);
+          showCustomerFrom(findCustomer, null, ref, 'К подпискам');
+        });
+        dom.subscriptionsSection.querySelector('[data-subscriptions-panel="instances"] section').appendChild(customerLookup);
+      }
+      if (dom.customerLink) {
+        dom.customerLink.addEventListener('click', function () {
+          var id = dialogCustomerId();
+          if (!id || state.activeTab !== 'messages') return;
+          var scrollTop = dom.dialogsScrollBody.scrollTop;
+          var threadId = state.selectedThreadId;
+          switchTab('customers', {
+            id: id,
+            onReturn: function () {
+              switchTab('messages');
+              if (state.activeTab === 'messages' && state.selectedThreadId === threadId) {
+                dom.dialogsScrollBody.scrollTop = scrollTop;
+                dom.customerLink.focus({ preventScroll: true });
+              }
+            }
+          });
+        });
+      }
+      if (dom.tabCustomers) {
+        dom.tabCustomers.addEventListener('click', function () { switchTab('customers'); });
+      }
       dom.notificationLoginBtn.addEventListener('click', function () {
         submitNotificationLogin().catch(handleError);
       });
@@ -44221,21 +44605,27 @@
       var ratingPlayer = ratingParams.get('ratingPlayer');
       var ratingResult = ratingParams.get('ratingResult');
       var initialSection = ratingParams.get('section');
-      if (initialSection === 'qr-links' && canAccessQrLinks(cfg)) {
+      var factLink = dom.customerConsole && cfg.customerActions.includes('card') && cfg.customerActions.includes('events')
+        ? dom.customerConsole.parseFactLink(window.location.hash) : null;
+      if (factLink) {
+        state.activeTab = 'customers';
+        ratingPlayer = null;
+        initialGameId = '';
+      } else if (initialSection === 'qr-links' && canAccessQrLinks(cfg)) {
         state.activeTab = 'marketing';
         state.marketingTab = 'qr-links';
       } else if (initialSection === 'notifications' && canAccessNotifications(cfg)) {
         state.activeTab = 'marketing';
         state.marketingTab = 'notifications';
       } else if (ratingPlayer && canAccessPlayerRatings(cfg)) state.activeTab = 'playerRatings';
-      else if (initialGameId) state.activeTab = 'games';
-      switchTab(state.activeTab);
+      else if (initialGameId && canAccessGames(cfg)) state.activeTab = 'games';
+      switchTab(state.activeTab, factLink);
       setAnalyticsSubtab(state.analyticsSubtab);
       await loadSettings();
       if (ratingPlayer && state.activeTab === 'playerRatings') {
         await selectPlayerRating(ratingPlayer);
         if (ratingResult) await showRatingResult(ratingPlayer, ratingResult);
-      } else if (initialGameId) {
+      } else if (initialGameId && state.activeTab === 'games') {
         await loadGames();
         var initialGame = normalizeArray(state.games).find(function (game) { return String(game && game.id || '') === initialGameId; }) || { id: initialGameId, name: 'Игра ' + initialGameId };
         await openGameDetails(initialGame);
@@ -44252,11 +44642,21 @@
           refreshDialogsView().catch(handleError);
         }
       }, cfg.pollIntervalMs);
-      setStatus('Готово', false);
+      if (state.activeTab === 'none' && !dom.mobileTabSelect.options.length) {
+        var unavailable = document.createElement('p');
+        unavailable.setAttribute('role', 'status');
+        unavailable.style.padding = '16px';
+        unavailable.textContent = 'Нет доступных разделов. Проверьте права и время смены.';
+        dom.messagesSection.after(unavailable);
+        dom.mobileTabSelect.disabled = true;
+        setStatus(unavailable.textContent, true);
+      } else setStatus('Готово', false);
     }
 
     function destroy() {
       trafficPane.setActive(false);
+      if (customers) customers.destroy();
+      if (customersPreview) customersPreview.destroy();
       if (communityResultsExportDialog) communityResultsExportDialog.close();
       if (communityEventRegistrationsDialog) communityEventRegistrationsDialog.close();
       if (pollTimer) {

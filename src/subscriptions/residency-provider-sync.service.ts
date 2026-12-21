@@ -5,7 +5,7 @@ import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { freeResidencyAdmitted, approvedLegacyZeroBindings, legacyZeroBindingDigest, residencyLegacyZeroReplacementAdmitted,
-  residencyPublicPaymentAdmitted } from './residency-admission-control';
+  residencyPaidRecoveryFingerprint, residencyPublicPaymentAdmitted } from './residency-admission-control';
 import { RESIDENCY_FPR_EVENT_TYPES, RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
 import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
@@ -236,6 +236,58 @@ export class ResidencyProviderSyncService {
     await this.readLegacyZeroProof(actor, evidence, deadline);
     return existing ? 'VERIFIED' : 'BOUND';
   }
+
+  /** Read-only evidence for commercial reconciliation. Never a grant or activation. */
+  async expiredPaymentEvidence(dto: ResidencyWorkerActivationDto, candidate: {
+    paidAt: number; until: number; expiredDigest?: string;
+  }, deadline: number, policyDigest?: string) {
+    const { providerClientId, clientSubscriptionId: id, providerTransactionId } = dto;
+    const actor = this.identity.residencyBackgroundIdentity(providerClientId);
+    const { tenantId } = actor;
+    deadline = Math.min(deadline, Date.now() + 8000);
+    const read = () => this.repository.read(tenantId, id, deadline);
+    const saved = await read();
+    if (!saved || saved.schemaVersion !== 1 || saved.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
+      || saved.subscriptionInstanceId !== residencyInstanceId(tenantId, id) || saved.tenantId !== tenantId
+      || saved.providerClientId !== providerClientId || saved.clientSubscriptionId !== id
+      || saved.clientRefHash !== actor.clientRefHash || !this.hasValidStoredEvidence(saved, actor)
+      || saved.facts.providerClientId !== providerClientId || saved.facts.clientSubscriptionId !== id
+      || saved.facts.providerProductId !== RESIDENCY_PRODUCT_ID || saved.facts.transactionId !== providerTransactionId
+      || saved.facts.paymentStatus !== 'PAID' || saved.facts.eligible !== true || saved.facts.denialReason !== null
+      || !['NEW', 'ACTIVE'].includes(saved.facts.providerStatus)) residencyFailure('EXCEPTION_BINDING');
+
+    const { source, facts } = await this.readEvidence(actor, id, this.readConfig().studioId, deadline, true, true);
+    const { visitsLeft, visitsTotal } = source.subscription;
+    const end = facts.providerExpirationDateRaw;
+    const activation = facts.providerActivationDateRaw?.slice(0, 10);
+    const now = this.now().getTime();
+    if (!candidate.expiredDigest || facts.sourceDigest !== candidate.expiredDigest
+      || facts.eligible !== false || facts.providerStatus !== 'EXPIRED' || facts.denialReason !== 'NOT_ACTIVE'
+      || facts.paymentStatus !== 'PAID' || facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+      || !hasConfirmedResidencyCard(source.transaction) || hasResidencyDepositFunding(source.transaction)
+      || typeof visitsLeft !== 'number' || !Number.isSafeInteger(visitsLeft) || visitsLeft <= 0 || visitsLeft !== visitsTotal
+      || source.subscription.isFrozen === true || source.subscription.frozen === true
+      || !facts.providerPurchaseDateRaw || !activation || activation < facts.providerPurchaseDateRaw.slice(0, 10)
+      || !end || !/^\d{4}-\d{2}-\d{2}$/.test(end) || end < activation
+      // The provider gives only a calendar day. Wait until it has elapsed even at UTC-12.
+      || !(Date.parse(end) + 36 * 3600000 <= now && now < candidate.until)
+      || !facts.activeFrom || !facts.activeTo || end < facts.activeFrom.slice(0, 10)
+      || Date.parse(facts.activeFrom) !== candidate.paidAt
+      || Date.parse(facts.activeTo) !== candidate.until
+      || !isDeepStrictEqual(this.purchaseIdentity(saved.facts), this.purchaseIdentity(facts))) {
+      residencyFailure('EXCEPTION_EVIDENCE');
+    }
+    const snapshot = await this.repository.binding(tenantId, deadline);
+    const { binding } = this.bindPurchase(snapshot, facts);
+    if ((policyDigest !== undefined && binding.policyDigest !== policyDigest)
+      || !isDeepStrictEqual(saved.binding, binding) || saved.evidence.mappingRevision > snapshot.mapping.revision
+      || await withinResidencyDeadline(() => this.identity.residencyWorkerProjectionExists(tenantId, id), deadline)
+      || !await this.repository.uniquePayment(tenantId, id, providerTransactionId, deadline)
+      || !isDeepStrictEqual(saved, await read()) || Date.now() >= deadline) residencyFailure('EXCEPTION_CHANGED');
+    return { purchase: residencyPaidRecoveryFingerprint({ tenantId, providerClientId, providerTransactionId, clientSubscriptionId: id }),
+      proof: residencyDigest(['expired-v1', tenantId, binding, saved, facts]), until: facts.activeTo };
+  }
+
 
   async reconcilePublicPayment(dto: ResidencyWorkerActivationDto, activate: boolean) {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;

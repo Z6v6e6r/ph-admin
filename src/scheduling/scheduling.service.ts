@@ -1,3 +1,5 @@
+import { SimulationMonitor } from './simulation/monitor';
+import { parseSimulationCommand, SimulationRegistry } from './simulation/registry';
 import {
   BadRequestException,
   ConflictException,
@@ -12,7 +14,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { rememberLunda, lundaReference } from './lunda-reference';
 import { hasAdminPermission, getStationScopeForPermission } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
-import { zavidovoCourts, ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
+import { reportRecheck, RecheckReason } from './recheck-diagnostics';
+import { scheduleFailure, zavidovoCourts, ZavidovoSchedule, ZavidovoSnapshot } from '../integrations/viva/zavidovo-schedule';
+import { assessHold } from './booking-card';
+import { ReviewDesk } from './review-desk';
+import { reviewIssues } from './schedule-review';
 import { overlaps, vivaGrid } from './viva-grid';
 import { blocked, configuredClubs, freeOfLocal, unavailable, Block } from './lunda';
 import { MongoSchedulingStore, SCHEDULING_STORE, ScheduleCommitResult, SchedulingStore } from './scheduling.store';
@@ -198,6 +204,8 @@ export class SchedulingService implements OnModuleDestroy {
   private running = false;
   private readonly logger = new Logger('SchedulingService');
 
+  // This in-flight warning is separate from the durable, explicitly requested desk holds.
+  private readonly checking = new Set<Block & { date: string; concurrent: boolean }>();
   private readonly vivaPilot: boolean;
   private readonly vivaPrimary: boolean;
   private readonly vivaPublic: boolean;
@@ -213,7 +221,10 @@ export class SchedulingService implements OnModuleDestroy {
     this.vivaPublic = mode === 'public';
     this.clubs = configuredClubs(process.env, store.governLunda?.bind(store));
     if (this.vivaPilot) {
-      if (this.clubs.has('Zavidovo')) throw new Error('SCHEDULE_ZAVIDOVO_MULTIPLE_OWNERS');
+      const club = this.clubs.get('Zavidovo');
+      if (club && (mode !== 'review' || club.mode !== 'observe')) {
+        throw new Error('SCHEDULE_ZAVIDOVO_MULTIPLE_OWNERS');
+      }
       this.config.resourcesByStation.Zavidovo = zavidovoCourts;
     }
     if (this.vivaPilot || this.clubs.has('Zavidovo')) {
@@ -229,6 +240,124 @@ export class SchedulingService implements OnModuleDestroy {
         throw new Error('SCHEDULING_LUNDA_COURTS_INVALID');
       }
     }
+  }
+
+  private simulation?: SimulationMonitor;
+
+  // Explicit opt-in only from the isolated review launcher, never from SchedulingModule.
+  enableSimulation(file:string) {
+    if (!this.desk?.cardsEnabled || this.simulation || !this.viva || this.clubs.size ||
+        !this.vivaPilot || this.vivaPrimary || this.vivaPublic || this.stopping) throw Error('SIMULATION_MODE');
+    this.simulation=new SimulationMonitor(new SimulationRegistry(file),this.viva,
+      date=>this.store.listByDay('Zavidovo',date));
+    this.simulation.start();
+  }
+
+  // Explicit opt-in from the isolated launcher only. Never reuse the training DB.
+  enableObservedReview(deskFile:string, registryFile:string) {
+    const club=this.clubs.get('Zavidovo');
+    if (!club || this.clubs.size!==1 || club.mode!=='observe' || !this.vivaPilot || this.vivaPrimary ||
+      this.vivaPublic || !this.viva || this.stopping || this.desk || this.simulation) throw Error('OBSERVATION_MODE');
+    const registry=new SimulationRegistry(registryFile,club.observationBinding);
+    try {
+      registry.checkDeskFile(deskFile);
+      this.startDesk(deskFile,true);
+      this.simulation=new SimulationMonitor(registry,this.viva,date=>this.store.listByDay('Zavidovo',date),club);
+      this.simulation.start();
+    } catch (error) { registry.close(); throw error; }
+  }
+
+  async simulate(user:RequestUser,body:unknown,key?:string) {
+    const desk=this.deskWriter(user);
+    const monitor=this.simulation;
+    if (!monitor) throw new NotFoundException({code:'SIMULATION_DISABLED'});
+    const command=parseSimulationCommand(body);
+    if (this.clubs.size && command.source==='LUNDA') throw new ConflictException({code:'SIMULATION_OBSERVED'});
+    const replay=monitor.registry.reserve(user.id,key,command);
+    if (replay) return replay;
+    if (command.action==='CONFIRM') {
+      desk.assertConfirmable(user,command.holdId!,command.cardVersion!,command.date);
+      await monitor.refresh(command.date);
+      return monitor.registry.confirm(user.id,key,command,desk);
+    }
+    const removing=command.action==='RETRY' && monitor.registry.removalRetry(user.id,command);
+    if (command.action!=='CANCEL' && !removing) {
+      try { await monitor.refresh(command.date); }
+      catch (error) {
+        // A sale in another channel already happened. Retain the fact while Viva is unavailable.
+        if (command.action==='RETRY' || command.source!=='LUNDA' || !(error instanceof ConflictException) || this.stopping ||
+          (error.getResponse() as {code?:string}).code!=='SIMULATION_UNAVAILABLE') throw error;
+      }
+    }
+    return desk.withHoldSnapshot(command.date,holds=>monitor.registry.execute(user.id,key,command,holds));
+  }
+
+  private desk?: ReviewDesk;
+  private deskTimer?: NodeJS.Timeout;
+  private pendingReview?: Promise<void>;
+  private stopping = false;
+
+  enableReviewDesk(file: string) {
+    if (this.desk || !this.vivaPilot || this.vivaPrimary || this.vivaPublic || this.clubs.size || !this.viva)
+      throw Error('SCHEDULE_DESK_MODE');
+    this.startDesk(file,false);
+  }
+
+  private startDesk(file:string,requireCards:boolean) {
+    this.desk = new ReviewDesk(file);
+    if (requireCards && !this.desk.cardsEnabled) {
+      this.desk.close(); this.desk=undefined;
+      throw Error('OBSERVATION_CARDS');
+    }
+    if (this.desk.cardsEnabled) {
+      this.deskTimer = setInterval(()=>void this.reviewHeldCourts(),5000);
+      this.deskTimer.unref();
+    }
+  }
+
+  // One bounded, fresh Viva read for all active holds on the oldest due day.
+  // This runs independently of the UI, including after an isolated process restart.
+  private reviewHeldCourts(priorityDate?: string) {
+    if (this.stopping || !this.desk?.cardsEnabled) return;
+    if (this.pendingReview) return this.pendingReview;
+    const desk = this.desk;
+    const monitorStarted = Date.now();
+    this.pendingReview = (async()=>{
+      const rows = desk.due(priorityDate);
+      if (!rows.length) return;
+      const date = rows[0].date;
+      const started = Date.now();
+      let snapshot: ZavidovoSnapshot | undefined;
+      let local: ScheduleOccurrenceView[];
+      const club=this.clubs.get('Zavidovo');
+      let lunda:{available:boolean;busy:Block[]}|undefined;
+      let reason:RecheckReason|undefined;
+      try {
+        snapshot = await this.viva!.day(date,'zavidovo-desk-monitor',true);
+        if (club) {
+          reason='LUNDA_READ';
+          const observed=await club.day(date,[],0,1440,{fresh:true});
+          lunda={available:true,busy:observed.busy};
+          reason=undefined;
+        }
+        local = (await this.store.listByDay('Zavidovo',date)).filter(x=>x.status==='CONFIRMED').map(toView);
+      } catch (error) {
+        if (this.stopping) return;
+        const failure: RecheckReason = reason ?? (snapshot ? 'CUP_READ' : `VIVA_${scheduleFailure(error)}`);
+        for (const code of desk.reconcile(rows,started,()=> 'UNAVAILABLE',()=>failure)) reportRecheck('hold',code,started);
+        return;
+      }
+      if (this.stopping) return;
+      const grid = vivaGrid(zavidovoCourts,local,snapshot,[],false,false,date,lunda);
+      const reasons = desk.reconcile(rows,started,s=>assessHold(s,grid,local,lunda),s=>{
+        if (grid.stale) return 'STALE';
+        if (!grid.closuresVerified) return `CLOSURES_${snapshot.closureFailure ?? 'FAILED'}`;
+        return s.courtId==='court-6' ? `SINGLE_${snapshot.rentalFailures?.single ?? 'FAILED'}` :
+          `PANORAMIC_${snapshot.rentalFailures?.panoramic ?? 'FAILED'}`;
+      });
+      for (const reason of reasons) reportRecheck('hold',reason,started);
+    })().catch(()=>reportRecheck('hold','DESK',monitorStarted)).finally(()=>{ this.pendingReview=undefined; });
+    return this.pendingReview;
   }
 
   onModuleInit() {
@@ -274,6 +403,11 @@ export class SchedulingService implements OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     clearInterval(this.timer);
+    this.stopping = true;
+    clearInterval(this.deskTimer);
+    await this.simulation?.close();
+    await this.pendingReview;
+    this.desk?.close();
     await this.store.close?.();
   }
 
@@ -356,10 +490,50 @@ export class SchedulingService implements OnModuleDestroy {
     }
   }
 
-  async checkInterval(
-    user: RequestUser | undefined, stationId: string, date: string, courtId: string,
-    start: string, duration: string
-  ) {
+  private assertDeskSession(user: RequestUser | undefined) {
+    if (!user?.id?.trim() || user.id === 'anonymous' || user.authSource !== 'token' || user.storedRightsConfirmed === false)
+      throw new ForbiddenException({code:'SCHEDULE_DESK_SESSION',message:'Требуется активная сессия ЦУП'});
+  }
+
+  private deskWriter(user: RequestUser) {
+    if (!this.desk) throw new NotFoundException({code:'SCHEDULE_DESK_DISABLED'});
+    this.assertDeskSession(user);
+    this.assertStationPermission(user,'Zavidovo','schedule:read');
+    this.assertStationPermission(user,'Zavidovo','schedule:write');
+    return this.desk;
+  }
+
+  async hold(user: RequestUser, input: unknown, key?: string) {
+    const desk = this.deskWriter(user);
+    const dto = input as Record<string,unknown>;
+    if (!dto || typeof dto !== 'object' || Object.keys(dto).length !== 5 || dto.stationId !== 'Zavidovo' ||
+        typeof dto.date !== 'string' || typeof dto.courtId !== 'string' ||
+        typeof dto.startMinute !== 'number' || typeof dto.durationMinutes !== 'number' ||
+        ![60,90,120].includes(dto.durationMinutes))
+      throw new BadRequestException({code:'SCHEDULE_HOLD_INVALID',message:'Выберите корт и 60, 90 или 120 минут'});
+    const s = this.checkedSlot(user,dto.stationId,dto.date,dto.courtId,String(dto.startMinute),String(dto.durationMinutes));
+    return desk.acquire(user,s,key, async () => {
+      const result = await this.inspectSlot(user,s,false);
+      return {outcome:result.outcome,checkedAt:result.reply.checkedAt};
+    });
+  }
+
+  card(user: RequestUser, id: string) {
+    return this.deskWriter(user).card(user,id);
+  }
+
+  saveCard(user: RequestUser, id: string, input: unknown, key?: string) {
+    return this.deskWriter(user).saveCard(user,id,input,key);
+  }
+
+  releaseHold(user: RequestUser, id: string, key?: string) {
+    const desk = this.deskWriter(user);
+    if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id)) throw new BadRequestException({code:'SCHEDULE_HOLD_INVALID'});
+    return desk.release(user,id,key);
+  }
+
+  private checkedSlot(user: RequestUser | undefined, stationId: string, date: string,
+    courtId: string, start: string, duration: string) {
     this.assertStationPermission(user, stationId, 'schedule:read');
     if (!this.vivaPilot || stationId !== 'Zavidovo') {
       throw new NotFoundException({ code: 'SCHEDULE_VIVA_DISABLED', message: 'Сверка недоступна' });
@@ -374,20 +548,67 @@ export class SchedulingService implements OnModuleDestroy {
         startMinute < 660 || startMinute + durationMinutes > 1380) {
       throw new BadRequestException({ code: 'SCHEDULE_INTERVAL_INVALID', message: 'Выберите время с 11:00 до 23:00 по Москве с шагом 30 минут' });
     }
-    const result = await this.getDay(user, stationId, assertDate(date), true);
+    if (this.desk) this.assertDeskSession(user);
+    return {...interval,date:assertDate(date)};
+  }
+
+  async checkInterval(
+    user: RequestUser | undefined, stationId: string, date: string, courtId: string,
+    start: string, duration: string
+  ) {
+    const slot = this.checkedSlot(user,stationId,date,courtId,start,duration);
+    const {reply,outcome} = await this.inspectSlot(user!,slot,true);
+    if (this.desk?.check(user!,slot,outcome)) {
+      return {...reply,status:'BUSY',offered:false,reason:undefined,held:true,
+        sources:Array.from(new Set([...reply.sources,'CUP']))};
+    }
+    return reply;
+  }
+
+  private async inspectSlot(user: RequestUser, interval: Block & { date:string }, advisory: boolean) {
+    const {courtId,startMinute,durationMinutes} = interval;
+    const check = { ...interval, concurrent: false };
+    if (advisory && !this.vivaPrimary && !this.vivaPublic) {
+      for (const other of this.checking) {
+        if (check.date === other.date && overlaps(other, check)) other.concurrent = check.concurrent = true;
+      }
+      // Never retain an unbounded queue during a slow provider call.
+      if (this.checking.size < 128) this.checking.add(check);
+      else check.concurrent = true;
+    }
+    let result: ScheduleDayView;
+    try {
+      result = await this.getDay(user, 'Zavidovo', check.date, true);
+    } catch (error) {
+      if (advisory) this.desk?.check(user,interval,'UNAVAILABLE');
+      throw error;
+    } finally {
+      this.checking.delete(check);
+    }
     const grid = result.viva!;
     const sources: string[] = [];
     if (result.occurrences.some(item => overlaps(item, interval))) sources.push('CUP');
     if ([...grid.busy, ...grid.conflicts].some(item => overlaps(item, interval))) sources.push('VIVA');
-    const closed = grid.busy.some(item => item.kind === 'closure' && overlaps(item, interval));
-    const offered = [...grid.rentalStarts, ...grid.reviewStarts].some(item => item.courtId === courtId && item.startMinute === startMinute &&
+    const remote = result.lunda?.busy.filter(item => overlaps(item, interval)) ?? [];
+    if (remote.length) sources.push('LUNDA');
+    const closed = remote.some(item => item.technical) ||
+      result.occurrences.some(item => item.type === 'TECHNICAL_CLOSURE' && overlaps(item, interval)) ||
+      grid.conflicts.some(item => item.closed && overlaps(item, interval)) ||
+      grid.busy.some(item => item.kind === 'closure' && overlaps(item, interval));
+    const offered = !check.concurrent && [...grid.rentalStarts, ...grid.reviewStarts].some(item => item.courtId === courtId && item.startMinute === startMinute &&
       item.durationMinutes >= durationMinutes);
     const status = sources.length ? 'BUSY' : grid.mode === 'primary' && grid.available && offered ? 'NO_OVERLAP' : 'UNVERIFIED';
     const reason = status !== 'UNVERIFIED' ? undefined :
-      !grid.available || !grid.closuresVerified || grid.unverifiedCourts.includes(courtId) ||
-      Date.parse(date + 'T00:00:00+03:00') + startMinute * 60000 <= Date.now() ? 'UNAVAILABLE' :
+      check.concurrent || !grid.available || !grid.closuresVerified || grid.unverifiedCourts.includes(courtId) ||
+      Date.parse(check.date + 'T00:00:00+03:00') + startMinute * 60000 <= Date.now() ? 'UNAVAILABLE' :
       offered ? 'REVIEW' : 'NOT_OFFERED';
-    return { status, sources, checkedAt: grid.checkedAt, reserved: false, reason, closed, offered: !sources.length && offered };
+    const outcome = closed ? 'CLOSED' : sources.length ? 'BUSY' : check.concurrent ? 'CONCURRENT' :
+      reason === 'REVIEW' && offered ? 'OFFER' : reason === 'NOT_OFFERED' ? 'NOT_OFFERED' : 'UNAVAILABLE';
+    const reply = { status, sources, checkedAt: grid.checkedAt, reserved: false, reason, closed,
+      ...(result.reviewIssues ? { lundaCoverage: !result.lunda ? 'NOT_CONNECTED' :
+        result.lunda.available ? 'OBSERVED' : 'UNAVAILABLE' } : {}),
+      ...(check.concurrent ? { concurrentCheck: true } : {}), offered: !sources.length && offered };
+    return {reply,outcome} as const;
   }
 
   async getDay(
@@ -400,14 +621,23 @@ export class SchedulingService implements OnModuleDestroy {
     const date = assertDate(dateInput || moscowDateString());
     const resources = this.resourcesFor(stationId);
     const pilot = this.vivaPilot && stationId === 'Zavidovo';
-    const [stored, upcomingDays, external] = await Promise.all([
-      this.store.listByDay(stationId, date),
+    if (pilot && this.desk) this.assertDeskSession(user);
+    const club = this.clubs.get(stationId);
+    // Compare independent snapshots. Never infer ownership from a matching time or externalId.
+    const [initial, upcomingDays, external, observed] = await Promise.all([
+      pilot && fresh ? null : this.store.listByDay(stationId, date),
       pilot ? this.store.upcomingDays(stationId, moscowDateString()) : [],
       pilot && this.viva ? this.viva.day(date, user!.id, fresh, this.vivaPublic).catch(() => {
         this.logger.warn('VIVA_SCHEDULE_UNAVAILABLE');
         return null;
+      }) : null,
+      pilot && club ? club.day(date, [], 0, 1440, { fresh }).catch(() => {
+        this.logger.warn('LUNDA_SCHEDULE_UNAVAILABLE');
+        return null;
       }) : null
     ]);
+    // A local booking may arrive while the providers are reading. A check is still not a hold.
+    const stored = initial ?? await this.store.listByDay(stationId, date);
     const active = stored
       .filter((item) => item.status === 'CONFIRMED')
       .map(toView)
@@ -416,9 +646,22 @@ export class SchedulingService implements OnModuleDestroy {
         const courtB = resources.findIndex((resource) => resource.id === b.courtId);
         return courtA - courtB || a.startMinute - b.startMinute;
       });
-    const club = this.clubs.get(stationId);
     let lunda: ScheduleDayView['lunda'];
-    if (club) {
+    if (pilot && club) {
+      const busy = observed?.busy ?? [];
+      const intersections: NonNullable<ScheduleDayView['lunda']>['intersections'] = [];
+      for (const [source, items] of [
+        ['CUP', active], ['VIVA', [...(external?.slots ?? []), ...(external?.closures ?? [])]]
+      ] as const) {
+        for (const block of busy) for (const item of items) {
+          if (!overlaps(block, item)) continue;
+          const startMinute = Math.max(block.startMinute, item.startMinute);
+          const end = Math.min(block.startMinute + block.durationMinutes, item.startMinute + item.durationMinutes);
+          intersections.push({ source, courtId: block.courtId, startMinute, durationMinutes: end - startMinute });
+        }
+      }
+      lunda = { mode: 'observe', available: !!observed, pending: 0, review: intersections.length, busy, intersections };
+    } else if (club) {
       const snapshot = await club.day(date, active, this.config.workdayStartMinute,
         this.config.workdayEndMinute).catch(() => null);
       for (const item of active) {
@@ -437,9 +680,13 @@ export class SchedulingService implements OnModuleDestroy {
         busy: freeOfLocal([...(snapshot?.busy ?? []), ...held], active)
       };
     }
-    const viva = pilot ? vivaGrid(resources, active, external, upcomingDays, this.vivaPrimary, this.vivaPublic, date) : undefined;
+    const viva = pilot ? vivaGrid(resources, active, external, upcomingDays, this.vivaPrimary, this.vivaPublic, date, lunda) : undefined;
     const writable = !pilot && (!lunda || (lunda.mode === 'mirror' && lunda.available));
     const busy = viva ? viva.busy.map(item => ({ ...item, technical: item.kind === 'closure' })) : lunda?.busy;
+    if (viva && lunda && busy) {
+      // Only the summary needs disjoint minutes. Keep both full cards for inspection and checks.
+      busy.push(...freeOfLocal(lunda.busy, [...active, ...busy]));
+    }
     const start = pilot ? 660 : this.config.workdayStartMinute;
     const end = pilot ? 1380 : this.config.workdayEndMinute;
     // A disconnected mirror cannot certify the release of pending cancellations.
@@ -455,11 +702,42 @@ export class SchedulingService implements OnModuleDestroy {
         last.set(start.courtId, start.startMinute);
       }
     }
+    if (viva && lunda) summary.attentionCount += lunda.review + (lunda.available ? 0 : 1);
     if (viva) summary.attentionCount += viva.offerConflicts.length +
       (viva.coverage === 'admin' && !viva.closuresVerified ? 1 : 0) +
       active.filter(i => i.vivaOverlap && !i.issue).length +
       viva.conflicts.filter(i => i.sources[0] === 'VIVA').length;
     const intervals = [...active, ...(busy ?? [])];
+    // Fresh checks and hold commands arbitrate again under the desk transaction.
+    const desk = pilot && this.desk && !fresh
+      ? this.desk.view(user!,date,this.stationAllowed(user,stationId,'schedule:write')) : undefined;
+    if (desk && viva) {
+      let changed = false;
+      for (const h of desk.holds) {
+        if (!h.availability) continue;
+        const observed = assessHold(h,viva,active,lunda);
+        if (observed !== h.availability) {
+          changed = true;
+          // A tentative change may remove availability, never clear a warning.
+          if (observed !== 'OFFER') {
+            h.availability = observed;
+            h.checkedAt = 0;
+          }
+        }
+      }
+      if (changed) void this.reviewHeldCourts(date);
+      for (const offer of viva.reviewStarts) {
+        for (const h of desk.holds) {
+          if (overlaps(offer,h)) offer.durationMinutes = Math.max(0,h.startMinute-offer.startMinute);
+        }
+      }
+      viva.reviewStarts = viva.reviewStarts.filter(r => r.durationMinutes >= 30);
+    }
+    const issues = viva?.mode==='review' && viva.coverage==='admin' ? reviewIssues(viva,active,lunda) : undefined;
+    for (const h of desk?.holds ?? []) {
+      if (h.availability && h.availability!=='OFFER') issues?.push({kind:'hold',availability:h.availability,
+        courtId:h.courtId,startMinute:h.startMinute,durationMinutes:h.durationMinutes});
+    }
     const stations = this.stationsFor(user);
     if (!stations.some((item) => item.id === stationId)) {
       stations.push({ id: stationId, name: this.stationName(stationId) });
@@ -477,8 +755,11 @@ export class SchedulingService implements OnModuleDestroy {
       },
       resources,
       occurrences: active,
+      ...(desk ? {desk} : {}),
+      ...(desk?.canHold && this.simulation ? {simulation:this.simulation.registry.view(date,user!.id)} : {}),
       ...(lunda ? { lunda } : {}),
       ...(viva ? { viva } : {}),
+      ...(issues ? {reviewIssues:issues} : {}),
       summary,
       permissions: {
         read: this.stationAllowed(user, stationId, 'schedule:read'),

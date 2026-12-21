@@ -667,7 +667,100 @@ async function testExactPublicPaymentGuard() {
   return cases;
 }
 
+async function testExpiredEvidence() {
+  const keys = ['SUBSCRIPTIONS_RESIDENCY_SYNC_STUDIO_ID', 'SUBSCRIPTIONS_RUNTIME_CONTEXT_MAX_STALENESS_SECONDS'];
+  const old = keys.map(k => process.env[k]);
+  process.env[keys[0]] = 'studio:test'; process.env[keys[1]] = '60';
+  try {
+    const at = '2026-11-17T13:00:00.000Z';
+    const origin = newTournamentPurchase();
+    const snapshot = bindingFixture();
+    const id = origin.subscription.subscriptionId;
+    const dto = { providerClientId: actor.providerClientId, providerTransactionId: origin.transaction.id,
+      clientSubscriptionId: id };
+    class Service extends ResidencyProviderSyncService { protected now() { return new Date(at); } }
+    let duplicate = false, projected = false;
+    const live = structuredClone(origin);
+    Object.assign(live, { instanceObservedAt: at, productObservedAt: at });
+    Object.assign(live.subscription, { status: 'EXPIRED', activationDate: '2026-11-10',
+      expirationDate: '2026-11-14', visitsTotal: 30, bookings: [] });
+    const owner = new Service({ residencyBackgroundIdentity: () => actor,
+      residencyWorkerProjectionExists: async () => projected } as never, {
+      read: async () => structuredClone(saved), binding: async () => snapshot,
+      uniquePayment: async () => !duplicate, persist: () => assert.fail('review attempted a write')
+    } as never, { readResidencySubscriptionEvidence: async (input: any) => {
+      assert.equal(input.requireUniqueTransaction, true);
+      return structuredClone(live);
+    } } as never);
+    const facts = normalize(origin);
+    const { binding } = (owner as any).bindPurchase(snapshot, facts);
+    const saved: StoredResidencyObservation = (owner as any).buildObservation(actor,
+      { source: origin, facts }, snapshot, binding);
+    snapshot.mapping.revision++;
+    const candidate = () => ({ clientSubscriptionId: id, eligible: false, paidAt: Date.parse(facts.activeFrom!),
+      until: Date.parse(facts.activeTo!), expiredDigest: normalize(live).sourceDigest });
+    const check = (c = candidate()) => owner.expiredPaymentEvidence(dto, c, Date.now() + 5000);
+    const first = await check();
+    assert.match(first.proof, /^sha256:[0-9a-f]{64}$/);
+    assert.deepEqual(Object.keys(first).sort(), ['proof','purchase','until']);
+    assert.equal(first.until, facts.activeTo);
+    await assert.rejects(owner.expiredPaymentEvidence(dto, candidate(), Date.now() + 5000, 'wrong-policy'));
+    const before = candidate();
+    live.subscription.expirationDate = '2026-11-13';
+    await assert.rejects(check(before));
+    assert.notEqual((await check()).proof, first.proof);
+    live.subscription.expirationDate = '2026-11-14';
+    for (const patch of [{ status: 'ACTIVE' }, { status: 'HOLD' }, { status: 'FINISHED' },
+      { status: 'REFUNDED' }, { isFrozen: true }, { visitsLeft: 29 }, { visitsLeft: 0 }, { activationDate: null },
+      { purchaseDate: '2026-11-08', activationDate: '2026-11-08', expirationDate: '2026-11-09' },
+      { expirationDate: '2026-11-20' }, { frozenAt: at }]) {
+      const original = live.subscription;
+      live.subscription = { ...original, ...patch };
+      await assert.rejects(async () => check());
+      live.subscription = original;
+    }
+    for (const patch of [{ deposit: 79000 }, { cardPaymentInfo: { status: 'PENDING' } },
+      { paymentLegs: [] }, { refundSum: 1 }, { toPay: 70000 }, { status: 'UNPAID' }]) {
+      const original = live.transaction;
+      live.transaction = { ...original, ...patch };
+      await assert.rejects(async () => check());
+      live.transaction = original;
+    }
+    duplicate = true; await assert.rejects(check()); duplicate = false;
+    projected = true; await assert.rejects(check()); projected = false;
+    saved.revision++; assert.notEqual((await check()).proof, first.proof); saved.revision--;
+    saved.tenantId = 'other'; await assert.rejects(check()); saved.tenantId = actor.tenantId;
+    const run = async (extra: boolean) => {
+      const rows = [{ transactionId: dto.providerTransactionId, clientId: actor.providerClientId }];
+      if (extra) rows.push({ transactionId: 'missing', clientId: 'another' });
+      const worker = new ResidencyPublicPaymentWorker({ scanResidencyTransactions: async () => rows,
+        readResidencyPaymentCandidate: async (row: typeof rows[number]) => row.transactionId === 'missing'
+          ? { ...candidate(), clientSubscriptionId: null } : candidate() } as never, owner);
+      return worker.runCycle({ studios: 1, studioId: 'fixture', graceMinutes: 5, activate: true });
+    };
+    const real = Date.now;
+    try {
+      Date.now = () => Date.parse(at);
+      for (const extra of [false, true]) {
+        const report = await run(extra);
+        assert.ok('expiredSet' in report);
+        assert.equal(report.expiredSet, residencyDigest([first.purchase + '/' + first.proof + '/' + first.until]));
+        assert.equal(report.expiredCandidates, 1);
+        assert.equal(report.paidWithoutRights, extra ? 2 : 1);
+        assert.equal(report.activeRights, 0);
+        assert.equal(report.activated, 0);
+        assert.equal(report.state, 'ALERT');
+        assert.ok(!JSON.stringify(report).includes(first.proof));
+        assert.ok(!JSON.stringify(report).includes(first.purchase));
+      }
+    } finally { Date.now = real; }
+    console.log('Expired evidence: exact scope, denial, changed facts, duplicates and no writes PASS');
+  } finally { keys.forEach((k,i) => old[i] === undefined ? delete process.env[k] : process.env[k] = old[i]); }
+}
+
+
 async function main() {
+  await testExpiredEvidence();
   let cases = 0;
   assert.equal(normalize().eligible, true); assert.equal(normalize().purchaseAmountMinor, 79000); cases += 1;
   const discounted = providerFixture(); discounted.transaction.products[0].discount = 10000;

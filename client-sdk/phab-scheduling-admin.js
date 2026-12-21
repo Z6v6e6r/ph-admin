@@ -207,12 +207,30 @@
       '.phab-sch-event.is-tournament{background:#e7dcf9;border-left-color:#5b2b9e;color:#25113d}',
       '.phab-sch-event.is-closure{background:repeating-linear-gradient(135deg,rgba(51,0,32,.07) 0 6px,rgba(255,255,255,.8) 6px 12px);border-left-color:#8a6b12;color:#3a2c04}',
       '.phab-sch-event.is-rental{background:#e2ecff;border-left-color:#3865b5;color:#142444}',
+      '.phab-sch-event.is-lunda{background:#eee9ff;border-left-color:#6b49b8;color:#36216c}',
+      '.phab-sch-event.is-lunda.is-closure{background:repeating-linear-gradient(135deg,#f4f1ff 0 7px,#e6def9 7px 10px)}',
+      '.phab-sch-event.is-paired{right:calc(50% + 1px)}.phab-sch-event.is-paired.is-lunda{left:calc(50% + 1px);right:3px}',
       '.phab-sch-event.is-viva{background:#e2f5ee;border-left-color:#12785a;color:#104736}',
       '.phab-sch-event.is-viva.is-closure{background:repeating-linear-gradient(135deg,#edf0f3 0 7px,#e3e7ec 7px 10px);border-left-color:#667085;color:#344054}',
       '.phab-sch-event.is-viva.is-overlap{background:#fff0eb;border-left-color:#bd4331;color:#852718}',
       '.phab-sch-col .phab-sch-not-offered.is-unavailable{background:rgba(255,195,77,.18)}',
       '.phab-sch-col .phab-sch-not-offered.is-offered{background:rgba(224,246,255,.55);box-shadow:inset 3px 0 #4087a8}',
       '.phab-sch-event.is-overlap{background:#fff0eb;border-left-color:#bd4331;color:#852718}',
+      '.phab-sch-hold{background:#fff0d6;border:1px solid #d29838;color:#653d04;border-radius:10px;padding:9px;display:grid;gap:6px;font-size:12px;line-height:1.4}',
+      '.phab-sch-sim{position:absolute;inset-inline:4px;box-sizing:border-box;pointer-events:none;z-index:1;overflow:hidden;padding:7px;border-radius:9px;border:2px dashed #68419b;background:#f1eaff;color:#452274;display:grid;align-content:center;gap:3px;font-size:12px}',
+      '.phab-sch-sim.is-alert{border-color:#b74917;background:#fff2df;color:#852d10}.phab-sch-sim.is-cup{background:#dff7f0;color:#095441;border-color:#13816b}',
+      '.phab-sch-form [data-sim-status]{font-size:13px;font-weight:650}.phab-sch-form [data-sim-status]:empty{display:none}',
+      '.phab-sch-col .phab-sch-hold{position:absolute;left:4px;right:4px;pointer-events:none;z-index:2;overflow:hidden;align-content:start;box-sizing:border-box}',
+      '.phab-sch-col .phab-sch-hold.is-conflict{background:transparent;border:3px dashed #aa4b00;color:transparent}',
+      '.phab-sch-form details summary,.phab-sch-drawer details summary{font-size:12px;font-weight:650;cursor:pointer;padding:6px 0;color:#6b3654}.phab-sch-form details[open] summary{margin-bottom:5px}',
+      '.phab-sch-drawer [data-sim-focus] li{border:1px solid var(--sch-line);padding:12px;border-radius:12px;background:#fcfafb;gap:8px;margin-bottom:8px}.phab-sch-drawer [data-sim-focus] li>strong{font-size:15px}',
+      '.phab-sch-dest{display:flex;justify-content:space-between;font-size:12px;gap:10px;padding:8px 10px;border-radius:7px;background:#e6f6f0;color:#075e48}.phab-sch-dest.is-wait{color:#883313;background:#fff0df}',
+      '.phab-sch-card-slot{display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px;padding:12px;background:#f6eff5;border-radius:12px;font-size:13px}',
+      '.phab-sch-card-slot b{font-variant-numeric:tabular-nums;font-size:16px;grid-row:span 2;color:#772647}.phab-sch-card-slot small{font-size:11px}',
+      '.phab-sch-watch{border-left:3px solid #188064;background:#edf8f3;padding:9px;color:#0c5d48;font-size:12px;font-weight:650}.phab-sch-watch.is-alert{border-color:#ad3e24;background:#fff0eb;color:#8b2d16}',
+      '.phab-sch-form[data-sch-form=card] .phab-sch-form-field{min-width:0;font-size:12px}.phab-sch-form[data-sch-form=card] :is(input,select){min-width:0;width:100%;box-sizing:border-box;font-size:13px}',
+      '.phab-sch-reuse{grid-column:1/-1;background:none;border:0;text-align:left;text-decoration:underline;font-size:12px!important;overflow-wrap:anywhere}',
+      '.phab-sch-journal{list-style:none;padding:0;margin:0;font-size:13px}.phab-sch-journal li{padding:10px 0;border-bottom:1px solid var(--sch-line);display:grid;gap:4px}',
       '.phab-sch-viva-note{font-size:12px;line-height:1.55;color:#593549;margin:0}',
       '.phab-sch-viva-note.is-error{color:#932918;font-weight:700}',
       '.phab-sch-grid.is-viva-grid .phab-sch-now{z-index:1;opacity:.65}',
@@ -273,6 +291,24 @@
       '.phab-sch-toast.is-error{background:#8f1f1f}',
       '.phab-sch-loading{padding:26px 16px;text-align:center;font-size:12px;color:rgba(51,0,32,.62)}',
       '.phab-sch-error{padding:16px;border:1px solid rgba(190,40,40,.32);border-radius:12px;background:rgba(255,238,238,.8);font-size:12px;color:#8f1f1f;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}',
+      '#phab-schedule-section:fullscreen{background:#fbf9fa;padding:14px;box-sizing:border-box}',
+      '.phab-sch button:focus-visible,.phab-sch select:focus-visible,.phab-sch-search:focus-within{outline:2px solid #88416e;outline-offset:2px}',
+      '.phab-sch [hidden]{display:none!important}.phab-sch-tools,.phab-sch-window-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+      '.phab-sch-tools{border-top:1px solid var(--sch-line);padding-top:10px}.phab-sch-tools>div,.phab-sch-durations{display:flex;gap:4px;align-items:center;flex-wrap:wrap}',
+      '.phab-sch-tools button,.phab-sch-durations button{border:1px solid transparent;background:transparent;border-radius:8px;font-size:12px;font-weight:650;min-height:32px;padding:5px 9px}',
+      '.phab-sch-tools button:hover,.phab-sch-durations button:hover{border-color:var(--sch-wine)}.phab-sch-tools [aria-pressed=true],.phab-sch-durations [aria-pressed=true]{background:var(--sch-wine);color:white}',
+      '.phab-sch-tools>div+div [aria-pressed=true]{background:#e8dfea;color:#45173b}.phab-sch-durations{background:#f4eff3;padding:4px;border-radius:12px}.phab-sch-durations button{flex:1}',
+      '.phab-sch-window-head{font-size:11px;color:#664b5f}.phab-sch-windows,.phab-sch-cases{display:grid;gap:6px}',
+      '.phab-sch-windows button,.phab-sch-review-link,.phab-sch-case{display:flex;align-items:center;justify-content:space-between;text-align:left;gap:8px;border:1px solid #d5e6e3;background:#f3fbf9;color:#12534a;font-size:12px;padding:10px 12px;border-radius:10px}',
+      '.phab-sch-windows button:hover,.phab-sch-case:hover,.phab-sch-review-link:hover{border-color:currentColor}.phab-sch-windows b{font-size:13px;font-variant-numeric:tabular-nums}.phab-sch-windows i{font-style:normal;font-size:16px}',
+      '.phab-sch-review-link{background:#fff5ee;color:#8e3418;border-color:#f1d4c2;font-weight:750}.phab-sch-case{background:#fff;border-color:var(--sch-line);color:#441537}.phab-sch-case b{white-space:nowrap}.phab-sch-case small{display:block;color:#825367;font-size:11px;line-height:1.45;margin-top:3px}',
+      '.phab-sch-cases h3{margin:4px 0;font-size:12px}.phab-sch-event.is-past:not(.has-issue){opacity:.76}.phab-sch-event.is-muted{opacity:.52;background:#e9e6e8;color:#330020;border-left-color:#7b6377}',
+      '.phab-sch-selection{position:absolute;inset-inline:1px;z-index:3;pointer-events:none;background:#64335d22;border:2px dashed #64335d;box-sizing:border-box;border-radius:8px}',
+      '.phab-sch-grid.is-viva-grid .phab-sch-time-axis{position:sticky;left:0;z-index:3;background:white}.phab-sch-grid.is-viva-grid .phab-sch-court-head{z-index:4}.phab-sch-grid.is-viva-grid .phab-sch-corner{z-index:5}',
+      '.phab-sch [data-sch-action="filters"]{display:none}.phab-sch .phab-sch-btn{font-size:12px;font-weight:700}',
+      '@media(max-width:640px){.phab-sch.is-review [data-sch-action="filters"]{display:inline-block}.phab-sch.is-review:not(.filters-open) .phab-sch-filters>:is(label,select),.phab-sch.is-review:not(.filters-open) [data-sch-action="zoom"]{display:none}.phab-sch.is-review .phab-sch-command{gap:7px}.phab-sch.is-review .phab-sch-command-row{gap:6px}.phab-sch.is-review .phab-sch-btn{font-size:11px;padding:8px}.phab-sch.is-review .phab-sch-title{width:auto;margin:0}.phab-sch.is-review .phab-sch-mode button{font-size:10px;padding:7px}}',
+      '@media(max-width:640px){.phab-sch-tools>div{flex:1 1 100%;justify-content:space-between;gap:2px}.phab-sch-tools button{font-size:11px;padding:4px;min-height:36px}.phab-sch-status{white-space:normal}.phab-sch-command .phab-sch-search{min-width:120px}.phab-sch-search input{min-width:0}.phab-sch-tools>div:first-child button{max-width:11%;line-height:1.3}.phab-sch-durations button{min-height:38px}}',
+
       '@media (max-width: 1080px){.phab-sch-workspace{grid-template-columns:1fr}.phab-sch-drawer{position:static;max-height:none}}',
       '@media (max-width: 640px){.phab-sch-command{padding:12px}.phab-sch-command-row{gap:8px}.phab-sch-title{width:100%}.phab-sch-spacer{display:none}.phab-sch-form-grid{grid-template-columns:1fr}.phab-sch-grid-scroll{max-height:62vh}.phab-sch-drawer{padding:12px}}'
     ].join('\n');
@@ -343,6 +379,7 @@
         method: opts.method || 'GET',
         headers: headers,
         credentials: 'same-origin',
+        signal: opts.signal,
         body: opts.body ? JSON.stringify(opts.body) : undefined
       });
       var contentType = response.headers.get('content-type') || '';
@@ -376,6 +413,11 @@
       filter: 'all',
       search: '',
       hourHeight: 72,
+      reviewIssues: null,
+      windowMinutes: 60,
+      afterMinute: 660,
+      hiddenCourts: new Set(),
+      source: 'all',
       selectedId: null,
       drawer: null,
       history: null,
@@ -403,7 +445,7 @@
           '<div class="phab-sch-title"><span>РАСПИСАНИЕ</span><strong data-sch-station-title>—</strong></div>' +
           '<div class="phab-sch-mode" role="group" aria-label="Режим расписания">' +
             '<button type="button" data-sch-action="mode" data-mode="normal">Расписание</button>' +
-            '<button type="button" data-sch-action="mode" data-mode="attention">Проблемы <b data-sch-attention-count>0</b></button>' +
+            '<button type="button" data-sch-action="mode" data-mode="attention"><span data-sch-mode-label>Проблемы</span> <b data-sch-attention-count>0</b></button>' +
           '</div>' +
           '<div class="phab-sch-date-nav">' +
             '<button type="button" data-sch-action="prev-day" aria-label="Предыдущий день">←</button>' +
@@ -414,8 +456,10 @@
           '<div class="phab-sch-spacer"></div>' +
           '<span class="phab-sch-status" data-sch-status role="status">Готово</span>' +
           '<button type="button" class="phab-sch-btn" data-sch-action="refresh">Обновить</button>' +
+          '<button type="button" class="phab-sch-btn" data-sch-action="zoom" hidden>На весь экран</button>' +
         '</div>' +
-        '<div class="phab-sch-command-row">' +
+        '<div class="phab-sch-command-row phab-sch-filters">' +
+          '<button type="button" class="phab-sch-btn" aria-expanded="false" data-sch-action="filters">Фильтры</button>' +
           '<label class="phab-sch-field">Станция<select data-sch-station aria-label="Станция расписания"></select></label>' +
           '<label class="phab-sch-field">Тип<select data-sch-filter aria-label="Фильтр по типу события">' +
             '<option value="all">Все события</option>' +
@@ -425,6 +469,9 @@
             '<option value="tournament">Турниры</option>' +
             '<option value="closure">Технические закрытия</option>' +
           '</select></label>' +
+          '<select class="phab-sch-btn" data-sch-source aria-label="Источник записей" hidden>' +
+            '<option value="all">Все источники</option><option value="CUP">ЦУП</option>' +
+            '<option value="VIVA">Viva</option><option value="LUNDA">Лунда</option></select>' +
           '<label class="phab-sch-search"><span aria-hidden="true">⌕</span><input type="search" data-sch-search placeholder="Найти запись" aria-label="Поиск по расписанию"></label>' +
           '<label class="phab-sch-field">Масштаб<select data-sch-scale aria-label="Масштаб сетки">' +
             '<option value="56">Компактно</option>' +
@@ -434,6 +481,7 @@
           '<button type="button" class="phab-sch-btn" data-sch-action="find-slot">Найти слот</button>' +
           '<button type="button" class="phab-sch-btn is-primary" data-sch-action="create" data-sch-create-button>＋ Создать</button>' +
         '</div>' +
+        '<div class="phab-sch-tools" data-sch-tools hidden></div>' +
       '</section>' +
       '<section class="phab-sch-kpis" data-sch-kpis aria-label="Сводка дня"></section>' +
       '<section class="phab-sch-workspace">' +
@@ -448,6 +496,11 @@
       '<div class="phab-sch-toast" data-sch-toast role="status"></div>';
 
     var els = {
+      tools: root.querySelector('[data-sch-tools]'),
+      zoom: root.querySelector('[data-sch-action="zoom"]'),
+      source: root.querySelector('[data-sch-source]'),
+      find: root.querySelector('[data-sch-action="find-slot"]'),
+      modeLabel: root.querySelector('[data-sch-mode-label]'),
       stationTitle: root.querySelector('[data-sch-station-title]'),
       stationSelect: root.querySelector('[data-sch-station]'),
       dateInput: root.querySelector('[data-sch-date]'),
@@ -488,9 +541,196 @@
       return state.occurrences.find(function (item) { return item.id === id; }) || null;
     }
 
+    // Only the administrative review response has the cross-source issue list.
+    function reviewReady() {
+      return !!(state.reviewIssues && state.loaded && !state.error && state.viva.available &&
+        state.viva.closuresVerified && !state.viva.stale && (!state.lunda || state.lunda.available) &&
+        Number.isFinite(state.lastLoadedAt) && Math.abs(Date.now() - state.lastLoadedAt) <= 60000);
+    }
+
+    function shownCourts() {
+      return state.resources.filter(function (c) { return !state.hiddenCourts.has(c.id); });
+    }
+
+    function reviewWindows() {
+      if (!reviewReady()) return [];
+      var midnight = Date.parse(state.date + 'T00:00:00+03:00');
+      var duration = state.windowMinutes;
+      return state.viva.reviewStarts.filter(function (slot) {
+        var start = slot.startMinute;
+        if (state.hiddenCourts.has(slot.courtId) || state.viva.unverifiedCourts.indexOf(slot.courtId) >= 0 ||
+            start < state.afterMinute || start + duration > 1380 || slot.durationMinutes < duration ||
+            midnight + start * 60000 <= Date.now()) return false;
+        // A display filter must never hide busy time from the availability check.
+        return !state.occurrences.some(function (item) {
+          return item.courtId === slot.courtId && item.startMinute < start + duration &&
+            start < item.startMinute + item.durationMinutes;
+        });
+      });
+    }
+
+    function selectable(action, value, label, active) {
+      return '<button type="button" data-sch-action="' + action + '" data-value="' + escapeHtml(value) +
+        '" aria-pressed="' + active + '">' + escapeHtml(label) + '</button>';
+    }
+
+    function reviewControls() {
+      root.classList.toggle('is-review', !!state.reviewIssues);
+      els.tools.hidden = !state.reviewIssues;
+      els.source.hidden = !state.reviewIssues;
+      els.zoom.hidden = !state.reviewIssues || !section.requestFullscreen;
+      if (!state.reviewIssues) return;
+      var monday = addDays(state.date, -((new Date(state.date + 'T12:00Z').getUTCDay() + 6) % 7));
+      var dates = ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map(function (weekday, index) {
+        var date = addDays(monday, index);
+        return selectable('review-date', date, weekday + ' ' + Number(date.slice(-2)), date === state.date);
+      }).join('');
+      var markup = '<div role="group" aria-label="Неделя"><button type="button" data-sch-action="week-back" aria-label="Предыдущая неделя">‹</button>' +
+        dates + '<button type="button" data-sch-action="week-next" aria-label="Следующая неделя">›</button></div>' +
+        '<div role="group" aria-label="Видимые корты">' + selectable('court', '', 'Все корты', !state.hiddenCourts.size) +
+        state.resources.map(function (c) {
+          return selectable('court', c.id, c.name.replace('Корт №', '№'), !state.hiddenCourts.has(c.id));
+        }).join('') + '</div>';
+      if (els.tools.innerHTML !== markup) {
+        var focused = els.tools.contains(document.activeElement) ? document.activeElement : null;
+        els.tools.innerHTML = markup;
+        if (focused) {
+          var replacement = Array.prototype.find.call(els.tools.querySelectorAll('button'), function (b) {
+            return b.dataset.schAction === focused.dataset.schAction && b.dataset.value === focused.dataset.value;
+          });
+          if (replacement) replacement.focus({preventScroll:true});
+        }
+      }
+      els.source.querySelector('[value="LUNDA"]').disabled = !state.lunda;
+      els.source.value = state.source;
+    }
+
+    function sourceName(source) {
+      return source === 'CUP' ? 'ЦУП' : source === 'LUNDA' ? 'Лунда' : 'Viva';
+    }
+
+    function issueLabel(issue) {
+      switch (issue.kind) {
+        case 'overlap': return issue.sources[0] === issue.sources[1] ? 'Две записи Viva' : issue.sources.map(sourceName).join(' и ');
+        case 'hold': return 'Удержание · ' + (deskLabels[issue.availability] || deskLabels.UNAVAILABLE);
+        case 'offer': return 'Viva предлагает занятое время · ' + issue.sources.map(sourceName).join(' и ');
+        case 'unavailable': return 'Нет связи · ' + sourceName(issue.source);
+        case 'stale': return 'Данные устарели';
+        case 'closures': return 'Закрытия Viva не подтверждены';
+        case 'rentals': return 'Аренда не проверена';
+        case 'payment': return 'Проверить оплату';
+        case 'roster': return 'Проверить состав';
+      }
+      return 'Проверить данные';
+    }
+
+    function reviewQueue() {
+      var issues = state.reviewIssues;
+      var groups = [
+        ['Удержания', ['hold']], ['Пересечения', ['overlap']], ['Риск двойной продажи', ['offer']],
+        ['Неполные данные', ['unavailable','closures','rentals','stale']], ['Оплаты и составы', ['payment','roster']]
+      ];
+      var html = groups.map(function (group) {
+        var rows = issues.map(function (issue, i) {
+          if (group[1].indexOf(issue.kind) < 0) return '';
+          var time = issue.durationMinutes ? formatRange(issue.startMinute, issue.durationMinutes) : '';
+          var label = issue.courtId ? resourceName(issue.courtId) : 'Все корты';
+          var action = issue.kind === 'hold' ? 'Показать' : issue.eventId ? 'Открыть' : canRecheck(issue) ? 'Сверить' : 'Обновить';
+          return '<button type="button" class="phab-sch-case" data-sch-action="case" data-index="' + i + '">' +
+            '<span><strong>' + escapeHtml(label + (time ? ' · ' + time : '')) + '</strong><small>' +
+            escapeHtml(issueLabel(issue)) + '</small></span><b>' + action + ' →</b></button>';
+        }).join('');
+        return rows ? '<div class="phab-sch-cases"><h3>' + group[0] + '</h3>' + rows + '</div>' : '';
+      }).join('');
+      return '<div><p class="phab-sch-kicker">' + escapeHtml(formatDateLabel(state.date)) + ' · ВСЕ КОРТЫ</p>' +
+        '<h2>Центр расхождений · ' + issues.length + '</h2></div>' +
+        (state.error || !state.viva.available || state.viva.stale || !Number.isFinite(state.lastLoadedAt) || Date.now() - state.lastLoadedAt > 60000 ?
+          '<p class="phab-sch-viva-note is-error">Сверка неполная. Обновите сетку.</p>' : '') +
+        (html || (reviewReady() ? '<p class="phab-sch-viva-note">Расхождений в подключённых источниках нет.</p>' : '')) +
+        '<p class="phab-sch-viva-note">Список обновляется вместе с сеткой. Совпадение времени требует проверки в кабинетах клубов.</p>' +
+        '<button type="button" class="phab-sch-btn" data-sch-action="refresh">Обновить сверку</button>';
+    }
+
+    function canRecheck(issue) {
+      return issue.durationMinutes > 0 && issue.startMinute >= 660 && issue.startMinute + issue.durationMinutes <= 1380 &&
+        issue.startMinute % 30 === 0 && issue.durationMinutes % 30 === 0 && issue.durationMinutes <= 480;
+    }
+
+    function windowPanel() {
+      var windows = reviewWindows();
+      var visible = shownCourts();
+      var closed = state.viva.closedAllDay || [];
+      var allClosed = visible.length > 0 && visible.every(function (c) { return closed.indexOf(c.id) >= 0; });
+      var unchecked = visible.filter(function (c) { return state.viva.unverifiedCourts.indexOf(c.id) >= 0; });
+      var noStarts = !(state.viva.reviewStarts || []).some(function (slot) {
+        return !state.hiddenCourts.has(slot.courtId);
+      });
+      var after = '';
+      for (var t = 660; t <= 1320; t += 30) {
+        after += '<option value="' + t + '"' + (t === state.afterMinute ? ' selected' : '') + '>' + formatTime(t) + '</option>';
+      }
+      var parts = [];
+      if (state.error || !state.viva.available) parts.push('Нет данных Viva');
+      else if (!state.viva.closuresVerified) parts.push('Нет данных о закрытиях Viva');
+      else if (state.viva.stale || !Number.isFinite(state.lastLoadedAt) || Math.abs(Date.now() - state.lastLoadedAt) > 60000) {
+        parts.push('Данные устарели');
+      }
+      if (state.lunda && !state.lunda.available) parts.push('Нет данных Лунды');
+      var list = windows.map(function (s) {
+        var range = formatRange(s.startMinute, state.windowMinutes);
+        return '<button type="button" data-sch-action="candidate" data-court-id="' + escapeHtml(s.courtId) +
+          '" data-start="' + s.startMinute + '" aria-label="Проверить ' + escapeHtml(resourceName(s.courtId) + ' ' + range) + '">' +
+          '<b>' + range + '</b><span>' + escapeHtml(resourceName(s.courtId)) + '</span><i aria-hidden="true">→</i></button>';
+      }).join('');
+      return '<div><p class="phab-sch-kicker">СВЕРКА · ' + escapeHtml(formatDateLabel(state.date)) + ' · МСК</p>' +
+        '<h2>Поиск окон</h2><p class="phab-sch-subtitle">' +
+        (state.lunda ? 'ЦУП, Viva и Лунда' : 'ЦУП и Viva · Лунда не подключена') + '</p></div>' +
+        '<div class="phab-sch-durations" role="group" aria-label="Длительность окна">' +
+        [60,90,120].map(function (n) { return selectable('minutes', n, n + ' мин', n === state.windowMinutes); }).join('') + '</div>' +
+        '<div class="phab-sch-window-head"><label class="phab-sch-field">Не раньше<select data-sch-after>' + after +
+        '</select></label><span>Кортов · ' + shownCourts().length + '</span></div>' +
+        (state.reviewIssues.length ? '<button type="button" class="phab-sch-review-link" data-sch-action="issues">Расхождения · ' +
+          state.reviewIssues.length + ' <span>Разобрать →</span></button>' : '') +
+        (parts.length ? '<p class="phab-sch-viva-note is-error">' + parts.join('. ') + '. Предложения скрыты.</p>' :
+          unchecked.length ? '<p class="phab-sch-viva-note">Пропущены непроверенные корты · ' +
+          escapeHtml(unchecked.map(function (c) { return resourceName(c.id); }).join(', ')) + '</p>' : '') +
+        '<p class="phab-sch-viva-note">Только предложения Viva. Выберите время для повторной сверки. Бронь не создаётся.</p>' +
+        (list ? '<div class="phab-sch-windows">' + list + '</div>' :
+          '<p class="phab-sch-subtitle">' + (parts.length ? 'Обновите данные для поиска.' :
+            state.date < todayMoscow() ? 'Выбран прошедший день.' :
+            allClosed ? 'Техническое закрытие на весь день. Выберите другую дату или другие корты.' :
+            unchecked.length === visible.length ? 'Не удалось проверить аренду. Обновите данные.' :
+            noStarts && !unchecked.length ? 'На выбранную дату нет доступных окон аренды.' :
+            'Нет подходящих предложений. Измените длительность, корты или дату.') + '</p>') +
+        '<button type="button" class="phab-sch-btn" data-sch-action="check">Проверить другой интервал</button>' +
+        (state.viva.upcomingDays.length ? '<div class="phab-sch-card"><h3>Дни с записями ЦУП</h3>' +
+          state.viva.upcomingDays.map(function (date) {
+            return '<button type="button" class="phab-sch-btn" data-sch-action="review-day" data-day="' +
+              escapeHtml(date) + '">' + escapeHtml(formatDateLabel(date)) + '</button>';
+          }).join('') + '</div>' : '');
+    }
+
+    function revealInterval(slot) {
+      state.hiddenCourts.delete(slot.courtId);
+      state.source = 'all';
+      state.filter = 'all';
+      state.search = '';
+      state.mode = 'normal';
+      renderStationOptions();
+      openVivaCheck(slot.courtId, slot.startMinute, slot.durationMinutes);
+      scrollToMinute(slot.startMinute);
+      var col = Array.prototype.find.call(els.grid.querySelectorAll('.phab-sch-col'), function (c) {
+        return c.getAttribute('data-court-id') === slot.courtId;
+      });
+      if (col) els.gridScroll.scrollLeft += col.getBoundingClientRect().left - els.gridScroll.getBoundingClientRect().left - 70;
+      checkViva(els.drawer.querySelector('[data-sch-form="check"]'));
+    }
+
+
     function visibleOccurrences() {
       return state.occurrences.filter(function (item) {
-        if (state.mode === 'attention' && !item.issue) return false;
+        if (state.reviewIssues && state.source !== 'all' && item.source !== state.source) return false;
+        if (state.mode === 'attention' && !item.issue && !item.reviewFlag) return false;
         if (state.filter !== 'all' && typeMeta(item.type).group !== state.filter) return false;
         if (state.search) {
           var haystack = [item.title, item.meta, typeMeta(item.type).label, item.notes].join(' ').toLowerCase();
@@ -534,12 +774,12 @@
         setStatus('Готово', false);
         return;
       }
-      if (state.viva && (!state.viva.available || Date.now() - state.lastLoadedAt > 60000)) {
+      if (state.viva && (!state.viva.available || state.viva.stale || !Number.isFinite(state.lastLoadedAt) || Math.abs(Date.now() - state.lastLoadedAt) > 60000)) {
         setStatus('Занятость Viva не подтверждена', true);
         return;
       }
       if (state.lunda && !state.lunda.available) {
-        setStatus('Лунда недоступна · запись приостановлена', true);
+        setStatus(state.viva ? 'Лунда недоступна · сверка неполная' : 'Лунда недоступна · запись приостановлена', true);
         return;
       }
       if (state.viva && state.viva.coverage === 'admin' && !state.viva.closuresVerified) {
@@ -547,7 +787,7 @@
         return;
       }
       var seconds = Math.max(0, Math.round((Date.now() - state.lastLoadedAt) / 1000));
-      setStatus((state.viva && state.viva.coverage === 'published' ? 'Только публичные занятия' : 'Данные актуальны') + ' · ' + seconds + ' сек.', false);
+      setStatus((state.viva && state.viva.coverage === 'published' ? 'Только публичные занятия' : state.viva && state.lunda ? 'Viva + ЦУП + Лунда' : 'Данные актуальны') + ' · ' + seconds + ' сек.', false);
     }
 
     function renderStationOptions() {
@@ -569,11 +809,15 @@
       if (document.activeElement !== els.scaleSelect) els.scaleSelect.value = String(state.hourHeight);
       els.modeButtons.forEach(function (button) {
         button.classList.toggle('is-active', button.getAttribute('data-mode') === state.mode);
+        button.setAttribute('aria-pressed', String(button.getAttribute('data-mode') === state.mode));
       });
       var canWrite = state.permissions && state.permissions.write;
       els.createButton.style.display = canWrite || state.viva ? '' : 'none';
       els.createButton.textContent = state.viva ? 'Проверить время' : '＋ Создать';
-      els.attentionCount.textContent = String(state.summary ? state.summary.attentionCount : 0);
+      els.attentionCount.textContent = String(state.reviewIssues ? state.reviewIssues.length : state.summary ? state.summary.attentionCount : 0);
+      els.modeLabel.textContent = state.reviewIssues ? 'Расхождения' : 'Проблемы';
+      els.find.textContent = state.reviewIssues ? 'Найти окно' : 'Найти слот';
+      reviewControls();
     }
 
     function renderKpis() {
@@ -593,7 +837,7 @@
       var offline = (link && !link.available) || (state.viva && (!state.viva.available || state.error || fresh > 60000));
       var reviewing = state.viva && state.viva.mode !== 'primary';
       var stale = fresh > 60000 || offline;
-      section.querySelector('.phab-sch-command [data-sch-action="find-slot"]').disabled =
+      els.find.disabled = state.reviewIssues ? false :
         Boolean(offline || reviewing || (state.viva && !Array.isArray(state.viva.rentalStarts)));
       if (state.viva) { els.kpis.innerHTML = ''; return; }
       var source = link ? '<span role="status" class="phab-sch-kpi is-static' +
@@ -622,6 +866,11 @@
 
     function renderEmptyState() {
       var visible = visibleOccurrences();
+      if (state.reviewIssues && (state.source !== 'all' || state.filter !== 'all' || state.search || state.mode === 'attention')) {
+        els.empty.innerHTML = '<div class="phab-sch-empty">Серым отмечено занятое время вне фильтра. Проверка учитывает все источники.</div>';
+        els.empty.style.display = '';
+        return;
+      }
       if (state.mode === 'attention' && visible.length === 0 && !vivaWarnings().length) {
         els.empty.innerHTML = '<div>Событий, требующих внимания, нет.</div>';
         els.empty.style.display = '';
@@ -642,15 +891,21 @@
 
     function vivaWarnings() {
       if (!state.viva || state.viva.coverage !== 'admin') return [];
-      if (!state.viva.closuresVerified) return ['Закрытия Viva не подтверждены. Проверьте расписание в кабинете клуба.'];
-      return (state.viva.offerConflicts || []).map(function (item) {
+      var warnings = [];
+      if (state.lunda && !state.lunda.available) warnings.push('Занятость в Лунде не проверена. Предложения аренды скрыты.');
+      if (state.lunda && (state.mode === 'attention' || !state.viva.available)) (state.lunda.intersections || []).forEach(function (item) {
+        warnings.push(resourceName(item.courtId) + ' · ' + formatRange(item.startMinute, item.durationMinutes) +
+          ' · Пересечение с Лундой (' + (item.source === 'VIVA' ? 'Viva' : 'ЦУП') + '). Сверьте обе записи.');
+      });
+      if (!state.viva.closuresVerified) warnings.push('Закрытия Viva не подтверждены. Проверьте расписание в кабинете клуба.');
+      return warnings.concat((state.viva.offerConflicts || []).map(function (item) {
         return resourceName(item.courtId) + ' · ' + formatRange(item.startMinute, item.durationMinutes) +
           ' · Viva предлагает аренду в занятое время. Считаем корт занятым.';
-      });
+      }));
     }
 
     function offerList() {
-      if (!state.viva || state.viva.coverage !== 'admin' || !state.viva.closuresVerified ||
+      if (!state.viva || (state.lunda && !state.lunda.available) || state.viva.coverage !== 'admin' || !state.viva.closuresVerified ||
           !state.viva.available || state.error || Date.now() - state.lastLoadedAt > 60000) return '';
       var midnight = Date.parse(state.date + 'T00:00:00+03:00');
       var starts = (state.viva.mode === 'primary' ? state.viva.rentalStarts : state.viva.reviewStarts) || [];
@@ -677,8 +932,11 @@
       var end = workday.endMinute;
       var hourHeight = state.hourHeight;
       var totalHeight = ((end - start) / 60) * hourHeight;
-      var resources = state.resources;
+      clearDrag();
+      var resources = state.reviewIssues ? shownCourts() : state.resources;
       var visible = visibleOccurrences();
+      var matches = new Set(visible);
+      if (state.reviewIssues) visible = state.occurrences;
       var scrollTop = els.gridScroll.scrollTop;
       var scrollLeft = els.gridScroll.scrollLeft;
       if (!resources.length) {
@@ -690,7 +948,7 @@
       var unknown = state.viva && (!state.viva.available || state.error);
       lastAvailabilityMinute = Math.floor(Date.now() / 60000);
       var showRentals = state.viva && !unknown && state.viva.coverage === 'admin';
-      var verified = showRentals && state.viva.closuresVerified && Date.now() - state.lastLoadedAt <= 60000;
+      var verified = showRentals && (!state.reviewIssues || reviewReady()) && (!state.lunda || state.lunda.available) && state.viva.closuresVerified && Date.now() - state.lastLoadedAt <= 60000;
       var starts = verified ? (state.viva.mode === 'primary' ? state.viva.rentalStarts : state.viva.reviewStarts) || [] : [];
       var midnight = Date.parse(state.date + 'T00:00:00+03:00');
       var now = Date.now();
@@ -709,12 +967,14 @@
         var count = (state.viva ? state.occurrences : visible).filter(function (item) { return item.courtId === resource.id; }).length;
         var note = unknown ? 'Нет данных Viva' : count ? count + ' событ.' : state.viva ? 'Нет видимых записей' : 'Свободно';
         if (showRentals) {
-          var closed = state.occurrences.filter(function (item) {
+          var closedUntil = 660;
+          state.occurrences.filter(function (item) {
             return item.courtId === resource.id && item.type === 'TECHNICAL_CLOSURE';
-          }).reduce(function (n, item) {
-            return n + Math.max(0, Math.min(1380, item.startMinute + item.durationMinutes) - Math.max(660, item.startMinute));
-          }, 0);
-          if (closed >= 720) note = 'Закрыт весь день';
+          }).sort(function (a,b) { return a.startMinute - b.startMinute; }).forEach(function (item) {
+            if (item.startMinute <= closedUntil) closedUntil = Math.max(closedUntil, item.startMinute + item.durationMinutes);
+          });
+          var fullClosure = state.viva.closedAllDay ? state.viva.closedAllDay.indexOf(resource.id) >= 0 : closedUntil >= 1380;
+          if (verified && fullClosure) note = 'Закрыт весь день';
           else if (!verified || (state.viva.unverifiedCourts || []).indexOf(resource.id) >= 0) note = 'Аренда не проверена';
           else if (!starts.some(function (s) { return s.courtId === resource.id && hasOffer(resource.id, s.startMinute); })) note = 'Нет окон аренды';
           else if (!count) note = 'Есть предложения Viva';
@@ -748,17 +1008,54 @@
               ((t - start) / 60 * hourHeight) + 'px;height:' + (hourHeight / 2) + 'px"></span>';
           }
         }
+        if (state.simulation && state.drawer && state.drawer.kind === 'simulation') {
+          var tests = [];
+          state.simulation.entries.filter(function (e) {
+            return e.simulatedInput && e.courtId === resource.id && e.status !== 'CANCELLED' && e.status !== 'PAST';
+          }).sort(function (a,b) { return a.startMinute - b.startMinute; }).forEach(function (e) {
+            var last = tests[tests.length - 1];
+            if (last && last.end > e.startMinute) {
+              last.end = Math.max(last.end,e.startMinute + e.durationMinutes);
+              last.sources.add(simNames[e.source]);
+              last.status = 'CONFLICT';
+            } else {
+              tests.push({start:e.startMinute,end:e.startMinute + e.durationMinutes,status:e.status,
+                source:e.source,sources:new Set([simNames[e.source]])});
+            }
+          });
+          tests.forEach(function (e) {
+            var alert = e.status !== 'SIMULATED' || !state.simulation.ready;
+            html += '<div class="phab-sch-sim' + (alert ? ' is-alert' : e.source === 'CUP' ? ' is-cup' : '') +
+              '" style="top:' + ((e.start-start)*hourHeight/60+2) + 'px;height:' + ((e.end-e.start)*hourHeight/60-4) +
+              'px"><strong>Тест · ' + Array.from(e.sources).join(' + ') + '</strong>' + formatRange(e.start,e.end-e.start) +
+              '<span>' + (alert ? (!state.simulation.ready ? 'Нужна сверка' : simLabels[e.status]) :
+                e.source === 'CUP' ? '→ Viva и Лунда' : '→ ЦУП и Viva') + '</span></div>';
+          });
+        }
+        if (state.desk) state.desk.holds.forEach(function (h) {
+          if (h.courtId !== resource.id) return;
+          html += '<div class="phab-sch-hold' + (holdConflict(h) ? ' is-conflict' : '') + '" style="top:' +
+            ((h.startMinute-start)*hourHeight/60+2) + 'px;height:' + (h.durationMinutes*hourHeight/60-4) +
+            'px"><strong>' + formatRange(h.startMinute,h.durationMinutes) + '</strong>Удержание ЦУП до ' + deskTime(h.expiresAt) + '</div>';
+        });
         items.forEach(function (item) {
           var visibleStart = Math.max(item.startMinute, start);
           var visibleEnd = Math.min(end, item.startMinute + item.durationMinutes);
           if (visibleEnd <= visibleStart) return;
           var top = ((visibleStart - start) / 60) * hourHeight + 2;
           var height = Math.max(24, ((visibleEnd - visibleStart) / 60) * hourHeight - 4);
+          var muted = state.reviewIssues && !matches.has(item);
+          if (muted) item = {id:item.id, title:'Занято · вне фильтра', source:item.source, paired:item.paired,
+            startMinute:item.startMinute, durationMinutes:item.durationMinutes, type:item.type};
           var meta = typeMeta(item.type);
           var classes = ['phab-sch-event', 'is-' + meta.tone];
-          if (item.source === 'VIVA') classes.push('is-viva');
+          if (!muted && item.source === 'VIVA') classes.push('is-viva');
+          if (state.viva && item.source === 'LUNDA') classes.push('is-lunda');
+          if (item.paired) classes.push('is-paired');
+          if (muted) classes.push('is-muted');
+          if (state.reviewIssues && midnight + visibleEnd * 60000 <= now) classes.push('is-past');
           if (item.issueType === 'overlap') classes.push('is-overlap');
-          if (item.issue || (item.lundaSync && item.lundaSync !== 'SYNCED')) classes.push('has-issue');
+          if (item.issue || item.reviewFlag || (item.lundaSync && item.lundaSync !== 'SYNCED')) classes.push('has-issue');
           if (item.id === state.selectedId) classes.push('is-selected');
           if (height < 46) classes.push('is-short');
           html += '<button type="button" class="' + classes.join(' ') + '" data-sch-action="open-event" ' +
@@ -767,7 +1064,7 @@
             '<span class="phab-sch-event-time">' + formatRange(item.startMinute, item.durationMinutes) + '</span>' +
             '<span class="phab-sch-event-title">' + escapeHtml((item.lundaSync && item.lundaSync !== 'SYNCED' ? lundaLabel(item) + ' · ' : '') + item.title) + '</span>' +
             (item.meta ? '<span class="phab-sch-event-meta">' + escapeHtml(item.meta) + '</span>' : '') +
-            (item.issue ? '<span class="phab-sch-event-issue">⚠ ' + escapeHtml(item.issue) + '</span>' : '') +
+            (item.issue ? '<span class="phab-sch-event-issue">⚠ ' + escapeHtml(item.paired ? 'Сверить' : item.issue) + '</span>' : '') +
           '</button>';
         });
         if (showNow) {
@@ -825,15 +1122,547 @@
       }).join('');
     }
 
-    function openVivaCheck(courtId, minute) {
+    function openVivaCheck(courtId, minute, duration) {
       if (!state.viva || !state.loaded) return;
       state.selectedId = null;
-      state.drawer = { kind: 'check', courtId: courtId || state.resources[0].id,
+      state.drawer = { kind: 'check', courtId: courtId || shownCourts()[0].id, duration: duration,
         minute: Math.max(660, Math.min(1350, minute || 660)) };
       renderDrawer();
       renderGrid();
       var first = els.drawer.querySelector('select');
       if (first) first.focus();
+      if (window.innerWidth <= 1080) els.drawer.scrollIntoView({block:'nearest'});
+    }
+
+    var deskLabels = {
+      SAVED:'Сохранён черновик',
+      LIMIT:'У вас уже два удержания. Снимите одно или дождитесь окончания',
+      CONFIRMED:'Из карточки создана тестовая бронь', HELD:'Удержание создано', RELEASED:'Удержание снято', ENDED:'Удержание завершено',
+      OFFER:'Есть предложение Viva', BUSY:'Занято', CLOSED:'Техническое закрытие', CONCURRENT:'Одновременная проверка',
+      NOT_OFFERED:'Нет предложения Viva', IN_USE:'Уже удерживается в ЦУП', UNAVAILABLE:'Доступность не подтверждена'
+    };
+
+    function deskTime(at) {
+      return new Date(at + 10800000).toISOString().slice(11,19);
+    }
+
+    function deskSlot(item) {
+      return escapeHtml(resourceName(item.courtId) + ' · ' + formatRange(item.startMinute,item.durationMinutes));
+    }
+
+    function holdConflict(h) {
+      return state.occurrences.some(function (s) {
+        return s.courtId === h.courtId && s.startMinute < h.startMinute + h.durationMinutes &&
+          h.startMinute < s.startMinute + s.durationMinutes;
+      });
+    }
+
+    function currentOffer(h) {
+      var age = state.deskNow - h.checkedAt + Math.max(0,Date.now()-state.deskReceived);
+      return h.availability === 'OFFER' && reviewReady() && !!h.checkedAt && age >= 0 && age <= 60000;
+    }
+
+    function watchText(h) {
+      if (!h.availability) return '';
+      var label = deskLabels[h.availability] || deskLabels.UNAVAILABLE;
+      if (h.availability === 'OFFER' && !currentOffer(h)) {
+        label = deskLabels.UNAVAILABLE;
+      }
+      return label + (h.checkedAt ? ' · ' + deskTime(h.checkedAt) : ' · повторная сверка');
+    }
+
+    function ownedCard(id) {
+      return state.desk && state.desk.canHold && state.stationId === 'Zavidovo' && state.desk.holds.find(function (h) {
+        return h.id === id && h.mine && Number.isInteger(h.cardVersion);
+      });
+    }
+
+    function paintCardStatus() {
+      var draft = state.drawer;
+      if (!draft || draft.kind !== 'card') return;
+      var h = ownedCard(draft.id);
+      if (!h || Date.now() >= draft.until) {
+        state.drawer = null;
+        renderDrawer();
+        showToast('Удержание завершено или доступ изменился.',true);
+        return;
+      }
+      var status = els.drawer.querySelector('[data-card-status]');
+      if (!status) return;
+      var good = currentOffer(h);
+      status.className = 'phab-sch-watch' + (good ? '' : ' is-alert');
+      var label = watchText(h);
+      if (status.textContent !== label) status.textContent = label;
+      var left = Math.max(0,Math.ceil((draft.until-Date.now())/1000));
+      els.drawer.querySelector('[data-card-clock]').textContent = Math.floor(left/60) + ':' + ('0'+left%60).slice(-2);
+      var confirm = els.drawer.querySelector('[data-card-confirm]');
+      if (confirm) confirm.disabled = draft.saving || !state.simulation || h.cardVersion > draft.version;
+      if (draft.version != null && h.cardVersion > draft.version && !draft.saving) {
+        els.drawer.querySelector('[data-card-message]').textContent = 'Есть новая версия. Откройте карточку заново.';
+        els.drawer.querySelector('[data-card-save]').disabled = true;
+      }
+    }
+
+    function renderCard(draft) {
+      var h = ownedCard(draft.id);
+      if (!h || !draft.data) return;
+      var data = draft.data;
+      var f = data.fields || {customer:'',phone:'',coach:'',activity:'COURT_RENTAL',participants:2,
+        priceKopecks:null,payment:'UNPAID',note:''};
+      var prev = data.suggestion;
+      els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><div><p class="phab-sch-kicker">ЗАВИДОВО · ЧЕРНОВИК</p>' +
+        '<h2>Будущая бронь</h2></div><button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
+        '<div class="phab-sch-card-slot"><strong>' + deskSlot(h) + '</strong><b data-card-clock></b><small>' +
+        escapeHtml(formatDateLabel(state.date)) + ' · до ' + deskTime(h.expiresAt) + ' МСК</small></div>' +
+        '<div role="status" data-card-status></div>' +
+        '<form autocomplete="off" class="phab-sch-form" data-sch-form="card"><div class="phab-sch-form-grid">' +
+        '<label class="phab-sch-form-field is-full">Клиент<input name="customer" required maxlength="80" placeholder="Имя и фамилия"></label>' +
+        (prev ? '<button type="button" data-sch-action="reuse-customer" class="phab-sch-reuse">Из другой карточки · ' +
+          escapeHtml(prev.customer) + '</button>' : '') +
+        '<label class="phab-sch-form-field is-full">Телефон<input type="tel" name="phone" maxlength="24" placeholder="Необязательно"></label>' +
+        '<label class="phab-sch-form-field is-full">Занятие<select name="activity">' +
+        '<option value="COURT_RENTAL">Аренда корта</option><option value="OPEN_GAME">Открытая игра</option>' +
+        '<option value="PERSONAL_TRAINING">Персональная тренировка</option><option value="GROUP_TRAINING">Групповая тренировка</option>' +
+        '<option value="TOURNAMENT">Турнир</option></select></label>' +
+        '<label class="phab-sch-form-field">Тренер<input name="coach" maxlength="80" placeholder="Без тренера"></label>' +
+        '<label class="phab-sch-form-field">Участники<input name="participants" type="number" required min="1" max="100"></label>' +
+        (prev && prev.coach ? '<button type="button" data-sch-action="reuse-coach" class="phab-sch-reuse">Тренер · ' +
+          escapeHtml(prev.coach) + '</button>' : '') +
+        '<label class="phab-sch-form-field">Стоимость, ₽<input name="price" inputmode="decimal" maxlength="10" required placeholder="0,00"></label>' +
+        '<label class="phab-sch-form-field">Отметка об оплате<select name="payment"><option value="UNPAID">Не оплачено</option>' +
+        '<option value="PARTIAL">Частично</option><option value="PAID">Оплачено</option><option value="FREE">Бесплатно</option></select></label>' +
+        '<label class="phab-sch-form-field is-full">Комментарий<input name="note" maxlength="300" placeholder="Пожелания к занятию"></label>' +
+        '</div><p class="phab-sch-viva-note">Только для вас до конца удержания. Сохранение не бронирует корт и не проводит оплату. Сверяем только корт, без тренера и тарифа.</p>' +
+        '<button type="submit" class="phab-sch-btn" data-card-save>Сохранить черновик</button>' +
+        (state.simulation && state.simulation.confirmation ?
+          '<div class="phab-sch-watch">Тест · после подтверждения удержание закончится. В реестре останутся только корт и время. Данные клиента будут удалены.</div>' +
+          faultOptions() + '<button type="submit" class="phab-sch-btn is-primary" data-card-confirm>Подтвердить в тестовом ЦУП</button>' : '') +
+        '<span class="phab-sch-viva-note" role="status" data-card-message></span></form>';
+      var fields = els.drawer.querySelector('form').elements;
+      ['customer','phone','coach','activity','participants','payment','note'].forEach(function (k) { fields[k].value = f[k]; });
+      fields.price.value = f.priceKopecks == null ? '' : (f.priceKopecks/100).toFixed(2).replace('.',',');
+      draft.version = data.version;
+      paintCardStatus();
+    }
+
+    async function openCard(id) {
+      var h = ownedCard(id);
+      if (!h || !state.loaded || state.error) return;
+      var draft = {kind:'card',id:id,until:state.deskReceived + h.expiresAt-state.deskNow};
+      state.drawer = draft;
+      state.panelMarkup = null;
+      state.selectedId = null;
+      els.drawer.innerHTML = '<p role="status">Загружаем карточку…</p>';
+      els.drawer.scrollTop = 0;
+      if (window.innerWidth <= 1080) els.drawer.scrollIntoView({block:'start'});
+      try {
+        var data = await apiRequest('/admin/scheduling/holds/' + encodeURIComponent(id) + '/card',
+          {method:'GET',signal:AbortSignal.timeout(12000)});
+        if (state.drawer !== draft) return;
+        if (!ownedCard(id) || data.id !== id || data.date !== state.date || data.courtId !== h.courtId ||
+            data.startMinute !== h.startMinute || data.durationMinutes !== h.durationMinutes || data.expiresAt !== h.expiresAt) throw new Error();
+        draft.data = data;
+        renderCard(draft);
+        if (state.drawer === draft) els.drawer.querySelector('[name="customer"]').focus({preventScroll:true});
+      } catch (_) {
+        if (state.drawer !== draft) return;
+        state.drawer = null;
+        renderDrawer();
+        showToast('Не удалось открыть карточку. Проверьте удержание и доступ.',true);
+        loadDay({silent:true});
+      }
+    }
+
+    async function saveCard(form, confirm) {
+      var draft = state.drawer;
+      if (!draft || draft.kind !== 'card' || !ownedCard(draft.id) || draft.saving || Date.now() >= draft.until) return;
+      var fields = form.elements;
+      var message = form.querySelector('[data-card-message]');
+      var price = fields.price.value.trim().replace(',','.');
+      if (!/^\d{1,7}(\.\d{1,2})?$/.test(price) || (Number(price) === 0) !== (fields.payment.value === 'FREE')) {
+        message.textContent = 'Для бесплатного занятия укажите 0 ₽. Для остальных укажите положительную сумму.';
+        return;
+      }
+      var body = {version:draft.version, customer:fields.customer.value.trim(), phone:fields.phone.value.trim(),
+        activity:fields.activity.value, participants:Number(fields.participants.value), coach:fields.coach.value.trim(),
+        priceKopecks:Math.round(Number(price)*100),payment:fields.payment.value,note:fields.note.value.trim()};
+      if (!body.customer || body.phone && !/^\d{10,15}$/.test(body.phone.replace(/\D/g,''))) {
+        message.textContent = 'Укажите имя и проверьте номер телефона.'; return;
+      }
+      var signature = JSON.stringify(body);
+      if (!window.crypto || !window.crypto.randomUUID) {
+        message.textContent = 'Для сохранения откройте ЦУП по HTTPS в современном браузере.';
+        return;
+      }
+      if (draft.signature !== signature) { draft.signature = signature; draft.key = window.crypto.randomUUID(); }
+      draft.saving = true;
+      message.textContent = 'Сохраняем…';
+      var controls = Array.from(form.elements);
+      controls.forEach(function (el) { el.disabled = true; });
+      try {
+        if (!confirm || draft.saved !== signature) {
+          var reply = await apiRequest('/admin/scheduling/holds/' + encodeURIComponent(draft.id) + '/card',
+            {method:'POST',body:body,idempotencyKey:draft.key,signal:AbortSignal.timeout(12000)});
+          if (state.drawer !== draft || !form.isConnected) return;
+          if (reply.outcome !== 'SAVED' || reply.version !== draft.version+1) throw new Error();
+          draft.version = reply.version;
+          draft.data.version = reply.version;
+          draft.data.fields = body;
+          draft.saved = JSON.stringify(Object.assign({},body,{version:reply.version}));
+          draft.signature = null;
+        }
+        if (confirm && state.simulation && state.simulation.confirmation && ownedCard(draft.id)) {
+          var command = {stationId:'Zavidovo',action:'CONFIRM',source:'CUP',date:draft.data.date,
+            holdId:draft.id,cardVersion:draft.version};
+          if (fields.fault.value) command.fault = fields.fault.value;
+          var stamp = JSON.stringify(command);
+          if (stamp !== draft.stamp) { draft.stamp = stamp; draft.confirmKey = randomKey(); }
+          message.textContent = 'Проверяем время в Viva и подтверждаем в тестовом реестре…';
+          // The server may already have consumed the hold. Replay only this exact
+          // command, once, while the originating card is still open.
+          var submitConfirmation = function () {
+            return apiRequest('/admin/scheduling/holds/simulation',
+              {method:'POST',body:command,idempotencyKey:draft.confirmKey,signal:AbortSignal.timeout(18000)});
+          };
+          var result;
+          try {
+            result = await submitConfirmation();
+          } catch (error) {
+            if (error.status && [408,502,503,504].indexOf(error.status) < 0) throw error;
+            if (state.drawer !== draft || !form.isConnected) return;
+            message.textContent = 'Ответ не получен. Проверяем результат подтверждения…';
+            await new Promise(function (resolve) { window.setTimeout(resolve,350); });
+            if (state.drawer !== draft || !form.isConnected) return;
+            result = await submitConfirmation();
+          }
+          if (state.drawer !== draft) return;
+          if (result.mode !== 'SIMULATION' || !result.id || !simLabels[result.status]) throw new Error();
+          state.drawer = {kind:'simulation',focusId:result.id,rebuild:true};
+          state.panelMarkup = null;
+          els.drawer.innerHTML = '<p role="status">Обновляем синхронизацию…</p>';
+          if (window.innerWidth <= 1080) els.drawer.scrollIntoView({block:'start'});
+          els.drawer.scrollTop = 0;
+          showToast('Бронь в тестовом ЦУП · ' + simLabels[result.status]);
+          await loadDay({silent:true});
+          return;
+        }
+        message.textContent = 'Черновик сохранён до конца удержания.';
+        loadDay({silent:true});
+      } catch (e) {
+        if (state.drawer !== draft || !form.isConnected) return;
+        if (confirm && command) {
+          message.textContent = ({SIMULATION_BUSY:'Время уже занято. Проверьте расписание.',
+            SIMULATION_NO_OFFER:'Viva не подтвердила доступность. Черновик сохранён до конца удержания.',
+            SIMULATION_BUSY_READING:'Идёт сверка другого дня. Повторите через несколько секунд.',
+            SIMULATION_UNAVAILABLE:'Нет свежей сверки. Повторите до конца удержания.',
+            SIMULATION_RETRY:'Пауза после сбоя сверки. Повторите через минуту.',
+            SIMULATION_LIMIT:'Слишком много попыток. Повторите через минуту.',
+            SCHEDULE_CARD_VERSION:'Карточка изменилась. Откройте её заново.'})[e.code] ||
+            'Проверьте журнал синхронизации. Если удержание действует, повторите подтверждение.';
+          loadDay({silent:true});
+          return;
+        }
+        if (e.status === 401 || e.status === 403) {
+          state.drawer = null;
+          state.desk = null;
+          renderDrawer();
+          showToast('Удержание завершено или доступ изменился.',true);
+          loadDay({silent:true});
+          return;
+        }
+        message.textContent = e.status === 409 ? 'Карточка уже изменена. Откройте её заново.' :
+          e.status === 400 ? 'Проверьте поля карточки.' : 'Сохранение не подтверждено. Повторите попытку.';
+      } finally {
+        draft.saving = false;
+        controls.forEach(function (el) { el.disabled = false; });
+        if (state.drawer === draft) paintCardStatus();
+      }
+    }
+
+
+    var simNames = {CUP:'ЦУП', LUNDA:'Лунда', VIVA:'Viva', REGISTRY:'Реестр'};
+    var simLabels = {PENDING:'Ожидает сверки', SIMULATED:'Имитация выполнена', MISSING:'Исчезла из ответа · нужна сверка',
+      REVIEW:'Нужно проверить', PAST:'Завершено', CONFLICT:'Конфликт', CANCELLED:'Отменено',
+      IMPORT:'Получена запись', UPDATE:'Изменение', CREATE:'Создание', MOVE:'Перенос', CANCEL:'Отмена',
+      BLOCK:'Блокировка', REMOVE:'Снятие блока', CONFIRM:'Подтверждение из карточки',
+      PARTIAL:'Синхронизация не завершена', VERIFY:'Проверяем ответ', MANUAL:'Нужно вмешательство',
+      FAILED:'Сбой при синхронизации', UNCERTAIN:'Ответ потерян', RECOVERED:'Подтверждено после сверки', RETRY:'Ручная проверка'};
+
+    function faultOptions() {
+      if (!state.simulation || !state.simulation.confirmation) return '';
+      return '<details><summary>Проверить сбой</summary><label class="phab-sch-form-field">Следующая операция' +
+        '<select name="fault"><option value="">Без сбоя</option>' +
+        ['VIVA','LUNDA'].map(function (target) {
+          return '<option value="' + target + '_DOWN">' + simNames[target] + ' · временный отказ</option>' +
+            '<option value="' + target + '_LOST">' + simNames[target] + ' · потеря ответа</option>' +
+            '<option value="' + target + '_STOP">' + simNames[target] + ' · длительный отказ</option>';
+        }).join('') + '</select></label></details>';
+    }
+
+    function recoveryInfo(row) {
+      var pending = row.recovery;
+      if (!pending) return '';
+      var note = pending.removing ? 'Снятие блокировки' : 'Подтверждение блокировки';
+      var next = row.status === 'PAST' ? 'Время прошло. Отмените тест.' :
+        row.status === 'CONFLICT' || row.status === 'REVIEW' ?
+        'Устраните пересечение и повторите сверку или отмените тест.' :
+        pending.nextAt == null ? 'Автоповторы остановлены. Нужна ручная сверка.' :
+        'Автосверка с ' + deskTime(pending.nextAt) + ' МСК.';
+      return '<div class="phab-sch-watch is-alert">' + simNames[pending.target] + ' · ' + note +
+        ' · попыток ' + Number(pending.attempts) + '. ' + next + '</div>' +
+        (pending.canRetry ? simButton('retry','Сверить и повторить',row.id) : '');
+    }
+
+    function simButton(action, text, id) {
+      return '<button type="button" class="phab-sch-btn" data-sch-action="sim-' + action +
+        '" data-id="' + escapeHtml(id || '') + '">' + text + '</button>';
+    }
+    function syncHealth(sim) {
+      var c = sim.connection;
+      if (!c) return '';
+      var names = {SIMULATED:'имитация', STARTING:'ждём первую сверку', OBSERVED:'читаем изменения',
+        CATCHING_UP:'загружаем изменения', STALE:'данные устарели', FAILED:'сбой чтения изменений'};
+      var missingDay = state.lunda && !state.lunda.available;
+      var warning = missingDay || c.lunda === 'FAILED' || c.lunda === 'STALE';
+      var plans = Array.isArray(c.plans) ? c.plans : [];
+      function count(target) { return plans.filter(function (p) { return p.target === target; }).length; }
+      return '<div class="phab-sch-watch' + (warning ? ' is-alert' : '') + '" role="status">' +
+        '<strong>Лунда · ' + (names[c.lunda] || 'нет сведений') + '</strong>' +
+        (c.changesAt ? ' · ' + deskTime(c.changesAt) + ' МСК' : '') +
+        (missingDay ? '<div>Лунда · расписание дня недоступно</div>' : '') +
+        (c.failures ? '<div>' + ({CURSOR:'Остановлено продвижение по изменениям',DETAIL:'Нужна проверка данных брони',
+          LIMIT:'Лимит запросов Лунды'}[c.reason] || 'Нет ответа Лунды') + ' · сбоев подряд ' + Number(c.failures) + '</div>' : '') +
+        (c.pendingDays ? '<div>Дней на повторную сверку · ' + Number(c.pendingDays) + '</div>' :
+          c.complete ? '<div>Проверены все 183 дня</div>' : '') +
+        '<div>Viva и ЦУП · ' + (sim.ready ? deskTime(sim.checkedAt) + ' МСК' : 'нужна свежая сверка') + '</div>' +
+        '<div>План за день · в Viva ' + count('VIVA') + ' · в Лунду ' + count('LUNDA') + '</div>' +
+        '<strong>Отправка выключена</strong></div>';
+    }
+
+    function renderSimulation() {
+      var draft = state.drawer, sim = state.simulation;
+      var edit = draft.edit;
+      var observing = sim.connection && sim.connection.lunda !== 'SIMULATED';
+      if (!els.drawer.querySelector('[data-sim-list]') || draft.rebuild || draft.observing !== observing) {
+        draft.rebuild = false;
+        draft.observing = observing;
+        var offer = edit || (state.viva.reviewStarts || []).find(function (s) { return s.durationMinutes >= 60; }) || {};
+        var times = '';
+        for (var t = 660; t <= 1320; t += 30) {
+          times += '<option value="' + t + '"' + (t === offer.startMinute ? ' selected' : '') + '>' + formatTime(t) + '</option>';
+        }
+        els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><div><p class="phab-sch-kicker">ЗАВИДОВО · ' +
+          escapeHtml(formatDateLabel(state.date)) + '</p><h2>Проверка синхронизации</h2></div>' +
+          '<button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
+          '<div data-sync-health></div><p class="phab-sch-viva-note">Тестовый реестр. ' +
+          (observing ? 'Читаем расписание Viva и Лунды.' : 'Читаем расписание Viva и моделируем Лунду.') +
+          ' Тестовые блокировки не закрывают продажу в клубе.</p>' +
+          '<div data-sim-focus></div><form class="phab-sch-form" data-sch-form="simulation"><div class="phab-sch-form-grid">' +
+          (edit ? '<strong>Перенос · ' + simNames[edit.source] + '</strong>' +
+            '<label class="phab-sch-form-field is-full">Новая дата<input type="date" name="date" required value="' +
+            escapeHtml(state.date) + '"></label>' :
+            '<label class="phab-sch-form-field is-full">Источник брони<select name="source"><option value="CUP">ЦУП → Viva и Лунда</option>' +
+            (observing ? '' : '<option value="LUNDA">Лунда → ЦУП и Viva</option>') + '</select></label>') +
+          '<label class="phab-sch-form-field is-full">Корт<select name="courtId">' + courtOptions(offer.courtId) + '</select></label>' +
+          '<label class="phab-sch-form-field">Начало, МСК<select name="startMinute">' + times + '</select></label>' +
+          '<label class="phab-sch-form-field">Длительность<select name="durationMinutes">' +
+          [60,90,120].map(function (n) { return '<option value="' + n + '"' + (edit && n === edit.durationMinutes ? ' selected' : '') +
+            '>' + n + ' мин</option>'; }).join('') + '</select></label></div>' +
+          faultOptions() +
+          '<button type="submit" class="phab-sch-btn is-primary">' + (edit ? 'Проверить перенос' : 'Смоделировать бронь') + '</button>' +
+          (edit ? simButton('reset','Назад') : '') + '<div role="status" data-sim-status></div></form>' +
+          '<div data-sim-list></div>';
+      }
+      var health = syncHealth(sim);
+      if (draft.health !== health || !els.drawer.querySelector('[data-sync-health]').innerHTML) {
+        els.drawer.querySelector('[data-sync-health]').innerHTML = health;
+        draft.health = health;
+      }
+      var list = els.drawer.querySelector('[data-sim-list]');
+      function renderRow(e) {
+        var links = e.copies.map(function (copy) {
+          return simNames[copy.target] + (copy.current ? '' : ' (прежнее время · ' + escapeHtml(copy.date) + ' · ' + deskSlot(copy) + ')');
+        }).join(', ');
+        var targets = e.source === 'CUP' ? ['VIVA','LUNDA'] : [e.source === 'VIVA' ? 'LUNDA' : 'VIVA'];
+        var details = targets.map(function (target) {
+          var copy = e.copies.find(function (c) { return c.target === target; });
+          var waiting = e.recovery && e.recovery.target === target;
+          var removed = e.status === 'CANCELLED' || (e.recovery && e.recovery.removing && !copy);
+          var label = removed ? 'Снято' : waiting && e.recovery.removing ? 'Снятие не подтверждено' :
+            waiting && copy && copy.current ? 'Нет ответа' : copy && copy.current ? 'Тестовая блокировка подтверждена' :
+            copy ? 'Прежнее время · ' + escapeHtml(copy.date) + ' · ' + deskSlot(copy) : 'Нет блокировки';
+          return '<div class="phab-sch-dest' + (waiting || (!removed && (!copy || !copy.current)) ? ' is-wait' : '') +
+            '"><b>' + simNames[target] + '</b><span>' + label + '</span></div>';
+        }).join('');
+        return '<li><small>' + (e.fromCard ? 'Из карточки · ' : '') + simNames[e.source] + (e.source === 'CUP' ? '' : ' → ЦУП') + ' · ' + simLabels[e.status] + '</small><strong>' +
+          deskSlot(e) + '</strong>' + (attention(e) ? details :
+            '<span>' + (links ? 'Имитация блокировки · ' + links : 'Без блокировок') + '</span>') +
+          recoveryInfo(e) + (e.editable ? '<div>' + (e.recovery ? '' : simButton('move','Перенести',e.id) + ' ') +
+            simButton('cancel','Отменить тест',e.id) + '</div>' : '') + '</li>';
+      }
+      var attention = function (e) { return !edit && (e.id === draft.focusId || e.recovery); };
+      var focus = sim.entries.filter(attention).map(renderRow).join('');
+      var important = els.drawer.querySelector('[data-sim-focus]');
+      if (draft.focus !== focus || important.innerHTML === '') {
+        important.innerHTML = focus ? '<ol class="phab-sch-journal" aria-live="polite">' + focus + '</ol>' : '';
+        draft.focus = focus;
+      }
+      var rows = sim.entries.slice().reverse().filter(function(e){return !attention(e);}).map(renderRow).join('');
+      var log = sim.journal.map(function (r) {
+        return '<li>' + deskTime(r.at) + ' · ' + simNames[r.source] + ' → ' + simNames[r.target] + ' · ' + simLabels[r.action] + '</li>';
+      }).join('');
+      var html = '<p class="phab-sch-subtitle">' + (sim.ready ? 'Сверено в ' + deskTime(sim.checkedAt) + ' МСК' :
+        'Свежей сверки нет. Ниже последние сохранённые результаты.') + '</p><ol class="phab-sch-journal">' +
+        (sim.total > sim.entries.length ? '<li>Показано ' + sim.entries.length + ' из ' + Number(sim.total) + '</li>' : '') +
+        (rows || (focus ? '' : '<li>Записей за день пока нет.</li>')) + '</ol>' +
+        (log ? '<details><summary>Журнал имитации</summary><ol class="phab-sch-journal">' + log + '</ol></details>' : '');
+      if (draft.list !== html) { list.innerHTML = html; draft.list = html; }
+    }
+
+    async function runSimulation(form, cancel, retry) {
+      var draft = state.drawer;
+      if (!state.simulation || !draft || draft.kind !== 'simulation' || state.saving) return;
+      var row = cancel || draft.edit;
+      var fields = new FormData(form);
+      var body = {stationId:'Zavidovo',date:state.date,source:row ? row.source : fields.get('source'),
+        action:retry ? 'RETRY' : cancel ? 'CANCEL' : row ? 'MOVE' : 'CREATE'};
+      if (!retry && fields.get('fault')) body.fault = fields.get('fault');
+      if (row) { body.id = row.id; body.revision = row.revision; }
+      if (!cancel) {
+        if (draft.edit) body.date = fields.get('date');
+        body.courtId = fields.get('courtId');
+        body.startMinute = Number(fields.get('startMinute'));
+        body.durationMinutes = Number(fields.get('durationMinutes'));
+      }
+      var signature = JSON.stringify(body);
+      if (signature !== draft.signature) { draft.signature = signature; draft.key = randomKey(); }
+      var message = form.querySelector('[data-sim-status]');
+      state.saving = true;
+      message.textContent = retry ? 'Повторно сверяем…' : cancel ? 'Снимаем тестовые блокировки…' : 'Сверяем с Viva…';
+      var controls = els.drawer.querySelectorAll('button,select');
+      controls.forEach(function (b) { b.disabled = true; });
+      try {
+        var res = await apiRequest('/admin/scheduling/holds/simulation',
+          {method:'POST',body:body,idempotencyKey:draft.key,signal:AbortSignal.timeout(15000)});
+        if (state.drawer !== draft) return;
+        if (res.mode !== 'SIMULATION' || !simLabels[res.status]) throw new Error();
+        draft.signature = null;
+        if (form.elements.fault && !retry) form.elements.fault.value = '';
+        if (retry || draft.focusId === res.id) draft.focusId = res.id;
+        if (draft.edit && body.date !== state.date) {
+          state.date = body.date;
+          state.drawer = null;
+          showToast('Тестовая запись перенесена. Открываем выбранную дату.');
+          return;
+        }
+        if (draft.edit) { draft.edit = null; draft.rebuild = true; draft.list = null; renderSimulation(); }
+        els.drawer.querySelector('[data-sim-status]').textContent = simLabels[res.status] + ' · только тестовый реестр';
+      } catch (e) {
+        message.textContent = ({SIMULATION_NO_CHANGE:'Выберите другое время или корт.', SIMULATION_LIMIT:'Достигнут лимит тестовых операций.', SIMULATION_BUSY:'Корт уже занят или удерживается.', SIMULATION_STALE:'Время прошло или данные устарели.',
+          SIMULATION_NO_OFFER:'Viva не подтвердила доступность на весь интервал.', SIMULATION_VERSION:'Запись изменилась. Выберите её заново.',
+          SIMULATION_UNRESOLVED:'Сначала завершите синхронизацию.', SIMULATION_INVALID:'Проверьте время, длительность и направление сбоя.', SIMULATION_BUSY_READING:'Идёт сверка другого дня. Повторите через несколько секунд.'
+        })[e.code] || 'Результат не подтверждён. Проверьте журнал и повторите попытку.';
+      } finally {
+        controls.forEach(function (b) { b.disabled = false; });
+        state.saving = false;
+        if (state.drawer === draft) loadDay({silent:true});
+        else if (!state.drawer && state.date === body.date && state.stationId === 'Zavidovo') loadDay();
+      }
+    }
+
+
+    function deskPanel() {
+      if (!state.desk) return '';
+      return (state.simulation ? simButton('open','Синхронизация · тест' + (state.simulation.unresolved ? ' · требуют сверки ' + Number(state.simulation.unresolved) : '')) : '') +
+        '<button type="button" class="phab-sch-btn" data-sch-action="journal">Журнал проверок</button>' +
+        state.desk.holds.map(function (h) {
+          return '<div class="phab-sch-hold"><strong>' + deskSlot(h) + '</strong>' +
+            '<span>' + (h.mine ? 'Ваше удержание' : 'Удерживает коллега') + ' до ' + deskTime(h.expiresAt) +
+            ' МСК · только ЦУП</span>' +
+            (h.availability ? '<strong role="status">' + escapeHtml(watchText(h)) + '</strong>' :
+              holdConflict(h) ? '<strong>Появилась занятость. Сверьте расписание.</strong>' : '') +
+            (h.id && Number.isInteger(h.cardVersion) ? '<button type="button" class="phab-sch-btn is-primary" data-sch-action="open-card" data-id="' +
+              escapeHtml(h.id) + '">' + (h.cardVersion ? 'Открыть черновик' : 'Будущая бронь') + '</button>' : '') +
+            (h.id && state.desk.canHold ? '<button type="button" class="phab-sch-btn" data-sch-action="release-hold" data-id="' +
+              escapeHtml(h.id) + '">Снять удержание</button>' : '') + '</div>';
+        }).join('');
+    }
+
+    function recheckReason(code) {
+      if (code === 'LUNDA_READ') return 'не удалось прочитать расписание Лунды';
+      if (code === 'CUP_READ') return 'не удалось прочитать расписание ЦУП';
+      if (code === 'STALE') return 'данные устарели';
+      var parts = String(code || '').split('_');
+      var stage = {VIVA:'расписание Viva', CLOSURES:'технические закрытия',
+        PANORAMIC:'аренда обычных кортов', SINGLE:'аренда сингла'}[parts[0]];
+      var reason = {TIMEOUT:'истекло время ожидания', BACKOFF:'пауза после ошибок', BUSY:'идёт другая проверка',
+        NETWORK:'нет связи', INVALID:'неполный или некорректный ответ', LIMIT:'лимит запросов',
+        ACCESS:'нет доступа', SERVER:'ошибка сервера', FAILED:'сбой чтения'}[parts[1]];
+      return stage && reason ? stage + ' · ' + reason : '';
+    }
+
+    function journalPanel() {
+      var rows = state.desk.journal.map(function (r) {
+        var label = deskLabels[r.outcome] || 'Повторите сверку';
+        if (r.action === 'RECHECK') {
+          var reason = recheckReason(r.reason);
+          label = 'Автосверка · ' + label + (reason ? ' · ' + reason : '');
+        }
+        if (r.action === 'HOLD' && r.outcome !== 'HELD') label = 'Отказ · ' + label;
+        if (r.expiresAt) label += r.releasedAt ? ' · снято' :
+          r.expiresAt <= state.deskNow ? ' · срок истёк' : ' до ' + deskTime(r.expiresAt);
+        return '<li><small>' + escapeHtml(formatDateTime(r.at)) + ' · ' + (r.mine ? 'Вы' : 'Коллега') +
+          '</small><strong>' + deskSlot(r) + '</strong><span>' + label + '</span></li>';
+      }).join('');
+      return '<div class="phab-sch-drawer-head"><h2>Журнал проверок</h2>' +
+        '<button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
+        '<p class="phab-sch-subtitle">' + escapeHtml(formatDateLabel(state.date)) + ' · проверки, удержания и черновики · МСК</p>' +
+        (rows ? '<ol class="phab-sch-journal">' + rows + '</ol>' : '<p>За выбранный день проверок пока нет.</p>');
+    }
+
+    async function changeHold(button, releaseId) {
+      if (state.saving || !state.desk || !state.desk.canHold || !state.loaded || state.error) return;
+      var date = state.date;
+      var body;
+      if (!releaseId) {
+        var pick = state.holdPick;
+        if (!pick || pick.request !== state.checkToken || pick.date !== date || !reviewReady()) {
+          showToast('Повторите проверку времени', true); return;
+        }
+        body = {stationId:state.stationId, date:date, courtId:pick.courtId,
+          startMinute:pick.startMinute, durationMinutes:pick.durationMinutes};
+      }
+      var path = '/admin/scheduling/holds' + (releaseId ? '/' + encodeURIComponent(releaseId) + '/release' : '');
+      var key = randomKey();
+      var controller = new AbortController();
+      var timeout = window.setTimeout(function () { controller.abort(); }, 20000);
+      state.saving = true;
+      button.disabled = true;
+      button.textContent = releaseId ? 'Снимаем…' : 'Проверяем заново…';
+      try {
+        var response = await apiRequest(path, {method:'POST', body:body, idempotencyKey:key, signal:controller.signal});
+        var ok = response.outcome === 'HELD' || response.outcome === 'RELEASED';
+        showToast((deskLabels[response.outcome] || 'Обновите сетку') + ' · только ЦУП', !ok);
+      } catch (error) {
+        showToast(error && error.status === 429 ? 'Слишком много запросов. Повторите через минуту.' :
+          isDefinitiveFailure(error) ? 'Действие отклонено. Проверьте права и обновите сетку.' :
+          'Результат неизвестен. Проверьте журнал и удержания.',true);
+      } finally {
+        window.clearTimeout(timeout);
+        state.saving = false;
+        if (state.stationId === 'Zavidovo' && state.date === date && state.viva) {
+          state.checkToken++;
+          state.drawer = null;
+          state.panelMarkup = null;
+          state.holdPick = null;
+          state.viva.stale = true;
+          state.desk = null;
+          renderAll();
+          await loadDay({silent:true});
+          if (state.date === date && !releaseId && response && response.outcome === 'HELD' && state.simulation &&
+              state.simulation.confirmation && !state.drawer && ownedCard(response.id)) await openCard(response.id);
+        }
+      }
     }
 
     function vivaCheckForm() {
@@ -849,28 +1678,61 @@
         '<label class="phab-sch-form-field is-full">Корт<select data-sch-field="courtId">' + courtOptions(draft.courtId) + '</select></label>' +
         '<label class="phab-sch-form-field">Начало<select data-sch-field="startMinute">' + times + '</select></label>' +
         '<label class="phab-sch-form-field">Длительность<select data-sch-field="durationMinutes">' +
-        durationOptions(draft.minute === 1350 ? 30 : 60) + '</select></label></div>' +
-        '<button type="submit" class="phab-sch-btn is-primary" data-sch-submit>Сверить с Viva</button>' +
+        durationOptions(draft.duration || (draft.minute === 1350 ? 30 : 60)) + '</select></label></div>' +
+        '<button type="submit" class="phab-sch-btn is-primary" data-sch-submit>' +
+        (state.lunda ? 'Сверить с Viva и Лундой' : 'Сверить с Viva') + '</button>' +
         '<p class="phab-sch-viva-note" role="status" data-check-result></p></form>' +
-        '<p class="phab-sch-viva-note">Проверка не резервирует корт. Бронь и оплату подтверждайте в Viva.</p>';
+        '<p class="phab-sch-viva-note">Проверка не резервирует корт. ' +
+        (state.lunda ? 'Брони в ЦУП, Viva и Лунде не создаются.' : state.reviewIssues ?
+          'Лунда не подключена. Проверьте её расписание отдельно.' : 'Бронь и оплату подтверждайте в Viva.') + '</p>';
     }
 
     async function checkViva(form) {
       var fields = readFormValues(form);
       if (!state.viva || !state.loaded || !form.isConnected) return;
+      if (form.querySelector('[data-sch-submit]').disabled) return;
       var params = new URLSearchParams(Object.assign({ date: state.date, stationId: state.stationId }, fields));
       var request = ++state.checkToken;
       var result = form.querySelector('[data-check-result]');
       var submit = form.querySelector('[data-sch-submit]');
+      state.holdPick = null;
       result.className = 'phab-sch-viva-note';
       result.textContent = 'Сверяем расписания…';
       submit.disabled = true;
       try {
         var reply = await apiRequest('/admin/scheduling/check?' + params.toString(), { method: 'GET' });
         if (state.checkToken !== request || !form.isConnected) return;
+        if (state.reviewIssues) {
+          var wasOffered = state.viva.reviewStarts.some(function (s) {
+            return s.courtId === fields.courtId && s.startMinute === Number(fields.startMinute) &&
+              s.durationMinutes >= Number(fields.durationMinutes);
+          });
+          var age = Math.abs(Date.now() - Date.parse(reply.checkedAt || ''));
+          var expired = !Number.isFinite(age) || age > 60000;
+          var wrongCoverage = reply.lundaCoverage !== (state.lunda ? 'OBSERVED' : 'NOT_CONNECTED');
+          if (reply.concurrentCheck && reply.status !== 'BUSY') {
+            result.classList.add('is-error');
+            result.textContent = 'Это время проверяют одновременно. Корт не удерживается. Повторите сверку.';
+            return;
+          }
+          if ((wasOffered && (reply.status === 'BUSY' || reply.offered !== true)) ||
+              reply.reason === 'UNAVAILABLE' || (reply.offered && (expired || wrongCoverage))) {
+            state.viva.stale = true;
+            renderGrid();
+            updateStatusLine();
+          }
+          if (reply.status !== 'BUSY' && (reply.status !== 'UNVERIFIED' || reply.reserved !== false ||
+              (reply.offered && (expired || wrongCoverage || reply.reason !== 'REVIEW' || (reply.sources || []).length)))) {
+            result.textContent = 'Ответ изменился или устарел. Повторите сверку.';
+            return;
+          }
+        }
         if (reply.status === 'BUSY') {
           result.classList.add('is-error');
-          result.textContent = reply.closed ? 'Техническое закрытие · Viva. Аренда недоступна.' : 'Время занято · ' + reply.sources.map(function (s) { return s === 'CUP' ? 'ЦУП' : 'Viva'; }).join(' и ');
+          var sources = reply.sources.map(function (s) { return s === 'LUNDA' ? 'Лунда' : s === 'CUP' ? 'ЦУП' : 'Viva'; }).join(' и ');
+          result.textContent = reply.held ? 'Время уже удерживается в ЦУП. Обновите сетку.' : !reply.closed ? 'Время занято · ' + sources :
+            sources === 'Viva' ? 'Техническое закрытие · Viva. Аренда недоступна.' :
+              'Время занято · ' + sources + '. Есть техническое закрытие.';
         } else if (reply.status === 'NO_OVERLAP' && reply.reserved === false && reply.checkedAt) {
           result.textContent = 'Пересечений в сетке нет · ' + formatDateTime(reply.checkedAt) + '. Корт не забронирован.';
           window.setTimeout(function () {
@@ -879,9 +1741,18 @@
         } else if (reply.status === 'UNVERIFIED' && reply.reason === 'NOT_OFFERED') {
           result.textContent = 'Viva не предлагает аренду на этот интервал. Выберите другое время.';
         } else if (reply.status === 'UNVERIFIED' && reply.reason === 'UNAVAILABLE') {
-          result.textContent = 'Доступность не подтверждена. Проверьте расписание в Viva.';
+          result.textContent = state.lunda ? 'Доступность не подтверждена. Проверьте Viva и Лунду.' :
+            'Доступность не подтверждена. Проверьте расписание в Viva.';
         } else if (reply.status === 'UNVERIFIED' && reply.offered === true && reply.reserved === false && reply.checkedAt) {
-          result.textContent = 'Viva предлагает аренду на весь интервал. Корт не забронирован.';
+          result.textContent = state.lunda ? 'Viva предлагает аренду. Пересечений с Лундой и ЦУП нет. Корт не забронирован.' :
+            state.reviewIssues ? 'Viva предлагает аренду на весь интервал. Лунда не проверена. Корт не забронирован.' :
+              'Viva предлагает аренду на весь интервал. Корт не забронирован.';
+          if (state.desk && state.desk.canHold && reviewReady() && [60,90,120].indexOf(Number(fields.durationMinutes)) >= 0) {
+            state.holdPick = {request:request,date:state.date,courtId:fields.courtId,
+              startMinute:Number(fields.startMinute),durationMinutes:Number(fields.durationMinutes)};
+            result.insertAdjacentHTML('beforeend','<br><button type="button" class="phab-sch-btn is-primary" data-sch-action="hold">' +
+              'Удержать в ЦУП до 5 минут</button><br>Только для коллег в ЦУП. В Viva корт остаётся доступен.');
+          }
           window.setTimeout(function () {
             if (request === state.checkToken && form.isConnected) result.textContent = 'Обновите проверку перед записью.';
           }, 15000);
@@ -890,14 +1761,32 @@
         } else throw new Error('unverified');
       } catch (error) {
         if (state.checkToken !== request || !form.isConnected) return;
+        if (state.reviewIssues && (!error || error.status !== 400)) {
+          state.viva.stale = true;
+          renderGrid();
+          updateStatusLine();
+        }
         result.classList.add('is-error');
-        result.textContent = error && error.status === 400 ? 'Выберите интервал с 11:00 до 23:00.' : 'Проверка не завершена. Уточните занятость в Viva.';
+        result.textContent = error && error.status === 429 ? 'Слишком много запросов. Повторите через минуту.' :
+          error && error.status === 400 ? 'Выберите интервал с 11:00 до 23:00.' :
+          state.lunda ? 'Проверка не завершена. Уточните занятость в Viva и Лунде.' : 'Проверка не завершена. Уточните занятость в Viva.';
       } finally {
         if (form.isConnected) submit.disabled = false;
       }
     }
 
     function renderDrawer() {
+      if (state.drawer) state.panelMarkup = null;
+      if (state.drawer && state.drawer.kind === 'card') {
+        paintCardStatus();
+        return;
+      }
+      if (state.simulation && state.drawer && state.drawer.kind === 'simulation') { renderSimulation(); return; }
+      if (state.desk && state.drawer && state.drawer.kind === 'journal') {
+        var journal = journalPanel();
+        if (els.drawer.innerHTML !== journal) els.drawer.innerHTML = journal;
+        return;
+      }
       if (state.viva && state.drawer && state.drawer.kind === 'check') {
         vivaCheckForm();
         return;
@@ -1016,10 +1905,10 @@
           return;
         }
         if (item.source === 'LUNDA') {
-          els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><h2>Занято в Лунде</h2>' +
+          els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><h2>' + escapeHtml(item.title) + '</h2>' +
             '<button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
             '<p>' + escapeHtml(resourceName(item.courtId) + ' · ' + formatRange(item.startMinute, item.durationMinutes)) +
-            '</p><p>Только просмотр. Управление этой бронью доступно в Лунде.</p>';
+            '</p>' + (item.issue ? '<p class="phab-sch-viva-note is-error">' + escapeHtml(item.issue) + '</p>' : '') + '<p>Только просмотр. Управление этой бронью доступно в Лунде.</p>';
           return;
         }
         var ready = !item.lundaSync || (state.lunda && item.lundaSync === 'SYNCED');
@@ -1034,7 +1923,7 @@
           ['Оплата', paymentLabel(item.paymentStatus)],
           ['Версия', 'v' + item.version]
         ];
-        if (state.lunda || item.lundaSync) rows.push(['Синхронизация', lundaLabel(item)]);
+        if ((state.lunda && !state.viva) || item.lundaSync) rows.push(['Синхронизация', lundaLabel(item)]);
         if (state.lunda && !item.lundaSync && canWrite) {
           rows.push(['При сохранении', 'ЦУП запросит блокировку в Лунде']);
         }
@@ -1087,6 +1976,14 @@
             '<div class="phab-sch-detail"><span>Доступ</span><strong>' + (state.viva ? 'Записями Завидово управляет Viva.' : state.lunda ? 'Изменение недоступно. Проверьте режим и статус Лунды.' : 'Нет прав на изменение расписания') + '</strong></div></div>' : '');
         return;
       }
+      if (state.reviewIssues) {
+        var next = deskPanel() + (state.mode === 'attention' ? reviewQueue() : windowPanel());
+        if (state.panelMarkup !== next || !els.drawer.firstChild) {
+          state.panelMarkup = next;
+          els.drawer.innerHTML = next;
+        }
+        return;
+      }
       var warnings = vivaWarnings().map(function (message) {
         return '<p class="phab-sch-viva-note is-error" role="alert">' + escapeHtml(message) + '</p>';
       }).join('');
@@ -1106,15 +2003,20 @@
         return;
       }
       if (state.viva) {
+        var conflicts = state.viva.conflicts.concat(state.lunda && state.lunda.intersections || []);
         els.drawer.innerHTML = '<div><p class="phab-sch-kicker">ЗАВИДОВО · 11:00–23:00 МСК</p><h2>Сверка расписания</h2></div>' +
+          (state.lunda && state.lunda.available && !state.error ? '<p class="phab-sch-viva-note">Лунда · только просмотр. Фиолетовым отмечена занятость в Лунде. Интервалов за день — ' +
+            state.lunda.busy.length + '.</p>' : '') +
           warnings + offerList() + '<p class="phab-sch-viva-note">Зелёные карточки показывают занятия, серые — технические закрытия Viva.</p>' +
           (state.viva.closuresVerified ? '<p class="phab-sch-viva-note">Голубой фон означает предложение аренды на 30 минут, жёлтый — нет предложения. Штриховка означает, что время не проверено. Для более долгой аренды проверьте весь интервал.</p>' : '') +
           (!state.viva.available || state.error ? '<p role="alert" class="phab-sch-viva-note is-error">Нет полной сетки Viva. Пустые интервалы могут быть заняты.</p>' :
-            '<div class="phab-sch-card"><h3>Пересечения · ' + state.viva.conflicts.length + '</h3>' +
-            (state.viva.conflicts.map(function (part) {
+            '<div class="phab-sch-card"><h3>Пересечения · ' + conflicts.length + '</h3>' +
+            (conflicts.map(function (part) {
+              var label = part.source ? (part.source === 'CUP' ? 'ЦУП и Лунда' : 'Viva и Лунда') :
+                (part.sources[0] === 'CUP' ? 'ЦУП и Viva' : 'две записи Viva');
               return '<p class="phab-sch-viva-note is-error">' + escapeHtml(resourceName(part.courtId) + ' · ' +
-                formatRange(part.startMinute, part.durationMinutes) + (part.sources[0] === 'CUP' ? ' · ЦУП и Viva' : ' · две записи Viva')) + '</p>';
-            }).join('') || '<span class="phab-sch-viva-note">Пересечений нет</span>') + '</div>') +
+                formatRange(part.startMinute, part.durationMinutes) + ' · ' + label) + '</p>';
+            }).join('') || (state.lunda && !state.lunda.available ? 'Сверка неполная' : '<span class="phab-sch-viva-note">Пересечений нет</span>')) + '</div>') +
           (state.viva.coverage === 'published' ? '<p class="phab-sch-viva-note is-error">Только публичные занятия Viva. Аренды и закрытия могут отсутствовать.</p>' :
             state.viva.mode === 'review' ? '<p class="phab-sch-viva-note">Режим сверки. Пустое время не подтверждает доступность корта.</p>' : '') +
           (state.viva.upcomingDays.length ? '<div class="phab-sch-card"><h3>Сверить записи ЦУП</h3><div class="phab-sch-actions">' +
@@ -1153,6 +2055,16 @@
       if (state.loaded && (state.displayDate !== state.date || state.displayStation !== state.stationId)) {
         state.checkToken++;
         state.loaded = false;
+        if (state.displayStation !== state.stationId) {
+          state.hiddenCourts.clear(); state.source = 'all'; state.mode = 'normal';
+        }
+        state.simulation = state.desk = state.holdPick = null;
+        state.reviewIssues = null;
+        state.panelMarkup = null;
+        root.classList.remove('is-review');
+        clearDrag();
+        els.source.hidden = els.tools.hidden = els.zoom.hidden = true;
+        els.find.disabled = true;
         state.occurrences = [];
         state.summary = null;
         state.viva = null;
@@ -1172,7 +2084,7 @@
       var loadToken = ++state.loadToken;
       var requestedDate = state.date;
       var requestedStation = state.stationId;
-      if (!opts.silent) state.error = '';
+      if (!opts.silent && !state.loaded) state.error = '';
       renderStatusOnly();
       try {
         var params = new URLSearchParams();
@@ -1192,6 +2104,24 @@
         state.resources = Array.isArray(data.resources) ? data.resources : [];
         state.occurrences = Array.isArray(data.occurrences) ? data.occurrences : [];
         state.viva = data.viva || null;
+        state.reviewIssues = state.viva && state.viva.mode === 'review' && state.viva.coverage === 'admin' &&
+          Array.isArray(data.reviewIssues) ? data.reviewIssues : null;
+        state.desk = state.reviewIssues && (!data.lunda || data.lunda.mode === 'observe') &&
+          data.stationId === 'Zavidovo' ? data.desk || null : null;
+        state.simulation = state.desk && data.simulation && data.simulation.mode === 'SIMULATION' ? data.simulation : null;
+        if (!state.simulation && state.drawer && state.drawer.kind === 'simulation') state.drawer = null;
+        state.deskNow = Date.parse(data.serverTime);
+        state.deskReceived = Date.now();
+        window.clearTimeout(state.expiryTimer);
+        if (state.desk && state.desk.holds.length && Number.isFinite(state.deskNow)) {
+          var earliest = Math.min.apply(null, state.desk.holds.map(function (h) { return h.expiresAt; }));
+          state.expiryTimer = window.setTimeout(function () {
+            if (state.desk && !state.saving && isVisible() && document.visibilityState !== 'hidden') loadDay({silent:true});
+          }, Math.max(1000, earliest - state.deskNow + 100));
+        }
+        if (!state.desk && state.drawer && state.drawer.kind === 'journal') state.drawer = null;
+        if (!state.reviewIssues) { state.panelMarkup = null; state.source = 'all'; state.hiddenCourts.clear(); }
+        if (!data.lunda && state.source === 'LUNDA') state.source = 'all';
         if (state.viva) {
           state.occurrences.forEach(function (item) {
             if (!item.vivaOverlap) return;
@@ -1216,7 +2146,8 @@
         }
         if (state.drawer && state.drawer.kind === 'check' && state.viva && state.viva.available) {
           var hint = els.drawer.querySelector('[data-check-result]');
-          if (hint && hint.textContent && !els.drawer.querySelector('[data-sch-submit]').disabled) {
+          if (hint && hint.textContent) {
+            state.checkToken++;
             hint.textContent = 'Сетка обновилась. Повторите проверку.';
           }
         }
@@ -1227,12 +2158,27 @@
         state.lunda = data.lunda || null;
         if (state.lunda) {
           state.lunda.busy.forEach(function (b) {
+            var paired = false;
+            if (state.viva) state.occurrences.forEach(function (item) {
+              if (item.source === 'LUNDA' || item.courtId !== b.courtId ||
+                  item.startMinute >= b.startMinute + b.durationMinutes || b.startMinute >= item.startMinute + item.durationMinutes) return;
+              item.paired = paired = true;
+              item.issue = 'Пересечение с Лундой' + (item.issue ? ' · ' + item.issue : '');
+            });
             state.occurrences.push(Object.assign({}, b, {
               id: 'busy-' + data.stationId + '-' + data.date + '-' + b.courtId + '-' + b.startMinute, date: data.date, source: 'LUNDA',
-              type: 'TECHNICAL_CLOSURE', title: 'Занято в Лунде'
+              type: b.technical || !state.viva ? 'TECHNICAL_CLOSURE' : 'COURT_RENTAL',
+              title: !state.viva ? 'Занято в Лунде' : b.technical ? 'Лунда · Техническое закрытие' : 'Лунда · Бронь',
+              paired: paired, issue: paired ? 'Пересечение с другой записью' : null
             }));
           });
         }
+        if (state.reviewIssues) state.occurrences.forEach(function (item) {
+          item.reviewFlag = state.reviewIssues.some(function (issue) {
+            return issue.courtId === item.courtId && issue.startMinute < item.startMinute + item.durationMinutes &&
+              item.startMinute < issue.startMinute + issue.durationMinutes;
+          });
+        });
         state.summary = data.summary || null;
         state.workday = data.workday || state.workday;
         if (state.viva && state.workday) {
@@ -1265,6 +2211,7 @@
           state.reloadQueued = true;
           return;
         }
+        state.simulation = state.desk = state.holdPick = null;
         state.error = error && error.message ? error.message : 'Ошибка загрузки расписания';
         renderStatusOnly();
         if (state.viva) {
@@ -1632,10 +2579,162 @@
       els.gridScroll.scrollTop = Math.max(0, top - state.hourHeight);
     }
 
+    // Mouse drag is optional. Taps and keyboard users can enter the same range in the form.
+    var drag;
+    function dragMinute(event) {
+      var minute = state.workday.startMinute + (event.clientY - drag.top) * 60 / state.hourHeight;
+      return Math.max(660, Math.min(1350, Math.floor(minute / 30) * 30));
+    }
+    function clearDrag() {
+      if (drag && drag.band) drag.band.remove();
+      drag = null;
+    }
+    root.addEventListener('pointerdown', function (event) {
+      if (!state.reviewIssues || event.pointerType !== 'mouse' || event.button !== 0 ||
+          event.target.closest('button') || state.mode !== 'normal') return;
+      var col = event.target.closest('.phab-sch-col');
+      if (!col) return;
+      var top = col.getBoundingClientRect().top;
+      var raw = state.workday.startMinute + (event.clientY - top) * 60 / state.hourHeight;
+      if (raw < 660 || raw >= 1380) return;
+      drag = { top:top, col:col, pointer:event.pointerId, start:Math.floor(raw/30)*30 };
+      col.setPointerCapture(event.pointerId);
+    });
+    root.addEventListener('pointermove', function (event) {
+      if (!drag || drag.pointer !== event.pointerId) return;
+      var minute = dragMinute(event);
+      if (minute === drag.start && !drag.band) return;
+      if (!drag.band) {
+        drag.band = document.createElement('span');
+        drag.band.className = 'phab-sch-selection';
+        drag.col.appendChild(drag.band);
+      }
+      var from = Math.min(drag.start, minute);
+      var length = Math.abs(minute - drag.start) + 30;
+      drag.band.style.top = (from - state.workday.startMinute) * state.hourHeight / 60 + 'px';
+      drag.band.style.height = length * state.hourHeight / 60 + 'px';
+      drag.band.style.borderColor = length > 480 ? '#a31f28' : '';
+    });
+    root.addEventListener('pointercancel', clearDrag);
+    root.addEventListener('lostpointercapture', clearDrag);
+    root.addEventListener('pointerup', function (event) {
+      if (!drag || event.pointerId !== drag.pointer) return;
+      var slot = {courtId:drag.col.getAttribute('data-court-id'),startMinute:Math.min(drag.start,dragMinute(event)),
+        durationMinutes:Math.abs(drag.start - dragMinute(event)) + 30};
+      var moved = !!drag.band;
+      clearDrag();
+      if (!moved) return;
+      if (slot.durationMinutes > 480) { showToast('Выберите не более 8 часов', true); renderGrid(); return; }
+      openVivaCheck(slot.courtId,slot.startMinute,slot.durationMinutes);
+    });
+    document.addEventListener('fullscreenchange', function () {
+      els.zoom.textContent = document.fullscreenElement === section ? 'Свернуть' : 'На весь экран';
+    });
+
+
     root.addEventListener('click', function (event) {
       var target = event.target && event.target.closest ? event.target.closest('[data-sch-action]') : null;
       if (target) {
         var action = target.getAttribute('data-sch-action');
+        if (state.reviewIssues) {
+          if (action === 'open-card') { openCard(target.getAttribute('data-id')); return; }
+          if ((action === 'reuse-customer' || action === 'reuse-coach') && state.drawer && state.drawer.kind === 'card') {
+            var suggestion = state.drawer.data.suggestion;
+            var elements = target.form.elements;
+            if (action === 'reuse-customer') {
+              elements.customer.value = suggestion.customer;
+              elements.phone.value = suggestion.phone;
+            } else elements.coach.value = suggestion.coach;
+            target.form.querySelector('[data-card-message]').textContent = 'Есть несохранённые изменения';
+            return;
+          }
+          if (state.simulation && ['sim-open','sim-move','sim-cancel','sim-reset','sim-retry'].indexOf(action) >= 0) {
+            var simRow = state.simulation.entries.find(function (e) { return (action === 'sim-retry' ? e.recovery && e.recovery.canRetry : e.editable) && e.id === target.getAttribute('data-id'); });
+            if (state.saving || (!simRow && (action === 'sim-retry' || action === 'sim-cancel' || action === 'sim-move'))) return;
+            if (action === 'sim-retry' || action === 'sim-cancel') {
+              runSimulation(els.drawer.querySelector('[data-sch-form="simulation"]'),simRow,action === 'sim-retry'); return;
+            }
+            state.drawer = {kind:'simulation', edit:simRow, rebuild:true};
+            renderGrid();
+            renderDrawer();
+            els.drawer.scrollTop = 0;
+            els.drawer.querySelector('select').focus();
+            return;
+          }
+          if (action === 'journal' && state.desk) {
+            state.drawer = {kind:'journal'};
+            renderDrawer();
+            els.drawer.scrollTop = 0;
+            els.drawer.querySelector('button').focus();
+            loadDay({silent:true});
+            return;
+          }
+          if (action === 'hold' || action === 'release-hold') {
+            changeHold(target,target.getAttribute('data-id')); return;
+          }
+          var value = target.getAttribute('data-value');
+          if (action === 'review-date' || action === 'week-back' || action === 'week-next') {
+            state.date = value || addDays(state.date, action === 'week-back' ? -7 : 7);
+            state.drawer = null; state.selectedId = null; state.history = null;
+            loadDay(); return;
+          }
+          if (action === 'filters') {
+            target.setAttribute('aria-expanded', String(root.classList.toggle('filters-open')));
+            return;
+          }
+          if (action === 'zoom') {
+            var zoom = document.fullscreenElement === section ? document.exitFullscreen() : section.requestFullscreen();
+            zoom.catch(function () { showToast('Полный экран недоступен', true); });
+            return;
+          }
+          if (action === 'court') {
+            if (!value) state.hiddenCourts.clear();
+            else if (state.hiddenCourts.has(value)) state.hiddenCourts.delete(value);
+            else if (shownCourts().length > 1) state.hiddenCourts.add(value);
+            else { showToast('Оставьте хотя бы один корт', true); return; }
+            state.selectedId = null; state.drawer = null;
+            renderAll(); return;
+          }
+          if (action === 'minutes') {
+            state.windowMinutes = Number(value);
+            renderDrawer();
+            els.drawer.querySelector('[aria-pressed="true"]').focus({preventScroll:true});
+            return;
+          }
+          if (action === 'find-slot' || action === 'issues') {
+            state.mode = action === 'issues' ? 'attention' : 'normal';
+            state.drawer = null; state.selectedId = null;
+            renderAll();
+            els.drawer.scrollTop = 0;
+            els.drawer.querySelector('button').focus();
+            return;
+          }
+          if (action === 'candidate') {
+            var slot = reviewWindows().find(function (s) {
+              return s.courtId === target.getAttribute('data-court-id') && s.startMinute === Number(target.getAttribute('data-start'));
+            });
+            if (!slot) { renderDrawer(); showToast('Список изменился. Обновите сетку', true); return; }
+            revealInterval({courtId:slot.courtId, startMinute:slot.startMinute, durationMinutes:state.windowMinutes});
+            return;
+          }
+          if (action === 'case') {
+            var issue = state.reviewIssues[Number(target.getAttribute('data-index'))];
+            if (!issue) return;
+            if (issue.kind === 'hold' && state.desk) {
+              var selectedHold = state.desk.holds.find(function (h) {
+                return h.courtId === issue.courtId && h.startMinute === issue.startMinute;
+              });
+              if (selectedHold && selectedHold.id) openCard(selectedHold.id);
+              else { state.mode = 'normal'; state.drawer = null; renderAll(); els.drawer.scrollTop = 0; }
+              return;
+            }
+            if (issue.eventId) { openEvent(issue.eventId); return; }
+            if (canRecheck(issue)) revealInterval(issue);
+            else loadDay();
+            return;
+          }
+        }
+
         if (action === 'prev-day') { state.date = addDays(state.date, -1); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); return; }
         if (action === 'next-day') { state.date = addDays(state.date, 1); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); return; }
         if (action === 'today') { state.date = todayMoscow(); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); return; }
@@ -1653,6 +2752,10 @@
           state.history = null;
           state.drawer = null;
           renderAll();
+          if (state.reviewIssues) {
+            els.drawer.scrollTop = 0;
+            if (state.mode === 'attention' && window.innerWidth <= 1080) els.drawer.scrollIntoView({block:'start'});
+          }
           return;
         }
         if (action === 'check' || (state.viva && action === 'create')) { openVivaCheck(); return; }
@@ -1706,6 +2809,11 @@
       if (!target) return;
       if (target === els.stationSelect) { state.stationId = String(target.value || ''); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); return; }
       if (target === els.dateInput) { if (target.value) { state.date = String(target.value); state.drawer = null; state.selectedId = null; state.history = null; loadDay(); } return; }
+      if (target === els.source) { state.source = target.value; renderGrid(); return; }
+      if (target.hasAttribute('data-sch-after')) {
+        state.afterMinute = Number(target.value); renderDrawer();
+        els.drawer.querySelector('[data-sch-after]').focus({preventScroll:true}); return;
+      }
       if (target === els.filterSelect) { state.filter = String(target.value || 'all'); renderGrid(); renderEmptyState(); return; }
       if (target === els.scaleSelect) { state.hourHeight = Number(target.value) || 72; renderGrid(); return; }
       var field = target.getAttribute && target.getAttribute('data-sch-field');
@@ -1726,6 +2834,9 @@
 
     root.addEventListener('input', function (event) {
       var target = event.target;
+      if (target.form && target.form.getAttribute('data-sch-form') === 'card') {
+        target.form.querySelector('[data-card-message]').textContent = 'Есть несохранённые изменения';
+      }
       if (target === els.searchInput) {
         state.search = String(target.value || '').trim();
         renderGrid();
@@ -1739,6 +2850,8 @@
       event.preventDefault();
       var kind = form.getAttribute('data-sch-form');
       var id = form.getAttribute('data-sch-id') || '';
+      if (kind === 'simulation') { runSimulation(form); return; }
+      if (kind === 'card') { saveCard(form, event.submitter && event.submitter.hasAttribute('data-card-confirm')); return; }
       if (kind === 'check') { checkViva(form); return; }
       if (state.viva) return;
       if (kind === 'create') { submitCreate(form); return; }
@@ -1760,6 +2873,10 @@
 
     function setActive(active) {
       state.active = active;
+      if (!active && state.drawer && state.drawer.kind === 'card') {
+        state.drawer = null;
+        els.drawer.innerHTML = '';
+      }
       if (active && !state.loaded && !state.loading) {
         loadDay();
       } else if (active && state.loaded) {
@@ -1778,9 +2895,12 @@
         state.observer.observe(section, { attributes: true, attributeFilter: ['class', 'style'] });
       }
       sync();
+      window.setInterval(function () {
+        if (state.drawer && state.drawer.kind === 'card') paintCardStatus();
+      }, 1000);
       state.pollTimer = window.setInterval(function () {
         if (!isVisible() || document.visibilityState === 'hidden') return;
-        if (state.loading || state.saving) return;
+        if (state.loading || state.saving || (state.drawer && state.drawer.saving)) return;
         if (state.drawer && state.drawer.kind === 'check' && els.drawer.querySelector('[data-sch-submit]:disabled')) return;
         if (state.drawer && ['create', 'edit', 'move', 'cancel'].indexOf(state.drawer.kind) >= 0) return;
         loadDay({ silent: true });
@@ -1791,7 +2911,7 @@
           if (state.viva && els.grid.classList.contains('has-verified-slots') &&
               (Date.now() - state.lastLoadedAt > 60000 || lastAvailabilityMinute !== Math.floor(Date.now() / 60000))) {
             renderGrid();
-            if (!state.drawer && state.mode !== 'attention') renderDrawer();
+            if (!state.drawer && (state.reviewIssues || state.mode !== 'attention')) renderDrawer();
           }
         }
       }, 5000);

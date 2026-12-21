@@ -25,6 +25,7 @@ import { PadlhubAdminProxyModule } from './padlhub-admin-proxy/padlhub-admin-pro
 import { SystemController } from './system/system.controller';
 import { TournamentsModule } from './tournaments/tournaments.module';
 import { TrainingRestrictionsModule } from './training-restrictions/training-restrictions.module';
+import { CustomersController } from './customers/customers.controller';
 import { UiController } from './ui/ui.controller';
 import { WebPushModule } from './web-push/web-push.module';
 import { TrafficModule } from './traffic/traffic.module';
@@ -54,7 +55,7 @@ import { TrafficModule } from './traffic/traffic.module';
     WebPushModule,
     TrafficModule
   ],
-  controllers: [SystemController, UiController],
+  controllers: [SystemController, UiController, CustomersController],
   providers: [
     RequestMetricsService,
     {
