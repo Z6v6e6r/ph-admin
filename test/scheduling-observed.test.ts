@@ -35,6 +35,7 @@ const secret='synthetic-club-only';
 const uid='provider-private';
 const cursor='2027-01-03T06:00:00.000001Z', next='2027-01-03T06:00:00.000002Z';
 let desired=cursor, more=false, affected=true, offline=false, malformed=false, cancelled=false, visible=true;
+let detailCancelled=false;
 let begin=date+'T12:00:00', placeholder=false, courtUid='foreign-0', missing=false;
 const reads:string[]=[];
 let writes=0, limited=false;
@@ -60,7 +61,7 @@ const transport:typeof fetch=async (target,init)=>{
     case '/v1/bookings/load':
       assert.equal(url.searchParams.get('uid'),uid);
       if (missing) return new Response(null,{status:404});
-      return reply({uid,status,placeholder,customer:placeholder?null:{name:'not-in-registry'},
+      return reply({uid,status:detailCancelled?'CANCELLED':status,placeholder,customer:placeholder?null:{name:'not-in-registry'},
         slots:[{courtUid:malformed?'unmapped':courtUid,begin,duration:60}]});
     default:throw Error('unexpected path');
   }
@@ -140,6 +141,13 @@ async function changes() {
     assert.equal(incoming().status,'REVIEW');
     assert.equal(incoming().copies.length,0);
     placeholder=false;begin=date+'T23:30:00';
+    // A cancellation can land between the listing and the fresh detail request.
+    detailCancelled=true;
+    const updated=await club.observedDay(date);
+    assert.equal(updated.length,1);
+    assert.equal(updated[0].cancelled,true);
+    assert.deepEqual(updated[0].slots,[]);
+    detailCancelled=false;
     const split=await club.observedDay(date);
     assert.deepEqual(split[0].slots.map(s=>[s.date,s.durationMinutes]),[[date,30],[tomorrow,30]]);
     begin=date+'T16:00:00';

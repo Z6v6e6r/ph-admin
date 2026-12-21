@@ -3,6 +3,8 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { ScheduleOccurrence } from './scheduling.types';
 
+import { lundaReference } from './lunda-reference';
+
 export type Slot = { courtUid: string; begin: string; duration: number };
 export type LundaJob = {
   binding: string;
@@ -31,10 +33,14 @@ export type Block = { technical?: boolean; courtId: string; startMinute: number;
 type Reservation = {
   uid: string;
   externalId?: string;
+  status: string;
+  placeholder?: boolean;
+  payedSum?: number;
+  updatedAt?: string;
+  displayClosure: boolean;
   technical: boolean;
   cancelled: boolean;
   slots: Slot[];
-  placeholder: boolean;
 };
 
 export class ChangeReadError extends Error {
@@ -70,14 +76,30 @@ function reservation(raw: any): Reservation {
   const cancelled = raw.status === 'CANCELLED';
   ensure(cancelled || (Array.isArray(raw.slots) && raw.slots.length));
   return {
-    uid: raw.uid,
+    uid: raw.uid, status: raw.status, placeholder: raw.placeholder,
+    payedSum: raw.payedSum, updatedAt: raw.updatedAt,
     externalId: typeof raw.externalId === 'string' ? raw.externalId : undefined,
-    placeholder: raw.placeholder === true,
-    technical: raw.placeholder === true && raw.customer == null && !raw.forSplitGame &&
-      !raw.cancellation && (raw.payedSum ?? 0) === 0 &&
+    // Only classify occupied minutes in the schedule. Never use this for ownership or writes.
+    displayClosure: raw.placeholder === true && raw.status === 'NOT_PAID' && raw.customer == null &&
+      !raw.forSplitGame && !raw.cancellation && (raw.payedSum ?? 0) === 0 &&
       [raw.payments, raw.extraServices].every(x => x == null || (Array.isArray(x) && !x.length)),
+    // Missing payment or participant fields are not evidence of an empty technical block.
+    technical: raw.placeholder === true && raw.customer === null && raw.forSplitGame === false &&
+      (cancelled || (raw.status === 'NOT_PAID' && raw.cancellation === null)) && raw.payedSum === 0 &&
+      [raw.payments, raw.extraServices].every(x => Array.isArray(x) && !x.length),
     cancelled, slots: cancelled ? [] : raw.slots.map(slot)
   };
+}
+
+// Compare the entire span of unordered slots in local wall time, including midnight.
+function sameInterval(row: { begin?: unknown; end?: unknown }, slots: Slot[]) {
+  if (!slots.length) return false;
+  const start = slots.reduce((min,s) => s.begin < min ? s.begin : min,slots[0].begin);
+  const last = slots.reduce((max,s) => Math.max(max,Date.parse(s.begin + 'Z') + s.duration * 60000),-Infinity);
+  const end = new Date(last).toISOString().slice(0,19);
+  const agrees = (value: unknown, expected: string) => value === undefined ||
+    (typeof value === 'string' && (value === expected.slice(0,16) || value.replace(/\.0+$/, '') === expected));
+  return agrees(row.begin,start) && agrees(row.end,end);
 }
 
 function matches(item: Reservation, expected?: Slot) {
@@ -201,37 +223,66 @@ export class LundaClub {
   private async fetchDay(date: string, joint?: { fresh: boolean }, cancelled?: Reservation[]): Promise<Reservation[]> {
     const deadline = Date.now() + 22000;
     await this.verifyCourts(!!joint);
-    const seen = new Set<string>();
     const day = Date.parse(date + 'T00:00:00Z');
     // Include the previous operational day for slots crossing midnight.
     const from = new Date(day - 86400000).toISOString().slice(0,19);
     const to = new Date(day + 86400000).toISOString().slice(0,19);
     const found = new Map<string, Reservation>();
+    const listed = new Set<string>();
     for (let offset = 0; offset < 1000;) {
       ensure(Date.now() < deadline);
       const query = new URLSearchParams({ dateFrom: from, dateTo: to, offset: String(offset), limit: '100' });
       const page = await this.request('bookings?' + query);
       ensure(Array.isArray(page?.items) && typeof page.hasNext === 'boolean' && page.items.length <= 100);
+      ensure(offset === 0 || page.items.length > 0);
       for (const row of page.items) {
         ensure(identifier(row?.uid) && Date.now() < deadline);
-        if (joint) {
-          ensure(!seen.has(row.uid) && ['NOT_PAID','PAID','DEPOSIT','OVERPAYMENT','CANCELLED'].includes(row.status));
-          seen.add(row.uid);
+        if (row.status === 'CANCELLED' || listed.has(row.uid)) this.details.delete(row.uid);
+        ensure(!listed.has(row.uid));
+        listed.add(row.uid);
+        if (this.station === 'Lyubertsy' && row.status === 'CANCELLED') {
+          const detail = await this.load('uid=' + row.uid);
+          ensure(detail?.cancelled && detail.uid === row.uid && typeof row.updatedAt === 'string' &&
+            row.updatedAt.endsWith('Z') && Number.isFinite(Date.parse(row.updatedAt)) && row.updatedAt === detail.updatedAt);
         }
+        if (joint) ensure(['NOT_PAID','PAID','DEPOSIT','OVERPAYMENT','CANCELLED'].includes(row.status));
         if (row.status === 'CANCELLED') {
           if (cancelled) cancelled.push(reservation(row));
           continue;
         }
-        if (found.has(row.uid)) continue;
-        if (typeof row.end === 'string' && /^\d{4}-\d\d-\d\dT/.test(row.end) && row.end.slice(0,10) < date) continue;
+        // A previous-day summary may be stale after a move. Lyubertsy must check the detail.
+        if (this.station !== 'Lyubertsy' && typeof row.end === 'string' && /^\d{4}-\d\d-\d\dT/.test(row.end) && row.end.slice(0,10) < date) continue;
+        if (this.station === 'Lyubertsy' && typeof row.end === 'string' && row.end.slice(0,10) < date) {
+          this.details.delete(row.uid);
+          ensure(typeof row.begin === 'string' && row.begin < row.end);
+        }
         const cached = joint?.fresh ? undefined : this.details.get(row.uid);
         const item = cached && cached.revision === row.updatedAt && cached.until > Date.now()
           ? cached.item : await this.load('uid=' + row.uid);
-        ensure(item && item.uid === row.uid);
-        if (item.cancelled) cancelled?.push(item);
+        // The observation feed needs the latest detail, including a cancellation after listing.
+        if (cancelled && joint?.fresh && this.mode === 'observe' && this.station === 'Zavidovo') {
+          this.details.delete(row.uid);
+          ensure(item && item.uid === row.uid);
+          if (item.cancelled) cancelled.push(item);
+          else found.set(item.uid, item);
+          continue;
+        }
+        // A list revision is not proof of the revision returned by load, even on a cache hit.
+        if (!item || item.uid !== row.uid || item.status !== row.status ||
+            (row.placeholder !== undefined && item.placeholder !== row.placeholder) ||
+            (row.payedSum !== undefined && item.payedSum !== row.payedSum) ||
+            (row.externalId !== undefined && (row.externalId ?? undefined) !== item.externalId) ||
+            (row.updatedAt !== undefined && item.updatedAt !== undefined && item.updatedAt !== row.updatedAt) ||
+            (this.station === 'Lyubertsy' && (typeof row.placeholder !== 'boolean' ||
+              typeof row.updatedAt !== 'string' || !row.updatedAt.endsWith('Z') || !Number.isFinite(Date.parse(row.updatedAt)) ||
+              row.updatedAt !== item.updatedAt ||
+              !sameInterval(row, item.slots)))) {
+          this.details.delete(row.uid);
+          throw new LundaError();
+        }
         if (!item.cancelled) {
           found.set(item.uid, item);
-          if (typeof row.updatedAt === 'string' && row.updatedAt && cached?.item !== item) {
+          if (typeof row.updatedAt === 'string' && row.updatedAt && item.updatedAt === row.updatedAt && cached?.item !== item) {
             if (this.details.size >= 500) this.details.delete(this.details.keys().next().value!);
             this.details.set(row.uid, { revision: row.updatedAt, item, until: Date.now() + 60000 });
           }
@@ -260,7 +311,7 @@ export class LundaClub {
       const date=s.begin.slice(0,10);
       const durationMinutes=Math.min(1440-startMinute,s.duration);
       // Never mirror a placeholder or someone else's ambiguous external copy.
-      const technical=item.placeholder || !!item.externalId;
+      const technical=item.placeholder === true || !!item.externalId;
       const first={courtId,date,startMinute,durationMinutes,technical};
       return durationMinutes===s.duration ? [first] : [first,{courtId,
         date:new Date(Date.parse(date)+86400000).toISOString().slice(0,10),
@@ -341,9 +392,15 @@ export class LundaClub {
     const reservations = await read;
     const busy: Block[] = [];
     const verified = new Set<string>();
+    const references = new Map<string, number>();
+    for (const r of reservations) {
+      if (r.externalId) references.set(r.externalId, (references.get(r.externalId) ?? 0) + 1);
+    }
     for (const item of reservations) {
       const own = local.find(o => o.lundaSync && o.status === 'CONFIRMED' && o.id === item.externalId);
-      if (own && item.technical && matches(item, this.target(own))) {
+      if (own && own.stationId === this.station && own.lundaSync === 'SYNCED' &&
+          references.get(own.id) === 1 && lundaReference(own) === item.uid &&
+          item.technical && matches(item, this.target(own))) {
         verified.add(own.id);
         continue;
       }
@@ -354,7 +411,7 @@ export class LundaClub {
         const minute = (Date.parse(s.begin + 'Z') - Date.parse(date + 'T00:00:00Z')) / 60000;
         const left = Math.max(start, minute);
         const right = Math.min(end, minute + s.duration);
-        if (right > left) busy.push({ courtId, startMinute: left, durationMinutes: right - left, technical: item.technical });
+        if (right > left) busy.push({ courtId, startMinute: left, durationMinutes: right - left, technical: item.displayClosure });
       }
     }
     if (joint) {
@@ -370,6 +427,8 @@ export class LundaClub {
 
   job(next: ScheduleOccurrence, previous?: ScheduleOccurrence): LundaJob {
     if (this.mode !== 'mirror' || (previous && previous.lundaSync !== 'SYNCED')) blocked();
+    // For Lyubertsy the partner contract does not yet establish atomic placeholder moves.
+    if (this.station === 'Lyubertsy' && previous && next.status !== 'CANCELLED') blocked();
     return {
       binding: this.binding, attempts: 0, due: Date.now(),
       ...(previous ? { previous: this.target(previous) } : {}),
@@ -383,12 +442,18 @@ export class LundaClub {
     const externalId = claim.id;
     const review = { state: 'REVIEW' } as const;
     if ((!job.previous && !job.target) || this.mode !== 'mirror' || claim.stationId !== this.station || job.binding !== this.binding || !identifier(externalId)) return review;
+    if (this.station === 'Lyubertsy' && job.previous && job.target && !job.sent) return review;
+    const requireCreateUid = this.station === 'Lyubertsy' && !job.previous && !!job.target;
+    let createdUid = requireCreateUid && job.sent ? claim.lundaUid : undefined;
+    // A replay without an acknowledged create identity is not proof of ownership.
+    if (requireCreateUid && (job.sent || job.verifyOnly) && !identifier(createdUid)) return review;
     const read = () => this.load('externalId=' + externalId);
-    const owned = (r: Reservation) => r.externalId === externalId && r.technical && !r.cancelled &&
-      (!job.previous || r.uid === claim.lundaUid);
-    const confirmed = (r: Reservation | null) => job.target
-      ? r && owned(r) && matches(r, job.target)
-      : r === null;
+    const owned = (r: Reservation) => r.externalId === externalId && r.technical &&
+      (!job.previous || r.uid === claim.lundaUid) && (!requireCreateUid || r.uid === createdUid);
+    // A missing lookup (including HTTP 404) cannot establish successful cancellation.
+    const confirmed = (r: Reservation | null) => r && owned(r) && (job.target
+      ? !r.cancelled && matches(r, job.target)
+      : r.cancelled);
     const success = (r: Reservation | null): Resolution => ({ state: 'SYNCED', uid: r?.uid });
     const retry = (): Resolution => job.verifyOnly || job.attempts >= 5 ? review : {
       state: 'PENDING', due: Math.max(this.pauseUntil, Date.now() + 2000 * (2 ** job.attempts))
@@ -400,7 +465,10 @@ export class LundaClub {
       if (confirmed(before)) return success(before);
       if (job.verifyOnly) return { state: claim.lundaSync === 'CONFLICT' ? 'CONFLICT' : 'REVIEW' };
       if (job.sent) return retry();
-      if (job.previous ? !before || !owned(before) || !matches(before, job.previous) : before) return review;
+      if (job.previous ? !before || before.cancelled || !owned(before) || !matches(before, job.previous) : before) return review;
+      // The public cancel command cannot atomically require an unchanged, unpaid placeholder.
+      // Keep the hold for manual verification. Previously sent operations remain readback-only.
+      if (this.station === 'Lyubertsy' && !job.target) return review;
       if (!await markSent()) return review;
       this.details.clear();
       try {
@@ -408,10 +476,19 @@ export class LundaClub {
         else if (before) await this.request('bookings/update', {
           uid: before.uid, slots: [job.target], slotsPriceAdjustment: 0
         });
-        else await this.request('bookings/create', {
-          externalId, placeholder: true, slots: [job.target], extraServices: [], payments: []
-        });
+        else {
+          const reply = await this.request('bookings/create', {
+            externalId, placeholder: true, slots: [job.target], extraServices: [], payments: []
+          });
+          if (requireCreateUid) {
+            const created = reservation(reply);
+            if (!created.technical || created.cancelled || created.externalId !== externalId ||
+                !matches(created, job.target)) return review;
+            createdUid = created.uid;
+          }
+        }
       } catch (e) {
+        if (requireCreateUid) return review;
         if (e instanceof LundaError && e.status === 409) {
           const latest = await read();
           return confirmed(latest) ? success(latest) : { state: 'CONFLICT' };
@@ -419,8 +496,10 @@ export class LundaClub {
         if (e instanceof LundaError && [400,401,403].includes(e.status)) return review;
       }
       const after = await read();
-      return confirmed(after) ? success(after) : retry();
-    } catch { return retry(); }
+      if (confirmed(after)) return success(after);
+      if (createdUid) return { ...(after ? review : retry()), uid: createdUid };
+      return retry();
+    } catch { return createdUid ? { ...retry(), uid: createdUid } : retry(); }
   }
 }
 
