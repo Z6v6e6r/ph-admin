@@ -125,6 +125,50 @@ export class ResidencyProviderSyncService {
     return this.refreshOwned(actor, dto.clientSubscriptionId);
   }
 
+  private displayReads = 0;
+
+  /** Presentation only. Never return an authority usable for checkout. */
+  async readPaidDisplay(authorization: string | undefined, clientSubscriptionId: string) {
+    if (this.displayReads >= 8) throw new ServiceUnavailableException();
+    this.displayReads++;
+    let authorized = false;
+    try {
+      const actor = await this.identity.authorizeResidencyDisplay(authorization);
+      authorized = true;
+      const { studioId } = this.readConfig();
+      const deadline = Date.now() + 8000;
+      const evidence = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline, false, true);
+      const { facts, source } = evidence;
+      if (!facts.eligible || facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+        || !facts.activeFrom || !facts.activeTo || source.subscription.isFrozen === true
+        || source.subscription.frozen === true) return { state: 'UNCONFIRMED' as const };
+
+      // An exact confirmed card payment can precede the worker. Other funding
+      // requires a matching, already bound right as well as fresh Viva evidence.
+      if (hasConfirmedResidencyCard(source.transaction)) {
+        const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
+        this.bindPurchase(snapshot, facts);
+      } else {
+        if (!hasResidencyDepositFunding(source.transaction)) return { state: 'UNCONFIRMED' as const };
+        const projected = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, clientSubscriptionId);
+        if (!await this.readBoundObservation(actor, clientSubscriptionId, projected,
+          { providerTransactionId: facts.transactionId }, { evidence, deadline })) {
+          return { state: 'UNCONFIRMED' as const };
+        }
+      }
+      const checkedAt = this.now();
+      if (Date.now() >= deadline || checkedAt.getTime() >= Date.parse(facts.activeTo)) residencyFailure('DEADLINE');
+      return { state: 'ACTIVE' as const, productId: RESIDENCY_PRODUCT_ID, clientSubscriptionId,
+        activeFrom: facts.activeFrom, activeTo: facts.activeTo, checkedAt: checkedAt.toISOString() };
+    } catch (error) {
+      if (!authorized) throw error;
+      // Neither a missing instance nor a provider error discloses another client's information.
+      throw new ServiceUnavailableException();
+    } finally {
+      this.displayReads--;
+    }
+  }
+
   /** Read an owned public residency term without activating or rewriting it. */
   async readTournamentRight(authorization: string | undefined, expected: {
     tenantId: string; clientId: string; clientSubscriptionId: string;

@@ -238,6 +238,12 @@ export class SubscriptionRuntimeContextService {
     return this.verifiedBearerIdentity(authorizationHeader, allowResidencyProfile);
   }
 
+  /** Cabinet reads are always scoped to the current LK bearer, never a body-supplied owner. */
+  async authorizeResidencyDisplay(authorizationHeader?: string): Promise<SubscriptionRuntimeIdentity> {
+    this.assertEnabled();
+    return this.verifiedBearerIdentity(authorizationHeader, true);
+  }
+
   /** Used with the tournament owner's independently verified target and actor. */
   async authorizeResidencyTournamentRead(authorizationHeader?: string): Promise<SubscriptionRuntimeIdentity> {
     this.assertEnabled();
