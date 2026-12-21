@@ -1157,13 +1157,13 @@ export class TournamentsService {
     const exerciseId = this.resolveRosterExerciseId(tournament);
     if (!exerciseId || this.resolveRosterExerciseId(hydrated) !== exerciseId) return hydrated;
     try {
-      const roster = await this.loadVivaMechanicsRoster(tournament.id, exerciseId, false);
+      const roster = await this.loadVivaMechanicsRoster(tournament, exerciseId, false);
       return { ...hydrated, mechanicsParticipants: this.toMechanicsRosterView(tournament, roster, '').participants };
     } catch {
       const last = await this.tournamentsPersistence.readVivaMechanicsRoster(tournament.id, exerciseId).catch(() => null);
       return {
         ...hydrated, mechanicsRosterStale: true,
-        ...(last ? { mechanicsParticipants: this.toMechanicsRosterView(tournament, last, '').participants } : {})
+        ...(last && this.rosterIncludesSettlements(tournament, last) ? { mechanicsParticipants: this.toMechanicsRosterView(tournament, last, '').participants } : {})
       };
     }
   }
@@ -1209,11 +1209,11 @@ export class TournamentsService {
     if (input.refresh) {
       const saved = await this.tournamentsPersistence.readVivaMechanicsRoster(tournament.id, exerciseId);
       const retryAfterMs = saved ? cooldownMs - (Date.now() - Date.parse(saved.fetchedAt)) : 0;
-      if (saved && retryAfterMs > 0) {
+      if (saved && retryAfterMs > 0 && this.rosterIncludesSettlements(tournament, saved)) {
         return { ...this.toMechanicsRosterView(tournament, saved, profileId), refreshed: false, retryAfterMs };
       }
     }
-    const roster = await this.loadVivaMechanicsRoster(tournament.id, exerciseId, input.refresh);
+    const roster = await this.loadVivaMechanicsRoster(tournament, exerciseId, input.refresh);
     if (input.refresh && !await this.tournamentsPersistence.saveVivaMechanicsRoster(
       tournament.id, [...mappingChecks, ...rosterAccessChecks], roster
     )) {
@@ -1237,21 +1237,35 @@ export class TournamentsService {
     return uuid(id) && explicitIds.every(value => value === id) ? id : null;
   }
 
+  private rosterIncludesSettlements(tournament: CustomTournament, roster: VivaTournamentMechanicsRoster): boolean {
+    const paid = this.completedFprBookings(tournament);
+    return !(tournament.participants ?? []).some(player => player.id && paid.has(player.id)
+      && player.registeredAt && player.registeredAt >= roster.fetchedAt);
+  }
+
   private async loadVivaMechanicsRoster(
-    tournamentId: string, exerciseId: string, refresh: boolean
+    tournament: CustomTournament, exerciseId: string, refresh: boolean
   ): Promise<VivaTournamentMechanicsRoster> {
+    const tournamentId = tournament.id;
     const now = Date.now();
     if (!refresh) {
       const cached = this.vivaMechanicsRosterCache.get(exerciseId);
       const saved = await this.tournamentsPersistence.readVivaMechanicsRoster(tournamentId, exerciseId);
       const freshest = cached && (!saved || cached.fetchedAt > saved.fetchedAt) ? cached : saved;
-      if (freshest && now - Date.parse(freshest.fetchedAt) < 60_000) return freshest;
+      if (freshest && now - Date.parse(freshest.fetchedAt) < 60_000
+        && this.rosterIncludesSettlements(tournament, freshest)) return freshest;
     }
     const active = this.vivaMechanicsRosterInFlight.get(exerciseId);
-    if (active) return active;
+    if (active) {
+      const current = await active;
+      if (this.rosterIncludesSettlements(tournament, current)) return current;
+      // The old request completed after the seat was confirmed. Coalesce a fresh read.
+      const newer = this.vivaMechanicsRosterInFlight.get(exerciseId);
+      if (newer) return newer;
+    }
     if (!this.vivaAdminService) throw new ServiceUnavailableException({ code: 'VIVA_ROSTER_UNAVAILABLE' });
     if (this.vivaMechanicsRosterInFlight.size >= 12) throw new ServiceUnavailableException({ code: 'VIVA_ROSTER_BUSY' });
-    const fetchedAt = new Date(now).toISOString();
+    const fetchedAt = new Date().toISOString();
     const run = this.vivaAdminService.readMechanicsParticipants(exerciseId)
       .then(participants => {
         const roster = { exerciseId, fetchedAt, participants };
@@ -1271,7 +1285,7 @@ export class TournamentsService {
     tournament: CustomTournament, roster: VivaTournamentMechanicsRoster, holds: PendingJoinPayment[]
   ): VivaTournamentMechanicsRoster {
     const pending = holds.filter(payment => payment.ownerSubscription);
-    const completedCopays = this.completedCopayBookings(tournament);
+    const completedCopays = new Map([...this.completedCopayBookings(tournament), ...this.completedFprBookings(tournament)]);
     const paidBookings = new Set(tournament.participants.flatMap(participant => {
       const bookingId = participant.paymentStatus === 'PAID' && participant.id
         ? completedCopays.get(participant.id) : undefined;
@@ -1526,8 +1540,11 @@ export class TournamentsService {
       includePast,
       forwardDays,
       date
+    }).then(response => {
+      if (this.publicDirectoryInFlight.get(cacheKey) === responsePromise) this.setCachedPublicDirectory(cacheKey, response);
+      return response;
     }).finally(() => {
-      this.publicDirectoryInFlight.delete(cacheKey);
+      if (this.publicDirectoryInFlight.get(cacheKey) === responsePromise) this.publicDirectoryInFlight.delete(cacheKey);
     });
     this.publicDirectoryInFlight.set(cacheKey, responsePromise);
     return responsePromise;
@@ -1574,7 +1591,6 @@ export class TournamentsService {
       items,
       ...this.buildPublicDirectorySnapshotMetadata()
     };
-    this.setCachedPublicDirectory(input.cacheKey, response);
     return response;
   }
 
@@ -5757,7 +5773,8 @@ export class TournamentsService {
     const customParticipants = Array.isArray(tournament.participants) ? tournament.participants : [];
     const reserved = this.getPendingJoinPayments(tournament).filter(payment =>
       payment.ownerSubscription && this.isCapacityHoldingPendingJoinPayment(payment));
-    const completedCopays = this.completedCopayBookings(tournament);
+    const paidFpr = this.completedFprBookings(tournament);
+    const completedCopays = new Map([...this.completedCopayBookings(tournament), ...paidFpr]);
     const paidCopay = customParticipants.filter(p => p.paymentStatus === 'PAID' && completedCopays.has(p.id ?? ''));
     const sourceParticipants: TournamentParticipant[] = [];
     const emittedPaid = new Set<string>();
@@ -5771,7 +5788,8 @@ export class TournamentsService {
         return Boolean(phone) && payment.phone === phone;
       })) continue;
       const settled = paidCopay.find(player => bookingId
-        ? completedCopays.get(player.id ?? '') === bookingId : this.normalizePhone(player.phone) === phone);
+        ? completedCopays.get(player.id ?? '') === bookingId
+        : !paidFpr.has(player.id ?? '') && this.normalizePhone(player.phone) === phone);
       if (!settled) sourceParticipants.push(participant);
       else if (!emittedPaid.has(settled.id ?? '')) {
         emittedPaid.add(settled.id ?? '');
@@ -5786,9 +5804,22 @@ export class TournamentsService {
     const sourceProvidesParticipantState =
       options?.sourceParticipantStateAuthoritative !== false
       && this.isLiveVivaParticipantState(sourceTournament, sourceTournamentSnapshot);
+    // A count without a roster cannot disprove a verified payment. A fresh
+    // authoritative array (including an empty one) still owns cancellations.
+    if (sourceProvidesParticipantState && !Array.isArray(sourceTournament?.participants)) {
+      for (const player of paidCopay) {
+        if (player.id && paidFpr.has(player.id) && !emittedPaid.has(player.id)
+          && !sourceParticipants.some(p => this.buildParticipantKey(p) === this.buildParticipantKey(player))) {
+          sourceParticipants.push(player);
+        }
+      }
+    }
     const participants = this.mergeTournamentParticipants(
       sourceParticipants,
-      customParticipants,
+      // Do not copy a payment to a replacement booking via the generic phone merge.
+      customParticipants.filter(player => !paidFpr.has(player.id ?? '') || !sourceParticipants.some(source =>
+        this.buildParticipantKey(player) === this.buildParticipantKey(source)
+        && paidFpr.get(player.id ?? '') !== source.vivaBookingId)),
       {
         includeCustomOnly: !sourceProvidesParticipantState
       }
@@ -8763,6 +8794,20 @@ export class TournamentsService {
     return participants;
   }
 
+  private completedFprBookings(tournament: CustomTournament): Map<string, string> {
+    const rows = this.toRecord(this.toRecord(tournament.details)?.booking)?.pendingJoinPayments;
+    const result = new Map<string, string>();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row?.state === 'OWNER_COMPLETED' && row.ownerCommand?.kind === 'FPR_V5'
+        && typeof row.providerTransactionId === 'string' && row.providerTransactionId
+        && typeof row.providerBookingId === 'string' && row.providerBookingId
+        && row.providerBookingId === row.fprBookingId && !row.fprRebooking) {
+        result.set(`owner:${row.transactionId}`, row.providerBookingId);
+      }
+    }
+    return result;
+  }
+
   private completedCopayBookings(tournament: CustomTournament): Map<string, string> {
     const rows = this.toRecord(this.toRecord(tournament.details)?.booking)?.pendingJoinPayments;
     const result = new Map<string, string>();
@@ -9391,6 +9436,12 @@ export class TournamentsService {
       payload,
       expiresAt: Date.now() + this.publicDirectoryCacheTtlMs
     });
+  }
+
+  invalidatePaidTournamentRoster(exerciseId: string): void {
+    this.vivaMechanicsRosterCache.delete(exerciseId);
+    this.publicDirectoryInFlight.clear();
+    this.invalidatePublicDirectoryCache();
   }
 
   private invalidatePublicDirectoryCache(): void {

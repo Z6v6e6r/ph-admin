@@ -993,6 +993,46 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     ], { readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 3500 }).toArray();
   }
 
+  /** Convert one existing hold to a seat atomically. No interim invoice ACK:
+   * this is a paid Viva booking, not a receipt for an LK payment command. */
+  async completeFprPaidBooking(id: string, operation: Record<string, any>, transactionId: string,
+    mappingChecks: Document[]): Promise<boolean> {
+    const { transactionId: ownerId, fprBookingId: bookingId, phone, ownerCommand } = operation;
+    if (ownerCommand?.kind !== 'FPR_V5' || !Number.isSafeInteger(ownerCommand.fprStartsAt)
+      || !mappingChecks.length || ![ownerId, bookingId, phone, transactionId, operation.fprPaymentAttemptedAt]
+        .every(value => typeof value === 'string' && value.length)) return false;
+    const collection = await this.collection(false);
+    const path = 'details.booking.pendingJoinPayments';
+    const participant = { id: 'owner:' + ownerId, name: 'Player', phone, vivaBookingId: bookingId,
+      status: 'REGISTERED', paymentStatus: 'PAID', registeredAt: new Date().toISOString() };
+    const result = await collection.updateOne({
+      ...this.buildIdFilter(id), archived: { $ne: true }, status: { $in: ['PLANNED', 'REGISTRATION'] },
+      $expr: { $and: [...mappingChecks, { $lt: ['$$NOW', new Date(ownerCommand.fprStartsAt)] },
+        { $eq: [{ $size: { $filter: { input: { $ifNull: ['$' + path, []] }, as: 'op',
+          cond: { $eq: ['$$op.transactionId', { $literal: ownerId }] } } } }, 1] }] },
+      $nor: [
+        { participants: { $elemMatch: { $or: [{ phone }, { vivaBookingId: bookingId }, { id: participant.id }] } } },
+        { [path]: { $elemMatch: { transactionId: { $ne: ownerId }, $or: [
+          { providerTransactionId: transactionId }, { providerBookingId: bookingId }, { fprBookingId: bookingId }
+        ] } } }
+      ],
+      [path]: { $elemMatch: { transactionId: ownerId, phone, clientId: operation.clientId, ownerCommand,
+        exerciseId: operation.exerciseId, studioId: operation.studioId, widgetId: operation.widgetId,
+        state: 'PROVIDER_RESULT_UNKNOWN', fprBookingId: bookingId, fprPaymentAttemptedAt: operation.fprPaymentAttemptedAt,
+        providerCreateAttemptedAt: { $type: 'string' }, fprRebooking: { $exists: false }, ownerReceipt: { $exists: false },
+        providerBookingId: { $exists: false }, providerTransactionId: { $exists: false } } }
+    }, [{ $set: {
+      participants: { $concatArrays: [{ $ifNull: ['$participants', []] }, { $literal: [participant] }] },
+      [path]: { $map: { input: '$' + path, as: 'op', in: { $cond: [
+        { $eq: ['$$op.transactionId', { $literal: ownerId }] },
+        { $mergeObjects: ['$$op', { $literal: { state: 'OWNER_COMPLETED', providerTransactionId: transactionId,
+          providerBookingId: bookingId, fprSettlementSource: 'VIVA_PAID_BOOKING' } }] }, '$$op'
+      ] } } },
+      updatedAt: participant.registeredAt
+    } }], { writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 } });
+    return result.acknowledged && result.modifiedCount === 1;
+  }
+
   async completeTournamentCheckout(
     id: string, operation: Record<string, any>, bookingId: string, paid: boolean,
     display?: TournamentParticipant, mappingChecks?: Document[]
