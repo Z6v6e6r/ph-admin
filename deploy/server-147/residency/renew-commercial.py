@@ -111,7 +111,7 @@ def prepare(seed, current, now):
     return "renewed", candidate, utc(end)
 
 
-def replace_checked(path, expected, data, previous_expiry=None, reader=None):
+def replace_checked(path, expected, data, previous_expiry=None, reader=None, snapshot=None):
     read = read_private if reader is None else lambda target: reader(target, 65536)
     fd, pending = tempfile.mkstemp(prefix=".commercial-renew-", dir=path.parent)
     try:
@@ -122,6 +122,8 @@ def replace_checked(path, expected, data, previous_expiry=None, reader=None):
         require(read(path) == expected, "CONCURRENT_CONTROL_CHANGE")
         if previous_expiry is not None:
             require(now_utc() < parse_utc(previous_expiry), "WINDOW_EXPIRED_RECONCILE_FIRST")
+        if snapshot is not None:
+            require_decisions(snapshot)
         os.replace(pending, path)
         dir_fd = os.open(path.parent, os.O_DIRECTORY)
         try:
@@ -169,13 +171,130 @@ def verify_release(root, source, digest, full=False):
     require(expected == actual, "INCOMPLETE_RELEASE")
 
 
+# This ledger is read only by the root guard, never by the payment/entitlement writer.
+# The same lock protects STOP, the admission and operator decisions.
+def digest(value):
+    return "sha256:" + hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+
+
+def proof_key(row):
+    require(isinstance(row, dict) and set(row) == {"proof", "purchase", "until"}
+            and isinstance(row["purchase"], str) and re.fullmatch("sha256:[0-9a-f]{64}", row["purchase"])
+            and isinstance(row["proof"], str) and re.fullmatch("sha256:[0-9a-f]{64}", row["proof"]),
+            "EXCEPTION_PROOF")
+    parse_utc(row["until"])
+    return row["purchase"] + "/" + row["proof"] + "/" + row["until"]
+
+
+def decisions(events, now):
+    require(isinstance(events, list), "EXCEPTION_HISTORY")
+    latest = {}
+    previous = digest(["residency-exceptions-v1", SEED_SHA])
+    last_time = None
+    for event in events:
+        require(isinstance(event, dict) and set(event) == {
+            "previous", "case", "action", "actorDigest", "basisDigest", "at", "validUntil"
+        } and event["previous"] == previous, "EXCEPTION_CHAIN")
+        key = proof_key(event["case"])
+        for name in ("actorDigest", "basisDigest"):
+            require(isinstance(event[name], str) and re.fullmatch("sha256:[0-9a-f]{64}", event[name]),
+                    "EXCEPTION_AUTHORITY")
+        at = parse_utc(event["at"])
+        require((last_time is None or last_time <= at) and at <= now, "EXCEPTION_TIME")
+        last_time = at
+        prior = latest.get(key, {}).get("action")
+        action = event["action"]
+        if action == "CONFIRM_EARLY_EXPIRY":
+            require(prior == "REVIEW" and event["basisDigest"] != latest[key]["basisDigest"]
+                    and at < parse_utc(event["validUntil"]) <= parse_utc(event["case"]["until"]),
+                    "EXCEPTION_NOT_REVIEWED")
+        else:
+            require(event["validUntil"] is None and (
+                (action == "REVIEW" and prior in (None, "REVOKE") and at < parse_utc(event["case"]["until"]))
+                or (action == "REVOKE" and prior in ("REVIEW", "CONFIRM_EARLY_EXPIRY"))),
+                "EXCEPTION_TRANSITION")
+        latest[key] = event
+        previous = digest(event)
+    active = sorted(key for key, event in latest.items()
+                    if event["action"] == "CONFIRM_EARLY_EXPIRY" and now < parse_utc(event["validUntil"]))
+    require(len({k.split("/")[0] for k in active}) == len(active), "EXCEPTION_DUPLICATE_PURCHASE")
+    return previous, active
+
+
+def ledger_bytes(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return b""
+    require(info.st_nlink == 1, "EXCEPTION_LINK")
+    return read_managed(path, 1024 * 1024)
+
+
+def ledger(now):
+    path = SEED.with_name("expired-decisions.json")
+    raw = ledger_bytes(path)
+    events = json.loads(raw) if raw else []
+    require(not raw or raw == encode_events(events), "EXCEPTION_FORMAT")
+    return path, raw, events, decisions(events, now)
+
+
+def encode_events(events):
+    return (json.dumps(events, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def decision_input(stream):
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "EXCEPTION_DUPLICATE_KEY")
+        return obj
+    raw = stream.read(4097)
+    require(0 < len(raw) <= 4096, "EXCEPTION_REQUEST")
+    result = json.loads(raw, object_pairs_hook=unique)
+    require(isinstance(result, dict), "EXCEPTION_REQUEST")
+    return result
+
+
+def record_decision(request, now, candidates):
+    path, raw, events, _ = ledger(now)
+    require(isinstance(request, dict) and "at" not in request, "EXCEPTION_REQUEST")
+    event = dict(request, at=utc(now))
+    updated = events + [event]
+    head, active = decisions(updated, now)
+    if event["action"] != "REVOKE":
+        require(event["case"] in candidates, "EXCEPTION_SCAN_DRIFT")
+    data = encode_events(updated)
+    # Reserve room for revocation of every outstanding decision.
+    require(len(data) <= (1024 if event["action"] == "REVOKE" else 512) * 1024, "EXCEPTION_ARCHIVE_REQUIRED")
+    require(read_private(GATE).strip() == b"stop", "EXCEPTION_STOP_REQUIRED")
+    replace_checked(path, raw, data, reader=lambda target, _: ledger_bytes(target))
+    return dict(type="residency_exception_decision", action=event["action"], revision=head,
+                approvedExceptions=len(active))
+
+
+def explain(scan, snapshot):
+    head, approved = snapshot
+    n = len(approved)
+    fields = ("confirmedPayments", "activeRights", "paidWithoutRights", "withinGrace")
+    require(all(type(scan.get(k)) is int and scan[k] >= 0 for k in fields)
+            and scan["confirmedPayments"] > 0 and scan["withinGrace"] == 0
+            and scan["confirmedPayments"] == scan["activeRights"] + n
+            and scan["paidWithoutRights"] == n, "UNRECONCILED_PAYMENTS")
+    require(type(scan.get("expiredCandidates", 0)) is int and scan.get("expiredCandidates", 0) == n
+            and scan.get("expiredSet", digest([])) == digest(approved), "EXCEPTION_SCAN_DRIFT")
+    return dict(exceptionRevision=head, approvedExceptions=n, unresolved=0)
+
+
+def require_decisions(snapshot):
+    require(ledger(now_utc())[3] == snapshot, "EXCEPTION_DECISIONS_CHANGED")
+
+
 def expected_pairs(now):
     return [pair for pair in APPROVED_OVERLAP if all(parse_utc(row["until"]) > now for row in pair)]
 
 
 def check_runtime(tenant):
     pid, source, latest = read_runtime_scan(tenant)
-    require(0 <= latest["paidWithoutRights"] <= 3, "WORKER_SCAN_ANOMALY")
+    explain(latest, ledger(now_utc())[3])
     return pid, source, latest
 
 
@@ -198,7 +317,9 @@ def read_runtime_scan(tenant):
                 == [f"{key}={value}".encode()], "WRITER_CONFIG_DRIFT")
     with urllib.request.urlopen("http://127.0.0.1:3000/api/health", timeout=5) as response:
         require(response.status == 200 and json.load(response)["status"] == "ok", "UNHEALTHY")
-    history = command(["/usr/bin/journalctl", "-u", UNIT, f"_PID={pid}", "--since",
+    invocation, _ = service_identity(pid)
+    history = command(["/usr/bin/journalctl", "-u", UNIT, f"_PID={pid}",
+                       f"_SYSTEMD_INVOCATION_ID={invocation}", "--since",
                        "8 minutes ago", "--no-pager", "-o", "cat", "--no-hostname"])
     scan_prefix = '{"type":"residency_public_viva"'
     scans = []
@@ -217,6 +338,8 @@ def read_runtime_scan(tenant):
             and type(latest.get("paidWithoutRights")) is int
             and latest["paidWithoutRights"] >= 0,
             "WORKER_SCAN_ANOMALY")
+    require(service_identity(pid)[0] == invocation, "RUNTIME_GENERATION_DRIFT")
+    latest["workerGeneration"] = digest([invocation, MANIFEST_SHA, AUDITOR_SHA])
     return pid, source, latest
 
 
@@ -231,7 +354,7 @@ def service_identity(pid):
     return fields['InvocationID'], start
 
 
-def require_sealed_cohort(audit, admission, source, scan, started_after, now):
+def require_sealed_cohort(audit, admission, source, scan, started_after, now, snapshot=None):
     started = parse_utc(audit['startedAt'])
     completed = parse_utc(audit['completedAt'])
     require(started_after <= started <= completed <= now < completed + dt.timedelta(seconds=30), 'AUDIT_STALE')
@@ -239,10 +362,17 @@ def require_sealed_cohort(audit, admission, source, scan, started_after, now):
             and admission['paidFrom'] == audit['paidFrom'] and admission['expiresAt'] == audit['oldExpiry'],
             'AUDIT_SCOPE_DRIFT')
     counts = audit['counts']
-    require(counts['confirmed'] > 0 and counts['errors'] == 0 and counts['confirmed'] == counts['active']
+    if snapshot is None:
+        snapshot = ledger(now)[3]
+    explain(scan, snapshot)
+    expired = sorted(proof_key(row) for row in audit.get("expired", []))
+    require(len({k.split('/')[0] for k in expired}) == len(expired) and expired == snapshot[1], "EXCEPTION_AUDIT_DRIFT")
+    require(all(type(counts.get(k)) is int and counts[k] >= 0
+                for k in ("confirmed", "errors", "active", "references", "excluded"))
+            and counts['errors'] == 0 and counts['confirmed'] == counts['active'] + len(expired)
             and counts['references'] == counts['confirmed'] + counts['excluded']
             and scan['confirmedPayments'] == counts['confirmed'] and scan['activeRights'] == counts['active']
-            and scan['paidWithoutRights'] == scan['withinGrace'] == 0,
+            and scan['withinGrace'] == 0,
             'AUDIT_COHORT_DRIFT')
     # Expired purchases leave the 30-day scan. Audit readers can finish in either order.
     pairs = expected_pairs(now)
@@ -254,7 +384,8 @@ def require_sealed_cohort(audit, admission, source, scan, started_after, now):
             'AUDIT_UNAPPROVED_OVERLAP')
 
 
-def verify_overlap(admission, pid, source, current, acceptance=False):
+def verify_overlap(admission, pid, source, current, acceptance=False, review=False):
+    snapshot = ledger(now_utc())[3]
     identity = service_identity(pid)
     proc = Path('/proc') / pid
     raw = read_managed(AUDITOR, 65536)
@@ -265,15 +396,27 @@ def verify_overlap(admission, pid, source, current, acceptance=False):
     started = parse_utc(utc(now_utc()))
     scope = dict(source=source, acceptance=acceptance, manifest=MANIFEST_SHA, paidFrom=admission["paidFrom"],
                  approvedRefs=[row["ref"] for row in APPROVED_RIGHTS])
+    if current.strip() == b"stop":
+        scope["stoppedSeed"] = admission
     raw = ("const scope = " + json.dumps(scope) + ";\n").encode() + raw
     result = subprocess.run([str((proc / 'exe').resolve()), '-'], input=raw, cwd=(proc / 'cwd').resolve(), env=env,
         check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=150)
     require(0 < len(result.stdout) < 32768, 'AUDIT_OUTPUT')
     audit = json.loads(result.stdout)
-    new_pid, new_source, scan = check_runtime(admission['tenantId'])
+    new_pid, new_source, scan = read_runtime_scan(admission['tenantId'])
     require(read_private(GATE) == current and (new_pid, new_source) == (pid, source)
             and service_identity(pid) == identity, 'RUNTIME_GENERATION_DRIFT')
-    require_sealed_cohort(audit, admission, source, scan, started, now_utc())
+    require_decisions(snapshot)
+    if review:
+        require(current.strip() == b"stop", "EXCEPTION_STOP_REQUIRED")
+        # No grant. A review inventory is not an acceptance receipt.
+        keys = sorted(proof_key(row) for row in audit["expired"])
+        require(len(keys) == len(set(keys)) and scan.get("expiredCandidates") == len(keys)
+                and scan.get("expiredSet") == digest(keys), "EXCEPTION_SCAN_DRIFT")
+        # Temporary comparison only. An inventory does not approve any of these rows.
+        require_sealed_cohort(audit, admission, source, scan, started, now_utc(), (snapshot[0], keys))
+        return audit["expired"]
+    require_sealed_cohort(audit, admission, source, scan, started, now_utc(), snapshot)
     return result.stdout, parse_utc(audit['completedAt'])
 
 
@@ -287,16 +430,25 @@ def read_managed(path, limit):
         return data
 
 
-def recent_audit(admission, hours):
+def matches_receipt(row, admission, snapshot, scan):
+    return (row.get("type") == "residency_commercial_admission"
+            and row.get("state") in {"valid", "renewed"} and row.get("source") == SOURCE
+            and row.get("issuedAt") == admission["issuedAt"] and row.get("paidFrom") == admission["paidFrom"]
+            and "expiresAt" in row and row["expiresAt"] == admission["expiresAt"]
+            and row.get("exceptionRevision") == snapshot[0] and row.get("approvedExceptions") == len(snapshot[1])
+            and row.get("scan", {}).get("workerGeneration") == scan["workerGeneration"])
+
+
+def recent_audit(admission, hours, scan):
     lines = command(["/usr/bin/journalctl", "-u", "phab-residency-commercial-renew.service",
                      "--since", f"{hours} hours ago", "--no-pager", "-o", "cat"]).splitlines()
+    snapshot = ledger(now_utc())[3]
     for line in reversed(lines):
-        if line.startswith('{"type":"residency_commercial_admission"') and '"cohortAuditSha256"' in line:
+        if line.startswith("{") and "residency_commercial_admission" in line:
             row = json.loads(line)
-            if (row.get("state") == "valid" and row.get("source") == SOURCE
-                    and row.get("issuedAt") == admission["issuedAt"] and row.get("paidFrom") == admission["paidFrom"]
-                    and "expiresAt" in row and row["expiresAt"] is None
-                    and re.fullmatch("[a-f0-9]{64}", row.get("cohortAuditSha256", ""))):
+            if not matches_receipt(row, admission, snapshot, scan):
+                return False
+            if re.fullmatch("[a-f0-9]{64}", row.get("cohortAuditSha256", "")):
                 return True
     return False
 
@@ -306,19 +458,16 @@ def watch(admission, now):
     require(command(["/usr/bin/systemctl", "is-active", timer]).strip() == "active", "TIMER_INACTIVE")
     if admission.get("version") != 2:
         require(parse_utc(admission["expiresAt"]) > now + RENEW_WITHIN, "RENEWAL_DUE")
-    else:
-        require(recent_audit(admission, 20), "CONTINUOUS_AUDIT_STALE")
+    _, _, scan = check_runtime(admission["tenantId"])
+    snapshot = ledger(now_utc())[3]
+    if admission.get("version") == 2:
+        require(recent_audit(admission, 20, scan), "CONTINUOUS_AUDIT_STALE")
     lines = command(["/usr/bin/journalctl", "-u", "phab-residency-commercial-renew.service",
                      "--since", "12 minutes ago", "--no-pager", "-o", "cat"]).splitlines()
-    reports = [json.loads(line) for line in lines if line.startswith('{"type":"residency_commercial_admission"')]
-    require(reports and reports[-1].get("state") in {"valid", "renewed"}
-            and reports[-1].get("source") == SOURCE and "expiresAt" in reports[-1]
-            and reports[-1]["expiresAt"] == admission["expiresAt"]
-            and (admission.get("version") != 2 or reports[-1].get("issuedAt") == admission["issuedAt"]),
-            "RENEWAL_HEARTBEAT_MISSING")
-    _, _, scan = check_runtime(admission["tenantId"])
-    require(scan["paidWithoutRights"] == scan["withinGrace"] == 0
-            and scan["confirmedPayments"] == scan["activeRights"] > 0, "UNRECONCILED_PAYMENTS")
+    reports = [json.loads(line) for line in lines if line.startswith("{") and "residency_commercial_admission" in line]
+    require(reports and matches_receipt(reports[-1], admission, snapshot, scan), "RENEWAL_HEARTBEAT_MISSING")
+    explain(scan, snapshot)
+    require_decisions(snapshot)
 
 
 def main():
@@ -330,6 +479,9 @@ def main():
     action.add_argument("--enable-continuous", action="store_true",
                         help="Convert an approved, valid tenant window after full acceptance")
     action.add_argument("--stop", action="store_true", help="Stop this admission under the shared operator lock")
+    action.add_argument("--review-expired", action="store_true", help="Private candidate inventory under STOP")
+    action.add_argument("--record-decision", action="store_true", help="Append an operator decision from stdin under STOP")
+    action.add_argument("--check-stopped", action="store_true", help="Read-only reconciliation under STOP, no grant")
     args = parser.parse_args()
     require(SOURCE and MANIFEST_SHA and AUDITOR_SHA and SEED_SHA, "UNBOUND_RELEASE")
     require(os.geteuid() == 0, "ROOT_REQUIRED")
@@ -344,6 +496,8 @@ def main():
         require(state == "valid", "RENEWAL_DUE")
         watch(admission, now_utc())
         return
+    # stdin may block, so never hold the admission lock while reading.
+    request = decision_input(sys.stdin.buffer) if args.record_decision else {}
     lock_fd = os.open(LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(lock_fd, "rb") as lock:
         info = os.fstat(lock.fileno())
@@ -360,21 +514,45 @@ def main():
             print(json.dumps({"type": "residency_commercial_admission", "state": "operator_stop", "at": utc(now_utc())}))
             return
         state, admission, previous_expiry = prepare(seed, current, now_utc())
+        if args.review_expired or args.record_decision or args.check_stopped:
+            require(state == "operator_stop", "EXCEPTION_STOP_REQUIRED")
+            approved = json.loads(seed)
+            require(approved["version"] == 1 and approved["scope"] == "tenant"
+                    and approved["mode"] == "autoactivate-paid", "INVALID_TENANT_SEED")
+            if request.get("action") == "REVOKE":
+                # Revocation must work even during provider outages.
+                response = record_decision(request, now_utc(), [])
+            else:
+                pid, source, scan = read_runtime_scan(approved["tenantId"])
+                if args.check_stopped:
+                    verify_overlap(approved, pid, source, current, acceptance=True)
+                    response = dict(type="residency_stopped_check", state="operator_stop", source=source,
+                                    **explain(scan, ledger(now_utc())[3]))
+                else:
+                    rows = verify_overlap(approved, pid, source, current, acceptance=True, review=True)
+                    if args.record_decision:
+                        response = record_decision(request, now_utc(), rows)
+                    else:
+                        response = dict(type="residency_private_review", revision=ledger(now_utc())[3][0], cases=rows)
+            print(json.dumps(response, separators=(",", ":")))
+            return
         payload = {"type": "residency_commercial_admission", "state": state, "at": utc(now_utc())}
         if args.accept or args.enable_continuous:
             require(admission is not None, "ADMISSION_STOPPED")
         if admission:
+            snapshot = ledger(now_utc())[3]
             pid, source, scan = check_runtime(admission["tenantId"])
+            payload.update(explain(scan, snapshot))
             state, admission, previous_expiry = prepare(seed, current, now_utc())
             payload.update(state=state, pid=pid, source=source, paidFrom=admission["paidFrom"],
                            issuedAt=admission["issuedAt"], expiresAt=admission["expiresAt"], scan=scan)
             if admission.get("version") == 2:
-                require(scan["paidWithoutRights"] == 0 and scan["confirmedPayments"] == scan["activeRights"] > 0,
-                        "UNRECONCILED_PAYMENTS")
-                if not (args.check or args.accept or args.enable_continuous) and not recent_audit(admission, 16):
+                if not (args.check or args.accept or args.enable_continuous) and not recent_audit(admission, 16, scan):
                     # A continuous audit never writes the gate. STOP must not wait for provider I/O.
                     fcntl.flock(lock, fcntl.LOCK_UN)
                     proof, _ = verify_overlap(admission, pid, source, current)
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    require(read_private(GATE) == current, "CONCURRENT_CONTROL_CHANGE")
                     payload["cohortAuditSha256"] = hashlib.sha256(proof).hexdigest()
             if args.accept or args.enable_continuous:
                 require(state == "valid", "RENEWAL_DUE_BEFORE_CUTOVER")
@@ -382,11 +560,12 @@ def main():
                     require(admission.get("version") == 1, "NOT_TIMED_ADMISSION")
                     candidate = continuous_grant(json.loads(seed), admission)
                 proof, _ = verify_overlap(admission, pid, source, current, acceptance=True)
+                require_decisions(snapshot)
                 require(prepare(seed, current, now_utc())[0] == "valid", "RENEWAL_DUE_BEFORE_CUTOVER")
                 if args.enable_continuous:
                     data = (json.dumps(candidate, separators=(",", ":")) + "\n").encode()
                     require(prepare(seed, data, now_utc())[0] == "valid", "INVALID_CONTINUOUS_GRANT")
-                    replace_checked(GATE, current, data, admission["expiresAt"])
+                    replace_checked(GATE, current, data, admission["expiresAt"], snapshot=snapshot)
                     require(read_private(GATE) == data, "CONTINUOUS_READBACK_FAILED")
                     payload.update(state="valid", expiresAt=None, cohortAuditSha256=hashlib.sha256(proof).hexdigest())
                     print(json.dumps(payload, separators=(",", ":")))
@@ -400,9 +579,10 @@ def main():
                 state, admission, previous_expiry = prepare(seed, current, now_utc())
                 require(state == "renewed", "WINDOW_DRIFT")
                 payload.update(issuedAt=admission["issuedAt"], expiresAt=admission["expiresAt"])
+            require_decisions(snapshot)
             if state == "renewed" and not args.check:
                 data = (json.dumps(admission, separators=(",", ":")) + "\n").encode()
-                payload["sha256"] = replace_checked(GATE, current, data, previous_expiry)
+                payload["sha256"] = replace_checked(GATE, current, data, previous_expiry, snapshot=snapshot)
                 payload["previousExpiresAt"] = previous_expiry
             elif state == "renewed":
                 payload.update(state="would_renew", currentExpiresAt=previous_expiry)

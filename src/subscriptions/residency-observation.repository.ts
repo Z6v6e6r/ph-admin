@@ -75,6 +75,17 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
     }), deadline);
   }
 
+  async uniquePayment(tenantId: string, id: string, transactionId: string, deadline: number) {
+    await this.connect(true, deadline);
+    const rows = await withinResidencyDeadline(() => this.database().collection<StoredResidencyObservation>(
+      RESIDENCY_OBSERVATION_COLLECTION
+    ).find({ tenantId, 'facts.transactionId': transactionId }, {
+      projection: { _id: 0, clientSubscriptionId: 1 }, timeoutMS: residencyRemainingMS(deadline),
+      readConcern: { level: 'majority' }, readPreference: 'primary'
+    }).limit(2).toArray(), deadline);
+    return rows.length === 1 && rows[0].clientSubscriptionId === id;
+  }
+
   async binding(tenantId: string, deadline = Date.now() + 8000): Promise<ResidencyBindingSnapshot> {
     await this.connect(false, deadline);
     for (const [collection, required] of [

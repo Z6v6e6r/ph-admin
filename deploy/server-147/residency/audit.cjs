@@ -29,7 +29,10 @@ const ref = value => createHash('sha256').update(value).digest('hex').slice(0, 2
 
 (async () => {
   const start = new Date();
-  const gate = JSON.parse(fs.readFileSync(process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE,'utf8'));
+  const control = fs.readFileSync(process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE,'utf8');
+  // Offline authority for read-only inspection comes from the pinned seed, never a temporary live grant.
+  if (scope.stoppedSeed && control.trim() !== 'stop') throw Error('NOT_STOPPED');
+  const gate = scope.stoppedSeed || JSON.parse(control);
   const manifestBytes = fs.readFileSync('runtime-manifest.json');
   const expectedRelease = JSON.parse(manifestBytes).sourceCommit;
   const tenantId = process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID;
@@ -72,7 +75,7 @@ const ref = value => createHash('sha256').update(value).digest('hex').slice(0, 2
     const references=await viva.scanResidencyTransactions(expectedStudios,studioId,Math.min(deadline,Date.now()+65000));
     let cursor=0;
     const counts={references:references.length, confirmed:0, excluded:0, active:0, errors:0};
-    const exact=[], verifiedRights=[];
+    const exact=[], verifiedRights=[], expired=[];
     async function consume() {
       while(cursor<references.length) {
         const input=references[cursor++];
@@ -82,7 +85,18 @@ const ref = value => createHash('sha256').update(value).digest('hex').slice(0, 2
           if(!candidate || candidate.reversed) { counts.excluded++; continue; }
           counts.confirmed++;
           const { clientSubscriptionId:id }=candidate;
-          if(!id || !candidate.eligible) throw Error('UNVERIFIED_RIGHT');
+          if(!id) throw Error('UNVERIFIED_RIGHT');
+          if(!candidate.eligible) {
+            if (!candidate.expiredDigest || !(candidate.paidAt >= Date.parse(gate.paidFrom))
+                || approvedRefs.has(ref(input.transactionId))) throw Error('UNVERIFIED_RIGHT');
+            const row = await owner.expiredPaymentEvidence({ providerClientId:input.clientId,
+              providerTransactionId:input.transactionId, clientSubscriptionId:id },candidate,deadline,gate.policyDigest);
+            expired.push(row);
+            // Keep the paid interval in overlap detection. It is never counted as an active right.
+            exact.push({ref:ref(input.transactionId),holder:ref(input.clientId),state:'EXPIRED',
+              when:new Date(candidate.paidAt).toISOString(),until:row.until});
+            continue;
+          }
           const live=await owner.reconcilePublicPayment({providerClientId:input.clientId,
             providerTransactionId:input.transactionId,clientSubscriptionId:id},false);
           if(!live.active || live.activated) throw Error('UNVERIFIED_RIGHT');
@@ -122,7 +136,7 @@ const ref = value => createHash('sha256').update(value).digest('hex').slice(0, 2
       overlapping.push(...overlaps);
     }
     console.log(JSON.stringify({version:1,source:expectedRelease,startedAt:start.toISOString(),completedAt:new Date().toISOString(),
-      paidFrom:gate.paidFrom,oldExpiry:gate.expiresAt,expectedStudios,counts,overlapping,verifiedRights:verifiedRights.sort((a,b)=>a.ref.localeCompare(b.ref)),
+      paidFrom:gate.paidFrom,oldExpiry:gate.expiresAt,expectedStudios,counts,expired,overlapping,verifiedRights:verifiedRights.sort((a,b)=>a.ref.localeCompare(b.ref)),
       exactSetSha256:createHash('sha256').update(JSON.stringify(exact.sort((a,b)=>a.ref.localeCompare(b.ref)))).digest('hex')}));
   } finally {await Promise.all([repo.onModuleDestroy(),runtimeRepo.close(),mongo.close()]);}
 })().catch(error=>{console.error(JSON.stringify({state:'FAILED',code:describe(error)}));process.exitCode=1;});

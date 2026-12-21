@@ -18,6 +18,7 @@ type PaymentScan = {
   additions: number;
   freeScopeDigest?: string;
   verified: Set<string>;
+  expired: string[];
   metrics: ReturnType<typeof emptyMetrics>;
   windows: Map<string, { paidAt: number; until: number }[]>;
 };
@@ -79,7 +80,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
           references.sort((a, b) => Number(this.previousTransactions.has(a.transactionId))
             - Number(this.previousTransactions.has(b.transactionId)));
         }
-        scan = { references, next: 0, additions: 0, verified: new Set(), metrics, windows: new Map() };
+        scan = { references, next: 0, additions: 0, verified: new Set(), expired: [], metrics, windows: new Map() };
         this.pendingScan = scan;
       } catch {
         return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: 1, sliceFailed: true };
@@ -167,7 +168,16 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
           metrics.activeRights += 1;
           scan.verified.add(reference.transactionId);
         }
-        else if (Date.now() - candidate.paidAt >= settings.graceMinutes * 60_000) metrics.paidWithoutRights += 1;
+        else if (Date.now() - candidate.paidAt >= settings.graceMinutes * 60_000) {
+          metrics.paidWithoutRights += 1;
+          // Record the real gap even when a separate operator decision may explain it.
+          if (!candidate.eligible && candidate.clientSubscriptionId && 'expiredDigest' in candidate && candidate.expiredDigest) {
+            const row = await this.owner.expiredPaymentEvidence({ providerClientId: reference.clientId,
+              providerTransactionId: reference.transactionId, clientSubscriptionId: candidate.clientSubscriptionId },
+              candidate, deadline);
+            scan.expired.push(row.purchase + '/' + row.proof + '/' + row.until);
+          }
+        }
         else metrics.withinGrace += 1;
       } catch {
         metrics.unverified += 1;
@@ -185,6 +195,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     }).length;
     if (metrics.unverified) metrics.state = 'INCOMPLETE';
     else if (metrics.paidWithoutRights || metrics.competingClients) metrics.state = 'ALERT';
-    return { ...metrics, sliceFailed: metrics.unverified > previousErrors };
+    return { ...metrics, expiredCandidates: scan.expired.length,
+      expiredSet: residencyDigest(scan.expired.sort()), sliceFailed: metrics.unverified > previousErrors };
   }
 }
