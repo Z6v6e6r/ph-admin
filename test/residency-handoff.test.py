@@ -44,8 +44,11 @@ class Handoff(unittest.TestCase):
     def test_independent_watch(self):
         now = guard["parse_utc"](seed["issuedAt"])
         heartbeat = json.dumps(dict(type="residency_commercial_admission", state="valid", source=source,
+                                    issuedAt=seed["issuedAt"], paidFrom=seed["paidFrom"],
+                                    scan=dict(workerGeneration="fixture"), approvedExceptions=0,
+                                    exceptionRevision=guard["decisions"]([], now)[0],
                                     expiresAt=seed["expiresAt"]), separators=(",", ":"))
-        scan = dict(confirmedPayments=1, activeRights=1, paidWithoutRights=0, withinGrace=0)
+        scan = dict(workerGeneration="fixture", confirmedPayments=1, activeRights=1, paidWithoutRights=0, withinGrace=0)
         watch = guard["watch"]
         with patch.dict(watch.__globals__, SOURCE=source, check_runtime=lambda tenant: (2, source, scan),
                         command=lambda argv: "active" if "is-active" in argv else heartbeat):
@@ -58,6 +61,115 @@ class Handoff(unittest.TestCase):
             heartbeat = ""
             with self.assertRaisesRegex(guard["GuardError"], "HEARTBEAT"):
                 watch(seed, now)
+
+    def test_decision_lifecycle_and_exact_set(self):
+        decide = guard["decisions"]
+        digest = guard["digest"]
+        now = guard["parse_utc"](seed["issuedAt"])
+        deadline = now + dt.timedelta(hours=1)
+        case = dict(purchase=digest("order"), proof=digest("one"), until=seed["expiresAt"])
+        before = decide([], now)
+        review = dict(previous=before[0], case=case, actorDigest=digest("operator"),
+                      basisDigest=digest("opened"), action="REVIEW", at=seed["issuedAt"], validUntil=None)
+        pending = decide([review], now)
+        self.assertEqual(pending[1], [])
+        confirm = dict(review, action="CONFIRM_EARLY_EXPIRY", previous=pending[0],
+                       basisDigest=digest("owner decision"), validUntil=guard["utc"](deadline))
+        journal = [review, confirm]
+        approved = decide(journal, now)
+        self.assertEqual(approved[1], [guard["proof_key"](case)])
+        revoked = decide(journal + [dict(review, previous=approved[0], action="REVOKE")], now)
+        self.assertEqual(revoked[1], [])
+        self.assertEqual(decide(journal, deadline)[1], [])
+        for bad in ([confirm], [review, review], journal + [confirm],
+                    [review, dict(confirm, previous=before[0])],
+                    [review, dict(confirm, validUntil=guard["utc"](now + dt.timedelta(days=2)))],
+                    [review, dict(confirm, basisDigest=review["basisDigest"])],
+                    [review, dict(confirm, case=dict(case, proof=digest("two")))],
+                    [dict(review, actorDigest="raw name")], [dict(review, more="untrusted")]):
+            with self.assertRaises(guard["GuardError"]):
+                decide(bad, now)
+        scan = dict(confirmedPayments=369, activeRights=368, paidWithoutRights=1,
+                    withinGrace=0, competingClients=0, expiredCandidates=1, expiredSet=digest(approved[1]))
+        audit = dict(version=1, source=source, expectedStudios=28, startedAt=seed["issuedAt"],
+                     completedAt=seed["issuedAt"], paidFrom=seed["paidFrom"], oldExpiry=seed["expiresAt"],
+                     counts=dict(errors=0, confirmed=369, references=384, excluded=15, active=368),
+                     expired=[case], overlapping=[], verifiedRights=[])
+        check = guard["require_sealed_cohort"]
+        with patch.dict(check.__globals__, APPROVED_OVERLAP=[], APPROVED_RIGHTS=[]):
+            check(audit, seed, source, scan, now, now, approved)
+            for ledger in (before, pending, revoked, decide(journal, deadline)):
+                with self.assertRaises(guard["GuardError"]):
+                    check(audit, seed, source, scan, now, now, ledger)
+            for change in (dict(expired=[]), dict(expired=[case, case]),
+                           dict(expired=[dict(case, proof=digest("other"))]),
+                           dict(counts=dict(audit["counts"], errors=1)), dict(overlapping=[[]])):
+                with self.assertRaises(guard["GuardError"]):
+                    check(dict(audit, **change), seed, source, scan, now, now, approved)
+            for change in (dict(paidWithoutRights=2, confirmedPayments=370), dict(withinGrace=1),
+                           dict(expiredSet=digest(["replacement"])), dict(expiredCandidates=True)):
+                with self.assertRaises(guard["GuardError"]):
+                    check(audit, seed, source, dict(scan, **change), now, now, approved)
+
+    def test_decision_input_and_locked_history(self):
+        now = guard["parse_utc"](seed["issuedAt"])
+        digest, record = guard["digest"], guard["record_decision"]
+        case = dict(purchase=digest("order"), proof=digest("fixture"), until=seed["expiresAt"])
+        for raw in (b'{"case":1,"case":2}', b'[]', b'{}' + b' ' * 4095):
+            with self.assertRaises(guard["GuardError"]):
+                guard["decision_input"](io.BytesIO(raw))
+        gate = self.root / "control"
+        gate.write_bytes(b"stop\n")
+        path = self.root / "expired-decisions.json"
+        def read(target, limit):
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            return target.read_bytes()
+        with patch.dict(record.__globals__, SEED=self.root / "seed", GATE=gate,
+                        read_managed=read, read_private=Path.read_bytes):
+            previous = guard["ledger"](now)[3][0]
+            request = dict(previous=previous, case=case, actorDigest=digest("operator"),
+                           basisDigest=digest("review"), action="REVIEW", validUntil=None)
+            with self.assertRaises(guard["GuardError"]):
+                record(request, now, [])
+            head = record(request, now, [case])["revision"]
+            with self.assertRaises(guard["GuardError"]):
+                record(request, now, [case])
+            grant = dict(request, previous=head, action="CONFIRM_EARLY_EXPIRY",
+                         basisDigest=digest("decision"), validUntil=case["until"])
+            gate.write_bytes(data)
+            with self.assertRaises(guard["GuardError"]):
+                record(grant, now, [case])
+            self.assertEqual(guard["ledger"](now)[3][0], head)
+            gate.write_bytes(b"stop\n")
+            ack = record(grant, now, [case])
+            self.assertEqual(ack["approvedExceptions"], 1)
+            snapshot = guard["ledger"](now)[3]
+            self.assertEqual(record(dict(request, previous=ack["revision"], action="REVOKE"),
+                                    now, [])["approvedExceptions"], 0)
+            with self.assertRaisesRegex(guard["GuardError"], "DECISIONS_CHANGED"):
+                guard["replace_checked"](gate, b"stop\n", data, snapshot=snapshot)
+            self.assertEqual(gate.read_bytes(), b"stop\n")
+            self.assertEqual(len(json.loads(path.read_bytes())), 3)
+            path.write_bytes(path.read_bytes().replace(b"REVIEW", b"OTHER"))
+            with self.assertRaises(guard["GuardError"]):
+                guard["ledger"](now)
+
+    def test_stale_exception_receipt(self):
+        now = guard["parse_utc"](seed["issuedAt"])
+        head = guard["decisions"]([], now)[0]
+        record = dict(type="residency_commercial_admission", state="valid", source=source,
+                      exceptionRevision=head, approvedExceptions=0, issuedAt=seed["issuedAt"],
+                      paidFrom=seed["paidFrom"], expiresAt=None, scan=dict(workerGeneration="fixture"),
+                      cohortAuditSha256="a"*64)
+        recent = guard["recent_audit"]
+        for change in (dict(state="ALERT"), dict(state="operator_stop"), dict(source="other"),
+                       dict(exceptionRevision="other"), dict(approvedExceptions=1),
+                       dict(scan=dict(workerGeneration="different"))):
+            newer = dict(record, **change)
+            log = json.dumps(record) + "\n" + json.dumps(newer)
+            with patch.dict(recent.__globals__, SOURCE=source, command=lambda argv: log):
+                self.assertFalse(recent(dict(seed, expiresAt=None), 16, record["scan"]))
+
 
     def test_inventory(self):
         verify = guard["verify_release"]
@@ -94,8 +206,9 @@ class Handoff(unittest.TestCase):
         watch = guard["watch"]
         record = dict(type="residency_commercial_admission", state="valid", source=source,
                       issuedAt=grant["issuedAt"], paidFrom=grant["paidFrom"], expiresAt=None,
-                      cohortAuditSha256="a"*64)
-        scan = dict(confirmedPayments=1, activeRights=1, paidWithoutRights=0, withinGrace=0)
+                      scan=dict(workerGeneration="fixture"), approvedExceptions=0,
+                      exceptionRevision=guard["decisions"]([], later)[0], cohortAuditSha256="a"*64)
+        scan = dict(workerGeneration="fixture", confirmedPayments=1, activeRights=1, paidWithoutRights=0, withinGrace=0)
         with patch.dict(watch.__globals__, SOURCE=source, check_runtime=lambda tenant: (2, source, scan),
                         command=lambda argv: "active" if "is-active" in argv else json.dumps(record, separators=(",", ":"))):
             watch(grant, later)
@@ -111,7 +224,7 @@ class Handoff(unittest.TestCase):
             path.write_bytes(data)
             path.chmod(0o600)
         now = guard["parse_utc"](seed["issuedAt"])
-        scan = dict(confirmedPayments=2, activeRights=2, paidWithoutRights=0, withinGrace=0)
+        scan = dict(workerGeneration="fixture", confirmedPayments=2, activeRights=2, paidWithoutRights=0, withinGrace=0)
         audits = []
 
         def verify(*args, acceptance=False):
@@ -127,7 +240,7 @@ class Handoff(unittest.TestCase):
         with patch.dict(main.__globals__, SOURCE=source, MANIFEST_SHA=self.digest, AUDITOR_SHA=self.digest,
                         SEED_SHA=sha(data), GATE=gate, SEED=baseline, LOCK=lock, now_utc=lambda: now,
                         check_runtime=lambda tenant: ("2", source, scan), verify_overlap=verify,
-                        recent_audit=lambda admission, hours: False):
+                        recent_audit=lambda admission, hours, scan: False):
             self.assertEqual(invoke()["state"], "valid")
             self.assertEqual(gate.read_bytes(), data)
             with patch.dict(main.__globals__, verify_overlap=lambda *a, **k: guard["require"](False, "AUDIT_FAILED")):
@@ -183,7 +296,7 @@ class Handoff(unittest.TestCase):
                      completedAt=seed["issuedAt"], paidFrom=seed["paidFrom"], oldExpiry=seed["expiresAt"],
                      counts=dict(errors=0, confirmed=1, references=1, excluded=0, active=1),
                      overlapping=[], verifiedRights=[])
-        scan = dict(confirmedPayments=1, activeRights=1, paidWithoutRights=0, withinGrace=0, competingClients=0)
+        scan = dict(workerGeneration="fixture", confirmedPayments=1, activeRights=1, paidWithoutRights=0, withinGrace=0, competingClients=0)
         check = guard["require_sealed_cohort"]
         with patch.dict(check.__globals__, APPROVED_OVERLAP=[], APPROVED_RIGHTS=[]):
             check(audit, seed, source, scan, now, now)

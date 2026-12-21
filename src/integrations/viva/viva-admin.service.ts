@@ -1384,6 +1384,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const facts = normalizeResidencyProviderFacts({ providerClientId: input.clientId, clientSubscriptionId,
       subscription, transaction, observedAt: new Date().toISOString() });
     return { ...payment, clientSubscriptionId, eligible: facts.eligible,
+      ...(facts.providerStatus === 'EXPIRED' && facts.denialReason === 'NOT_ACTIVE'
+        ? { expiredDigest: facts.sourceDigest } : {}),
       reversed: ['CANCELLED', 'REFUND_OR_PENDING_REFUND'].includes(facts.denialReason ?? '')
         || ['REFUNDED'].includes(facts.providerStatus) };
   }
