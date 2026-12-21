@@ -976,6 +976,40 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     ], { readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 3500 }).toArray();
   }
 
+  async listPendingSubscriptionCopaysForTournament(tournamentId: string, limit = 20) {
+    const pending = {
+      state: 'PROVIDER_CREATE_PENDING',
+      'ownerCommand.kind': 'SUBSCRIPTION',
+      'ownerReceipt.kind': 'COPAY',
+      'ownerReceipt.residency7291BaseMinor': { $exists: false }
+    };
+    const collection = await this.collection(false);
+    const row = await collection.findOne({
+      ...this.buildIdFilter(tournamentId),
+      archived: { $ne: true },
+      status: { $nin: ['CANCELED', 'CANCELLED'] },
+      'details.booking.pendingJoinPayments': { $elemMatch: pending }
+    }, {
+      projection: { 'details.booking.pendingJoinPayments': 1 },
+      readPreference: 'primary',
+      readConcern: { level: 'majority' },
+      maxTimeMS: 3500
+    });
+    const operations = row && typeof row === 'object' && !Array.isArray(row)
+      ? (row as Record<string, any>).details?.booking?.pendingJoinPayments
+      : undefined;
+    if (!Array.isArray(operations)) return [];
+    const boundedLimit = Math.max(1, Math.min(Math.floor(Number(limit) || 20), 100));
+    return operations
+      .filter((operation: Record<string, any>) => operation && typeof operation === 'object' && !Array.isArray(operation)
+        && operation.state === 'PROVIDER_CREATE_PENDING'
+        && operation.ownerCommand?.kind === 'SUBSCRIPTION'
+        && operation.ownerReceipt?.kind === 'COPAY'
+        && operation.ownerReceipt?.residency7291BaseMinor === undefined)
+      .slice(0, boundedLimit)
+      .map((operation: Record<string, any>) => ({ tournamentId, operation }));
+  }
+
   async listPendingFprPayments(offset: number, limit: number) {
     const operationPath = '$details.booking.pendingJoinPayments';
     const pending = { state: 'PROVIDER_RESULT_UNKNOWN', 'ownerCommand.kind': 'FPR_V5',

@@ -9393,7 +9393,7 @@ export class TournamentsService {
     });
   }
 
-  private invalidatePublicDirectoryCache(): void {
+  invalidatePublicDirectoryCache(): void {
     this.publicDirectoryCache.clear();
   }
 
