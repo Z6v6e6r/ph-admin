@@ -2837,6 +2837,23 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       { includeCanceled: 'true' }, 100, 25, row => exactProviderId([row.id, row.bookingId]));
   }
 
+  /** Bounded, read-only cross-check. Never select a payment by amount or list position. */
+  async readFprBookingPayments(clientId: string, studioId: string, tariffId: string, bookingId: string) {
+    for (const value of [clientId, studioId, tariffId, bookingId]) exactProviderId([value]);
+    const read = await this.residencyAdminReader(Date.now() + 8000);
+    const rows = await this.residencyPages(read, '/api/v1/transactions', {
+      studioId, clientIds: clientId, productIds: tariffId, sort: 'createDate,DESC'
+    }, 100, 5, row => exactProviderId([row.id, row.transactionId]));
+    return [...rows.values()].filter(row => {
+      if (!Array.isArray(row.products)) residencyFailure('FPR_PAYMENT_PRODUCTS');
+      return [row, ...row.products].some((value: unknown) => {
+        const product = providerObject(value);
+        return [product.bookingId, product.clientBookingId, product.bookingIds, product.paymentBookingIds]
+          .flat().includes(bookingId);
+      });
+    });
+  }
+
   async findResidency7291Transaction(input: {
     clientId: string; studioId: string; bookingId: string; discountReason: string; zero: boolean;
   }): Promise<string | undefined> {
