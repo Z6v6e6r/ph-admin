@@ -1,5 +1,6 @@
-import { ConflictException, Logger } from '@nestjs/common';
-import type { ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule';
+import { ConflictException } from '@nestjs/common';
+import { reportRecheck, RecheckReason } from '../recheck-diagnostics';
+import { scheduleFailure, VivaClosureReadError, ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule';
 import type { ScheduleOccurrence } from '../scheduling.types';
 import { SimulationRegistry, simulationDate } from './registry';
 
@@ -14,14 +15,19 @@ export class SimulationMonitor {
   private stopped=false;
   private failures=0;
   private next=0;
-  private readonly logger=new Logger('SimulationMonitor');
 
   constructor(readonly registry:SimulationRegistry,private readonly viva:Pick<ZavidovoSchedule,'simulationDay'>,
     private readonly local:(date:string)=>Promise<ScheduleOccurrence[]>) {}
 
   start() {
     if (this.timer || this.stopped) throw Error('SIMULATION_STATE');
-    const tick=()=>{ void this.poll().catch(()=>this.logger.warn('SCHEDULE_SIMULATION_UNAVAILABLE')); };
+    const tick=()=>{
+      const started=Date.now();
+      void this.poll().catch(error=>{
+        // Refresh already reports read failures. This covers the registry operations in poll itself.
+        if (!(error instanceof ConflictException)) reportRecheck('simulation','REGISTRY',started);
+      });
+    };
     this.timer=setInterval(tick,10000);
     this.timer.unref();
     tick();
@@ -60,13 +66,26 @@ export class SimulationMonitor {
     const started=Date.now();
     this.reading=date;
     this.running=(async()=>{
+      let stage: 'CUP_READ'|'REGISTRY'|undefined;
       try {
         const frame=await this.viva.simulationDay(date);
+        stage='CUP_READ';
         const local=await this.local(date);
-        if (!this.stopped) this.registry.ingest(date,frame,local);
+        stage='REGISTRY';
+        if (!this.stopped) {
+          this.registry.ingest(date,frame,local);
+          const failures=frame.snapshot.rentalFailures;
+          if (failures?.panoramic) reportRecheck('simulation',`PANORAMIC_${failures.panoramic}`,started);
+          if (failures?.single) reportRecheck('simulation',`SINGLE_${failures.single}`,started);
+        }
         this.failures=0;
-      } catch {
-        if (!this.stopped) this.registry.unavailable(date,started);
+      } catch (error) {
+        const reason: RecheckReason = stage ?? (error instanceof VivaClosureReadError
+          ? `CLOSURES_${error.failure}` : `VIVA_${scheduleFailure(error)}`);
+        if (!this.stopped) {
+          reportRecheck('simulation',reason,started);
+          this.registry.unavailable(date,started);
+        }
         this.next=Date.now()+Math.min(60000,5000*2**Math.min(4,this.failures++));
         throw new ConflictException({code:'SIMULATION_UNAVAILABLE'});
       }

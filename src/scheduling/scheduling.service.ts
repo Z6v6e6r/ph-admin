@@ -13,7 +13,8 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { hasAdminPermission, getStationScopeForPermission } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
-import { zavidovoCourts, ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
+import { reportRecheck, RecheckReason } from './recheck-diagnostics';
+import { scheduleFailure, zavidovoCourts, ZavidovoSchedule, ZavidovoSnapshot } from '../integrations/viva/zavidovo-schedule';
 import { assessHold } from './booking-card';
 import { ReviewDesk } from './review-desk';
 import { reviewIssues } from './schedule-review';
@@ -290,21 +291,33 @@ export class SchedulingService implements OnModuleDestroy {
     if (this.stopping || !this.desk?.cardsEnabled) return;
     if (this.pendingReview) return this.pendingReview;
     const desk = this.desk;
+    const monitorStarted = Date.now();
     this.pendingReview = (async()=>{
       const rows = desk.due(priorityDate);
       if (!rows.length) return;
       const date = rows[0].date;
       const started = Date.now();
+      let snapshot: ZavidovoSnapshot | undefined;
+      let local: ScheduleOccurrenceView[];
       try {
-        const snapshot = await this.viva!.day(date,'zavidovo-desk-monitor',true);
-        const local = (await this.store.listByDay('Zavidovo',date)).filter(x=>x.status==='CONFIRMED').map(toView);
-        const grid = vivaGrid(zavidovoCourts,local,snapshot,[],false,false,date);
-        if (!this.stopping) desk.reconcile(rows,started,s=>assessHold(s,grid,local));
-      } catch {
-        this.logger.warn('SCHEDULE_HOLD_RECHECK_UNAVAILABLE');
-        if (!this.stopping) desk.reconcile(rows,started,()=> 'UNAVAILABLE');
+        snapshot = await this.viva!.day(date,'zavidovo-desk-monitor',true);
+        local = (await this.store.listByDay('Zavidovo',date)).filter(x=>x.status==='CONFIRMED').map(toView);
+      } catch (error) {
+        if (this.stopping) return;
+        const reason: RecheckReason = snapshot ? 'CUP_READ' : `VIVA_${scheduleFailure(error)}`;
+        for (const code of desk.reconcile(rows,started,()=> 'UNAVAILABLE',()=>reason)) reportRecheck('hold',code,started);
+        return;
       }
-    })().catch(()=>this.logger.error('SCHEDULE_HOLD_MONITOR_FAILED')).finally(()=>{ this.pendingReview=undefined; });
+      if (this.stopping) return;
+      const grid = vivaGrid(zavidovoCourts,local,snapshot,[],false,false,date);
+      const reasons = desk.reconcile(rows,started,s=>assessHold(s,grid,local),s=>{
+        if (grid.stale) return 'STALE';
+        if (!grid.closuresVerified) return `CLOSURES_${snapshot.closureFailure ?? 'FAILED'}`;
+        return s.courtId==='court-6' ? `SINGLE_${snapshot.rentalFailures?.single ?? 'FAILED'}` :
+          `PANORAMIC_${snapshot.rentalFailures?.panoramic ?? 'FAILED'}`;
+      });
+      for (const reason of reasons) reportRecheck('hold',reason,started);
+    })().catch(()=>reportRecheck('hold','DESK',monitorStarted)).finally(()=>{ this.pendingReview=undefined; });
     return this.pendingReview;
   }
 

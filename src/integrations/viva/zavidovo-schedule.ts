@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { VivaAdminService, ZAVIDOVO_RENTALS, ZAVIDOVO_STUDIO_ID } from './viva-admin.service';
-import { VivaRequestGovernorService } from './viva-request-governor.service';
+import { VivaCircuitOpenError, VivaRequestGovernorService, VivaRequestTimeoutError } from './viva-request-governor.service';
 
 const studio = ZAVIDOVO_STUDIO_ID;
 // Public Viva directory and LK1 zavidovoCourt. The two courts numbered 1 are distinct.
@@ -220,7 +220,30 @@ async function readDate(date: string, fetchPage: (date: string, page: number) =>
 
 export type RentalStart = Pick<VivaSlot, 'courtId' | 'startMinute' | 'durationMinutes'>;
 type RentalFormat = keyof typeof ZAVIDOVO_RENTALS;
+// Only fixed reason codes cross the adapter boundary. Never propagate response bodies or error text.
+export function scheduleFailure(error: unknown) {
+  if (error instanceof VivaRequestTimeoutError) return 'TIMEOUT';
+  if (error instanceof VivaCircuitOpenError) return 'BACKOFF';
+  if (error instanceof Error) {
+    if (error.message === 'VIVA_SCHEDULE_BUSY') return 'BUSY';
+    if (error.message === 'VIVA_SCHEDULE_NETWORK') return 'NETWORK';
+    if (['VIVA_SCHEDULE_INCOMPLETE','VIVA_SCHEDULE_SIZE','VIVA_SCHEDULE_PAYLOAD'].includes(error.message)) return 'INVALID';
+  }
+  if (record(error)) {
+    if (error.status === 429) return 'LIMIT';
+    if (error.status === 401 || error.status === 403) return 'ACCESS';
+    if (typeof error.status === 'number' && error.status >= 500) return 'SERVER';
+  }
+  return 'FAILED';
+}
+export type ScheduleFailure = ReturnType<typeof scheduleFailure>;
+export class VivaClosureReadError extends Error {
+  readonly status = 502;
+  constructor(readonly failure: ScheduleFailure) { super('VIVA_SCHEDULE_INCOMPLETE'); }
+}
 export type ZavidovoSnapshot = {
+  closureFailure?: ScheduleFailure;
+  rentalFailures?: Partial<Record<RentalFormat,ScheduleFailure>>;
   slots: VivaSlot[];
   closures: VivaSlot[] | null;
   checkedAt: string;
@@ -234,6 +257,7 @@ export function rentalStarts(raw: unknown, date: string, format: RentalFormat): 
   const group = raw.byTrainer.NO_TRAINER;
   valid(record(group) && group.trainer == null && Array.isArray(group.slots) && group.slots.length <= 48);
   const entries = new Map<string, RentalStart>();
+  let responseDate: string | undefined;
   const seen = new Set<string>();
   for (const line of group.slots) {
     valid(Array.isArray(line) && line.length <= rooms.length);
@@ -244,13 +268,19 @@ export function rentalStarts(raw: unknown, date: string, format: RentalFormat): 
       }
       const index = rooms.indexOf(identity(row.roomId, row.courtId, record(row.court) ? row.court.id : null));
       valid(index >= 0 && (index === 5) === (format === 'single'));
+      // A single, valid later day means no offers for this date. Still validate every row,
+      // including its room, product, offset and end time. Mixed and earlier days are errors.
+      valid(typeof row.timeFrom === 'string');
+      responseDate ??= row.timeFrom.slice(0,10);
+      const day = responseDate;
+      valid(/^\d{4}-\d{2}-\d{2}$/.test(day) && day >= date);
       valid(row.roomPartGroupId == null && row.roomPartGroup == null && row.roomPartGroupName == null &&
-        row.trainerId == null && row.trainer == null && (row.date == null || row.date === date));
+        row.trainerId == null && row.trainer == null && (row.date == null || row.date === day));
       valid(row.roomFormat == null || row.roomFormat === 'FULL_ROOM');
       const courtId = zavidovoCourts[index].id;
       const times = [row.timeFrom, row.timeTo].map(value => {
-        valid(typeof value === 'string' && value.startsWith(date + 'T') && value.endsWith('+03:00'));
-        return minute(value, date);
+        valid(typeof value === 'string' && value.startsWith(day + 'T') && value.endsWith('+03:00'));
+        return minute(value, day);
       });
       const [startMinute, end] = times;
       valid(startMinute % 30 === 0 && end === startMinute + 30);
@@ -266,6 +296,7 @@ export function rentalStarts(raw: unknown, date: string, format: RentalFormat): 
       entries.set(key, { courtId, startMinute, durationMinutes: max });
     }
   }
+  if (responseDate && responseDate !== date) return [];
   // Both the advertised duration and every consecutive half-hour must cover the interval.
   return [...entries.values()].map(item => {
     let durationMinutes = 30;
@@ -292,7 +323,7 @@ export class ZavidovoSchedule {
   async simulationDay(date: string) {
     const observations: VivaObservation[] = [];
     const snapshot = await this.readDay(date,'zavidovo-simulation',true,false,observations);
-    valid(snapshot.closures !== null);
+    if (snapshot.closures === null) throw new VivaClosureReadError(snapshot.closureFailure ?? 'FAILED');
     return {snapshot, observations};
   }
 
@@ -363,6 +394,8 @@ export class ZavidovoSchedule {
             ...item, durationMinutes: Math.min(item.durationMinutes, 1440 - item.startMinute)
           }))];
           let closures: VivaSlot[] | null = null;
+          let closureFailure: ScheduleFailure | undefined;
+          const rentalFailures: NonNullable<ZavidovoSnapshot['rentalFailures']> = {};
           if (!publicOnly) {
             await pace();
             try {
@@ -372,8 +405,9 @@ export class ZavidovoSchedule {
                 execute: async inner => closureSlots(
                   await this.admin.scheduleBreaks(previous, date, AbortSignal.any([signal, inner])), date)
               });
-            } catch {
+            } catch (error) {
               signal.throwIfAborted();
+              closureFailure = scheduleFailure(error);
               this.logger.warn('VIVA_CLOSURES_UNVERIFIED');
             }
           }
@@ -389,15 +423,18 @@ export class ZavidovoSchedule {
                   execute: inner => this.admin.scheduleRentalTimes(date, format, AbortSignal.any([signal, inner]))
                 });
                 offers.push(...rentalStarts(raw, date, format));
-              } catch {
+              } catch (error) {
                 signal.throwIfAborted();
+                rentalFailures[format] = scheduleFailure(error);
                 this.logger.warn('VIVA_RENTALS_UNVERIFIED ' + format);
                 unverifiedCourts.push(...zavidovoCourts.filter(c => (c.number === 6) === (format === 'single')).map(c => c.id));
               }
             }
           }
           signal.throwIfAborted();
-          const snapshot = { slots, closures, checkedAt, offers, unverifiedCourts };
+          const snapshot: ZavidovoSnapshot = { slots, closures, checkedAt, offers, unverifiedCourts,
+            ...(closureFailure ? {closureFailure} : {}),
+            ...(unverifiedCourts.length ? {rentalFailures} : {}) };
           if (this.cache.size >= 24) this.cache.delete(this.cache.keys().next().value!);
           const recent = this.cache.get(key);
           if (!recent || recent.checkedAt <= checkedAt) this.cache.set(key, snapshot);

@@ -658,6 +658,13 @@
 
     function windowPanel() {
       var windows = reviewWindows();
+      var visible = shownCourts();
+      var closed = state.viva.closedAllDay || [];
+      var allClosed = visible.length > 0 && visible.every(function (c) { return closed.indexOf(c.id) >= 0; });
+      var unchecked = visible.filter(function (c) { return state.viva.unverifiedCourts.indexOf(c.id) >= 0; });
+      var noStarts = !(state.viva.reviewStarts || []).some(function (slot) {
+        return !state.hiddenCourts.has(slot.courtId);
+      });
       var after = '';
       for (var t = 660; t <= 1320; t += 30) {
         after += '<option value="' + t + '"' + (t === state.afterMinute ? ' selected' : '') + '>' + formatTime(t) + '</option>';
@@ -685,12 +692,16 @@
         (state.reviewIssues.length ? '<button type="button" class="phab-sch-review-link" data-sch-action="issues">Расхождения · ' +
           state.reviewIssues.length + ' <span>Разобрать →</span></button>' : '') +
         (parts.length ? '<p class="phab-sch-viva-note is-error">' + parts.join('. ') + '. Предложения скрыты.</p>' :
-          state.viva.unverifiedCourts.length ? '<p class="phab-sch-viva-note">Пропущены непроверенные корты · ' +
-          escapeHtml(state.viva.unverifiedCourts.map(resourceName).join(', ')) + '</p>' : '') +
+          unchecked.length ? '<p class="phab-sch-viva-note">Пропущены непроверенные корты · ' +
+          escapeHtml(unchecked.map(function (c) { return resourceName(c.id); }).join(', ')) + '</p>' : '') +
         '<p class="phab-sch-viva-note">Только предложения Viva. Выберите время для повторной сверки. Бронь не создаётся.</p>' +
         (list ? '<div class="phab-sch-windows">' + list + '</div>' :
           '<p class="phab-sch-subtitle">' + (parts.length ? 'Обновите данные для поиска.' :
-            state.date < todayMoscow() ? 'Выбран прошедший день.' : 'Нет подходящих предложений. Измените длительность, корты или дату.') + '</p>') +
+            state.date < todayMoscow() ? 'Выбран прошедший день.' :
+            allClosed ? 'Техническое закрытие на весь день. Выберите другую дату или другие корты.' :
+            unchecked.length === visible.length ? 'Не удалось проверить аренду. Обновите данные.' :
+            noStarts && !unchecked.length ? 'На выбранную дату нет доступных окон аренды.' :
+            'Нет подходящих предложений. Измените длительность, корты или дату.') + '</p>') +
         '<button type="button" class="phab-sch-btn" data-sch-action="check">Проверить другой интервал</button>' +
         (state.viva.upcomingDays.length ? '<div class="phab-sch-card"><h3>Дни с записями ЦУП</h3>' +
           state.viva.upcomingDays.map(function (date) {
@@ -962,7 +973,8 @@
           }).sort(function (a,b) { return a.startMinute - b.startMinute; }).forEach(function (item) {
             if (item.startMinute <= closedUntil) closedUntil = Math.max(closedUntil, item.startMinute + item.durationMinutes);
           });
-          if (closedUntil >= 1380) note = 'Закрыт весь день';
+          var fullClosure = state.viva.closedAllDay ? state.viva.closedAllDay.indexOf(resource.id) >= 0 : closedUntil >= 1380;
+          if (verified && fullClosure) note = 'Закрыт весь день';
           else if (!verified || (state.viva.unverifiedCourts || []).indexOf(resource.id) >= 0) note = 'Аренда не проверена';
           else if (!starts.some(function (s) { return s.courtId === resource.id && hasOffer(resource.id, s.startMinute); })) note = 'Нет окон аренды';
           else if (!count) note = 'Есть предложения Viva';
@@ -1545,10 +1557,25 @@
         }).join('');
     }
 
+    function recheckReason(code) {
+      if (code === 'CUP_READ') return 'не удалось прочитать расписание ЦУП';
+      if (code === 'STALE') return 'данные устарели';
+      var parts = String(code || '').split('_');
+      var stage = {VIVA:'расписание Viva', CLOSURES:'технические закрытия',
+        PANORAMIC:'аренда обычных кортов', SINGLE:'аренда сингла'}[parts[0]];
+      var reason = {TIMEOUT:'истекло время ожидания', BACKOFF:'пауза после ошибок', BUSY:'идёт другая проверка',
+        NETWORK:'нет связи', INVALID:'неполный или некорректный ответ', LIMIT:'лимит запросов',
+        ACCESS:'нет доступа', SERVER:'ошибка сервера', FAILED:'сбой чтения'}[parts[1]];
+      return stage && reason ? stage + ' · ' + reason : '';
+    }
+
     function journalPanel() {
       var rows = state.desk.journal.map(function (r) {
         var label = deskLabels[r.outcome] || 'Повторите сверку';
-        if (r.action === 'RECHECK') label = 'Автосверка · ' + label;
+        if (r.action === 'RECHECK') {
+          var reason = recheckReason(r.reason);
+          label = 'Автосверка · ' + label + (reason ? ' · ' + reason : '');
+        }
         if (r.action === 'HOLD' && r.outcome !== 'HELD') label = 'Отказ · ' + label;
         if (r.expiresAt) label += r.releasedAt ? ' · снято' :
           r.expiresAt <= state.deskNow ? ' · срок истёк' : ' до ' + deskTime(r.expiresAt);

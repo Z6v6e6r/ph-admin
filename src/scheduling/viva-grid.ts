@@ -17,11 +17,24 @@ export type VivaGrid = {
   offerConflicts: Interval[];
   rentalStarts: Interval[];
   unverifiedCourts: string[];
+  closedAllDay?: string[];
 };
 
 export function overlaps(a: Interval, b: Interval) {
   return a.courtId === b.courtId && a.startMinute < b.startMinute + b.durationMinutes &&
     b.startMinute < a.startMinute + a.durationMinutes;
+}
+
+// Only confirmed technical closures can cover the entire 11:00–23:00 Moscow workday.
+// Joining intervals by their running end preserves even a one-minute gap.
+function closedForDay(courtId: string, closures: VivaSlot[]) {
+  let end = 660;
+  const rows = closures.filter(x=>x.courtId===courtId && x.kind==='closure');
+  for (const row of rows.sort((a,b)=>a.startMinute-b.startMinute)) {
+    if (row.startMinute > end) break;
+    end = Math.max(end,row.startMinute+row.durationMinutes);
+  }
+  return end >= 1380;
 }
 
 // One segment per occupied minute range. CUP cards keep their original extent and identity.
@@ -90,6 +103,14 @@ export function vivaGrid(resources: ScheduleResource[], local: ScheduleOccurrenc
       if (durationMinutes >= 30) starts.push({ ...offer, durationMinutes });
     }
     starts.sort((a,b) => a.startMinute - b.startMinute || a.courtId.localeCompare(b.courtId));
+  }
+  // Classify only after enforcing all availability gates. Never turn a failed search
+  // into a start or suppress an overlap / a contradiction with an actual offer.
+  if (!lunda && !publicOnly && grid.mode==='review' && !grid.stale && snapshot?.closures) {
+    const closures = snapshot.closures;
+    const closed = resources.map(r=>r.id).filter(id=>closedForDay(id,closures));
+    grid.closedAllDay = closed;
+    grid.unverifiedCourts = grid.unverifiedCourts.filter(id=>!closed.includes(id));
   }
   return grid;
 }
