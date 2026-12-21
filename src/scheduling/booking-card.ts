@@ -39,13 +39,15 @@ export type CardFields = ReturnType<typeof bookingCard>['fields'];
 export type Availability = 'OFFER' | 'CLOSED' | 'BUSY' | 'NOT_OFFERED' | 'UNAVAILABLE';
 
 // Review the full original interval before masking local holds in the day view.
-export function assessHold(slot: Interval, grid: VivaGrid, local: ScheduleOccurrenceView[]): Availability {
+export function assessHold(slot: Interval, grid: VivaGrid, local: ScheduleOccurrenceView[], lunda?:{available:boolean;busy:(Interval & {technical?:boolean})[]}): Availability {
   const match = (s:Interval) => overlaps(slot,s);
+  if (lunda?.busy.some(s=>match(s) && s.technical)) return 'CLOSED';
+  if (lunda?.busy.some(match)) return 'BUSY';
   if (grid.busy.some(s=>match(s) && s.kind==='closure') || grid.conflicts.some(s=>match(s) && s.closed) ||
       local.some(s=>match(s) && s.type==='TECHNICAL_CLOSURE')) return 'CLOSED';
   if (grid.busy.some(match) || grid.conflicts.some(match) || local.some(match)) return 'BUSY';
   const age = Date.now()-Date.parse(grid.checkedAt ?? '');
-  if (!grid.available || grid.stale || !(age>=0 && age<=60000) || !grid.closuresVerified ||
+  if (lunda?.available===false || !grid.available || grid.stale || !(age>=0 && age<=60000) || !grid.closuresVerified ||
       grid.unverifiedCourts.includes(slot.courtId)) return 'UNAVAILABLE';
   return grid.reviewStarts.some(s=>s.courtId===slot.courtId && s.startMinute===slot.startMinute &&
     s.durationMinutes>=slot.durationMinutes) ? 'OFFER' : 'NOT_OFFERED';

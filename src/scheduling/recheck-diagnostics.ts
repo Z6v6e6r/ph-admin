@@ -1,11 +1,11 @@
 import type { ScheduleFailure } from '../integrations/viva/zavidovo-schedule';
 
 export type RecheckReason = `${'VIVA'|'CLOSURES'|'PANORAMIC'|'SINGLE'}_${ScheduleFailure}` |
-  'STALE' | 'CUP_READ' | 'DESK' | 'REGISTRY';
+  'LUNDA_READ' | 'LUNDA_CHANGES' | 'STALE' | 'CUP_READ' | 'DESK' | 'REGISTRY';
 
 export function safeReason(value: unknown): RecheckReason | undefined {
   if (typeof value !== 'string' || value.length > 32) return undefined;
-  return /^(?:(?:VIVA|CLOSURES|PANORAMIC|SINGLE)_(?:TIMEOUT|BACKOFF|BUSY|NETWORK|INVALID|LIMIT|ACCESS|SERVER|FAILED)|STALE|CUP_READ|DESK|REGISTRY)$/.test(value)
+  return /^(?:(?:VIVA|CLOSURES|PANORAMIC|SINGLE)_(?:TIMEOUT|BACKOFF|BUSY|NETWORK|INVALID|LIMIT|ACCESS|SERVER|FAILED)|LUNDA_READ|LUNDA_CHANGES|STALE|CUP_READ|DESK|REGISTRY)$/.test(value)
     ? value as RecheckReason : undefined;
 }
 
