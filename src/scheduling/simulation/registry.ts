@@ -6,6 +6,8 @@ import type { ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule
 import type { ScheduleOccurrence } from '../scheduling.types';
 import { deskActor, ReviewDesk } from '../review-desk';
 import { attempt, Failure, isRecovery, Recovery, Target } from './recovery';
+import { ChangePage, ChangeState, cursorValue, enqueueDays, ObservedBooking, sweep } from './observed';
+import { planCommands, Preview } from './dispatch-preview';
 import { Interval, overlaps } from '../viva-grid';
 
 type Frame = Awaited<ReturnType<ZavidovoSchedule['simulationDay']>>;
@@ -19,7 +21,7 @@ type Entry = Slot & {
 };
 type Copy = {origin:string; target:Target; slot:Slot; revision:number};
 type Day = {checked:number; failed:boolean; blocks:Interval[]; offers:Interval[]; unknown:string[]};
-type State = {entries:Entry[]; copies:Copy[]; days:Record<string,Day>};
+type State = {entries:Entry[]; copies:Copy[]; days:Record<string,Day>; feed?:ChangeState; plans?:Preview[]};
 type Statement = {
   run(...args:(string|number)[]):unknown;
   get<T>(...args:(string|number)[]):T|undefined;
@@ -98,9 +100,9 @@ function connect(file:string):DB {
 }
 
 // Explicit preparation of a separate file. Never migrate the review desk or a CUP store.
-export function prepareSimulation(file:string) {
+export function prepareSimulation(file:string, binding?:string) {
   if (!isAbsolute(file)) throw Error('SIMULATION_PRIVATE_FILE');
-  if (existsSync(file)) { new SimulationRegistry(file).close(); return; }
+  if (existsSync(file)) { new SimulationRegistry(file,binding).close(); return; }
   const tmp=file+'.'+randomUUID()+'.tmp';
   closeSync(openSync(tmp,'wx',0o600));
   try {
@@ -118,7 +120,18 @@ export function prepareSimulation(file:string) {
       PRAGMA user_version=1;
       COMMIT;`);
     } finally { db.close(); }
-    new SimulationRegistry(tmp).close();
+    if (binding) {
+      valid(/^[a-f0-9]{64}$/.test(binding));
+      const registry=connect(tmp);
+      try {
+        registry.exec('BEGIN IMMEDIATE; PRAGMA application_id=1515408692;');
+        registry.prepare('UPDATE zavidovo_sim SET body=? WHERE id=1').run(JSON.stringify({
+          entries:[],copies:[],days:{},feed:{binding,more:false,pending:[]}
+        }));
+        registry.exec('COMMIT');
+      } finally { registry.close(); }
+    }
+    new SimulationRegistry(tmp,binding).close();
     // Publish a fully committed database without ever replacing another writer's file.
     linkSync(tmp,file);
   } finally { unlinkSync(tmp); }
@@ -131,13 +144,22 @@ type Result = {mode:typeof mode; id:string; revision:number; status:Status};
 export class SimulationRegistry {
   private db:DB;
   private readonly identity: {dev:bigint; ino:bigint};
-  constructor(private readonly file:string) {
+  constructor(private readonly file:string, binding?:string) {
     this.identity=lstatSync(file,{bigint:true});
     this.db=connect(file);
     try {
-      if (this.db.prepare('PRAGMA application_id').get<{application_id:number}>()?.application_id!==1515408691 ||
+      if (this.db.prepare('PRAGMA application_id').get<{application_id:number}>()?.application_id!==(binding ? 1515408692 : 1515408691) ||
         this.db.prepare('PRAGMA user_version').get<{user_version:number}>()?.user_version!==1) throw Error('SIMULATION_SCHEMA');
-      const {entries,copies,days}=this.state();
+      const {entries,copies,days,feed}=this.state();
+      if (binding!==feed?.binding || !!binding!==!!feed) throw Error('SIMULATION_BINDING');
+      if (feed) {
+        valid(feed.reason===undefined || ['CURSOR','DETAIL','LIMIT','PROVIDER'].includes(feed.reason));
+        valid(feed.failures===undefined || Number.isSafeInteger(feed.failures));
+        valid([feed.checked,feed.blockedSince,feed.reconciled,feed.sweep].every(n=>n===undefined||Number.isSafeInteger(n)));
+        valid(Array.isArray(feed.pending) && feed.pending.length<=183 && typeof feed.more==='boolean');
+        feed.pending.forEach(simulationDate);
+        if (feed.cursor!==undefined) cursorValue(feed.cursor);
+      }
       if (!Array.isArray(entries) || !Array.isArray(copies) || !days || typeof days!=='object' ||
           Array.isArray(days) || new Set(entries.map(e=>e.id)).size!==entries.length ||
           copies.some(c=>!entries.some(e=>e.id===c.origin && destinations(e.source).includes(c.target))))
@@ -153,6 +175,11 @@ export class SimulationRegistry {
       }
     } catch (e) { this.close(); throw e; }
   }
+  checkDeskFile(desk:string) {
+    const s=lstatSync(desk,{bigint:true});
+    valid(isAbsolute(desk) && s.isFile() && s.dev===this.identity.dev && s.ino!==this.identity.ino &&
+      Number(s.mode & BigInt(511))===0o600 && Number(s.nlink)===1 && Number(s.uid)===process.getuid?.());
+  }
   close(){ this.db.close(); }
   private state():State {
     const row=this.db.prepare('SELECT body FROM zavidovo_sim WHERE id=1').get<{body:string}>();
@@ -163,6 +190,8 @@ export class SimulationRegistry {
     this.db.exec(write?'BEGIN IMMEDIATE':'BEGIN');
     try {
       const now=Date.now(), state=this.state();
+      // Preserve the actual preimage even if the previous pass paused planning.
+      const copySnapshot=write ? state.copies.map(c=>({...c})) : [];
       const result=fn(state,now);
       if (write) {
         const cutoff=now-30*86400000;
@@ -173,7 +202,11 @@ export class SimulationRegistry {
         state.entries=state.entries.filter(e=>e.date>=before);
         const ids=new Set(state.entries.map(e=>e.id));
         state.copies=state.copies.filter(c=>ids.has(c.origin));
-        this.db.prepare('UPDATE zavidovo_sim SET body=? WHERE id=1').run(JSON.stringify(state));
+        if (state.feed && state.entries.length>10000) limited();
+        state.plans=planCommands(state.entries,copySnapshot,state.plans ?? []);
+        const body=JSON.stringify(state);
+        if (state.feed && Buffer.byteLength(body)>32*1024*1024) limited();
+        this.db.prepare('UPDATE zavidovo_sim SET body=? WHERE id=1').run(body);
       }
       this.db.exec('COMMIT');
       return result;
@@ -186,13 +219,102 @@ export class SimulationRegistry {
   unavailable(date:string,started:number) {
     simulationDate(date);
     this.tx(state=>{
+      // Rotate a failed day behind other candidates instead of starving the sweep.
+      if (state.feed?.pending.includes(date)) {
+        state.feed.pending=state.feed.pending.filter(d=>d!==date).concat(date);
+      }
       const day=state.days[date];
       if (!day || started>=day.checked) state.days[date]={checked:started,failed:true,blocks:[],offers:[],unknown:[]};
     });
   }
 
+  feedState() {
+    return this.tx(state=>state.feed,false);
+  }
+
+  feedFailure(reason:NonNullable<ChangeState['reason']>) {
+    this.tx((state,now)=>{
+      const feed=state.feed!;
+      if (!feed.failed || !feed.sweep || now-feed.sweep>=86400000) sweep(feed,now);
+      feed.failed=true;
+      feed.reason=reason;
+      feed.failures=(feed.failures ?? 0)+1;
+      feed.blockedSince ??=now;
+    });
+  }
+
+  applyChanges(page:ChangePage) {
+    this.tx((state,now)=>{
+      const feed=state.feed!;
+      valid(feed && feed.cursor===page.cursor);
+      const next=cursorValue(page.next);
+      valid(!feed.cursor || next>cursorValue(feed.cursor) ||
+        (next===cursorValue(feed.cursor) && !page.bookings.length && !page.more));
+      this.importBookings(state,page.bookings,now);
+      if (!feed.cursor || feed.failed || !feed.sweep || now-feed.sweep>=86400000 ||
+          (feed.checked && now-feed.checked>60000)) sweep(feed,now);
+      delete feed.reason;
+      delete feed.blockedSince;
+      feed.failures=0;
+      feed.cursor=page.next;
+      feed.more=page.more;
+      feed.failed=false;
+      feed.checked=now;
+    });
+  }
+
+  // Group slots by a club-bound opaque identity, including both halves of midnight.
+  // A full detail replaces its group. An omitted group is never a cancellation.
+  private importBookings(state:State,bookings:ObservedBooking[],now:number,date?:string) {
+    const seen=new Set<string>();
+    const dirty=new Set<string>();
+    for (const b of bookings) {
+      valid(/^[a-f0-9]{64}$/.test(b.key) && !seen.has(b.key) && b.cancelled===(b.slots.length===0));
+      seen.add(b.key);
+      const prefix='l/'+b.key+'/';
+      const previous=state.entries.filter(e=>e.binding.startsWith(prefix));
+      for (const old of previous) {
+        const index=Number(old.binding.slice(prefix.length));
+        if (index<b.slots.length || old.cancelled) continue;
+        old.cancelled=true; old.missing=false; old.seen=now; old.revision++;
+        dirty.add(old.date);
+        this.log(old,now,'CANCEL','CUP');
+      }
+      b.slots.forEach((s,i)=>{
+        simulationDate(s.date); validateInterval(s);
+        const binding=prefix+i;
+        const old=previous.find(e=>e.binding===binding);
+        if (old) {
+          old.seen=now;
+          if (!old.missing && !old.cancelled && same(old,s) && old.technical===s.technical) return;
+          dirty.add(old.date);
+          Object.assign(old,slot(s),{cancelled:false,missing:false,technical:s.technical,revision:old.revision+1,status:'PENDING'});
+          this.log(old,now,'UPDATE','CUP');
+        } else {
+          const e:Entry={...slot(s),id:randomUUID(),source:'LUNDA',binding,revision:1,seen:now,
+            technical:s.technical,cancelled:false,missing:false,status:'PENDING'};
+          state.entries.push(e);
+          this.log(e,now,'IMPORT','CUP');
+        }
+        dirty.add(s.date);
+      });
+    }
+    if (date) {
+      for (const e of state.entries) {
+        if (e.source==='LUNDA' && !e.owner && e.date===date && !e.cancelled && !seen.has(e.binding.split('/')[1])) {
+          e.missing=true;
+        }
+      }
+    }
+    for (const d of dirty) {
+      if (state.days[d]) state.days[d].failed=true;
+      this.reconcile(state,now,d,undefined,true);
+    }
+    enqueueDays(state.feed!,[...dirty],now,true);
+  }
+
   // Reconcile by stable source key. Absence, partial coverage and explicit cancellation are distinct.
-  ingest(date:string,frame:Frame,local:ScheduleOccurrence[]) {
+  ingest(date:string,frame:Frame,local:ScheduleOccurrence[],observed?:ObservedBooking[]) {
     simulationDate(date);
     const {snapshot,observations}=frame;
     const checked=Date.parse(snapshot.checkedAt);
@@ -201,8 +323,16 @@ export class SimulationRegistry {
     [...blocks,...snapshot.offers].forEach(validateInterval);
     valid(snapshot.unverifiedCourts.every(id=>/^court-[1-6]$/.test(id)));
     return this.tx((state,now)=>{
+      valid(!!state.feed===!!observed);
       if (state.days[date]?.checked>=checked) return false;
       valid(checked<=now && now-checked<=60000);
+      if (observed && state.feed) {
+        this.importBookings(state,observed,now,date);
+        enqueueDays(state.feed,[],now);
+        state.feed.pending=state.feed.pending.filter(d=>d!==date);
+        if (!state.feed.pending.length && !state.feed.more && !state.feed.failed && state.feed.sweep &&
+            (state.feed.reconciled ?? 0)<state.feed.sweep) state.feed.reconciled=now;
+      }
       const seen=new Set<string>();
       const take=(source:'VIVA'|'CUP',binding:string,value:Interval|null,technical=false)=>{
         valid(!seen.has(binding));
@@ -240,7 +370,7 @@ export class SimulationRegistry {
         take('CUP','c/'+hash(row.id),row.status==='CANCELLED'?null:row,row.type==='TECHNICAL_CLOSURE');
       }
       for (const e of state.entries) {
-        if (e.date===date && !e.owner && !e.cancelled && !seen.has(e.binding) && checked>e.seen) {
+        if (e.date===date && e.source!=='LUNDA' && !e.owner && !e.cancelled && !seen.has(e.binding) && checked>e.seen) {
           e.seen=checked; e.missing=true;
         }
       }
@@ -407,6 +537,7 @@ export class SimulationRegistry {
 
   private apply(actor:string,key:unknown,c:Command,holds:Interval[]):Result {
     return this.tx((state,now)=>{
+      if (state.feed && c.source==='LUNDA') conflict('SIMULATION_OBSERVED');
       const {command,request,reply}=this.receipt(actor,key,c);
       if (reply) return reply;
       const owner=hash(actor);
@@ -502,7 +633,7 @@ export class SimulationRegistry {
     simulationDate(date);
     return this.tx((state,now)=>{
       const day=state.days[date];
-      const ready=!!fresh(day,now);
+      const ready=!!fresh(day,now) && !state.feed?.pending.includes(date);
       const rows=state.entries.filter(e=>e.date===date);
       const entries=rows.sort((a,b)=>Number(!!b.recovery)-Number(!!a.recovery) || Number(!!b.owner)-Number(!!a.owner)).slice(0,300).map(e=>({
         ...slot(e),id:e.id,source:e.source,status:e.status,revision:e.revision,
@@ -518,7 +649,19 @@ export class SimulationRegistry {
       }));
       const journal=this.db.prepare('SELECT at,origin,source,target,action,revision FROM events WHERE date=? ORDER BY seq DESC LIMIT 50')
         .all<Log>(date);
-      return {mode,ready,confirmation:true,unresolved:rows.filter(e=>e.recovery).length,total:rows.length,checkedAt:day && !day.failed ? day.checked : null,entries,journal};
+      const feed=state.feed;
+      const connection={
+        lunda:!feed ? 'SIMULATED' : feed.failed ? 'FAILED' : !feed.checked ? 'STARTING' :
+          now-feed.checked>60000 || feed.checked>now ? 'STALE' : feed.more ? 'CATCHING_UP' : 'OBSERVED',
+        complete:!!feed && !!feed.reconciled && !feed.pending.length && !feed.more && !feed.failed &&
+          !!feed.checked && feed.checked<=now && now-feed.checked<=60000,
+        reason:feed?.reason, failures:feed?.failures ?? 0, blockedSince:feed?.blockedSince,
+        registrySize:state.entries.length, sweepStarted:feed?.sweep,
+        lastSweepAt:feed?.reconciled, changesAt:feed?.checked ?? null, pendingDays:feed?.pending.length ?? 0, dispatch:'DISABLED' as const,
+        plans:(state.plans ?? []).filter(p=>rows.some(e=>e.id===p.origin)).map(({origin,target,action,revision})=>
+          ({origin,target,action,revision})).slice(0,600)
+      };
+      return {mode,ready,connection,confirmation:true,unresolved:rows.filter(e=>e.recovery).length,total:rows.length,checkedAt:day && !day.failed ? day.checked : null,entries,journal};
     },false);
   }
 }

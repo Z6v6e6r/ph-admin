@@ -246,11 +246,26 @@ export class SchedulingService implements OnModuleDestroy {
     this.simulation.start();
   }
 
+  // Explicit opt-in from the isolated launcher only. Never reuse the training DB.
+  enableObservedReview(deskFile:string, registryFile:string) {
+    const club=this.clubs.get('Zavidovo');
+    if (!club || this.clubs.size!==1 || club.mode!=='observe' || !this.vivaPilot || this.vivaPrimary ||
+      this.vivaPublic || !this.viva || this.stopping || this.desk || this.simulation) throw Error('OBSERVATION_MODE');
+    const registry=new SimulationRegistry(registryFile,club.observationBinding);
+    try {
+      registry.checkDeskFile(deskFile);
+      this.startDesk(deskFile,true);
+      this.simulation=new SimulationMonitor(registry,this.viva,date=>this.store.listByDay('Zavidovo',date),club);
+      this.simulation.start();
+    } catch (error) { registry.close(); throw error; }
+  }
+
   async simulate(user:RequestUser,body:unknown,key?:string) {
     const desk=this.deskWriter(user);
     const monitor=this.simulation;
     if (!monitor) throw new NotFoundException({code:'SIMULATION_DISABLED'});
     const command=parseSimulationCommand(body);
+    if (this.clubs.size && command.source==='LUNDA') throw new ConflictException({code:'SIMULATION_OBSERVED'});
     const replay=monitor.registry.reserve(user.id,key,command);
     if (replay) return replay;
     if (command.action==='CONFIRM') {
@@ -278,7 +293,15 @@ export class SchedulingService implements OnModuleDestroy {
   enableReviewDesk(file: string) {
     if (this.desk || !this.vivaPilot || this.vivaPrimary || this.vivaPublic || this.clubs.size || !this.viva)
       throw Error('SCHEDULE_DESK_MODE');
+    this.startDesk(file,false);
+  }
+
+  private startDesk(file:string,requireCards:boolean) {
     this.desk = new ReviewDesk(file);
+    if (requireCards && !this.desk.cardsEnabled) {
+      this.desk.close(); this.desk=undefined;
+      throw Error('OBSERVATION_CARDS');
+    }
     if (this.desk.cardsEnabled) {
       this.deskTimer = setInterval(()=>void this.reviewHeldCourts(),5000);
       this.deskTimer.unref();
@@ -299,18 +322,27 @@ export class SchedulingService implements OnModuleDestroy {
       const started = Date.now();
       let snapshot: ZavidovoSnapshot | undefined;
       let local: ScheduleOccurrenceView[];
+      const club=this.clubs.get('Zavidovo');
+      let lunda:{available:boolean;busy:Block[]}|undefined;
+      let reason:RecheckReason|undefined;
       try {
         snapshot = await this.viva!.day(date,'zavidovo-desk-monitor',true);
+        if (club) {
+          reason='LUNDA_READ';
+          const observed=await club.day(date,[],0,1440,{fresh:true});
+          lunda={available:true,busy:observed.busy};
+          reason=undefined;
+        }
         local = (await this.store.listByDay('Zavidovo',date)).filter(x=>x.status==='CONFIRMED').map(toView);
       } catch (error) {
         if (this.stopping) return;
-        const reason: RecheckReason = snapshot ? 'CUP_READ' : `VIVA_${scheduleFailure(error)}`;
-        for (const code of desk.reconcile(rows,started,()=> 'UNAVAILABLE',()=>reason)) reportRecheck('hold',code,started);
+        const failure: RecheckReason = reason ?? (snapshot ? 'CUP_READ' : `VIVA_${scheduleFailure(error)}`);
+        for (const code of desk.reconcile(rows,started,()=> 'UNAVAILABLE',()=>failure)) reportRecheck('hold',code,started);
         return;
       }
       if (this.stopping) return;
-      const grid = vivaGrid(zavidovoCourts,local,snapshot,[],false,false,date);
-      const reasons = desk.reconcile(rows,started,s=>assessHold(s,grid,local),s=>{
+      const grid = vivaGrid(zavidovoCourts,local,snapshot,[],false,false,date,lunda);
+      const reasons = desk.reconcile(rows,started,s=>assessHold(s,grid,local,lunda),s=>{
         if (grid.stale) return 'STALE';
         if (!grid.closuresVerified) return `CLOSURES_${snapshot.closureFailure ?? 'FAILED'}`;
         return s.courtId==='court-6' ? `SINGLE_${snapshot.rentalFailures?.single ?? 'FAILED'}` :
@@ -672,7 +704,7 @@ export class SchedulingService implements OnModuleDestroy {
       let changed = false;
       for (const h of desk.holds) {
         if (!h.availability) continue;
-        const observed = assessHold(h,viva,active);
+        const observed = assessHold(h,viva,active,lunda);
         if (observed !== h.availability) {
           changed = true;
           // A tentative change may remove availability, never clear a warning.

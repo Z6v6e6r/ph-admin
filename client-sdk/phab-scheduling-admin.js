@@ -1354,8 +1354,8 @@
           message.textContent = ({SIMULATION_BUSY:'Время уже занято. Проверьте расписание.',
             SIMULATION_NO_OFFER:'Viva не подтвердила доступность. Черновик сохранён до конца удержания.',
             SIMULATION_BUSY_READING:'Идёт сверка другого дня. Повторите через несколько секунд.',
-            SIMULATION_UNAVAILABLE:'Нет ответа Viva. Повторите до конца удержания.',
-            SIMULATION_RETRY:'Пауза после сбоя Viva. Повторите через минуту.',
+            SIMULATION_UNAVAILABLE:'Нет свежей сверки. Повторите до конца удержания.',
+            SIMULATION_RETRY:'Пауза после сбоя сверки. Повторите через минуту.',
             SIMULATION_LIMIT:'Слишком много попыток. Повторите через минуту.',
             SCHEDULE_CARD_VERSION:'Карточка изменилась. Откройте её заново.'})[e.code] ||
             'Проверьте журнал синхронизации. Если удержание действует, повторите подтверждение.';
@@ -1417,11 +1417,35 @@
       return '<button type="button" class="phab-sch-btn" data-sch-action="sim-' + action +
         '" data-id="' + escapeHtml(id || '') + '">' + text + '</button>';
     }
+    function syncHealth(sim) {
+      var c = sim.connection;
+      if (!c) return '';
+      var names = {SIMULATED:'имитация', STARTING:'ждём первую сверку', OBSERVED:'читаем изменения',
+        CATCHING_UP:'загружаем изменения', STALE:'данные устарели', FAILED:'сбой чтения изменений'};
+      var missingDay = state.lunda && !state.lunda.available;
+      var warning = missingDay || c.lunda === 'FAILED' || c.lunda === 'STALE';
+      var plans = Array.isArray(c.plans) ? c.plans : [];
+      function count(target) { return plans.filter(function (p) { return p.target === target; }).length; }
+      return '<div class="phab-sch-watch' + (warning ? ' is-alert' : '') + '" role="status">' +
+        '<strong>Лунда · ' + (names[c.lunda] || 'нет сведений') + '</strong>' +
+        (c.changesAt ? ' · ' + deskTime(c.changesAt) + ' МСК' : '') +
+        (missingDay ? '<div>Лунда · расписание дня недоступно</div>' : '') +
+        (c.failures ? '<div>' + ({CURSOR:'Остановлено продвижение по изменениям',DETAIL:'Нужна проверка данных брони',
+          LIMIT:'Лимит запросов Лунды'}[c.reason] || 'Нет ответа Лунды') + ' · сбоев подряд ' + Number(c.failures) + '</div>' : '') +
+        (c.pendingDays ? '<div>Дней на повторную сверку · ' + Number(c.pendingDays) + '</div>' :
+          c.complete ? '<div>Проверены все 183 дня</div>' : '') +
+        '<div>Viva и ЦУП · ' + (sim.ready ? deskTime(sim.checkedAt) + ' МСК' : 'нужна свежая сверка') + '</div>' +
+        '<div>План за день · в Viva ' + count('VIVA') + ' · в Лунду ' + count('LUNDA') + '</div>' +
+        '<strong>Отправка выключена</strong></div>';
+    }
+
     function renderSimulation() {
       var draft = state.drawer, sim = state.simulation;
       var edit = draft.edit;
-      if (!els.drawer.querySelector('[data-sim-list]') || draft.rebuild) {
+      var observing = sim.connection && sim.connection.lunda !== 'SIMULATED';
+      if (!els.drawer.querySelector('[data-sim-list]') || draft.rebuild || draft.observing !== observing) {
         draft.rebuild = false;
+        draft.observing = observing;
         var offer = edit || (state.viva.reviewStarts || []).find(function (s) { return s.durationMinutes >= 60; }) || {};
         var times = '';
         for (var t = 660; t <= 1320; t += 30) {
@@ -1430,13 +1454,15 @@
         els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><div><p class="phab-sch-kicker">ЗАВИДОВО · ' +
           escapeHtml(formatDateLabel(state.date)) + '</p><h2>Проверка синхронизации</h2></div>' +
           '<button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
-          '<p class="phab-sch-viva-note">Тестовый реестр. Читаем расписание Viva и моделируем Лунду. Тестовые блокировки не закрывают продажу в клубе.</p>' +
+          '<div data-sync-health></div><p class="phab-sch-viva-note">Тестовый реестр. ' +
+          (observing ? 'Читаем расписание Viva и Лунды.' : 'Читаем расписание Viva и моделируем Лунду.') +
+          ' Тестовые блокировки не закрывают продажу в клубе.</p>' +
           '<div data-sim-focus></div><form class="phab-sch-form" data-sch-form="simulation"><div class="phab-sch-form-grid">' +
           (edit ? '<strong>Перенос · ' + simNames[edit.source] + '</strong>' +
             '<label class="phab-sch-form-field is-full">Новая дата<input type="date" name="date" required value="' +
             escapeHtml(state.date) + '"></label>' :
             '<label class="phab-sch-form-field is-full">Источник брони<select name="source"><option value="CUP">ЦУП → Viva и Лунда</option>' +
-            '<option value="LUNDA">Лунда → ЦУП и Viva</option></select></label>') +
+            (observing ? '' : '<option value="LUNDA">Лунда → ЦУП и Viva</option>') + '</select></label>') +
           '<label class="phab-sch-form-field is-full">Корт<select name="courtId">' + courtOptions(offer.courtId) + '</select></label>' +
           '<label class="phab-sch-form-field">Начало, МСК<select name="startMinute">' + times + '</select></label>' +
           '<label class="phab-sch-form-field">Длительность<select name="durationMinutes">' +
@@ -1446,6 +1472,11 @@
           '<button type="submit" class="phab-sch-btn is-primary">' + (edit ? 'Проверить перенос' : 'Смоделировать бронь') + '</button>' +
           (edit ? simButton('reset','Назад') : '') + '<div role="status" data-sim-status></div></form>' +
           '<div data-sim-list></div>';
+      }
+      var health = syncHealth(sim);
+      if (draft.health !== health || !els.drawer.querySelector('[data-sync-health]').innerHTML) {
+        els.drawer.querySelector('[data-sync-health]').innerHTML = health;
+        draft.health = health;
       }
       var list = els.drawer.querySelector('[data-sim-list]');
       function renderRow(e) {
@@ -1458,7 +1489,7 @@
           var waiting = e.recovery && e.recovery.target === target;
           var removed = e.status === 'CANCELLED' || (e.recovery && e.recovery.removing && !copy);
           var label = removed ? 'Снято' : waiting && e.recovery.removing ? 'Снятие не подтверждено' :
-            waiting && copy && copy.current ? 'Нет ответа' : copy && copy.current ? 'Блокировка подтверждена' :
+            waiting && copy && copy.current ? 'Нет ответа' : copy && copy.current ? 'Тестовая блокировка подтверждена' :
             copy ? 'Прежнее время · ' + escapeHtml(copy.date) + ' · ' + deskSlot(copy) : 'Нет блокировки';
           return '<div class="phab-sch-dest' + (waiting || (!removed && (!copy || !copy.current)) ? ' is-wait' : '') +
             '"><b>' + simNames[target] + '</b><span>' + label + '</span></div>';
@@ -1558,6 +1589,7 @@
     }
 
     function recheckReason(code) {
+      if (code === 'LUNDA_READ') return 'не удалось прочитать расписание Лунды';
       if (code === 'CUP_READ') return 'не удалось прочитать расписание ЦУП';
       if (code === 'STALE') return 'данные устарели';
       var parts = String(code || '').split('_');
@@ -2074,7 +2106,8 @@
         state.viva = data.viva || null;
         state.reviewIssues = state.viva && state.viva.mode === 'review' && state.viva.coverage === 'admin' &&
           Array.isArray(data.reviewIssues) ? data.reviewIssues : null;
-        state.desk = state.reviewIssues && !data.lunda && data.stationId === 'Zavidovo' ? data.desk || null : null;
+        state.desk = state.reviewIssues && (!data.lunda || data.lunda.mode === 'observe') &&
+          data.stationId === 'Zavidovo' ? data.desk || null : null;
         state.simulation = state.desk && data.simulation && data.simulation.mode === 'SIMULATION' ? data.simulation : null;
         if (!state.simulation && state.drawer && state.drawer.kind === 'simulation') state.drawer = null;
         state.deskNow = Date.parse(data.serverTime);

@@ -1,10 +1,12 @@
+import { LundaClub, LundaError, ChangeReadError } from '../lunda';
 import { ConflictException } from '@nestjs/common';
 import { reportRecheck, RecheckReason } from '../recheck-diagnostics';
 import { scheduleFailure, VivaClosureReadError, ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule';
 import type { ScheduleOccurrence } from '../scheduling.types';
 import { SimulationRegistry, simulationDate } from './registry';
 
-// One bounded read at a time. Never start a second writer or poll Lunda in this mode.
+// A single reader serializes change pages with the full-day reconciliation.
+// Neither mode installs an outbound booking transport.
 export class SimulationMonitor {
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
@@ -13,11 +15,17 @@ export class SimulationMonitor {
   private recoveryTurn=true;
   private future=0;
   private stopped=false;
+  private nextChanges=0;
+  private changeFailures=0;
+  private priority=true;
   private failures=0;
   private next=0;
 
   constructor(readonly registry:SimulationRegistry,private readonly viva:Pick<ZavidovoSchedule,'simulationDay'>,
-    private readonly local:(date:string)=>Promise<ScheduleOccurrence[]>) {}
+    private readonly local:(date:string)=>Promise<ScheduleOccurrence[]>,
+    private readonly club?:Pick<LundaClub,'observedDay'|'changes'|'observationBinding'>) {
+    if (registry.feedState()?.binding!==club?.observationBinding) throw Error('SIMULATION_BINDING');
+  }
 
   start() {
     if (this.timer || this.stopped) throw Error('SIMULATION_STATE');
@@ -36,13 +44,21 @@ export class SimulationMonitor {
   async poll() {
     if (this.stopped) return;
     this.registry.retryRemovals();
-    if (this.running || Date.now()<this.next) return;
+    if (this.running) return;
+    if (this.club && Date.now()>=this.nextChanges) {
+      this.running=this.advance().finally(()=>{ this.running=undefined; });
+      await this.running;
+    }
+    if (this.stopped || this.running || Date.now()<this.next) return;
     const now=Date.now();
     const day=(offset:number)=>new Date(now+10800000+offset*86400000).toISOString().slice(0,10);
     // Keep at least every other turn for normal coverage, even under failures.
     const retry=this.recoveryTurn && this.registry.dueRecovery(day(0));
     this.recoveryTurn=!retry;
     if (retry) { await this.refresh(retry); return; }
+    const priority=this.priority && this.registry.feedState()?.pending.find(d=>d>=day(0));
+    this.priority=!priority;
+    if (priority) { await this.refresh(priority); return; }
     const offset=this.cursor++%5;
     let date=day(offset);
     if (offset===4) {
@@ -52,6 +68,24 @@ export class SimulationMonitor {
       date=dates[this.future++%dates.length];
     }
     await this.refresh(date);
+  }
+
+  private async advance() {
+    const started=Date.now();
+    const feed=this.registry.feedState()!;
+    try {
+      const page=await this.club!.changes(feed.cursor);
+      if (this.stopped) return;
+      this.registry.applyChanges(page);
+      this.changeFailures=0;
+      this.nextChanges=page.more ? 0 : Date.now()+30000;
+    } catch (error) {
+      if (this.stopped) return;
+      this.nextChanges=Date.now()+Math.min(300000,10000*2**Math.min(5,this.changeFailures++));
+      this.registry.feedFailure(error instanceof ChangeReadError ? error.reason :
+        error instanceof LundaError && error.status===429 ? 'LIMIT' : 'PROVIDER');
+      reportRecheck('simulation','LUNDA_CHANGES',started);
+    }
   }
 
   async refresh(date:string) {
@@ -66,14 +100,18 @@ export class SimulationMonitor {
     const started=Date.now();
     this.reading=date;
     this.running=(async()=>{
-      let stage: 'CUP_READ'|'REGISTRY'|undefined;
+      let stage: 'CUP_READ'|'REGISTRY'|'LUNDA_READ'|undefined;
       try {
+        stage=this.club ? 'LUNDA_READ' : undefined;
+        const observed=await this.club?.observedDay(date);
+        stage=undefined;
         const frame=await this.viva.simulationDay(date);
         stage='CUP_READ';
         const local=await this.local(date);
         stage='REGISTRY';
         if (!this.stopped) {
-          this.registry.ingest(date,frame,local);
+          if (this.club && Date.now()-started>60000) throw Error('STALE');
+          if (!this.registry.ingest(date,frame,local,observed) && this.club) throw Error('STALE');
           const failures=frame.snapshot.rentalFailures;
           if (failures?.panoramic) reportRecheck('simulation',`PANORAMIC_${failures.panoramic}`,started);
           if (failures?.single) reportRecheck('simulation',`SINGLE_${failures.single}`,started);
