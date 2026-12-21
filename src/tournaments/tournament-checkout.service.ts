@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ResidencyIncludedEntry, type ReadResidencyEntryCancellation, type ResidencyEntryCommand } from './residency-included-entry';
 import { readResidency7291Cancellation, verifiedResidency7291ZeroPaidAt, VIVA_RESIDENT_DAY_SERVICE } from './residency-7291-viva-evidence';
 import { readResidency7291Attempt, settleResidency7291 } from './residency-7291-checkout';
+import { providerPaymentInstant } from '../subscriptions/residency-provider-observation';
 import { ResidencyProviderSyncService } from '../subscriptions/residency-provider-sync.service';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID } from '../subscriptions/residency-booking-policy';
@@ -114,6 +115,29 @@ function fprTransactionStates(raw: Row, transaction: Row): unknown[] {
     return [status, row.state, row.paymentStatus,
       ...(record(nested) ? [nested.transactionStatus, nested.status] : [nested])];
   }).filter(state => state != null);
+}
+
+function consistentPaidEvidence(row: Row): boolean {
+  return !hasCancellationOrRefund(row) && row.isCanceled !== true && row.possibleDoublePayment !== true
+    && agree([row.currency, row.organization?.currency, row.studio?.organization?.currency,
+      row.paymentStudio?.organization?.currency], 'RUB')
+    && agree([row.refundSum, row.refundedAmountMinor], 0) && agree([row.refundStatus], 'NONE')
+    && (row.transactionRefunds == null || (Array.isArray(row.transactionRefunds) && !row.transactionRefunds.length))
+    && agree([row.settled, row.paid, row.isPaid], true)
+    && agree([row.paymentStatus, row.paymentState, row.bookingSettlement?.status, row.transaction?.status,
+      ...(record(row.transactionStatus) ? [row.transactionStatus.transactionStatus, row.transactionStatus.status]
+        : [row.transactionStatus])], 'PAID');
+}
+
+function uncollectedFprBill(bill: Row): boolean {
+  return bill.status === 'UNPAID' && agree(fprTransactionStates(bill, bill), 'UNPAID', true)
+    && agree([bill.paid, bill.isPaid, bill.settled, bill.possibleDoublePayment], false)
+    && agree([bill.paymentState, bill.bookingSettlement?.status, bill.transaction?.status], 'UNPAID')
+    && ['EXPIRED', 'CANCELLED', 'CANCELED', 'FAILED', 'REJECTED', 'DEADLINE_EXPIRED'].includes(bill.cardPaymentInfo?.status)
+    && agree([bill.cardPaymentStatus?.status], bill.cardPaymentInfo.status)
+    && bill.paymentDate == null && bill.paidAt == null && !bill.refundSum
+    && agree([bill.refunded, bill.isRefunded], false) && agree([bill.refundStatus], 'NONE')
+    && (bill.transactionRefunds == null || (Array.isArray(bill.transactionRefunds) && !bill.transactionRefunds.length));
 }
 
 function isResidencyCheckout(operation: Row): boolean {
@@ -1285,8 +1309,20 @@ export class TournamentCheckoutService {
     const state = states[0];
     if (typeof state !== 'string' || !['WAITING', 'UNPAID', 'PENDING', 'PAID'].includes(state) || !agree(states, state, true)
       || !agree(rows.flatMap(row => [row.id, row.transactionId]), transactionId, true)) return fprUnverified;
+    const correlation = this.fprPaymentCorrelation(saved.ownerOperationId);
     if (!this.matchesFprTransaction(transaction, saved.admission, event, clientId, operation.fprBookingId,
-      transactionId, this.fprPaymentCorrelation(saved.ownerOperationId))) {
+      transactionId, correlation)) {
+      // A paid booking is independent evidence of attendance rights, not proof that
+      // our original invoice was paid. Never use this branch for a link or a refund.
+      if (state === 'PAID' && raw === transaction && !operation.providerTransactionId) {
+        const outcome = await this.reconcileFprPaidBooking(event, clientId, saved, operation, booking, transaction, transactionId)
+          .catch(() => false);
+        if (outcome === 'stored') {
+          this.tournaments.invalidatePaidTournamentRoster(event.exerciseId);
+          this.logger.log({ event: 'fpr_paid_booking_confirmed', eventKey: fprVivaEventKey(event) });
+        }
+        if (outcome) return { state: 'COMPLETED', bookingId: operation.fprBookingId, transactionId };
+      }
       this.logger.warn({ event: 'fpr_settlement_unverified', eventKey: fprVivaEventKey(event),
         expectedPriceMinor: saved.admission.priceMinor });
       return fprUnverified;
@@ -1314,7 +1350,75 @@ export class TournamentCheckoutService {
     }
     const completed = await this.persistence.completeTournamentCheckout(event.tournamentId,
       { ...operation, providerTransactionId: transactionId }, operation.fprBookingId, true);
+    if (completed) this.tournaments.invalidatePaidTournamentRoster?.(event.exerciseId);
     return completed ? { state: 'COMPLETED', bookingId: operation.fprBookingId, transactionId } : fprUnverified;
+  }
+
+  private async reconcileFprPaidBooking(event: FprEvent, clientId: string, saved: FprSeatOperation,
+    operation: Row, booking: Row, tx: Row, transactionId: string): Promise<false | 'stored' | 'replayed'> {
+    const viva = this.vivaAdmin;
+    const { fprBookingId: bookingId, ownerCommand: command } = operation;
+    const { admission } = saved;
+    const now = Date.now();
+    const starts = command.fprStartsAt;
+    const created = providerPaymentInstant(tx.createDate);
+    const paid = providerPaymentInstant(tx.paymentDate);
+    const reason = tx.discountReason;
+    if (!viva || process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_RECOVERY_ENABLED !== 'true'
+      || !Number.isSafeInteger(starts) || now >= starts || operation.ownerReceipt || operation.providerBookingId
+      || operation.transactionId !== saved.ownerOperationId || command.kind !== 'FPR_V5'
+      || typeof reason !== 'string' || !reason.trim()
+      || (/ph[\s_-]*fpr/i.test(reason) && reason !== this.fprPaymentCorrelation(saved.ownerOperationId))
+      || tx.id !== transactionId || tx.status !== 'PAID' || tx.paymentMethod !== 'SMS'
+      || tx.possibleDoublePayment !== false || tx.cardPaymentInfo?.status !== 'CONFIRMED'
+      || tx.receiptPending === true || !(Date.parse(operation.fprPaymentAttemptedAt) <= created.floorMs
+        && BigInt(created.exactNs) <= BigInt(paid.exactNs) && paid.ceilMs <= now)
+      || !consistentPaidEvidence(booking) || !consistentPaidEvidence(tx) || booking.settled !== true || booking.bookingSettlement?.status !== 'PAID'
+      || !this.matchesFprPaymentDetails(tx, admission, event, clientId, bookingId, transactionId)
+      || tx.discount !== admission.baseMinor - admission.priceMinor || tx.products[0].cost !== admission.baseMinor
+      || !Array.isArray(tx.products[0].paymentBookingIds) || tx.products[0].paymentBookingIds.length !== 1
+      || (tx.paidByOtherSaleBookingIds != null && (!Array.isArray(tx.paidByOtherSaleBookingIds)
+        || tx.paidByOtherSaleBookingIds.length !== 0))
+      || !consistentPaidEvidence(tx.products[0])) return false;
+
+    const publication = fprV5Publication(admission.compatibilityDigest, event, now);
+    if (publication.policyDigest !== admission.policyDigest || tx.organization?.id !== publication.organizationId
+      || !agree([tx.organizationId, tx.studio?.organization?.id, tx.paymentStudio?.organization?.id], publication.organizationId)
+      || !agree([tx.client?.clientId, tx.client?.uuid], clientId)
+      || !agree([tx.bookingId, tx.bookingIds, tx.clientBookingId, tx.paymentBookingIds].flat(), bookingId)) return false;
+    const target = await this.tournaments.readCheckoutTarget(event.exerciseId, event.tenantKey);
+    if (target.tournament.id !== event.tournamentId || target.studioId !== event.studioId
+      || Date.parse(String(target.fprRegistration.startsAt)) !== starts) return false;
+    // The studio reader checks the organization's currency even when the sale omits it.
+    const studio = await viva.readResidency7291Studio(event.studioId);
+    if (studio.organizationId !== publication.organizationId) return false;
+    const bills = await viva.readFprBookingPayments(clientId, event.studioId, admission.tariffId, bookingId);
+    const linked = bills.filter(bill => bill.id === transactionId);
+    const sale: Row = linked[0];
+    if (linked.length !== 1 || sale.status !== 'PAID' || !consistentPaidEvidence(sale)
+      || !agree(fprTransactionStates(sale, sale), 'PAID', true)
+      || !agree([sale.organization?.id, sale.organizationId], publication.organizationId, true)
+      || !agree([sale.discountReason], reason) || !agree([sale.cardPaymentInfo?.status], 'CONFIRMED')
+      || !this.matchesFprPaymentDetails(sale, admission, event, clientId, bookingId, transactionId)
+      || !consistentPaidEvidence(sale.products[0])
+      || bills.some(bill => !record(bill) || !agree([bill.clientId, (bill.client as Row)?.id], clientId, true)
+        || (bill.id !== transactionId && !uncollectedFprBill(bill)))) return false;
+    const active = await viva.readActiveExerciseBookings(event.exerciseId, Date.now() + 8000);
+    const candidates = active.filter(row => [row.id, row.bookingId].includes(bookingId)
+      || [row.clientId, (row.client as Row)?.id, (row.client as Row)?.clientId].includes(clientId));
+    const current = candidates[0];
+    if (candidates.length !== 1 || current.isCancelled !== false || !consistentPaidEvidence(current)
+      || !matchesCopayBooking(current, { clientId, ...event, ownerReceipt: { bookingId } }, { client: true })
+      || !agree(this.fprBookingTransactionIds(current), transactionId, true)) return false;
+    if (await this.persistence.completeFprPaidBooking(event.tournamentId, operation, transactionId,
+      [...target.mappingChecks, ...target.fprRegistration.checks])) return 'stored';
+    const winner = await this.persistence.readTournamentCheckoutOperation(event.tournamentId, operation.phone,
+      { transactionId: operation.transactionId, requestKey: command.requestKey });
+    return winner?.state === 'OWNER_COMPLETED' && winner.fprSettlementSource === 'VIVA_PAID_BOOKING'
+      && !winner.fprRebooking && winner.clientId === clientId && winner.widgetId === event.tenantKey
+      && winner.exerciseId === event.exerciseId && winner.studioId === event.studioId
+      && isDeepStrictEqual(winner.ownerCommand, command) && winner.fprBookingId === bookingId
+      && winner.providerBookingId === bookingId && winner.providerTransactionId === transactionId ? 'replayed' : false;
   }
 
   private async loadFprDispatch(ref: string, auth: string | undefined, token: string | undefined, body: unknown) {
@@ -1393,14 +1497,19 @@ export class TournamentCheckoutService {
 
   private matchesFprTransaction(transaction: Row, admission: FprAdmission, event: FprEvent, clientId: string,
     bookingId: string, transactionId: string, correlation: string, refunded = false) {
+    return transaction.discountReason === correlation && transaction.currency === 'RUB'
+      && this.matchesFprPaymentDetails(transaction, admission, event, clientId, bookingId, transactionId, refunded);
+  }
+
+  private matchesFprPaymentDetails(transaction: Row, admission: FprAdmission, event: FprEvent, clientId: string,
+    bookingId: string, transactionId: string, refunded = false) {
     const item = Array.isArray(transaction.products) && transaction.products.length === 1
       && record(transaction.products[0]) ? transaction.products[0] : undefined;
     return item && (refunded || (!hasCancellationOrRefund(transaction) && !hasCancellationOrRefund(item)
       && (transaction.refundSum == null || transaction.refundSum === 0)
       && (transaction.transactionRefunds == null
         || (Array.isArray(transaction.transactionRefunds) && transaction.transactionRefunds.length === 0))))
-      && transaction.possibleDoublePayment !== true && transaction.discountReason === correlation
-      && transaction.paymentMethod === 'SMS' && transaction.currency === 'RUB'
+      && transaction.possibleDoublePayment !== true && transaction.paymentMethod === 'SMS'
       && agree([transaction.id, transaction.transactionId], transactionId, true)
       && agree([transaction.clientId, transaction.client?.id], clientId, true)
       && agree([transaction.studioId, transaction.studio?.id, transaction.paymentStudio?.id], event.studioId, true)
