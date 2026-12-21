@@ -1,3 +1,4 @@
+import { ResidencyDisplayController } from './residency-display.controller';
 import { CheckoutController, CheckoutRecovery } from './checkout-recovery';
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
@@ -44,6 +45,7 @@ import { Lk2ShadowQuoteEvaluator } from './lk2-runtime/lk2-shadow-quote-evaluato
   imports: [AuthModule, LkIdentityModule, VivaAdminModule],
   controllers: [
     CheckoutController,
+    ResidencyDisplayController,
     SubscriptionsController,
     SubscriptionTestController,
     SubscriptionTrustedShadowController,

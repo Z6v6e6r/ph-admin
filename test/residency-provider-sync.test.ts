@@ -127,6 +127,61 @@ export function newTournamentPurchase() {
   return source;
 }
 
+async function testPaidDisplay() {
+  const id = '11111111-2222-4333-8444-555555555555';
+  let source = newTournamentPurchase();
+  source.subscription.subscriptionId = id;
+  let reads = 0;
+  let clock = NOW;
+  class Display extends ResidencyProviderSyncService { protected now() { return new Date(clock); } }
+  const service = new Display({
+    authorizeResidencyDisplay: async (auth: string) => {
+      if (auth !== 'Bearer fixture') throw new Error('unauthorized');
+      return actor;
+    }
+  } as never, {
+    binding: async () => bindingFixture(), read: async () => null,
+    persist: async () => assert.fail('display must never activate')
+  } as never, {
+    readResidencySubscriptionEvidence: async (input: Record<string, unknown>) => {
+      reads++;
+      assert.equal(input.clientId, actor.providerClientId);
+      assert.equal(input.requireUniqueTransaction, true);
+      return structuredClone(source);
+    }
+  } as never);
+  const read = () => service.readPaidDisplay('Bearer fixture', id);
+  await assert.rejects(service.readPaidDisplay(undefined, id), /unauthorized/);
+  assert.equal(reads, 0);
+  const expected = { state: 'ACTIVE', productId: RESIDENCY_PRODUCT_ID, clientSubscriptionId: id,
+    activeFrom: '2026-11-10T12:00:00.000Z', activeTo: '2026-12-10T12:00:00.000Z', checkedAt: NOW };
+  assert.deepEqual(await read(), expected);
+  await assert.rejects(service.readPaidDisplay('Bearer fixture', 'another-instance'));
+  source.transaction.paymentMethod = 'WIDGET';
+  assert.deepEqual(await read(), expected);
+  const original = structuredClone(source);
+  for (const patch of [{ status: 'WAITING' }, { refundSum: 1 }, { transactionRefunds: [{ status: 'PENDING' }] },
+    { cardPaymentInfo: { status: 'PENDING' } }, { paymentLegs: [] }]) {
+    source.transaction = { ...original.transaction, ...patch };
+    assert.deepEqual(await read(), { state: 'UNCONFIRMED' });
+  }
+  for (const patch of [{ status: 'UNPAID' }, { client: { id: 'foreign' } }, { id: 'wrong' },
+    { products: [{ ...original.transaction.products[0], id: 'wrong' }] }]) {
+    source.transaction = { ...original.transaction, ...patch };
+    await assert.rejects(read, ServiceUnavailableException);
+  }
+  source.transaction = original.transaction;
+  for (const patch of [{ status: 'EXPIRED' }, { status: 'HOLD' }, { status: 'REFUNDED' }, { isFrozen: true },
+    { holdUntil: NOW }]) {
+    source.subscription = { ...original.subscription, ...patch };
+    assert.deepEqual(await read(), { state: 'UNCONFIRMED' });
+  }
+  source = original;
+  clock = expected.activeTo;
+  source.productObservedAt = source.instanceObservedAt = clock;
+  assert.deepEqual(await read(), { state: 'UNCONFIRMED' });
+}
+
 async function testImmediateFprDiscount() {
   const evidence = newTournamentPurchase();
   const { subscription, transaction } = evidence;
@@ -837,6 +892,7 @@ async function main() {
     process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER = 'synthetic-client-hash-pepper-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = actor.tenantId;
     await testImmediateFprDiscount();
+    await testPaidDisplay();
     await testFirstPaidActivation();
     await testObservationPreview();
     cases += await testExactPublicPaymentGuard();
