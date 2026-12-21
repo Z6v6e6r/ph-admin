@@ -2,8 +2,8 @@ import * as assert from 'node:assert/strict';
 import { Logger } from '@nestjs/common';
 import type { RequestUser } from '../src/common/rbac/request-user.interface';
 import { VivaAdminService, ZAVIDOVO_RENTALS } from '../src/integrations/viva/viva-admin.service';
-import { VivaRequestGovernorService } from '../src/integrations/viva/viva-request-governor.service';
-import { closureSlots, rentalStarts, ZavidovoSchedule } from '../src/integrations/viva/zavidovo-schedule';
+import { VivaCircuitOpenError, VivaRequestGovernorService, VivaRequestTimeoutError } from '../src/integrations/viva/viva-request-governor.service';
+import { closureSlots, rentalStarts, scheduleFailure, ZavidovoSchedule } from '../src/integrations/viva/zavidovo-schedule';
 import { SchedulingService } from '../src/scheduling/scheduling.service';
 import { MemorySchedulingStore } from '../src/scheduling/scheduling.store';
 
@@ -29,6 +29,14 @@ function error(code: string) {
 
 async function main() {
   Logger.overrideLogger(false);
+  assert.equal(scheduleFailure(new VivaRequestTimeoutError(100)),'TIMEOUT');
+  assert.equal(scheduleFailure(new VivaCircuitOpenError('test',Date.now())),'BACKOFF');
+  assert.equal(scheduleFailure(Error('VIVA_SCHEDULE_INCOMPLETE')),'INVALID');
+  assert.equal(scheduleFailure(Error('VIVA_SCHEDULE_BUSY')),'BUSY');
+  assert.equal(scheduleFailure(Error('VIVA_SCHEDULE_NETWORK')),'NETWORK');
+  assert.equal(scheduleFailure({status:403}),'ACCESS');
+  assert.equal(scheduleFailure({status:503}),'SERVER');
+  assert.equal(scheduleFailure(Error('private')),'FAILED');
   const search = (raw: unknown) => rentalStarts(raw, date, 'panoramic');
   assert.deepEqual(search(packed(rental,next)), [
     {courtId:'court-1',startMinute:780,durationMinutes:60},
@@ -38,6 +46,14 @@ async function main() {
   assert.equal(search(packed({...rental,availableDuration:'PT30M'},next))[0].durationMinutes,30);
   assert.equal(search(packed(rental,{...next,available:false}))[0].durationMinutes,30);
   assert.deepEqual(search(packed()),[]);
+  const later = new Date(Date.parse(date)+86400000).toISOString().slice(0,10);
+  const shifted = {...rental,date:later,timeFrom:later+'T13:00:00+03:00',timeTo:later+'T13:30:00+03:00'};
+  assert.deepEqual(search(packed(shifted)),[]);
+  for (const invalid of [packed(shifted,next),packed(rental,shifted),packed({...shifted,date}),
+    packed({...shifted,timeTo:rental.timeTo}),packed({...shifted,roomId:single.id}),
+    packed({...shifted,availableDuration:'bad'}),packed(shifted,shifted)]) {
+    assert.throws(()=>search(invalid),/INCOMPLETE/);
+  }
   for (const bad of [packed(rental,rental), {}, ...[
     {studioId:'unrelated'}, {roomId:single.id}, {subServiceId:ZAVIDOVO_RENTALS.single},
     {timeFrom:'2020-01-01T13:00:00+03:00'}, {timeTo:next.timeTo}, {timeFrom:'13:00'},
@@ -90,6 +106,8 @@ async function main() {
       const serviceId=body.subServiceIds[0];
       assert.deepEqual(body,{date,trainers:{type:'NO_TRAINER'},roomFormat:'FULL_ROOM',subServiceIds:[serviceId]});
       formats.push(serviceId);
+      if (data==='advanced') return Response.json(packed({...shifted,subServiceId:serviceId,
+        roomId:serviceId===ZAVIDOVO_RENTALS.single ? single.id : room.id}));
       if (serviceId===ZAVIDOVO_RENTALS.single) {
         return Response.json(packed({...rental,roomId:single.id,subServiceId:serviceId,timeFrom:'2030-01-01T13:00:00+03:00'}));
       }
@@ -143,7 +161,7 @@ async function main() {
       return Response.json([{ ...row, date: url.searchParams.get('date'), timeFrom: '23:30',
         timeTo: date + 'T00:30:00+03:00', id: 'previous' }]);
     }
-    if (data === 'partial' || data === 'missing-overnight' || data === 'search-down') return Response.json([]);
+    if (data === 'advanced' || data === 'partial' || data === 'missing-overnight' || data === 'search-down') return Response.json([]);
     if (data === 'down') return Response.json({message:'Sensitive'},{status:503});
     if (data === 'paged') {
       const number = Number(url.searchParams.get('page'));
@@ -281,6 +299,18 @@ async function main() {
     assert.deepEqual(allClosed.viva?.reviewStarts,[]);
     assert.equal(allClosed.summary.sellableMinutes,0);
     assert.equal(allClosed.viva?.busy.filter(item => item.kind === 'closure').length,6);
+    data = 'advanced';
+    const advanced = make(new MemorySchedulingStore());
+    const closedDay = await advanced.getDay(user,stationId,date);
+    assert.deepEqual(closedDay.reviewIssues,[]);
+    assert.deepEqual(closedDay.viva?.unverifiedCourts,[]);
+    assert.equal(closedDay.viva?.closedAllDay?.length,6);
+    assert.equal((await check(advanced,'780','60')).status,'BUSY');
+    breaks = [];
+    const absent = await check(advanced,'780','60');
+    assert.equal(absent.reason,'NOT_OFFERED');
+    assert.ok(!absent.offered && !absent.reserved);
+    data = [];
     breaks = [closure];
     const blocked = await reviewService.getDay(user,stationId,date);
     assert.equal(blocked.viva?.closuresVerified,true);

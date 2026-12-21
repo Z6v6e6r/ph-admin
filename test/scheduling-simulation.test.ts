@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Logger } from '@nestjs/common';
 import type { RequestUser } from '../src/common/rbac/request-user.interface';
-import { ZavidovoSchedule, VivaObservation, VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
+import { VivaClosureReadError, ZavidovoSchedule, VivaObservation, VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
 import { VivaRequestGovernorService } from '../src/integrations/viva/viva-request-governor.service';
 import type { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { prepareBookingCards, prepareReviewDesk, ReviewDesk } from '../src/scheduling/review-desk';
@@ -143,6 +143,9 @@ async function adapter() {
   item.status='CANCELLED';
   const cancelled=await reader.simulationDay(when);
   assert.deepEqual(cancelled.observations,[{key:result.observations[0].key,slot:null}]);
+  api.scheduleBreaks=async()=>{ throw Object.assign(Error('sensitive'),{status:429}); };
+  await assert.rejects(reader.simulationDay(when),e=>
+    e instanceof VivaClosureReadError && e.failure==='LIMIT' && !JSON.stringify(e).includes('sensitive'));
   Date.now=()=>now;
 }
 
@@ -152,7 +155,7 @@ async function integrated() {
   chmodSync(desk,0o600);
   assert.throws(()=>prepareSimulation(desk),/SIMULATION_SCHEMA/);
   let broken=false, calls=0;
-  const reader={simulationDay:async()=>{calls++; if (broken) throw Error('unavailable');return frame();},
+  const reader={simulationDay:async()=>{calls++; if (broken) throw new VivaClosureReadError('TIMEOUT');return frame();},
     day:async()=>frame().snapshot} as unknown as ZavidovoSchedule;
   const corrupt=join(root,'damaged.sqlite');
   prepareSimulation(corrupt);

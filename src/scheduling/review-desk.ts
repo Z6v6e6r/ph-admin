@@ -6,6 +6,7 @@ import type { RequestUser } from '../common/rbac/request-user.interface';
 import { Availability, bookingCard, CardFields } from './booking-card';
 import type { Interval } from './viva-grid';
 import { overlaps } from './viva-grid';
+import { RecheckReason, safeReason } from './recheck-diagnostics';
 
 // Loaded only in the isolated process. The project still compiles against Node 20 types.
 type Statement = {
@@ -207,16 +208,33 @@ export class ReviewDesk {
     });
   }
 
-  reconcile(rows: Watched[], checked: number, assess: (s:Interval)=>Availability) {
-    this.tx(now => {
+  reconcile(rows: Watched[], checked: number, assess: (s:Interval)=>Availability,
+    failure: (s:Interval)=>RecheckReason) {
+    return this.tx(now => {
+      const reasons = new Set<RecheckReason>();
       for (const row of rows) {
-        const value = checked>now || now-checked>60000 ? 'UNAVAILABLE' : assess(row);
+        const stale = checked>now || now-checked>60000;
+        const value = stale ? 'UNAVAILABLE' : assess(row);
         const updated = this.db.prepare(`UPDATE desk_details SET availability=?,checked=?
           WHERE hold=? AND checked=? AND EXISTS
           (SELECT 1 FROM desk WHERE id=? AND expires>? AND released IS NULL) RETURNING hold`)
           .get(value,checked,row.id,row.checked,row.id,now);
-        if (updated && row.availability!==value) this.insert(row.actor,now,row,'RECHECK',value);
+        if (!updated) continue;
+        const reason = value==='UNAVAILABLE' ? (stale ? 'STALE' : safeReason(failure(row))) : undefined;
+        if (reason) reasons.add(reason);
+        // RECHECK is never a user command. Its nullable request field has no replay hash.
+        if (row.availability===value) {
+          if (!reason) continue;
+          // Repeated failures do not displace journal history. A changed cause is a new observation.
+          const last = this.db.prepare(`SELECT request FROM desk WHERE date=? AND action='RECHECK'
+            AND at>=? AND actor=? AND courtId=? AND startMinute=? AND durationMinutes=?
+            ORDER BY at DESC,rowid DESC LIMIT 1`)
+            .get(row.date,row.at,row.actor,row.courtId,row.startMinute,row.durationMinutes);
+          if (last?.request===reason) continue;
+        }
+        this.insert(row.actor,now,row,'RECHECK',value,null,reason ?? null);
       }
+      return reasons;
     });
   }
 
@@ -251,6 +269,8 @@ export class ReviewDesk {
       const updates = this.cardsEnabled ? [...recent('CARD'), ...recent('RECHECK')] : [];
       const journal = [...commands, ...recent('CHECK'), ...updates].sort(byTime).map(r => ({
           ...slot(r), at:r.at, mine:r.actor === actor, action:r.action, outcome:r.outcome,
+          ...(r.action==='RECHECK' && r.outcome==='UNAVAILABLE' && safeReason(r.request)
+            ? {reason:safeReason(r.request)} : {}),
           ...(r.expires ? {expiresAt:r.expires, releasedAt:r.released} : {})
         }));
       return {canHold, holds, journal};

@@ -159,3 +159,13 @@ test('card confirmation stays opt-in, sends only the saved reference and exposes
   assert.match(ui, /ownedCard\(response\.id\)\) await openCard\(response\.id\)/);
   assert.ok(ui.indexOf('data-card-save>') < ui.indexOf('data-card-confirm>'));
 });
+
+test('review distinguishes closed dates, no offers and failed checks without enabling a hold', () => {
+  const panel = ui.slice(ui.indexOf('function windowPanel()'),ui.indexOf('function revealInterval('));
+  for (const text of ['state.viva.closedAllDay', 'Техническое закрытие на весь день',
+    'На выбранную дату нет доступных окон аренды', 'Не удалось проверить аренду']) assert.ok(panel.includes(text),text);
+  assert.doesNotMatch(panel, /data-sch-action="hold"|apiRequest\(/);
+  assert.match(ui, /if \(verified && fullClosure\)/);
+  assert.match(ui, /recheckReason\(r\.reason\)/);
+  assert.match(ui, /escapeHtml\(label\)/);
+});

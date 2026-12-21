@@ -40,6 +40,33 @@ async function run() {
     (err:any) => err.getResponse().code === 'SCHEDULE_STATION_FORBIDDEN');
   assert.equal(reads,0);
   assert.deepEqual((await day()).reviewIssues,[]);
+  // Four full-day breaks and two adjacent pairs as in Zavidovo on Dec 21/22.
+  const courts = Array.from({length:6},(_,i)=>'court-'+(i+1));
+  const closure = (court:string,start:number,end:number) => ({...span(start,end-start,court),kind:'closure' as const});
+  for (const split of [1080,1140]) {
+    const closures = courts.flatMap((id,i)=>i<4 ? [closure(id,660,1380)] :
+      [closure(id,split,1410),closure(id,420,split)]);
+    data={...snapshot(),closures,offers:[],unverifiedCourts:courts};
+    const closed=await day();
+    assert.deepEqual(closed.reviewIssues,[]);
+    assert.deepEqual(closed.viva?.reviewStarts,[]);
+    assert.deepEqual(closed.viva?.unverifiedCourts,[]);
+    assert.deepEqual(closed.viva?.closedAllDay,courts);
+    const result=await check(60,split-30);
+    assert.ok(result.closed && !result.offered && !result.reserved && result.status==='BUSY');
+    data={...data,closures:[...closures.slice(0,-1),closure('court-6',420,split-1)]};
+    assert.deepEqual((await day()).reviewIssues,[{kind:'rentals',source:'VIVA',courtId:'court-6'}]);
+    data={...snapshot(),closures,offers:[span(720,60)]};
+    assert.ok((await day()).reviewIssues?.some(i=>i.kind==='offer'));
+    assert.equal((await check(60)).status,'BUSY');
+    data={...data,checkedAt:new Date(Date.now()-61000).toISOString()};
+    assert.deepEqual((await day()).reviewIssues,[{kind:'stale',source:'VIVA'}]);
+    assert.ok(!(await day()).viva?.closedAllDay?.length);
+  }
+  data={...snapshot(),offers:[]};
+  assert.deepEqual((await day()).reviewIssues,[]);
+  assert.equal((await check(60)).reason,'NOT_OFFERED');
+  data=snapshot();
   for (const duration of [60,90,120]) {
     const result = await check(duration);
     assert.equal(result.lundaCoverage,'NOT_CONNECTED');
