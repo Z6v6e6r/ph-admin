@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, HttpException, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import type { RequestUser } from '../common/rbac/request-user.interface';
 import { Availability, bookingCard, CardFields } from './booking-card';
@@ -18,13 +18,14 @@ type Slot = Interval & { date: string };
 type Outcome = 'OFFER' | 'UNAVAILABLE' | 'NOT_OFFERED' | 'BUSY' | 'CLOSED' | 'IN_USE' | 'CONCURRENT';
 type Row = Slot & {
   seq: number; id: string; actor: string; at: number; expires: number | null; released: number | null;
-  request: string | null; action: 'CHECK' | 'HOLD' | 'RELEASE' | 'CARD' | 'RECHECK'; outcome: Outcome | 'HELD' | 'RELEASED' | 'ENDED' | 'LIMIT' | 'SAVED';
+  request: string | null; action: 'CHECK' | 'HOLD' | 'RELEASE' | 'CARD' | 'RECHECK'; outcome: Outcome | 'HELD' | 'RELEASED' | 'ENDED' | 'LIMIT' | 'SAVED' | 'CONFIRMED';
 };
 type Result = { outcome:Row['outcome']; id?:string; expiresAt?:number };
 const ttl = 300000;
 const day = 86400000;
 const digest = (s: string) => createHash('sha256').update(s).digest('hex');
-const owner = (user: RequestUser) => digest('Zavidovo/desk/' + user.id);
+export const deskActor = (id: string) => digest('Zavidovo/desk/' + id);
+const owner = (user: RequestUser) => deskActor(user.id);
 function offline() {
   Logger.error('SCHEDULE_DESK_OFFLINE','ReviewDesk');
   return new ServiceUnavailableException({ code: 'SCHEDULE_DESK_OFFLINE', message: 'Журнал недоступен. Обновите сетку.' });
@@ -98,8 +99,10 @@ function slot(row: Slot) {
 export class ReviewDesk {
   private readonly db: Database;
   readonly cardsEnabled: boolean;
-  constructor(file: string) {
+  readonly identity: {dev:bigint; ino:bigint};
+  constructor(readonly file: string) {
     if (!existsSync(file)) throw Error('SCHEDULE_DESK_UNPREPARED');
+    this.identity = lstatSync(file,{bigint:true});
     this.db = connect(file);
     try {
       const version = this.db.prepare('PRAGMA user_version').get<{user_version:number}>();
@@ -137,6 +140,16 @@ export class ReviewDesk {
       code:'SCHEDULE_CARD_FORBIDDEN',message:'Карточка доступна только владельцу действующего удержания'
     });
     return row;
+  }
+
+  // Check before provider I/O without returning or parsing personal fields.
+  assertConfirmable(user: RequestUser, id: string, version: number, date: string) {
+    this.tx(now => {
+      const row = this.owned(user,id,now);
+      if (row.date !== date || !this.db.prepare(
+        'SELECT 1 FROM desk_details WHERE hold=? AND version=? AND payload IS NOT NULL'
+      ).get(id,version)) throw new ConflictException({code:'SCHEDULE_CARD_VERSION'});
+    },false);
   }
 
   card(user: RequestUser, id: string) {

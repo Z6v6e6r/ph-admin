@@ -4,15 +4,17 @@ import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, unlink
 import { dirname, isAbsolute } from 'node:path';
 import type { ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule';
 import type { ScheduleOccurrence } from '../scheduling.types';
+import { deskActor, ReviewDesk } from '../review-desk';
+import { attempt, Failure, isRecovery, Recovery, Target } from './recovery';
 import { Interval, overlaps } from '../viva-grid';
 
 type Frame = Awaited<ReturnType<ZavidovoSchedule['simulationDay']>>;
 type Slot = Interval & {date:string};
-type Target = 'LUNDA' | 'VIVA';
 type Source = Target | 'CUP';
-type Status = 'PENDING' | 'SIMULATED' | 'CONFLICT' | 'MISSING' | 'CANCELLED' | 'REVIEW' | 'PAST';
+type Status = 'PENDING' | 'SIMULATED' | 'CONFLICT' | 'MISSING' | 'CANCELLED' | 'REVIEW' | 'PAST' | 'PARTIAL' | 'VERIFY' | 'MANUAL';
 type Entry = Slot & {
   id:string; source:Source; binding:string; owner?:string; revision:number; seen:number;
+  recovery?:Recovery; fromCard?:boolean;
   status:Status; cancelled:boolean; missing:boolean; technical:boolean;
 };
 type Copy = {origin:string; target:Target; slot:Slot; revision:number};
@@ -24,7 +26,7 @@ type Statement = {
   all<T>(...args:(string|number)[]):T[];
 };
 type DB = {exec(q:string):void; prepare(q:string):Statement; close():void};
-type Command = {action:'CREATE'|'MOVE'|'CANCEL'; source:'CUP'|'LUNDA'; date:string; id?:string; revision?:number; slot?:Slot};
+type Command = {action:'CREATE'|'MOVE'|'CANCEL'|'CONFIRM'|'RETRY'; holdId?:string; cardVersion?:number; fault?:{target:Target;failure:Failure}; source:'CUP'|'LUNDA'; date:string; id?:string; revision?:number; slot?:Slot};
 type Log = {at:number; origin:string; source:Source; target:Source|'REGISTRY'; action:string; revision:number};
 const mode = 'SIMULATION' as const;
 const hash = (s:string) => createHash('sha256').update('Zavidovo/simulation/'+s).digest('hex');
@@ -54,15 +56,27 @@ export function parseSimulationCommand(raw:unknown):Command {
   const body=raw as Record<string,unknown>;
   const {action,source,id,revision}=body;
   valid(body.stationId==='Zavidovo' && (source==='CUP'||source==='LUNDA') &&
-    (action==='CREATE'||action==='MOVE'||action==='CANCEL'));
+    (action==='CREATE'||action==='MOVE'||action==='CANCEL'||action==='CONFIRM'||action==='RETRY'));
   const date=simulationDate(body.date);
   const c:Command={action,source,date};
   let count=4;
-  if (action!=='CREATE') {
+  if (body.fault !== undefined) {
+    valid(action!=='RETRY' && typeof body.fault==='string' && /^(VIVA|LUNDA)_(DOWN|LOST|STOP)$/.test(body.fault));
+    const [target,failure]=body.fault.split('_') as [Target,Failure];
+    valid(destinations(source).includes(target));
+    c.fault={target,failure}; count++;
+  }
+  if (action==='CONFIRM') {
+    const {holdId,cardVersion}=body;
+    valid(source==='CUP' && typeof holdId==='string' &&
+      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(holdId) &&
+      typeof cardVersion==='number' && Number.isSafeInteger(cardVersion) && cardVersion>0);
+    c.holdId=holdId; c.cardVersion=cardVersion; count+=2;
+  } else if (action!=='CREATE') {
     valid(typeof id==='string' && /^[a-f0-9-]{36}$/.test(id) && typeof revision==='number' && Number.isSafeInteger(revision) && revision>0);
     c.id=id; c.revision=revision; count+=2;
   }
-  if (action!=='CANCEL') {
+  if (action==='CREATE'||action==='MOVE') {
     const {courtId,startMinute,durationMinutes}=body;
     valid(typeof courtId==='string' && typeof startMinute==='number' && typeof durationMinutes==='number');
     c.slot={date,courtId,startMinute,durationMinutes};
@@ -116,7 +130,9 @@ type Receipt = {request:string; reply:string};
 type Result = {mode:typeof mode; id:string; revision:number; status:Status};
 export class SimulationRegistry {
   private db:DB;
-  constructor(file:string) {
+  private readonly identity: {dev:bigint; ino:bigint};
+  constructor(private readonly file:string) {
+    this.identity=lstatSync(file,{bigint:true});
     this.db=connect(file);
     try {
       if (this.db.prepare('PRAGMA application_id').get<{application_id:number}>()?.application_id!==1515408691 ||
@@ -128,6 +144,7 @@ export class SimulationRegistry {
         throw Error('SIMULATION_STATE');
       for (const e of entries) {
         simulationDate(e.date); validateInterval(e);
+        if (e.recovery!==undefined) valid(isRecovery(e.recovery) && !!e.owner && destinations(e.source).includes(e.recovery.target));
         valid(['CUP','VIVA','LUNDA'].includes(e.source) && typeof e.binding==='string' && Number.isInteger(e.revision));
       }
       for (const c of copies) { simulationDate(c.slot.date); validateInterval(c.slot); }
@@ -237,19 +254,58 @@ export class SimulationRegistry {
 
   // Only the simulator owns these copies. They never enter either source feed.
   // The target pair, source version and journal commit together. No transport is installed.
-  private reconcile(state:State,now:number,date:string) {
+  private reconcile(state:State,now:number,date:string,manualId?:string,removalsOnly=false) {
     const day=state.days[date];
     const rows=state.entries.filter(e=>e.date===date);
     const mark=(e:Entry,status:Status)=>{
+      if (e.recovery && e.recovery.attempts && ['CONFLICT','REVIEW','PAST'].includes(status)) {
+        // A new block must never overwrite someone else's sale. The operator
+        // can cancel this test or retry after resolving the conflict.
+        if (e.recovery.nextAt!==null) this.log(e,now,'MANUAL',e.recovery.target);
+        e.recovery.nextAt=null;
+      }
       if (e.status!==status) { e.status=status; this.log(e,now,status); }
     };
+    const deliver=(e:Entry,target:Target,apply:()=>void)=>{
+      const pending=e.recovery;
+      if (!pending || pending.target!==target) { apply(); return; }
+      const result=attempt(pending,now,e.id===manualId);
+      if (result==='WAIT') return;
+      if (result==='RECOVERED') {
+        apply(); // already-applied versions are a no-op, including after a lost reply
+        delete e.recovery;
+      } else if (result==='UNCERTAIN' && !e.cancelled) {
+        apply();
+      }
+      this.log(e,now,result,target);
+    };
+    const finish=(e:Entry)=>{
+      const pending=e.recovery;
+      mark(e,!pending ? (e.cancelled?'CANCELLED':'SIMULATED') :
+        pending.nextAt===null?'MANUAL':pending.failure==='LOST'?'VERIFY':'PARTIAL');
+    };
     for (const e of rows.filter(r=>r.cancelled)) {
-      for (const copy of state.copies.filter(c=>c.origin===e.id)) this.log(e,now,'REMOVE',copy.target);
-      state.copies=state.copies.filter(c=>c.origin!==e.id);
-      mark(e,'CANCELLED');
+      // Keep old intervals reserved until removal has been confirmed.
+      for (const copy of state.copies.filter(c=>c.origin===e.id)) {
+        deliver(e,copy.target,()=>{
+          this.log(e,now,'REMOVE',copy.target);
+          state.copies=state.copies.filter(c=>c!==copy);
+        });
+      }
+      finish(e);
     }
+    if (removalsOnly) return;
     const active=rows.filter(e=>!e.cancelled);
     for (const e of active) {
+      // An acknowledged-by-read copy resolves a lost reply even if the
+      // interval is now in conflict. Never send another block in that case.
+      const lost=e.recovery;
+      if (lost?.failure==='LOST' && lost.attempts>0 &&
+          (e.id===manualId || lost.nextAt===null || lost.nextAt<=now) &&
+          state.copies.some(c=>c.origin===e.id && c.target===lost.target && c.revision===e.revision && same(c.slot,e))) {
+        this.log(e,now,'RECOVERED',lost.target);
+        delete e.recovery;
+      }
       if (e.missing) { mark(e,'MISSING'); continue; }
       if (instant(e)+e.durationMinutes*60000<=now) { mark(e,'PAST'); continue; }
       if (!fresh(day,now)) { mark(e,'PENDING'); continue; }
@@ -265,7 +321,7 @@ export class SimulationRegistry {
         !day.offers.some(o=>o.courtId===e.courtId && o.startMinute===e.startMinute && o.durationMinutes>=e.durationMinutes))) {
         mark(e,'REVIEW'); continue;
       }
-      for (const target of targets) {
+      for (const target of targets) deliver(e,target,()=>{
         const previous=state.copies.find(c=>c.origin===e.id && c.target===target);
         if (!previous) {
           state.copies.push({origin:e.id,target,slot:slot(e),revision:e.revision});
@@ -274,8 +330,8 @@ export class SimulationRegistry {
           previous.slot=slot(e); previous.revision=e.revision;
           this.log(e,now,'MOVE',target);
         }
-      }
-      mark(e,'SIMULATED');
+      });
+      finish(e);
     }
   }
 
@@ -300,27 +356,82 @@ export class SimulationRegistry {
     });
   }
 
+  // The existing desk and registry are two private files on the same volume.
+  // Use SQLite's super-journal. Never consume a hold in a second transaction.
+  confirm(actor:string,key:unknown,c:Command,desk:ReviewDesk):Result {
+    const deskFile=desk.file;
+    valid(c.action==='CONFIRM' && isAbsolute(deskFile));
+    const verifyFiles=()=>{
+      const a=lstatSync(this.file,{bigint:true}), b=lstatSync(deskFile,{bigint:true});
+      if (a.dev!==b.dev || a.ino===b.ino || a.dev!==this.identity.dev || a.ino!==this.identity.ino ||
+          b.dev!==desk.identity.dev || b.ino!==desk.identity.ino ||
+          ![a,b].every(f=>f.isFile() && Number(f.mode & BigInt(511))===0o600 &&
+            Number(f.nlink)===1 && Number(f.uid)===process.getuid?.())) conflict('SIMULATION_STORAGE_MODE');
+    };
+    verifyFiles();
+    this.db.prepare('ATTACH DATABASE ? AS held').run(deskFile);
+    try {
+      verifyFiles();
+      this.db.exec('PRAGMA held.synchronous=FULL; PRAGMA held.secure_delete=ON;');
+      for (const schema of ['main','held']) {
+        const mode=this.db.prepare('PRAGMA '+schema+'.journal_mode').get<{journal_mode:string}>();
+        if (mode?.journal_mode!=='delete') conflict('SIMULATION_STORAGE_MODE');
+      }
+      return this.apply(actor,key,c,[]);
+    } finally { this.db.exec('DETACH DATABASE held'); }
+  }
+
+  private consume(actor:string,c:Command,now:number):Slot {
+    const who=deskActor(actor);
+    const held=this.db.prepare(`SELECT d.date,d.courtId,d.startMinute,d.durationMinutes,v.version
+      FROM held.desk d JOIN held.desk_details v ON d.id=v.hold
+      WHERE d.id=? AND d.actor=? AND d.outcome='HELD' AND d.released IS NULL
+      AND d.expires>? AND v.payload IS NOT NULL`).get<Slot & {version:number}>(c.holdId!,who,now);
+    if (!held) throw new ForbiddenException({code:'SCHEDULE_CARD_FORBIDDEN'});
+    if (held.version!==c.cardVersion || held.date!==c.date) conflict('SCHEDULE_CARD_VERSION');
+    validateInterval(held);
+    if (this.db.prepare(`SELECT 1 FROM held.desk WHERE date=? AND courtId=? AND id<>?
+      AND expires>? AND released IS NULL AND startMinute<? AND startMinute+durationMinutes>?`)
+      .get(c.date,held.courtId,c.holdId!,now,held.startMinute+held.durationMinutes,held.startMinute)) conflict('SIMULATION_BUSY');
+    this.db.prepare('UPDATE held.desk SET released=? WHERE id=?').run(now,c.holdId!);
+    this.db.prepare('DELETE FROM held.desk_details WHERE hold=?').run(c.holdId!);
+    this.db.prepare(`INSERT INTO held.desk(id,actor,at,date,courtId,startMinute,durationMinutes,action,outcome)
+      VALUES(?,?,?,?,?,?,?,'RELEASE','CONFIRMED')`).run(randomUUID(),who,now,held.date,held.courtId,held.startMinute,held.durationMinutes);
+    return slot(held);
+  }
+
   execute(actor:string,key:unknown,c:Command,holds:Interval[]):Result {
+    valid(c.action!=='CONFIRM');
+    return this.apply(actor,key,c,holds);
+  }
+
+  private apply(actor:string,key:unknown,c:Command,holds:Interval[]):Result {
     return this.tx((state,now)=>{
       const {command,request,reply}=this.receipt(actor,key,c);
       if (reply) return reply;
       const owner=hash(actor);
       let e=state.entries.find(r=>r.id===c.id);
-      if (c.action!=='CREATE') {
-        if (!e || e.owner!==owner || e.source!==c.source || e.cancelled)
+      if (c.action!=='CREATE' && c.action!=='CONFIRM') {
+        if (!e || e.owner!==owner || e.source!==c.source || (e.cancelled && c.action!=='RETRY'))
           throw new ForbiddenException({code:'SIMULATION_OWNER'});
         if (e.revision!==c.revision) conflict('SIMULATION_VERSION');
       }
       const oldDate=e?.date;
-      if (c.action==='CANCEL') {
+      if (c.action==='RETRY') {
         if (!e || e.date!==c.date) conflict('SIMULATION_DATE');
+        // refresh() can already have resolved this exact revision.
+        if (e.recovery) this.log(e,now,'RETRY',e.recovery.target);
+      } else if (c.action==='CANCEL') {
+        if (!e || e.date!==c.date) conflict('SIMULATION_DATE');
+        delete e.recovery;
         e.cancelled=true;
         e.revision++;
       } else {
         const simulated=state.entries.filter(r=>r.owner);
         if ((!e && simulated.length>=1000) ||
           simulated.filter(r=>r.date===c.date && r.id!==c.id).length>=100) limited();
-        const next=c.slot!;
+        if (e?.recovery) conflict('SIMULATION_UNRESOLVED');
+        const next=c.action==='CONFIRM' ? this.consume(actor,c,now) : c.slot!;
         if (e && same(e,next)) conflict('SIMULATION_NO_CHANGE');
         const day=state.days[c.date];
         if (instant(next)<=now || instant(next)-now>183*86400000) conflict('SIMULATION_STALE');
@@ -340,8 +451,14 @@ export class SimulationRegistry {
           state.entries.push(e);
         }
       }
-      this.log(e,now,c.action,'CUP');
-      this.reconcile(state,now,c.date);
+      if (c.action==='CONFIRM') e.fromCard=true;
+      if (c.action!=='RETRY') this.log(e,now,c.action,'CUP');
+      if (c.fault && (!e.cancelled || state.copies.some(copy=>copy.origin===e!.id && copy.target===c.fault!.target))) {
+        e.recovery={...c.fault,attempts:0,nextAt:now};
+      }
+      this.reconcile(state,now,c.date,c.action==='RETRY'?e.id:undefined,c.action==='RETRY' && e.cancelled);
+      // A conflict or missing offer prevented dispatch altogether.
+      if (e.recovery?.attempts===0) delete e.recovery;
       if (oldDate && oldDate!==c.date) this.reconcile(state,now,oldDate);
       const result={mode,id:e.id,revision:e.revision,status:e.status};
       this.db.prepare('INSERT INTO receipts VALUES(?,?,?,?)').run(command,request,JSON.stringify(result),now);
@@ -349,9 +466,35 @@ export class SimulationRegistry {
     });
   }
 
+  removalRetry(actor:string,c:Command) {
+    return this.tx(state=>{
+      const e=state.entries.find(r=>r.id===c.id);
+      if (!e || e.owner!==hash(actor) || e.source!==c.source) throw new ForbiddenException({code:'SIMULATION_OWNER'});
+      if (e.revision!==c.revision || e.date!==c.date) conflict('SIMULATION_VERSION');
+      return e.cancelled;
+    },false);
+  }
+
+  // Removal only touches our own mock copies. It is safe during an outage,
+  // even when a pending provider read is waiting for its timeout.
+  retryRemovals() {
+    const due=(state:State,now:number)=>state.entries.filter(e=>e.cancelled &&
+      e.recovery?.nextAt!=null && e.recovery.nextAt<=now);
+    if (!this.tx((state,now)=>due(state,now).length,false)) return;
+    this.tx((state,now)=>{
+      for (const date of new Set(due(state,now).map(e=>e.date))) this.reconcile(state,now,date,undefined,true);
+    });
+  }
+
+  dueRecovery(today:string) {
+    return this.tx((state,now)=>state.entries
+      .filter(e=>!e.cancelled && e.date>=today && e.recovery?.nextAt!=null && e.recovery.nextAt<=now)
+      .sort((a,b)=>a.recovery!.nextAt!-b.recovery!.nextAt!)[0]?.date,false);
+  }
+
   // A rotating poll revisits dates beyond the near-term window.
   trackedDates(today:string) {
-    return this.tx(state=>Array.from(new Set(state.entries.filter(e=>!e.cancelled && e.date>=today)
+    return this.tx(state=>Array.from(new Set(state.entries.filter(e=>(!e.cancelled || e.recovery) && e.date>=today)
       .map(e=>e.date))).sort(),false);
   }
 
@@ -361,18 +504,21 @@ export class SimulationRegistry {
       const day=state.days[date];
       const ready=!!fresh(day,now);
       const rows=state.entries.filter(e=>e.date===date);
-      const entries=rows.sort((a,b)=>Number(!!b.owner)-Number(!!a.owner)).slice(0,300).map(e=>({
+      const entries=rows.sort((a,b)=>Number(!!b.recovery)-Number(!!a.recovery) || Number(!!b.owner)-Number(!!a.owner)).slice(0,300).map(e=>({
         ...slot(e),id:e.id,source:e.source,status:e.status,revision:e.revision,
         // The CUP projection is the durable registry entry itself, even if a remote block conflicts.
         registeredIn:'CUP' as const, simulatedInput:!!e.owner,
         editable:e.owner===hash(actor) && !e.cancelled,
+        fromCard:!!e.fromCard,
+        ...(e.recovery ? {recovery:{target:e.recovery.target,attempts:e.recovery.attempts,
+          nextAt:e.recovery.nextAt,removing:e.cancelled,canRetry:e.owner===hash(actor) && e.status!=='PAST'}} : {}),
         copies:state.copies.filter(c=>c.origin===e.id).map(c=>({
           target:c.target, ...slot(c.slot), current:same(e,c.slot) && c.revision===e.revision
         }))
       }));
       const journal=this.db.prepare('SELECT at,origin,source,target,action,revision FROM events WHERE date=? ORDER BY seq DESC LIMIT 50')
         .all<Log>(date);
-      return {mode,ready,total:rows.length,checkedAt:day && !day.failed ? day.checked : null,entries,journal};
+      return {mode,ready,confirmation:true,unresolved:rows.filter(e=>e.recovery).length,total:rows.length,checkedAt:day && !day.failed ? day.checked : null,entries,journal};
     },false);
   }
 }
