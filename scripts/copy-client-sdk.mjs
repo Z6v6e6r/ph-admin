@@ -18,6 +18,7 @@ mkdirSync(distClientSdkDir, { recursive: true });
 const files = [
   'admin-panel-message.wav',
   'phab-admin-panel.js',
+  'phab-customers.js',
   'phab-scheduling-admin.js',
   'phab-community-results-templates.js',
   'phab-gift-certificates-admin.js',

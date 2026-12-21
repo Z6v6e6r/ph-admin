@@ -1,3 +1,6 @@
+import { AuthModule } from '../auth/auth.module';
+import { APP_INTERCEPTOR } from '@nestjs/core';
+import { CustomerDialogInterceptor } from '../customers/customer-dialog.interceptor';
 import { Module } from '@nestjs/common';
 import { VivaAdminModule } from '../integrations/viva/viva-admin.module';
 import { QuickRepliesModule } from '../quick-replies/quick-replies.module';
@@ -9,9 +12,10 @@ import { MessengerService } from './messenger.service';
 import { PiterBroadcastSettingsController } from './piter-broadcast-settings.controller';
 
 @Module({
-  imports: [QuickRepliesModule, SupportModule, VivaAdminModule],
+  imports: [AuthModule, QuickRepliesModule, SupportModule, VivaAdminModule],
   controllers: [MessengerController, PiterBroadcastSettingsController],
   providers: [
+    { provide: APP_INTERCEPTOR, useClass: CustomerDialogInterceptor },
     MessengerService,
     AiConnectorService,
     MessengerPersistenceService

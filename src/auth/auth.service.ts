@@ -378,6 +378,24 @@ export class AuthService implements OnModuleInit {
     };
   }
 
+  async resolveCustomerStaff(request: Request): Promise<RequestUser | undefined> {
+    if (!this.authEnabled || this.secret.length < 32 || !this.persistence.isConfigured?.()) return undefined;
+    const resolved = await this.resolveUserFromRequest(request, {
+      allowHeaderFallback: false,
+      requireCurrentAccess: true
+    });
+    if (!this.persistence.isEnabled() || resolved.source !== 'token' ||
+        resolved.user?.authSource !== 'token' || resolved.user.storedRightsConfirmed === false) {
+      return undefined;
+    }
+    // No configured bootstrap accounts, stale roles, or empty station intersections.
+    const stored = await this.persistence.findUserById(resolved.user.id);
+    if (!stored?.active || stored.id !== resolved.user.id) return undefined;
+    const staff = this.normalizeUserRecord(stored);
+    staff.roleIds = staff.roleIds.filter((role) => role !== Role.CLIENT);
+    return this.toRequestUser(staff, 'token', await this.loadCurrentRoles(), true);
+  }
+
   async resolveUserFromRequest(
     request: Request,
     options: { allowHeaderFallback?: boolean; requireCurrentAccess?: boolean } = {}

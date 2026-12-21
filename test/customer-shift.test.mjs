@@ -1,0 +1,47 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Run after npm run build. This exercises the operator command against the built bridge.
+test('shift preparation rejects unsafe rosters, preserves existing output and writes STOP without grants', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'customer-shift-'));
+  t.after(() => rmSync(dir, { recursive:true, force:true }));
+  const input = join(dir, 'roster.json'), output = join(dir, 'stop.json');
+  const cli = fileURLToPath(new URL('../scripts/prepare-customer-shift.mjs', import.meta.url));
+  const roster = { run:randomUUID(), tenant:randomUUID(), station:randomUUID(),
+    from:Date.now(), until:Date.now()+3600000, manager:'test-manager', administrators:['test-admin'] };
+  const prepare = (ok = false, source = input) => {
+    const result = spawnSync(process.execPath, [cli, source, output], { encoding:'utf8' });
+    assert.equal(result.status, ok ? 0 : 2);
+    assert.doesNotMatch(result.stdout + result.stderr, /test-manager|test-admin|roster.json/);
+    const report = JSON.parse(ok ? result.stdout : result.stderr);
+    assert.equal(report.productionAuthorized, false);
+    return report;
+  };
+  for (const change of [{ administrators:[] }, { administrators:[roster.manager] },
+    { from:roster.until }, { mode:'READ' }]) {
+    writeFileSync(input, JSON.stringify({ ...roster, ...change }), { mode:0o600 });
+    prepare();
+  }
+  writeFileSync(input, JSON.stringify(roster));
+  symlinkSync(input, join(dir, 'link'));
+  prepare(false, join(dir, 'link'));
+  chmodSync(input, 0o644);
+  prepare();
+  chmodSync(input, 0o600);
+  const report = prepare(true);
+  assert.match(report.pin, /^read-shift-v1:[0-9a-f]{64}$/);
+  assert.equal(statSync(output).mode & 0o777, 0o600);
+  const fragment = JSON.parse(readFileSync(output, 'utf8'));
+  assert.equal(fragment.pilot.mode, 'STOP');
+  assert.equal(fragment.grants, undefined);
+  assert.deepEqual(fragment.pilot.staff, [roster.manager, ...roster.administrators]);
+  writeFileSync(output, 'preserved');
+  prepare();
+  assert.equal(readFileSync(output, 'utf8'), 'preserved');
+});
