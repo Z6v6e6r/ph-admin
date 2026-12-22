@@ -1,4 +1,6 @@
 import 'reflect-metadata';
+import { randomUUID } from 'node:crypto';
+import { directInvoice, InvoiceJournal, residencyPromoAmount } from '../src/subscriptions/direct-invoice';
 import * as assert from 'node:assert/strict';
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -814,6 +816,155 @@ async function testExpiredEvidence() {
 }
 
 
+async function testStorefrontPromo() {
+  const clientId = randomUUID(), transactionId = randomUUID(), clientSubscriptionId = randomUUID();
+  const customer = { ...actor, providerClientId: clientId };
+  const ids = { providerClientId: clientId, providerTransactionId: transactionId, clientSubscriptionId };
+  const input = { version: 1, action: 'create', offer: 'residency', amountMinor: 71100,
+    paymentRef: 'zero-' + randomUUID(), returnUrl: 'https://padlhub.ru/sub_hab?phCheckoutReturn=residency',
+    promoCode: 'TEST_ONLY' } as const;
+  const source = newTournamentPurchase();
+  Object.assign(source.subscription, { subscriptionId: clientSubscriptionId, transactionId, cost: input.amountMinor });
+  const tx = source.transaction;
+  Object.assign(tx, { id: transactionId, client: { id: clientId }, paymentMethod: 'WIDGET', transactionFormat: 'SUBSCRIPTION',
+    deposit: 0, toPay: input.amountMinor, discount: 7900, possibleDoublePayment: false, promoUsageOverLimit: false,
+    transactionRefunds: [], paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: input.amountMinor }] });
+  tx.products[0].discount = tx.discount;
+  const buyer = { id: clientId, phone: 'synthetic' };
+  let journalRow: InvoiceJournal | undefined, posts = 0;
+  const journal: any = {
+    findOne: async (filter: any) => filter._id === journalRow?._id ? structuredClone(journalRow) : null,
+    insertOne: async (value: InvoiceJournal) => {
+      assert.equal(journalRow, undefined);
+      journalRow = structuredClone(value);
+      return { acknowledged: true, insertedId: value._id };
+    },
+    updateOne: async () => {
+      journalRow!.attempts[0].transactionId = transactionId;
+      journalRow!.revision++;
+      return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+    }
+  };
+  const viva: any = new VivaAdminService();
+  viva.storefrontQuote = async () => ({ productId: RESIDENCY_PRODUCT_ID, sum: 79000, amount: input.amountMinor,
+    discount: tx.discount, at: Date.now() });
+  viva.createStorefrontWidget = async (...args: any[]) => {
+    assert.equal(args[4], input.promoCode);
+    posts++;
+    return { id: transactionId };
+  };
+  const denied = await directInvoice(journal, viva, buyer, '', { ...input, promoCode: undefined });
+  assert.equal('code' in denied && denied.code, 'INVOICE_QUOTE_UNVERIFIED');
+  assert.equal(posts, 0);
+  const create = () => directInvoice(journal, viva, buyer, '', input);
+  const invoice = await create();
+  assert.equal('transactionId' in invoice && invoice.transactionId, transactionId);
+  assert.deepEqual(await create(), invoice);
+  assert.equal(posts, 1);
+  assert.ok(!JSON.stringify(journalRow).includes(input.promoCode));
+  const saved = structuredClone(journalRow!);
+  const proof = (owner: string = clientId, id: string = transactionId, price: number = input.amountMinor) =>
+    residencyPromoAmount(journal, owner, id, price, Date.now() + 2000);
+  assert.equal(await proof(), input.amountMinor);
+  assert.equal(await proof(randomUUID()), undefined);
+  assert.equal(await proof(clientId, randomUUID()), undefined);
+  assert.equal(await proof(clientId, transactionId, 71099), undefined);
+  for (const change of [
+    (r: InvoiceJournal) => { r.attempts[0].quoteHash = '0'.repeat(64); },
+    (r: InvoiceJournal) => { r.attempts.push(r.attempts[0]); },
+    (r: InvoiceJournal) => { r.attempts[0].transactionId = undefined; },
+    (r: InvoiceJournal) => { r.attempts[0].amount--; },
+    (r: InvoiceJournal) => { r.revision = 1; },
+    (r: InvoiceJournal) => { r.tenant_id = 'foreign'; }
+  ]) {
+    journalRow = structuredClone(saved);
+    change(journalRow);
+    assert.equal(await proof(), undefined);
+  }
+  journalRow = structuredClone(saved);
+  journalRow.attempts.push({ ...saved.attempts[0], transactionId: undefined });
+  journalRow.revision++;
+  assert.equal(await proof(), input.amountMinor);
+  journalRow = saved;
+  viva.db = { client: { db: (name: string) => {
+    assert.equal(name, 'games');
+    return { collection: (key: string) => { assert.equal(key, 'lk_storefront_invoice_v1'); return journal; } };
+  } } };
+  viva.residencyAdminReader = async () => async (path: string) => {
+    if (path.startsWith('/api/v1/products/')) return { id: RESIDENCY_PRODUCT_ID, productType: 'SUBSCRIPTION',
+      validityDays: 30, hasStudioLimitation: false, availableStudios: [] };
+    assert.equal(path, '/api/v1/transactions/' + transactionId);
+    return structuredClone(tx);
+  };
+  viva.residencyOwnedSubscriptions = async () => new Map([[clientSubscriptionId, structuredClone(source.subscription)]]);
+  const candidate = () => viva.readResidencyPaymentCandidate({ clientId, transactionId }, Date.now() + 4000);
+  const mode = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+  const gate = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+  const sync = new ResidencyProviderSyncService({
+    residencyBackgroundIdentity: () => customer, residencyWorkerProjectionExists: async () => false,
+    authorizeResidencyActivationReadback: async () => ({ actor: customer, projectionExists: async () => false }),
+    authorizeResidencyDisplay: async () => customer, authorizeResidencyTournamentRead: async () => customer
+  } as any, {
+    binding: async () => { const b = bindingFixture(); b.mapping.revision = stored ? 2 : 1; return b; },
+    read: async () => structuredClone(stored),
+    persist: async (_: unknown, row: StoredResidencyObservation, __: number, paid: boolean, admission: unknown) => {
+      assert.equal(paid, true);
+      assert.deepEqual(admission, { funding: 'promo-card' });
+      assert.equal(row.facts.purchaseAmountMinor, input.amountMinor);
+      writes++;
+      return stored = row;
+    }
+  } as any, viva);
+  let stored: StoredResidencyObservation | undefined, writes = 0;
+  try {
+    const instant = new Date(Date.now() - 60000).toISOString();
+    tx.paymentDate = tx.createDate = source.subscription.purchaseDate = instant;
+    delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'monitor';
+    assert.equal((await candidate()).eligible, true);
+    assert.equal((await sync.reconcilePublicPayment(ids, true)).active, false);
+    assert.equal(writes, 0);
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
+    const original = structuredClone(tx);
+    for (const patch of [
+      { possibleDoublePayment: true }, { promoUsageOverLimit: true }, { processingStatus: 'PENDING' },
+      { paymentMethod: 'SMS' }, { deposit: 1 }, { cardPaymentInfo: { status: 'NEW' } },
+      { paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79000 }] },
+      { paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 71000 }, { source: 'DEPOSIT', amountKopecks: 100 }] },
+      { currency: 'USD' }, { discount: 7800 }, { client: { id: randomUUID() } }
+    ]) {
+      Object.assign(tx, patch);
+      await assert.rejects(candidate());
+      for (const k of Object.keys(patch)) delete tx[k];
+      Object.assign(tx, original);
+    }
+    journalRow = undefined;
+    await assert.rejects(candidate());
+    await assert.rejects(sync.reconcilePublicPayment(ids, true));
+    assert.equal(writes, 0);
+    journalRow = saved;
+    assert.deepEqual(await sync.reconcilePublicPayment(ids, true), { active: true, activated: true });
+    assert.deepEqual(await sync.reconcilePublicPayment(ids, true), { active: true, activated: false });
+    assert.equal((await sync.readPaidDisplay('Bearer fixture', clientSubscriptionId)).state, 'ACTIVE');
+    assert.equal((await sync.readActivationProof('Bearer fixture', 'fixture', ids)).state, 'ACTIVE');
+    journalRow = undefined;
+    await assert.rejects(sync.readActivationProof('Bearer fixture', 'fixture', ids));
+    journalRow = saved;
+    const term = await sync.readFprV5TournamentRight('Bearer fixture', { tenantId: actor.tenantId, clientId, clientSubscriptionId });
+    assert.equal(term.activeFrom, Date.parse(instant));
+    tx.refunded = true;
+    assert.equal(await candidate(), null);
+    await assert.rejects(sync.reconcilePublicPayment(ids, true));
+    assert.equal(writes, 1);
+  } finally {
+    if (mode === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = mode;
+    if (gate === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE = gate;
+  }
+  console.log('Residency promo quote, issued card, activation, replay and refund PASS');
+}
+
 async function main() {
   await testExpiredEvidence();
   let cases = 0;
@@ -891,6 +1042,7 @@ async function main() {
     process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN = 'synthetic-integration-token-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER = 'synthetic-client-hash-pepper-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = actor.tenantId;
+    await testStorefrontPromo();
     await testImmediateFprDiscount();
     await testPaidDisplay();
     await testFirstPaidActivation();
