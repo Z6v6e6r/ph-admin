@@ -15,6 +15,10 @@ const rooms = [
 ];
 
 export const zavidovoCourtOneRoomId = rooms[0];
+export function mirrorRoom(courtId:string) {
+  if (!/^court-[1-4]$/.test(courtId)) throw Error('VIVA_BREAK_ROOM');
+  return rooms[Number(courtId.slice(-1))-1];
+}
 export const zavidovoCourts = rooms.map((_, index) => ({
   id: 'court-' + (index + 1),
   name: index === 5 ? 'Сингл №1' : 'Корт №' + (index + 1),

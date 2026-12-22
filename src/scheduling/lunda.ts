@@ -4,6 +4,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { ScheduleOccurrence } from './scheduling.types';
 
+import type { Link } from './mirror-journal';
 import { lundaReference, lundaProof } from './lunda-reference';
 
 export type Slot = { courtUid: string; begin: string; duration: number };
@@ -150,6 +151,45 @@ async function boundedJson(response: Response, maxBytes: number) {
 export class LundaClub {
   private readonly binding: string;
   private singleCourtPilot = false;
+  private pinnedMirror = false;
+  private authorizeSend?:()=>void;
+
+  // Separate worker. Neither configuredClubs nor the read-only review creates it.
+  static zavidovoMirror(key:string, uids:readonly string[], govern:Governor, transport:typeof fetch) {
+    ensure(typeof key==='string' && /^[!-~]{1,2048}$/.test(key) && Array.isArray(uids) &&
+      uids.length===4 && uids.every(identifier) && new Set(uids).size===4 &&
+      typeof govern==='function' && typeof transport==='function');
+    const club=new LundaClub('mirror',key,new Map(uids.map((uid,i)=>['court-'+(i+1),uid])),
+      'Zavidovo',govern,transport);
+    club.pinnedMirror=true;
+    const target=(s:NonNullable<Link['slot']>)=>club.target(s);
+    return Object.freeze({
+      binding:club.observationBinding,
+      read:(date:string)=>club.observedDay(date),
+      async apply(link:Link, sent:()=>void) {
+        ensure(link.source==='VIVA' && (!link.previous || identifier(link.remote)));
+        const job:LundaJob={binding:club.binding,attempts:0,due:Date.now(),
+          previous:link.previous && target(link.previous),target:link.slot && target(link.slot),
+          placeholderProof:link.proof};
+        ensure(!club.authorizeSend);
+        club.authorizeSend=sent;
+        try {
+          return await club.reconcile({id:link.origin,stationId:'Zavidovo',version:link.revision,
+            lundaJob:job,lundaSync:'PENDING',lundaUid:link.remote},async()=>true);
+        } finally {club.authorizeSend=undefined;}
+      },
+      async verify(link:Link) {
+        ensure(link.source==='VIVA' && identifier(link.remote) && identifier(link.origin));
+        await club.verifyCourts(true);
+        const byExternal=await club.load('externalId='+link.origin);
+        const byUid=await club.load('uid='+link.remote);
+        if (!link.slot && !byExternal && !byUid && link.previous && link.proof)
+          return club.absentFromDay(target(link.previous),link.remote,link.origin);
+        return [byExternal,byUid].every(r=>r && r.uid===link.remote && r.externalId===link.origin &&
+          club.isTechnical(r,link.proof) && (link.slot ? !r.cancelled && matches(r,target(link.slot)) : r.cancelled));
+      }
+    });
+  }
 
   // Separate, narrow capability for the standalone reader. Never pass a one-court
   // map to the six-court desk or expose resolve()/job() to this caller.
@@ -196,6 +236,11 @@ export class LundaClub {
     if (start > now) await new Promise(resolve => setTimeout(resolve, start - now));
     if (Date.now() < this.pauseUntil) throw new LundaError();
     await this.govern?.(this.station);
+    if (parameters && this.pinnedMirror) {
+      ensure(this.authorizeSend);
+      this.authorizeSend();
+      this.authorizeSend=undefined;
+    }
     try {
       const response = await this.transport(base + path, {
         method: parameters ? 'POST' : 'GET',
@@ -229,11 +274,11 @@ export class LundaClub {
   private async verifyCourts(joint = false) {
     const list = await this.request('courts');
     ensure(Array.isArray(list));
-    if (joint) {
+    if (joint || this.pinnedMirror) {
       ensure(list.every(c => identifier(c?.uid) && typeof c.active === 'boolean'));
       ensure(new Set(list.map(c => c.uid)).size === list.length);
       ensure(list.filter(c => c.active).length === this.courts.size);
-      if (this.singleCourtPilot) {
+      if (this.singleCourtPilot || this.pinnedMirror) {
         for (let number=1; number<=this.courts.size; number++) {
           const court = list.find(c=>c.active && c.uid===this.courts.get('court-'+number));
           ensure(court?.number===number && court.name==='Корт №'+number);
@@ -253,11 +298,12 @@ export class LundaClub {
         raw.forSplitGame === false && raw.cancellation == null && raw.payedSum === 0 &&
         (raw.slotsPriceAdjustment === undefined || raw.slotsPriceAdjustment === 0) &&
         [raw.payments, raw.extraServices].every(v => Array.isArray(v) && !v.length) &&
-        customer && typeof customer === 'object' && !Array.isArray(customer) &&
-        Object.keys(customer).sort().join(',') === 'name,phone' &&
-        [customer.name, customer.phone].every(v => typeof v === 'string' && v.trim() && v.length <= 256)) {
+        ((this.pinnedMirror && customer===null) ||
+         (customer && typeof customer === 'object' && !Array.isArray(customer) &&
+          Object.keys(customer).sort().join(',') === 'name,phone' &&
+          [customer.name, customer.phone].every(v => typeof v === 'string' && v.trim() && v.length <= 256)))) {
       item.placeholderProof = createHmac('sha256', this.key).update(JSON.stringify([
-        'zavidovo-placeholder-v1', this.binding, item.uid, item.externalId, customer.name, customer.phone
+        'zavidovo-placeholder-v1', this.binding, item.uid, item.externalId, customer?.name, customer?.phone
       ])).digest('hex');
       item.displayClosure = true;
     }
@@ -283,6 +329,7 @@ export class LundaClub {
   }
 
   private isTechnical(item: Reservation, proof?: string) {
+    if (this.pinnedMirror && proof===undefined) return false;
     return proof === undefined ? item.technical :
       this.station === 'Zavidovo' && /^[a-f0-9]{64}$/.test(proof) && item.placeholderProof === proof;
   }
@@ -387,6 +434,7 @@ export class LundaClub {
 
   // Key rotation or a different mapping requires a fresh, explicitly prepared registry.
   get observationBinding() {
+    if (this.pinnedMirror) return createHmac('sha256',this.binding).update('Zavidovo/mirror/4').digest('hex');
     if (this.singleCourtPilot) return createHmac('sha256', this.binding).update('court-1/read/14').digest('hex');
     ensure(this.station==='Zavidovo' && this.mode==='observe' && this.courts.size===6);
     return this.binding;
@@ -401,10 +449,10 @@ export class LundaClub {
       return reservation(row);
     }
     ensure(current && current.uid === row.uid);
-    if (this.singleCourtPilot || (row.updatedAt !== undefined && current.updatedAt !== undefined)) {
+    if (this.singleCourtPilot || this.pinnedMirror || (row.updatedAt !== undefined && current.updatedAt !== undefined)) {
       const version = cursorValue(current.updatedAt);
       const listed = cursorValue(row.updatedAt);
-      ensure(version >= listed || (this.singleCourtPilot &&
+      ensure(version >= listed || ((this.singleCourtPilot || this.pinnedMirror) &&
         this.matchesListLag(row, current, raw)));
       if (version < listed) current.listedAt = row.updatedAt;
       if (version === listed) {
@@ -421,7 +469,7 @@ export class LundaClub {
   private observed(item:Reservation):ObservedBooking {
     const key=createHmac('sha256',this.observationBinding).update(item.uid).digest('hex');
     ensure(item.slots.length<=100);
-    if (this.singleCourtPilot && !item.cancelled) ensure(typeof item.placeholder === 'boolean');
+    if ((this.singleCourtPilot || this.pinnedMirror) && !item.cancelled) ensure(typeof item.placeholder === 'boolean');
     const slots=item.slots.flatMap(s=>{
       const courtId=[...this.courts].find(([,uid])=>uid===s.courtUid)?.[0];
       ensure(courtId);
@@ -501,7 +549,7 @@ export class LundaClub {
     return {cursor,next:page.nextCursor,more:page.hasNext,bookings};
   }
 
-  private target(item: ScheduleOccurrence): Slot {
+  private target(item: Pick<ScheduleOccurrence,'date'|'courtId'|'startMinute'|'durationMinutes'>): Slot {
     const courtUid = this.courts.get(item.courtId);
     ensure(courtUid);
     const minute = item.startMinute;
@@ -589,7 +637,7 @@ export class LundaClub {
     const review = { state: 'REVIEW' } as const;
     if ((!job.previous && !job.target) || this.mode !== 'mirror' || claim.stationId !== this.station || job.binding !== this.binding || !identifier(externalId)) return review;
     if (this.station === 'Lyubertsy' && job.previous && job.target && !job.sent) return review;
-    const requireCreateUid = this.station === 'Lyubertsy' && !job.previous && !!job.target;
+    const requireCreateUid = (this.pinnedMirror || this.station === 'Lyubertsy') && !job.previous && !!job.target;
     let proof = job.placeholderProof;
     let createdUid = (requireCreateUid || proof !== undefined) && job.sent && !job.previous ? claim.lundaUid : undefined;
     if (proof !== undefined && (!identifier(claim.lundaUid) || (!job.previous && !job.sent))) return review;
@@ -655,7 +703,7 @@ export class LundaClub {
             let created: Reservation;
             try { created = this.decode(reply); } catch { return review; }
             if (created.cancelled || created.externalId !== externalId || !matches(created, job.target) ||
-                (!created.technical && !created.placeholderProof)) return review;
+                ((this.pinnedMirror || !created.technical) && !created.placeholderProof)) return review;
             proof = created.placeholderProof;
             createdUid = created.uid;
           }

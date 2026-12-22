@@ -1,0 +1,274 @@
+import { randomUUID } from 'node:crypto';
+import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
+import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
+import { closureSlots, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
+import { LundaClub } from './lunda';
+import { Link, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
+import { MongoSchedulingStore, type SchedulingStore } from './scheduling.store';
+import { cursorValue, operationalDay } from './simulation/observed';
+import { breakMarker, eligible, matchesBreak, MirrorSlot, prepareBreak, BreakChange } from './viva-break-command';
+import { Interval, overlaps } from './viva-grid';
+
+type Settings={mode:'ZAVIDOVO_MIRROR';file:string; apiKey:string; courts:readonly string[]};
+type Dependencies={
+  viva:Pick<ZavidovoSchedule,'simulationDay'>;
+  admin:ReturnType<typeof VivaAdminService.zavidovoBreakWorker>;
+  store:Required<Pick<SchedulingStore,'governLunda'|'listByDay'|'withDayLocks'>>;
+  transport:typeof fetch;
+  // Server-side authorization is synchronous and rechecked immediately before
+  // the journal fence. No implementation is installed by the API or reviewer.
+  authorize:(operation:Readonly<{target:'VIVA'|'LUNDA';action:BreakChange['action'];
+    previous?:Readonly<MirrorSlot>;desired?:Readonly<MirrorSlot>}>)=>boolean;
+};
+type Observation=Pick<Link,'source'|'key'|'slot'|'version'|'listed'>;
+type State='CURRENT'|'SYNCED'|'CONFLICT'|'REVIEW'|'UNKNOWN'|'UNAVAILABLE'|'BUSY';
+const same=(a:Interval,b:Interval)=>a.courtId===b.courtId && a.startMinute===b.startMinute && a.durationMinutes===b.durationMinutes;
+const mapped=(s:Interval)=>/^court-[1-4]$/.test(s.courtId);
+const slot=(s:Interval,date:string):MirrorSlot=>({date,courtId:s.courtId,startMinute:s.startMinute,durationMinutes:s.durationMinutes});
+function check(ok:unknown):asserts ok {if(!ok) throw Error('MIRROR_REVIEW');}
+function fresh(at:number) {const age=Date.now()-at;check(age>=0 && age<30000);}
+function change(link:Link):BreakChange {
+  const {origin,revision,previous,slot:desired}=link;
+  return {origin,revision,previous,desired,action:!desired?'REMOVE':previous?'MOVE':'BLOCK'};
+}
+
+export function prepareZavidovoMirror(settings:Settings) {
+  check(settings.mode==='ZAVIDOVO_MIRROR');
+  const offline=async():Promise<never>=>{throw Error('OFFLINE');};
+  const club=LundaClub.zavidovoMirror(settings.apiKey,settings.courts,offline,offline);
+  prepareMirrorJournal(settings.file,club.binding);
+}
+
+// Single standalone owner. No API route, startup hook, simulation queue or user-supplied plan.
+// Each pass rereads both providers and sends at most one command for the requested day.
+export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
+  check(settings.mode==='ZAVIDOVO_MIRROR');
+  check(typeof deps.authorize==='function' && deps.store instanceof MongoSchedulingStore);
+  const {admin,store,viva}=deps;
+  const club=LundaClub.zavidovoMirror(settings.apiKey,settings.courts,store.governLunda.bind(store),deps.transport);
+  const journal=openMirrorJournal(settings.file,club.binding);
+  const governor=new VivaRequestGovernorService();
+  let running=false,closed=false;
+  async function readBreaks(date:string) {
+    const prior=new Date(Date.parse(date)-86400000).toISOString().slice(0,10);
+    const checkedAt=Date.now();
+    const breaks=await governor.run({bucket:'viva:zavidovo:breaks',key:randomUUID(),
+      execute:signal=>admin.scheduleBreaks(prior,date,signal)});
+    const intervals=closureSlots(breaks,date);
+    return {checkedAt,date,breaks,intervals};
+  }
+  async function verify(link:Link,afterWrite=true) {
+    if (link.source==='VIVA') return club.verify(link);
+    const date=(link.slot ?? link.previous)!.date;
+    const evidence=await readBreaks(date);
+    const marker=breakMarker(link.origin);
+    if (!link.remote) return false;
+    if (link.slot) {
+      if (!matchesBreak({...evidence,state:'ACKNOWLEDGED',id:link.remote,origin:link.origin,
+        revision:link.revision},link.slot,marker,Date.now())) return false;
+    } else if (!Array.isArray(evidence.breaks) ||
+      evidence.breaks.some(r=>r.id===link.remote || r.comment===marker)) return false;
+    return !afterWrite || !link.previous || !evidence.intervals.some(s=>overlaps(s,link.previous!));
+  }
+
+  async function read(date:string) {
+    const started=Date.now();
+    check(date>=operationalDay(started) && date<=operationalDay(started,13) &&
+      /^\d{4}-\d\d-\d\d$/.test(date) && new Date(date).toISOString().startsWith(date));
+    const {snapshot,observations}=await viva.simulationDay(date);
+    const bookings=await club.read(date);
+    const local=await store.listByDay('Zavidovo',date);
+    fresh(Date.parse(snapshot.checkedAt));
+    check(snapshot.closures && !snapshot.rentalFailures?.panoramic &&
+      !snapshot.unverifiedCourts.some(id=>mapped({courtId:id,startMinute:0,durationMinutes:1})));
+    const inputs:Observation[]=[];
+    const occupied:Interval[]=[];
+    for (const row of local) {
+      check(row.stationId==='Zavidovo' && row.date===date && ['CONFIRMED','CANCELLED'].includes(row.status));
+      if (row.status==='CONFIRMED') occupied.push(row);
+    }
+    for (const item of observations) {
+      if (!item.slot) inputs.push({source:'VIVA',key:item.key});
+      else if (mapped(item.slot) && item.slot.kind!=='closure' && item.slot.kind!=='busy')
+        inputs.push({source:'VIVA',key:item.key,slot:slot(item.slot,date)});
+    }
+    for (const b of bookings) {
+      const version=b.updatedAt,listed=b.listedAt ?? version;
+      check(version && listed && cursorValue(listed)>=cursorValue(version));
+      if (b.cancelled) inputs.push({source:'LUNDA',key:b.key,version,listed});
+      else {
+        const [s]=b.slots;
+        check(b.slots.length===1 && s.date===date && mapped(s));
+        if (!s.technical) inputs.push({source:'LUNDA',key:b.key,slot:slot(s,date),version,listed});
+      }
+    }
+    check(new Set(inputs.map(o=>o.source+o.key)).size===inputs.length);
+    fresh(started);
+    return {started,inputs,snapshot,occupied,lunda:bookings.flatMap(b=>b.slots)};
+  }
+
+  async function step(date:string):Promise<State> {
+    let {seq,links,pending}=journal.snapshot();
+    if (pending) {
+      if ((pending.link.slot ?? pending.link.previous)?.date!==date) return 'UNKNOWN';
+      // A move already has a verified owner. Creation without a receipt and
+      // physical deletion without a cancel acknowledgement need operator review.
+      if (pending.phase==='SENT') {
+        if (!pending.link.previous || !pending.link.slot || !pending.link.remote ||
+            !await verify(pending.link)) return 'UNKNOWN';
+        seq=journal.append(seq,'ACK',pending.link);
+      } else if (!await verify(pending.link)) return 'UNKNOWN';
+      journal.append(seq,'SYNCED',pending.link);
+      return 'SYNCED';
+    }
+    const frame=await read(date);
+    const {inputs,snapshot,lunda,occupied,started}=frame;
+    const targets={VIVA:lunda,LUNDA:[...snapshot.slots,...snapshot.closures!]};
+    let issue:State='CURRENT';
+    const find=(a:Observation,b:Observation)=>a.source===b.source && a.key===b.key;
+    const elapsed=(s:MirrorSlot)=>Date.parse(s.date+'T00:00:00+03:00')+(s.startMinute+s.durationMinutes)*60000<=Date.now();
+    for (const link of links) {
+      if (link.slot?.date===date && !elapsed(link.slot) && !inputs.some(o=>find(o,link))) return 'REVIEW';
+    }
+    for (const input of inputs) {
+      const {source,key,slot:desired}=input;
+      check(/^[a-f0-9]{64}$/.test(key));
+      const old=links.find(l=>find(input,l));
+      if (!desired && !old?.slot) continue;
+      const previous=old?.slot;
+      if (old && (!previous || previous.date!==date)) return 'REVIEW';
+      const unchanged=!!(desired && previous && same(desired,previous));
+      if (old && source==='LUNDA') {
+        const detail=cursorValue(input.version), listed=cursorValue(input.listed);
+        const prior=cursorValue(old.version), high=cursorValue(old.listed);
+        if (detail<prior || listed<high || (!unchanged && (detail===prior || listed===high))) return 'REVIEW';
+      }
+      if ((!desired || elapsed(desired)) && (!previous || elapsed(previous))) continue;
+      if ((previous && !eligible(previous,Date.now())) || (desired && !eligible(desired,Date.now()))) {
+        issue='REVIEW';continue;
+      }
+      const conflicts=(s:Interval)=>occupied.some(o=>overlaps(o,s));
+      if (desired && (conflicts(desired) ||
+          (source==='VIVA' ? snapshot.slots : lunda).filter(s=>overlaps(s,desired)).length!==1 ||
+          (source==='VIVA' && snapshot.closures!.some(s=>overlaps(s,desired))))) return 'CONFLICT';
+      if (previous) {
+        const matches=targets[source].filter(s=>overlaps(s,previous));
+        if (matches.length!==1 || !same(matches[0],previous) ||
+            (source==='VIVA' ? !('technical' in matches[0] && matches[0].technical) :
+              !('kind' in matches[0] && matches[0].kind==='closure'))) return 'REVIEW';
+        if (unchanged) {
+          if (!await verify(old!,false)) return 'REVIEW';
+          if (old && source==='LUNDA' && (old.version!==input.version || old.listed!==input.listed)) {
+            // Metadata can advance without a move. Retain both high-water marks
+            // so that a later stale cancellation cannot pass the next poll.
+            seq=journal.append(seq,'OBSERVED',{...old,...input,attempt:randomUUID()});
+          }
+          continue;
+        }
+        // Never release a former slot if another booking has appeared there.
+        if (conflicts(previous) || (source==='VIVA' ? [...snapshot.slots,...snapshot.closures!] : lunda)
+            .some(s=>overlaps(s,previous))) return 'CONFLICT';
+      }
+      if (desired && (targets[source].some(s=>overlaps(s,desired)) ||
+          (source==='LUNDA' && !snapshot.offers.some(o=>o.courtId===desired.courtId &&
+            o.startMinute===desired.startMinute && o.durationMinutes>=desired.durationMinutes)))) return 'CONFLICT';
+      const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
+        revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
+      let position=seq;
+      const lockStart=Date.now();
+      const blocked=await store.withDayLocks<State|undefined>(['Zavidovo:'+date],async()=>{
+        const latest=await store.listByDay('Zavidovo',date);
+        for (const row of latest) {
+          check(row.stationId==='Zavidovo' && row.date===date && ['CONFIRMED','CANCELLED'].includes(row.status));
+          if (row.status==='CONFIRMED' && ((desired && overlaps(row,desired)) ||
+              (previous && overlaps(row,previous)))) return 'CONFLICT';
+        }
+        const sent=()=>{
+          fresh(started);
+          check(!closed && position===seq && Date.now()>=lockStart && Date.now()-lockStart<7500 &&
+            (!previous || eligible(previous,Date.now())) && (!desired || eligible(desired,Date.now())));
+          check(deps.authorize(Object.freeze({target:source==='VIVA'?'LUNDA':'VIVA',action:change(link).action,
+            previous:previous && Object.freeze({...previous}),desired:desired && Object.freeze({...desired})}))===true);
+          position=journal.append(position,'SENT',link);
+          check(Date.now()-lockStart<9000);
+        };
+        if (source==='LUNDA') {
+          const list=await readBreaks(date);
+          check(Array.isArray(list.breaks));
+          if (desired && list.intervals.some(s=>overlaps(desired,s))) return 'CONFLICT';
+          if (!old && list.breaks.some(r=>r.comment===breakMarker(link.origin))) return 'REVIEW';
+          const evidence=old ? {...list,state:'ACKNOWLEDGED' as const,id:old.remote!,origin:old.origin,
+            revision:old.revision} : {state:'UNBOUND' as const};
+          if (prepareBreak(change(link),Date.now(),evidence).state!=='PREVIEW') return 'REVIEW';
+          link.remote=await governor.run({key:link.attempt,bucket:'viva:zavidovo:write-break',priority:'command',timeoutMs:4000,
+            execute:signal=>admin.commitScheduleBreak(change(link),evidence,link.attempt,signal,sent)});
+        } else {
+          const result=await club.apply(link,sent);
+          if (result.state!=='SYNCED' || !result.uid || !result.placeholderProof || (old && result.uid!==old.remote))
+            return position===seq?'REVIEW':'UNKNOWN';
+          link.remote=result.uid;
+          link.proof=result.placeholderProof;
+        }
+        check(position===seq+1);
+        position=journal.append(position,'ACK',link);
+        return undefined;
+      });
+      if (blocked) return blocked;
+      if (!await verify(link)) return 'UNKNOWN';
+      journal.append(position,'SYNCED',link);
+      return 'SYNCED';
+    }
+    fresh(started);
+    return issue;
+  }
+  return Object.freeze({
+    async syncNext(date:string):Promise<State> {
+      if (closed) return 'UNAVAILABLE';
+      if (running) return 'BUSY';
+      running=true;
+      try {return await step(date);}
+      catch {
+        try {return journal.snapshot().pending?'UNKNOWN':'UNAVAILABLE';}
+        catch {return 'UNKNOWN';}
+      } finally {running=false;}
+    },
+    close(){check(!running && !closed);closed=true;journal.close();}
+  });
+}
+
+// A dedicated host must explicitly start and stop this loop. Bound the work to
+// approved dates. An incident pauses the entire loop until the owner reconciles it.
+export function runZavidovoMirror(worker:ReturnType<typeof openZavidovoMirror>, approvedDays:readonly string[],
+  report:(date:string,state:State)=>void) {
+  const days=[...new Set(approvedDays)];
+  const now=Date.now();
+  check(days.length>0 && days.length<=14 && days.every(day=>/^\d{4}-\d\d-\d\d$/.test(day) &&
+    new Date(day).toISOString().startsWith(day) && day>=operationalDay(now) && day<=operationalDay(now,13)));
+  let stopped=false, index=0, failures=0;
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  let running:Promise<void>|undefined;
+  const tick=async()=>{
+    if (stopped) return;
+    const date=days[index];
+    if (date<operationalDay(Date.now())) {
+      days.splice(index,1);
+      if (!days.length) return;
+      index%=days.length;
+    } else {
+      const state=await worker.syncNext(date);
+      report(date,state);
+      if (stopped || ['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)) return;
+      failures=state==='UNAVAILABLE' ? failures+1 : 0;
+      if (failures>=3) return;
+      if (!failures && state==='CURRENT') index=(index+1)%days.length;
+    }
+    timer=setTimeout(run,15000*(2**failures));
+  };
+  function run(){running=tick().catch(()=>{stopped=true;});}
+  run();
+  return async()=>{
+    stopped=true;
+    if (timer) clearTimeout(timer);
+    await running;
+  };
+}

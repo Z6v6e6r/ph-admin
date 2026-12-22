@@ -8,6 +8,7 @@ import {
   ServiceUnavailableException
 } from '@nestjs/common';
 import { createHash } from 'crypto';
+import type { BreakChange, prepareBreak } from '../../scheduling/viva-break-command';
 import { verifyPlayerTenant, type PlayerScope } from './viva-player-tenant';
 import { playerAccount, readPlayerCard, type CardResult } from './viva-player-card';
 import { Collection, Db, MongoClient } from 'mongodb';
@@ -1175,6 +1176,54 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         Authorization: 'Bearer ' + await this.requireAccessToken() }
     }).catch(() => { throw Object.assign(new Error('VIVA_SCHEDULE_NETWORK'), { status: 503 }); });
     return this.schedulePayload(response);
+  }
+
+  // Standalone Zavidovo worker only. No caller-supplied URL, method, customer,
+  // raw payload or authorization header. Never retry a write inside the adapter.
+  static zavidovoBreakWorker(mode:'ZAVIDOVO_MIRROR') {
+    if (mode!=='ZAVIDOVO_MIRROR') throw Error('VIVA_BREAK_DISABLED');
+    const connection=new VivaAdminService();
+    return Object.freeze({
+      init:()=>connection.onModuleInit(),
+      close:()=>connection.onModuleDestroy(),
+      scheduleBreaks:connection.scheduleBreaks.bind(connection),
+      commitScheduleBreak:connection.#commitScheduleBreak.bind(connection)
+    });
+  }
+
+  async #commitScheduleBreak(change: BreakChange, evidence: Parameters<typeof prepareBreak>[2],
+    attempt: string, signal: AbortSignal, markSent: () => void): Promise<string> {
+    const { config } = await this.getResolvedSettings();
+    if (config.baseUrl!=='https://api.vivacrm.ru' ||
+        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(attempt)) throw Error('VIVA_BREAK_SCOPE');
+    const authorization = 'Bearer ' + await this.requireAccessToken();
+    const { prepareBreak } = await import('../../scheduling/viva-break-command');
+    const prepared=prepareBreak(change,Date.now(),evidence);
+    if (prepared.state!=='PREVIEW' || signal.aborted) throw Error('VIVA_BREAK_REVIEW');
+    const {method,path}=prepared.draft;
+    const body=prepared.draft.method==='DELETE' ? undefined : JSON.stringify(prepared.draft.body);
+    const expected=evidence.state==='ACKNOWLEDGED' ? evidence.id : undefined;
+    markSent();
+    signal.throwIfAborted();
+    const response=await fetch('https://api.vivacrm.ru'+path,{
+      method,signal,redirect:'error',body,
+      headers:{Accept:'application/json','Content-Type':'application/json','User-Agent':SCHEDULE_USER_AGENT,
+        Authorization:authorization,'X-Correlation-ID':attempt,'Idempotency-Key':attempt}
+    }).catch(()=>{throw Error('VIVA_BREAK_UNKNOWN');});
+    if (method==='DELETE' && expected && response.status===204) return expected;
+    if (response.status!==200 && !(method==='POST' && response.status===201)) {
+      await response.body?.cancel().catch(()=>undefined);
+      throw Object.assign(Error('VIVA_BREAK_UNKNOWN'),{status:response.status});
+    }
+    const result=await this.schedulePayload(response);
+    const row=Array.isArray(result) && result.length===1 ? result[0] : result;
+    if (!row || typeof row!=='object' || Array.isArray(row) || typeof row.id!=='string' ||
+        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(row.id) ||
+        (expected && row.id!==expected) || (row.studioId!=null && row.studioId!==ZAVIDOVO_STUDIO_ID) ||
+        (row.canceled!=null && row.canceled!==(method==='DELETE')) ||
+        (prepared.draft.method!=='DELETE' && ((row.roomId!=null && row.roomId!==prepared.draft.body[0].roomId) ||
+          (row.comment!=null && row.comment!==prepared.draft.body[0].comment)))) throw Error('VIVA_BREAK_UNKNOWN');
+    return row.id;
   }
 
   // Same read-only timeslot search as LK1. Never attach the staff bearer to the widget.

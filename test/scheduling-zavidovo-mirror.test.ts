@@ -1,0 +1,233 @@
+import * as assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync,realpathSync,readFileSync,rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { MongoSchedulingStore,MemorySchedulingStore } from '../src/scheduling/scheduling.store';
+import { Logger } from '@nestjs/common';
+import { VivaAdminService,ZAVIDOVO_STUDIO_ID as studioId } from '../src/integrations/viva/viva-admin.service';
+import { closureSlots,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
+import { openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror } from '../src/scheduling/zavidovo-mirror';
+
+const original=global.fetch,realNow=Date.now,dir=mkdtempSync(join(realpathSync(tmpdir()),'mirror-'));
+let clock=Date.parse('2030-12-22T09:00:00Z');
+const date='2030-12-24',courtId='court-1',courts=['first','second','third','fourth'];
+const stamp=()=>new Date(clock).toISOString();
+const writes:string[]=[];
+const settings=(file:string)=>({mode:'ZAVIDOVO_MIRROR' as const,file:join(dir,file),apiKey:'fixture-mirror',courts});
+let locked=false,competing=false,authorized=true;
+const store=Object.assign(new MongoSchedulingStore(),{
+  async withDayLocks<T>(keys:string[],fn:()=>Promise<T>){
+    assert.deepEqual(keys,['Zavidovo:'+date]);locked=true;
+    try{return await fn();}finally{locked=false;}
+  },
+  async governLunda(){clock+=160;},
+  async listByDay(){return competing && locked ? [{stationId:'Zavidovo',date,courtId,startMinute:840,
+    durationMinutes:60,status:'CONFIRMED'} as import('../src/scheduling/scheduling.types').ScheduleOccurrence] : [];}
+});
+const provider=(result:unknown,status=200)=>Response.json({result},{status});
+const vivaKey='b'.repeat(64), appId=randomUUID();
+let exercise:VivaSlot|null|undefined;
+let record:any, others:any[]=[], breaks:any[]=[], fail='',wrong=false,stale=false,unavailable=false;
+const booking=(time:string)=>({uid:'foreign-booking',updatedAt:stamp(),status:'NOT_PAID',placeholder:false,
+  customer:{name:'sensitive-name',phone:'sensitive-phone'},payedSum:0,payments:[],forSplitGame:false,
+  slots:[{courtUid:courts[0],begin:date+'T'+time+':00',duration:60}]});
+const transport:typeof fetch=async (target,init)=>{
+  const u=new URL(String(target)),op=u.pathname.split('/').pop();
+  assert.equal(u.origin,'https://partner-api.lundapadel.app');
+  assert.equal(init?.redirect,'error');
+  if (init?.method==='GET') {
+    if (op==='courts') return provider(courts.map((uid,i)=>({uid,number:i+1,name:'Корт №'+(i+1),active:!wrong||i!==2})));
+    if (op==='bookings') return provider({items:[...others,...(record?[record]:[])],hasNext:false});
+    assert.equal(op,'load');
+    const other=others.find(r=>u.searchParams.get('uid')===r.uid);
+    if(other)return provider(other);
+    if (!record || (u.searchParams.get('uid')!==record.uid &&
+        u.searchParams.get('externalId')!==record.externalId)) return provider({},404);
+    return provider(record);
+  }
+  assert.equal(init?.method,'POST');
+  const {parameters:p}=JSON.parse(String(init?.body));
+  writes.push('LUNDA '+op);
+  if (op==='create') {
+    assert(!record && p.placeholder && !p.payments.length && !p.extraServices.length);
+    record={...booking('12:00'),...p,uid:'own',totalPrice:0,slotsPriceAdjustment:0};
+    if (fail==='price') record={...record,customer:null,totalPrice:100};
+    if (fail==='lost-create') throw Error('private');
+  } else {
+    assert.equal(p.uid,'own');
+    if (op==='cancel') {const old=record;record=undefined;return provider(old);}
+    assert.equal(op,'update');
+    record={...record,slots:p.slots,updatedAt:stamp()};
+  }
+  return provider(record);
+};
+const viva={async simulationDay(d:string){
+  assert.equal(d,date);
+  return {observations:exercise===undefined?[]:[{key:vivaKey,slot:exercise}],
+    snapshot:{slots:exercise?[exercise]:[],closures:closureSlots(breaks,date),
+      checkedAt:new Date(clock-(stale?31000:0)).toISOString(),unverifiedCourts:unavailable?[courtId]:[],
+      offers:[720,840,930].map(startMinute=>({courtId,startMinute,durationMinutes:90}))}};
+}};
+const attempts=new Set<string>();
+const http:typeof fetch=async(target,init)=>{
+  const url=new URL(String(target)),h=new Headers(init?.headers);
+  assert.equal(url.origin,'https://api.vivacrm.ru');
+  assert.equal(init?.redirect,'error');
+  assert(h.has('Authorization') && init?.signal);
+  if (init.method==='GET'){
+    assert.equal(url.pathname,'/api/v1/breaks');
+    assert.equal(url.searchParams.get('studioId'),studioId);
+    if(fail==='ack' && breaks.length) throw Error('private');
+    return Response.json(breaks);
+  }
+  assert(h.get('Idempotency-Key') && h.get('Idempotency-Key')===h.get('X-Correlation-ID'));
+  const attempt=h.get('Idempotency-Key')!;
+  assert(!attempts.has(attempt));attempts.add(attempt);
+  writes.push('VIVA '+init.method);
+  if (init.method==='DELETE'){
+    assert.equal(url.pathname,'/api/v1/breaks/'+appId);
+    assert.equal(init.body,undefined);
+    breaks=[];
+    return new Response(null,{status:204});
+  }
+  assert.equal(url.pathname,'/api/v1/breaks/batch');
+  const batch=JSON.parse(String(init.body));
+  assert.equal(batch.length,1);
+  assert(!JSON.stringify(batch).includes('sensitive'));
+  assert.equal(batch[0].id,init.method==='PUT'?appId:undefined);
+  const updated={...batch[0],id:init.method==='POST' && breaks.length?randomUUID():appId,canceled:false,studioId};
+  breaks=[...breaks.filter(b=>b.id!==updated.id),updated];
+  if(fail==='lost') throw Error('private');
+  if(fail==='bad-id') return Response.json([{id:'wrong'}]);
+  return Response.json([updated]);
+};
+async function run(){
+  process.env.VIVA_ADMIN_API_TOKEN='synthetic';
+  process.env.VIVA_ADMIN_API_BASE_URL='https://api.vivacrm.ru';
+  global.fetch=http;Date.now=()=>clock;Logger.overrideLogger(false);
+  assert(!('commitScheduleBreak' in new VivaAdminService()));
+  assert.throws(()=>VivaAdminService.zavidovoBreakWorker('observe' as never));
+  const admin=VivaAdminService.zavidovoBreakWorker('ZAVIDOVO_MIRROR');
+  assert.throws(()=>prepareZavidovoMirror({...settings('disabled'),mode:'observe' as never}));
+  const open=(name:string)=>openZavidovoMirror(settings(name),{store,admin,viva,transport,authorize:()=>authorized});
+  const create=(name:string)=>{prepareZavidovoMirror(settings(name));return open(name);};
+  assert.throws(()=>open('missing'));
+  let worker=create('direct');
+  assert.throws(()=>openZavidovoMirror(settings('direct'),{store:Object.assign(new MemorySchedulingStore(),{governLunda:store.governLunda}),admin,viva,
+    transport,authorize:()=>true}));
+  assert.throws(()=>prepareZavidovoMirror(settings('direct')));
+  assert.throws(()=>openZavidovoMirror({...settings('direct'),courts:[...courts].reverse()},{store,admin,viva,transport,authorize:()=>authorized}));
+  record=booking('14:00');
+  let task=worker.syncNext(date);
+  assert.equal(await worker.syncNext(date),'BUSY');
+  assert.equal(await task,'SYNCED');
+  assert.equal(breaks[0].timeFrom,date+'T14:00+03:00');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  worker.close();worker=open('direct');
+  const first=record;
+  record=undefined;
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  record={...booking('15:30'),updatedAt:first.updatedAt};
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  record={...first,updatedAt:stamp()};
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  worker.close();worker=open('direct');
+  record={...first,status:'CANCELLED',updatedAt:new Date(Date.parse(first.updatedAt)+1).toISOString()};
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  record=booking('15:30');
+  breaks[0].title='manual edit';
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  breaks[0].title='';
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.equal(breaks[0].timeFrom,date+'T15:30+03:00');
+  record={...record,status:'CANCELLED',updatedAt:stamp()};
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  assert.deepEqual(writes,['VIVA POST','VIVA PUT','VIVA DELETE']);
+  worker.close();record=undefined;
+  const game=(startMinute:number):VivaSlot=>({courtId,startMinute,durationMinutes:60,kind:'rental'});
+  exercise=game(720);
+  worker=create('reverse');
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  worker.close();worker=open('reverse');
+  exercise=game(930);
+  record.customer.name='changed';
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  record.customer.name='sensitive-name';
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  exercise=null;
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.deepEqual(writes.slice(3),['LUNDA create','LUNDA update','LUNDA cancel']);
+  worker.close();
+  for(const name of ['direct','reverse']){
+    const file=readFileSync(settings(name).file);
+    for(const word of ['sensitive-name','sensitive-phone','foreign-booking','fixture-mirror'])assert(!file.includes(word));
+  }
+  worker=create('conflict');
+  exercise=game(840);record=booking('14:00');
+  assert.equal(await worker.syncNext(date),'CONFLICT');
+  exercise=undefined;
+  wrong=true;assert.equal(await worker.syncNext(date),'UNAVAILABLE');wrong=false;
+  stale=true;assert.equal(await worker.syncNext(date),'UNAVAILABLE');stale=false;
+  unavailable=true;assert.equal(await worker.syncNext(date),'UNAVAILABLE');unavailable=false;
+  authorized=false;assert.equal(await worker.syncNext(date),'UNAVAILABLE');authorized=true;
+  competing=true;assert.equal(await worker.syncNext(date),'CONFLICT');competing=false;
+  assert.equal(writes.length,6);
+  worker.close();
+  for(fail of ['lost','bad-id','ack','lost-create','price']){
+    const fault=fail, before:number=writes.length;
+    breaks=[];exercise=undefined;record=booking('14:00');
+    if(fail==='lost-create' || fail==='price'){exercise=game(720); record=undefined;}
+    worker=create(fault);
+    assert.equal(await worker.syncNext(date),'UNKNOWN');
+    worker.close();worker=open(fault);
+    fail='';
+    assert.equal(await worker.syncNext(date),fault==='ack'?'SYNCED':'UNKNOWN');
+    assert.equal(writes.length,before+1);
+    worker.close();
+  }
+  // A move with a lost reply can only finish by verifying the original identity.
+  record=booking('14:00');breaks=[];exercise=undefined;
+  worker=create('lost-move');
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  record=booking('15:30');fail='lost';
+  assert.equal(await worker.syncNext(date),'UNKNOWN');
+  const sentCount:number=writes.length;
+  worker.close();worker=open('lost-move');fail='';
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.equal(writes.length,sentCount);
+  worker.close();
+  // Two independent processes can race after observing the same empty destination.
+  // Only the first compare-and-append may pass the dispatch fence.
+  breaks=[];exercise=undefined;record=booking('14:00');
+  const one=create('parallel'),two=open('parallel');
+  const count:number=writes.length;
+  const results=await Promise.all([one.syncNext(date),two.syncNext(date)]);
+  assert(results.includes('SYNCED'));
+  assert.equal(writes.length,count+1);
+  assert.equal(await two.syncNext(date),'CURRENT');
+  one.close();two.close();
+  // Both sources in a single day, with two distinct orders sharing the same customer.
+  breaks=[];record=undefined;exercise=game(720);
+  others=[booking('14:00'),{...booking('15:30'),uid:'another'}];
+  const joint=create('joint');
+  const start:number=writes.length;
+  for(let n=0;n<3;n++) assert.equal(await joint.syncNext(date),'SYNCED');
+  assert.equal(await joint.syncNext(date),'CURRENT');
+  assert.deepEqual(writes.slice(start),['LUNDA create','VIVA POST','VIVA POST']);
+  assert.equal(new Set(breaks.map(b=>b.comment)).size,2);
+  assert.deepEqual(breaks.map(b=>b.timeFrom),[date+'T14:00+03:00',date+'T15:30+03:00']);
+  assert.throws(()=>runZavidovoMirror(joint,[],()=>{}));
+  assert.throws(()=>runZavidovoMirror(joint,['2031-02-01'],()=>{}));
+  const reports:string[]=[];
+  const stop=runZavidovoMirror(joint,[date],(d,state)=>reports.push(d+' '+state));
+  await stop();
+  assert.deepEqual(reports,[date+' CURRENT']);
+  assert.equal(writes.length,start+3);
+  joint.close();
+  console.log('Mirror: both directions, create/move/remove, restart, ownership, lost ack, collision, stale and redaction OK');
+}
+run().finally(()=>{global.fetch=original;Date.now=realNow;rmSync(dir,{recursive:true,force:true});})
+  .catch(e=>{console.error(e);process.exitCode=1;});
