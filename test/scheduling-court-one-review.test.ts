@@ -108,12 +108,13 @@ async function listDetailLag() {
   const slot={courtUid:active.uid,begin:row.begin,duration:60};
   const item={...row,updatedAt:'2030-12-24T05:10:01.000Z',slots:[slot],forSplitGame:false,payments:[]};
   let patch:Record<string,unknown>={};
+  let more=false, size=1, boundary=row.updatedAt;
   const club=LundaClub.courtOneReader(settings.apiKey,active.uid,async()=>{},async (target,init)=>{
     assert(init && allowsLundaRead(target,init));
     clock+=150;
     const path=new URL(String(target)).pathname;
     return Response.json({result:path==='/v1/courts' ? [active] : path.endsWith('/load') ? {...item,...patch} :
-      {items:[row],hasNext:false,nextCursor:row.updatedAt}});
+      {items:Array(size).fill(row),hasNext:more,nextCursor:boundary}});
   });
   assert.equal((await club.observedDay(date))[0].updatedAt,item.updatedAt);
   const event=await club.changes();
@@ -128,6 +129,31 @@ async function listDetailLag() {
   registry=new SimulationRegistry(file,club.observationBinding,14);
   try {
     const before=registry.courtOneReport();
+    // Lunda returns the last summary again at the inclusive cursor, even after restart.
+    const repeated=await club.changes(event.next);
+    assert.deepEqual(repeated.bookings,event.bookings);
+    registry.applyChanges(repeated);
+    assert.equal(registry.feedState()?.cursor,event.next);
+    assert.deepEqual(registry.courtOneReport(),before);
+    assert.throws(()=>registry.applyChanges({...repeated,more:true}));
+    assert.throws(()=>registry.applyChanges({...repeated,bookings:[{...event.bookings[0],listedAt:undefined}]}));
+    const prior=event.bookings[0];
+    const changed={...prior,slots:[{...prior.slots[0],startMinute:900}]};
+    assert.throws(()=>registry.applyChanges({...repeated,bookings:[changed]}));
+    assert.deepEqual(registry.courtOneReport(),before);
+    more=true;
+    await assert.rejects(club.changes(event.next),/CHANGE_INVALID/);
+    more=false;size=10;
+    await assert.rejects(club.changes(event.next),/CHANGE_INVALID/);
+    size=1;boundary=v1;
+    await assert.rejects(club.changes(event.next),/CHANGE_INVALID/);
+    boundary=event.next;
+    const tied={...prior,key:'e'.repeat(64),slots:[{...prior.slots[0],startMinute:960}]};
+    registry.applyChanges({...repeated,bookings:[prior,tied]});
+    registry.applyChanges({...repeated,bookings:[tied,prior]});
+    assert.equal(registry.courtOneReport()[0].intervals.length,2);
+    assert.equal(registry.feedState()?.cursor,event.next);
+    const withTie=registry.courtOneReport();
     const moved={...event.bookings[0],slots:[{...event.bookings[0].slots[0],startMinute:900}]};
     for (const [listedAt,updatedAt] of [
       ['2030-12-24T05:10:01.002Z','2030-12-24T05:10:01.001Z'],
@@ -135,7 +161,7 @@ async function listDetailLag() {
     ]) {
       assert.throws(()=>registry.applyChanges({cursor:event.next,next:v3,more:false,bookings:[{...moved,listedAt,updatedAt}]}));
       assert.equal(registry.feedState()?.cursor,event.next);
-      assert.deepEqual(registry.courtOneReport(),before);
+      assert.deepEqual(registry.courtOneReport(),withTie);
     }
     registry.applyChanges({cursor:event.next,next:v3,more:false,bookings:[{...moved,listedAt:undefined,updatedAt:v3}]});
     assert.equal(registry.courtOneReport()[0].intervals[0].startMinute,900);

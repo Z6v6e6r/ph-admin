@@ -275,8 +275,13 @@ export class SimulationRegistry {
       const feed=state.feed!;
       valid(feed && feed.cursor===page.cursor);
       const next=cursorValue(page.next);
-      valid(!feed.cursor || next>cursorValue(feed.cursor) ||
-        (next===cursorValue(feed.cursor) && !page.bookings.length && !page.more));
+      if (feed.cursor && next<=cursorValue(feed.cursor)) {
+        valid(next===cursorValue(feed.cursor) && !page.more);
+        // Keep the entire inclusive boundary. A different booking can have
+        // exactly the same timestamp. importBookings checks both saved clocks.
+        if (page.bookings.length) valid(this.horizon===14 && page.bookings.length<10 &&
+          page.bookings.every(b=>cursorValue(b.listedAt ?? b.updatedAt)===next));
+      }
       this.importBookings(state,page.bookings,now);
       if (!feed.cursor || feed.failed || !feed.sweep || operationalDay(now)!==operationalDay(feed.sweep) ||
           (feed.checked && now-feed.checked>60000)) sweep(feed,now,this.horizon);

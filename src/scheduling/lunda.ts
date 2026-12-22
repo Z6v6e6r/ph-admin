@@ -466,8 +466,12 @@ export class LundaClub {
     ensure(Array.isArray(page?.items) && page.items.length<=10 && typeof page.hasNext==='boolean');
     try {
       const next=cursorValue(page.nextCursor);
+      // Zavidovo repeats the boundary row on a terminal page. Validate its
+      // detail again, including tied rows. Never synthesize a later cursor.
+      const terminal=this.singleCourtPilot && page.items.length<10 &&
+        new Set(page.items.map((row:any)=>row?.uid)).size===page.items.length;
       ensure(!cursor || next>cursorValue(cursor) ||
-        (next===cursorValue(cursor) && !page.hasNext && !page.items.length));
+        (next===cursorValue(cursor) && !page.hasNext && (!page.items.length || terminal)));
       ensure(!page.hasNext || page.items.length);
     } catch { throw new ChangeReadError('CURSOR'); }
     const bookings:ObservedBooking[]=[];
