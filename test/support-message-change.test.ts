@@ -233,8 +233,11 @@ async function main() {
     await assert.rejects(remove(closed));
     assert.equal(calls, 0);
     for (const connector of [Route.MAX_BOT, Route.MAX_ACADEMY_BOT]) {
+      const priorCalls: number = calls;
       const row = await seed(connector);
       await assert.rejects(edit(row));
+      await assert.rejects(remove(row));
+      assert.equal(calls, priorCalls);
       const bind = (mid: string, target = { targetExternalChatId: '3', targetExternalUserId: '7' }) =>
         persistence.confirmMessageDelivery({ ...row, ...target, supportMessageId: row.id,
         status: Delivery.SENT, providerMessageId: mid });
