@@ -280,6 +280,27 @@ async function desk() {
     assert(!readFileSync(reg).includes('Private example'));
   } finally {await svc.onModuleDestroy();}
 }
+async function plainObserveListLag() {
+  const uid='lagging-cancelled';
+  const detailAt='2027-01-03T06:00:01.000Z', listAt='2027-01-03T06:00:01.001Z';
+  const detail={uid,status:'CANCELLED',placeholder:false,payedSum:0,forSplitGame:false,payments:[],
+    slots:[{courtUid:courts[0].uid,begin:date+'T15:00:00',duration:60}],updatedAt:detailAt};
+  const row={uid,status:'CANCELLED',placeholder:false,payedSum:0,updatedAt:listAt,
+    begin:date+'T15:00:00',end:date+'T16:00:00'};
+  const t:typeof fetch=async (target)=>{
+    const u=new URL(String(target));
+    if(u.pathname==='/v1/courts') return Response.json({result:courts});
+    if(u.pathname==='/v1/bookings') return Response.json({result:{items:[row],hasNext:false}});
+    if(u.pathname==='/v1/bookings/load') return Response.json({result:detail});
+    throw Error('unexpected-path');
+  };
+  const club=new LundaClub('observe',secret,map,stationId,undefined,t);
+  const rows=await club.observedDay(date);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].cancelled,true);
+  assert.equal(rows[0].listedAt,listAt);
+  assert.equal(rows[0].slots.length,0);
+}
 async function run() {
   Logger.overrideLogger(false);
   global.fetch=transport;
@@ -295,6 +316,7 @@ async function run() {
     assert(!allowsLundaRead(base+'courts',{...init,redirect:'follow'}));
     assert(!allowsLundaRead(base.replace('.app','.app.example')+'courts',init));
     await changes();await horizon();await desk();
+    await plainObserveListLag();
     assert.equal(writes,0);
     console.log('scheduling-observed: ok');
   } finally {
