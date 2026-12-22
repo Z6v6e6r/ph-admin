@@ -1,0 +1,37 @@
+{
+  "scope": {"tenant":"demo-network","station":"Lyubertsy","club":"demo-east","currency":"RUB"},
+  "clients": [
+    {"id":"player-a","contact":"shared-contact","stations":["Lyubertsy","Terehovo"]},
+    {"id":"player-b","contact":"shared-contact","stations":["Lyubertsy"]}
+  ],
+  "lunda": [
+    {"uid":"ext-1","updatedAt":"2026-12-20T08:00:00Z","placeholder":false,"customer":{"name":"Guest A"},"slots":[{"courtUid":"c2","begin":"2026-12-21T18:00:00","duration":90}],"status":"DEPOSIT","payedSum":1000,"currency":"RUB"},
+    {"uid":"ext-1","updatedAt":"2026-12-20T08:10:00Z","placeholder":false,"customer":{"name":"Guest A"},"slots":[{"courtUid":"c2","begin":"2026-12-21T19:30:00","duration":90}],"status":"PAID","payedSum":3200,"currency":"RUB"},
+    {"uid":"ext-2","updatedAt":"2026-12-20T08:05:00Z","placeholder":false,"customer":null,"slots":[{"courtUid":"c3","begin":"2026-12-21T18:00:00","duration":60}],"status":"NOT_PAID"},
+    {"uid":"block-1","externalId":"cup-occ-1","updatedAt":"2026-12-20T08:06:00Z","placeholder":true,"customer":null,"forSplitGame":false,"payments":[],"payedSum":0,"slots":[{"courtUid":"c2","begin":"2026-12-21T18:00:00","duration":90}],"status":"NOT_PAID"}
+  ],
+  "deliveryOrder": [1,1,0,2,3,3],
+  "moneyMinor": [
+    {"id":"pay-1","seller":"PadlHub","order":"order-1","kind":"PAYMENT","amount":900000},
+    {"id":"pay-2","seller":"PadlHub","order":"order-2","kind":"PAYMENT","amount":380000},
+    {"id":"refund-1","seller":"PadlHub","order":"order-1","kind":"REFUND","amount":200000,"payment":"pay-1"}
+  ],
+  "right": {"owner":"player-a","capacity":10,"spent":4,"maxActive":2,"policy":"demo-v3"},
+  "history": [
+    {"id":"b1","kind":"RESERVE","booking":"B-401"},
+    {"id":"b2","kind":"RESERVE","booking":"B-405"},
+    {"id":"q1","kind":"QUOTE","operation":"Q-17","request":"try-a"},
+    {"id":"q2","kind":"QUOTE","operation":"Q-17","request":"try-b"},
+    {"id":"b3","kind":"RELEASE","booking":"B-405"},
+    {"id":"q3","kind":"QUOTE","operation":"Q-18","request":"try-c"}
+  ],
+  "expected": {
+    "guestKeys":["demo-network/demo-east/ext-1/customer","demo-network/demo-east/ext-2/customer"],
+    "activeBlocks":["block-1"],"ownExternalId":"cup-occ-1","ownSlots":[{"courtUid":"c2","begin":"2026-12-21T18:00:00","duration":90}],"latestStart":"2026-12-21T19:30:00",
+    "externalPaidRub":3200,"externalUnknown":1,"padlhubNetMinor":1080000,
+    "decisions":[
+      {"operation":"Q-17","policy":"demo-v3","bookings":["B-401","B-405"],"free":4,"reason":"ACTIVE_SERVICES_LIMIT_REACHED","attempts":2},
+      {"operation":"Q-18","policy":"demo-v3","bookings":["B-401"],"free":5,"reason":"ELIGIBLE","attempts":1}
+    ]
+  }
+}
