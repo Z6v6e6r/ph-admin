@@ -279,7 +279,7 @@ export class SimulationRegistry {
         valid(next===cursorValue(feed.cursor) && !page.more);
         // Keep the entire inclusive boundary. A different booking can have
         // exactly the same timestamp. importBookings checks both saved clocks.
-        if (page.bookings.length) valid(this.horizon===14 && page.bookings.length<10 &&
+        if (page.bookings.length) valid(page.bookings.length<10 &&
           page.bookings.every(b=>cursorValue(b.listedAt ?? b.updatedAt)===next));
       }
       this.importBookings(state,page.bookings,now);
@@ -314,7 +314,7 @@ export class SimulationRegistry {
       // Neither clock may go backwards. A newer detail alone must not replace
       // a booking from a newer list, including after cancellation or restart.
       const listed=b.listedAt===undefined ? version : cursorValue(b.listedAt);
-      if (b.listedAt!==undefined) valid(this.horizon===14 && listed && version && listed>version);
+      if (b.listedAt!==undefined) valid(listed && version && listed>version);
       const verify=(stamp:string, priorShape?:string, priorList?:string)=>{
         const prior=cursorValue(stamp);
         const high=priorList===undefined ? prior : cursorValue(priorList);

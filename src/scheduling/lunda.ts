@@ -516,7 +516,7 @@ export class LundaClub {
       const next=cursorValue(page.nextCursor);
       // Zavidovo repeats the boundary row on a terminal page. Validate its
       // detail again, including tied rows. Never synthesize a later cursor.
-      const terminal=this.singleCourtPilot && page.items.length<10 &&
+      const terminal=this.station==='Zavidovo' && this.mode==='observe' && page.items.length<10 &&
         new Set(page.items.map((row:any)=>row?.uid)).size===page.items.length;
       ensure(!cursor || next>cursorValue(cursor) ||
         (next===cursorValue(cursor) && !page.hasNext && (!page.items.length || terminal)));

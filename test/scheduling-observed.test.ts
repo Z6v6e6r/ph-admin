@@ -300,6 +300,43 @@ async function plainObserveListLag() {
   assert.equal(rows[0].cancelled,true);
   assert.equal(rows[0].listedAt,listAt);
   assert.equal(rows[0].slots.length,0);
+  const regFile=join(root,'plain-observe-lag.sqlite');
+  prepareSimulation(regFile,club.observationBinding);
+  const registry=new SimulationRegistry(regFile,club.observationBinding);
+  try { assert.equal(registry.ingest(date,frame(),[],rows),true); }
+  finally { registry.close(); }
+}
+async function plainObserveBoundary() {
+  const uid='boundary-observed';
+  const at='2027-01-03T06:00:01.000Z';
+  const detail={uid,status:'NOT_PAID',placeholder:false,payedSum:0,forSplitGame:false,payments:[],totalPrice:0,
+    slots:[{courtUid:courts[0].uid,begin:date+'T15:00:00',duration:60}],updatedAt:at};
+  const row={uid,status:'NOT_PAID',placeholder:false,payedSum:0,updatedAt:at,
+    begin:date+'T15:00:00',end:date+'T16:00:00'};
+  const t:typeof fetch=async (target)=>{
+    const u=new URL(String(target));
+    if(u.pathname==='/v1/courts') return Response.json({result:courts});
+    if(u.pathname==='/v1/bookings/changes') {
+      const cur=u.searchParams.get('cursor');
+      assert(!cur || cur===at);
+      return Response.json({result:{items:[row],hasNext:false,nextCursor:at}});
+    }
+    if(u.pathname==='/v1/bookings/load') return Response.json({result:detail});
+    throw Error('unexpected-path');
+  };
+  const club=new LundaClub('observe',secret,map,stationId,undefined,t);
+  const page0=await club.changes();
+  assert.equal(page0.next,at);
+  const page1=await club.changes(page0.next!);
+  assert.equal(page1.next,at);
+  const file=join(root,'plain-observe-boundary.sqlite');
+  prepareSimulation(file,club.observationBinding);
+  const registry=new SimulationRegistry(file,club.observationBinding);
+  try {
+    registry.applyChanges(page0);
+    registry.applyChanges(page1);
+    assert.equal(registry.feedState()?.cursor,at);
+  } finally { registry.close(); }
 }
 async function run() {
   Logger.overrideLogger(false);
@@ -317,6 +354,7 @@ async function run() {
     assert(!allowsLundaRead(base.replace('.app','.app.example')+'courts',init));
     await changes();await horizon();await desk();
     await plainObserveListLag();
+    await plainObserveBoundary();
     assert.equal(writes,0);
     console.log('scheduling-observed: ok');
   } finally {
