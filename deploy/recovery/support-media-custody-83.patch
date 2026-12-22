@@ -8041,10 +8041,10 @@ index ff309321cfa473628cbded2176ebd20a2bcef350..eb0b6ccce184640e5ec1cf9a8e54bf05
 +  providerMessageId?: string;
 diff --git a/src/support/web-outbox-store.ts b/src/support/web-outbox-store.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..3c163cd78a117c93c8b7f26948b71603f5858fc3
+index 0000000000000000000000000000000000000000..86faa8b0ffec8ca144e86758ad5dda1a775920a3
 --- /dev/null
 +++ b/src/support/web-outbox-store.ts
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,139 @@
 +import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 +import { createHash } from 'node:crypto';
 +import type { Collection } from 'mongodb';
@@ -8163,7 +8163,9 @@ index 0000000000000000000000000000000000000000..3c163cd78a117c93c8b7f26948b71603
 +        if (row.meta) delete row.meta.formattedText;
 +        row.attachments = message.attachments;
 +        result.push(row);
-+        if (result.length >= size) break;
++        // Never start a second fallible read after leasing a command. An
++        // undelivered lease cannot be safely reclaimed or replayed.
++        break;
 +      }
 +    }
 +    return result;
