@@ -7,6 +7,7 @@ import { SupportMessage, SupportMessageKind } from './support.types';
 type Attempt = { id: string; actor: string; action: ChangeAction; at: string; revision: number;
   previousDigest: string; digest?: string; verifiedBy?: string; outcome?: 'APPLIED' | 'NOT_APPLIED' };
 export type StoredMessage = SupportMessage & {
+  webOutboxBound?: boolean;
   providerMessageId?: string;
   providerChatId?: string;
   changeAttempt?: Attempt;

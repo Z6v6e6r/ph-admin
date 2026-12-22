@@ -419,6 +419,7 @@ export interface SupportDialogsExportResult {
 }
 
 export interface SupportOutboxCommand {
+  messageRevision?: number;
   supportMessageId?: string;
   providerMessageId?: string;
   id: string;

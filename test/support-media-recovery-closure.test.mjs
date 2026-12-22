@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { MEDIA_CUSTOMER_SHIFT_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_TEAM_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_JOURNEY_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_OVERVIEW_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_CONSOLE_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_PREVIEW_CANDIDATE_SDK_SHA256, MEDIA_RECOVERY_SOURCES, verifyMediaRecoverySources, verifyMediaRecoveryCompilation, restoreEquivalentRecoveryDeclarations, verifyMediaRecoveryCandidateHash, MEDIA_RECOVERY_SDK_SHA256, MEDIA_FPR_CANDIDATE_SDK_SHA256, MEDIA_FPR_V5_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_STATION_CANDIDATE_SDK_SHA256, MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256, MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256, MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256, MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256, MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256, MEDIA_SCHEDULE_MARKETING_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
-test('actual recovery patch derives 26 reviewed sources with the pinned historical photo SDK', t => {
-  assert.equal(MEDIA_RECOVERY_SOURCES.length, 26);
+test('actual recovery patch derives 27 reviewed sources with the pinned historical photo SDK', t => {
+  assert.equal(MEDIA_RECOVERY_SOURCES.length, 27);
   const root = path.resolve(import.meta.dirname, '..'), derived = fs.mkdtempSync(path.join(os.tmpdir(), 'media-recovery-source-'));
   t.after(() => fs.rmSync(derived, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', args, { cwd: derived, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -85,10 +85,10 @@ test('media-aware recovery requires the explicit reader, custody and SDK closure
     .concat('phab-admin-panel.js', 'client-sdk/phab-admin-panel.js');
   const before = [row('unrelated/payment.js', 'unchanged')];
   const after = before.concat(executables.map(p => row(p, 'new')));
-  assert.equal(verifyMediaRecoveryCompilation(before, after).length, 22);
+  assert.equal(verifyMediaRecoveryCompilation(before, after).length, 23);
   assert.throws(() => verifyMediaRecoveryCompilation(before,
     after.filter(p => p.path !== 'support/dto/confirm-max-station-contact.dto.js')), /incomplete/);
-  for (const name of ['message-change', 'message-change-store']) {
+  for (const name of ['message-change', 'message-change-store', 'web-outbox-store']) {
     assert.throws(() => verifyMediaRecoveryCompilation(before, after.filter(p => p.path !== `support/${name}.js`)), /incomplete/);
   }
   for (const name of ['viva-request-governor.service', 'viva-tournaments.service']) {

@@ -1,4 +1,5 @@
 import { ChangeAction, isLocalHistory, messageActions, parseChange, providerId, transportFor } from './message-change';
+import { webCommandId } from './web-outbox-store';
 import { commitMessageChange } from './message-change-store';
 import {
   SupportDialogResolutionChange,
@@ -1284,6 +1285,9 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     if (remote && !mid) throw new ConflictException('MESSAGE_BINDING_MISSING');
     const latest = await readDialog();
     authorize(latest);
+    const queue = isLocalHistory(current.connector) ? this.persistence.webOutbox() : undefined;
+    const held = await queue?.reserve(current);
+    if (held) this.outbox.set(held.id, held);
     const updated = await commitMessageChange(messages, current, action, request.text, remote && mid ? async () => {
       try { authorize(await readDialog()); } catch { return 'REJECTED'; }
       const payload = this.buildOutboundClientPayload({ ...current, text: request.text }, current.connector);
@@ -1291,6 +1295,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
         providerChatId: current.providerChatId,
         text: payload.formattedText ?? payload.text, format: payload.format });
     } : undefined).catch(error => {
+      if (held) this.logger.warn('SUPPORT_WEB_OUTBOX_HELD');
       if (remote) this.logger.warn(error instanceof ConflictException ? 'SUPPORT_MAX_CHANGE_REJECTED' : 'SUPPORT_MAX_CHANGE_UNCERTAIN');
       throw error;
     });
@@ -1312,6 +1317,14 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       catch {
         previewPending = true;
         this.logger.warn('SUPPORT_MESSAGE_PREVIEW_PENDING');
+      }
+    }
+    if (held && queue) {
+      try {
+        this.outbox.set(held.id, await queue.publish(held, updated));
+      } catch {
+        this.logger.warn('SUPPORT_WEB_OUTBOX_HELD');
+        throw new ServiceUnavailableException('WEB_OUTBOX_RESULT_UNKNOWN');
       }
     }
     // Never return private material after the provider round trip or report a
@@ -1579,6 +1592,13 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     if (isMaxConnector(connector) && receiptProtocol !== undefined) {
       throw new ConflictException({ code: 'MAX_OUTBOX_RECEIPT_MODE_DISABLED' });
     }
+    if (isLocalHistory(connector)) {
+      if (!this.persistence.isEnabled()) throw new ServiceUnavailableException('WEB_OUTBOX_UNAVAILABLE');
+      return this.persistence.webOutbox().pull(connector, limit, leaseSec).then(rows => {
+        for (const row of rows) this.outbox.set(row.id, row);
+        return rows;
+      });
+    }
     if (isMaxConnector(connector)) return this.pullLegacyMax(connector, limit, leaseSec);
     const now = Date.now();
     this.sweepOutboxAttemptLimit(connector, now);
@@ -1615,7 +1635,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
   }
 
   private async acceptOutbox(command: SupportOutboxCommand): Promise<SupportOutboxCommand> {
-    if (isMaxConnector(command.connector) && maxOutboxMode() === 'legacy') {
+    if ((isLocalHistory(command.connector) && this.persistence.isEnabled()) ||
+        (isMaxConnector(command.connector) && maxOutboxMode() === 'legacy')) {
       const durable = await this.persistence.persistOutboxCommand(command, 'enqueue');
       this.outbox.set(durable.id, durable);
       return durable;
@@ -1710,7 +1731,15 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     } catch { this.logger.warn('SUPPORT_MAX_BINDING_FAILED'); }
   }
 
+  private async finishWebOutbox(id: string, success: boolean) {
+    if (!this.persistence.isEnabled() || !id.startsWith('lk-')) throw new ConflictException('WEB_OUTBOX_UNBOUND');
+    const row = await this.persistence.webOutbox().finish(id, success);
+    this.outbox.set(id, row);
+    return row;
+  }
+
   async ackOutbox(id: string, receipt: MaxReceipt = {}): Promise<SupportOutboxCommand> {
+    if (id.startsWith('lk-')) return this.finishWebOutbox(id, true);
     if (maxOutboxMode() === 'legacy' && containsMaxReceiptFields(receipt)) {
       throw new ConflictException({ code: 'MAX_OUTBOX_RECEIPT_MODE_DISABLED' });
     }
@@ -1723,6 +1752,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       return command;
     }
     const command = this.getOutboxOrThrow(id);
+    if (isLocalHistory(command.connector)) throw new ConflictException('WEB_OUTBOX_UNBOUND');
     const updated: SupportOutboxCommand = {
       ...command,
       status: SupportOutboxStatus.SENT,
@@ -1753,6 +1783,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
   }
 
   async failOutbox(id: string, error?: string, requeue = true, receipt: MaxReceipt = {}): Promise<SupportOutboxCommand> {
+    if (id.startsWith('lk-')) return this.finishWebOutbox(id, false);
     if (maxOutboxMode() === 'legacy' && containsMaxReceiptFields(receipt)) {
       throw new ConflictException({ code: 'MAX_OUTBOX_RECEIPT_MODE_DISABLED' });
     }
@@ -1764,6 +1795,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       return command;
     }
     const command = this.getOutboxOrThrow(id);
+    if (isLocalHistory(command.connector)) throw new ConflictException('WEB_OUTBOX_UNBOUND');
     const updated: SupportOutboxCommand = {
       ...command,
       status: requeue ? SupportOutboxStatus.PENDING : SupportOutboxStatus.FAILED,
@@ -3454,7 +3486,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 
     const diagnosticCommand: SupportOutboxCommand = {
       ...(isMaxConnector(connector) && message.senderRole !== 'SYSTEM' ? { supportMessageId: message.id } : {}),
-      id: randomUUID(),
+      ...(isLocalHistory(connector) ? { id: webCommandId(message.id), supportMessageId: message.id,
+        messageRevision: message.revision ?? 0 } : { id: randomUUID() }),
       dialogId: dialog.id,
       clientId: dialog.clientId,
       connector,

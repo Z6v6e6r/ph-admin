@@ -5528,10 +5528,10 @@ index ccd4b3c4f00508f3b658a09eb763e5dbf03d2158..d887d66c6ccb6daff2a265dfca32a10c
 +      && concurrent.lastReceipt?.token === token && concurrent.lastReceipt.kind === kind && (!mid || mid === concurrent.providerMessageId)) return concurrent;
 diff --git a/src/support/message-change-store.ts b/src/support/message-change-store.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..e4d174e897fc19336f0e2830b182ffd421540d75
+index 0000000000000000000000000000000000000000..1e0a7e87e0bb9ae1439fe07ac6e3312bc5f62c1b
 --- /dev/null
 +++ b/src/support/message-change-store.ts
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,100 @@
 +import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 +import { createHash, randomUUID } from 'node:crypto';
 +import type { Collection, Filter, UpdateFilter } from 'mongodb';
@@ -5541,6 +5541,7 @@ index 0000000000000000000000000000000000000000..e4d174e897fc19336f0e2830b182ffd4
 +type Attempt = { id: string; actor: string; action: ChangeAction; at: string; revision: number;
 +  previousDigest: string; digest?: string; verifiedBy?: string; outcome?: 'APPLIED' | 'NOT_APPLIED' };
 +export type StoredMessage = SupportMessage & {
++  webOutboxBound?: boolean;
 +  providerMessageId?: string;
 +  providerChatId?: string;
 +  changeAttempt?: Attempt;
@@ -6181,20 +6182,21 @@ index 0000000000000000000000000000000000000000..d8d5e4ab9bd530e6cd2db5b65ffa626c
 +  }
 +}
 diff --git a/src/support/support-persistence.service.ts b/src/support/support-persistence.service.ts
-index 8629aaa95d48fb82b6520e5be51948037e24790f..35820041ab1c186e27685cf67e5bb265ba47687a 100644
+index 8629aaa95d48fb82b6520e5be51948037e24790f..553b84d8c4846b3296e32b232855b577123e3f5f 100644
 --- a/src/support/support-persistence.service.ts
 +++ b/src/support/support-persistence.service.ts
-@@ -0,0 +1,3 @@
-+import { verifyMaxDelivery } from './message-change';
+@@ -0,0 +1,4 @@
++import { WebOutboxStore } from './web-outbox-store';
++import { isLocalHistory, verifyMaxDelivery } from './message-change';
 +import { SupportOutboxStatus } from './support.types';
 +import type { StoredMessage } from './message-change-store';
-@@ -1,0 +5,2 @@ import { isDeepStrictEqual } from 'node:util';
+@@ -1,0 +6,2 @@ import { isDeepStrictEqual } from 'node:util';
 +import { createHash } from 'node:crypto';
 +import { LegacyMaxCustodyStore, LegacyMaxImportManifest, LegacyMaxTransition, validateLegacyMaxSnapshot } from './legacy-max-custody';
-@@ -5 +10 @@ import { ConflictException } from '@nestjs/common';
+@@ -5 +11 @@ import { ConflictException } from '@nestjs/common';
 -import { MAX_OUTBOX_TIMEOUT_MS, MaxOutboxStore, MaxReceipt, isMaxConnector, missingMaxStore } from './max-outbox-store';
 +import { MAX_OUTBOX_TIMEOUT_MS, MaxOutboxStore, MaxReceipt, isMaxConnector, MAX_RECEIPT_PROTOCOL, maxOutboxEligible, missingMaxStore } from './max-outbox-store';
-@@ -42,0 +48,53 @@ export interface SupportReplyContext {
+@@ -42,0 +49,53 @@ export interface SupportReplyContext {
 +// Only fields that determine ownership or read authority. Unread counters and
 +// previews may legitimately differ while asynchronous projections catch up.
 +const HISTORY_BINDING_FIELDS = ['id', 'clientId', 'stationId', 'stationName', 'dialogScope', 'archived',
@@ -6248,19 +6250,19 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..35820041ab1c186e27685cf67e5bb265
 +  phone?: string;
 +}
 +
-@@ -166,0 +225 @@ export interface SupportServiceMessagesLookupOptions {
+@@ -166,0 +226 @@ export interface SupportServiceMessagesLookupOptions {
 +  deadline?: number;
-@@ -198,0 +258,3 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -198,0 +259,3 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +  private readonly legacyMaxWrites = new Set<Promise<unknown>>();
 +  private legacyMaxWriteFailures = 0;
 +  private legacyMaxClosing = false;
-@@ -203 +265 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -203 +266 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -        if (maxOutboxMode() === 'legacy' && isProductionRuntime()
 +        if ((maxOutboxMode() === 'receipt-v1' || (maxOutboxMode() === 'legacy' && isProductionRuntime()))
-@@ -205 +267 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -205 +268 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -          throw new Error('MAX_OUTBOX_LEGACY_AUTHORITY_NOT_READY');
 +          throw new Error(maxOutboxMode() === 'receipt-v1' ? 'MAX_OUTBOX_AUTHORITY_NOT_READY' : 'MAX_OUTBOX_LEGACY_AUTHORITY_NOT_READY');
-@@ -228,0 +291,7 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -228,0 +292,7 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +        if (maxOutboxMode() === 'receipt-v1' && config.key === this.resolveBackendKeyForConnector(SupportConnectorRoute.MAX_BOT)) {
 +          const indexes = await this.collection<SupportOutboxCommand>(state, 'outbox').listIndexes().toArray();
 +          if (!indexes.some(index => index.unique === true && !index.sparse && !index.partialFilterExpression
@@ -6268,27 +6270,27 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..35820041ab1c186e27685cf67e5bb265
 +            throw new Error('MAX_OUTBOX_UNIQUE_ID_REQUIRED');
 +          }
 +        }
-@@ -232 +301,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -232 +302,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -            $or: [{ leaseToken: { $exists: true } }, { lastReceipt: { $exists: true } }, { terminalReason: { $exists: true } }]
 +            $or: [{ leaseToken: { $exists: true } }, { lastReceipt: { $exists: true } }, { terminalReason: { $exists: true } },
 +              { 'meta.maxOutboxProtocol': MAX_RECEIPT_PROTOCOL }]
-@@ -245 +315 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -245 +316 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -        if (maxOutboxMode() === 'legacy'
 +        if (['legacy', 'receipt-v1'].includes(maxOutboxMode())
-@@ -247,2 +317,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -247,2 +318,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -          throw new Error(error instanceof Error && error.message === 'MAX_OUTBOX_RECEIPT_STATE_REQUIRES_V1'
 -            ? error.message : 'MAX_OUTBOX_LEGACY_AUTHORITY_NOT_READY');
 +          throw new Error(error instanceof Error && ['MAX_OUTBOX_RECEIPT_STATE_REQUIRES_V1', 'MAX_OUTBOX_UNIQUE_ID_REQUIRED'].includes(error.message)
 +            ? error.message : maxOutboxMode() === 'receipt-v1' ? 'MAX_OUTBOX_AUTHORITY_NOT_READY' : 'MAX_OUTBOX_LEGACY_AUTHORITY_NOT_READY');
-@@ -262,0 +333,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -262,0 +334,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +    this.legacyMaxClosing = true;
 +    await Promise.allSettled([...this.legacyMaxWrites]);
-@@ -271,0 +344,4 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -271,0 +345,4 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +  isConfigured(): boolean {
 +    return this.backendConfigs.some(config => Boolean(config.uri));
 +  }
 +
-@@ -455,0 +532,336 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -455,0 +533,336 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +  private historyBackends(): SupportPersistenceBackendState[] {
 +    const backends = this.getActiveBackends();
 +    if (!backends.length || this.backendConfigs.some(config => config.uri &&
@@ -6625,7 +6627,7 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..35820041ab1c186e27685cf67e5bb265
 +    }
 +  }
 +
-@@ -802,0 +1215,50 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -802,0 +1216,58 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +  async messageForChange(dialog: SupportDialog, id: string) {
 +    const found = [];
 +    for (const backend of this.historyBackends()) {
@@ -6669,29 +6671,37 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..35820041ab1c186e27685cf67e5bb265
 +    { timeoutMS: 2000 });
 +  }
 +
++  webOutbox() {
++    const backend = this.getBackendState(this.resolveBackendKeyForConnector(SupportConnectorRoute.LK_WEB_MESSENGER));
++    if (!backend?.db) throw new ServiceUnavailableException('WEB_OUTBOX_UNAVAILABLE');
++    return new WebOutboxStore(this.collection<SupportOutboxCommand>(backend, 'outbox'),
++      this.collection<StoredMessage>(backend, 'messages'));
++  }
++
 +  async insertReply(message: SupportMessage) {
 +    const backend = this.getBackendState(this.resolveBackendKeyForConnector(message.connector));
 +    if (!backend?.db) throw new ServiceUnavailableException('MESSAGE_OWNER_UNAVAILABLE');
-+    await this.collection<SupportMessage>(backend, 'messages').insertOne({ ...message },
++    await this.collection<StoredMessage>(backend, 'messages').insertOne({ ...message,
++      ...(isLocalHistory(message.connector) ? { webOutboxBound: true } : {}) },
 +      { ignoreUndefined: true, writeConcern: { w: 'majority', j: true }, timeoutMS: 3000 });
 +  }
 +
-@@ -809,0 +1272,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -809,0 +1281,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +      // Appends and ownership moves may arrive after an edit or deletion.
 +      const { clientId, dialogId, ...initial } = message;
-@@ -812,2 +1276,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -812,2 +1285,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -        { $set: message },
 -        { upsert: true }
 +        { $set: { clientId, dialogId }, $setOnInsert: initial },
 +        { upsert: true, ignoreUndefined: true }
-@@ -846 +1310 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -846 +1319 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -    const activeBackends = this.getActiveBackends();
 +    const activeBackends = options.deadline === undefined ? this.getActiveBackends() : this.historyBackends();
-@@ -862 +1326,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -862 +1335,2 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -            limit
 +            limit,
 +            ...(options.deadline === undefined ? {} : this.historyReadOptions(options.deadline))
-@@ -913 +1378,67 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -913 +1387,80 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -  persistOutboxCommand(command: SupportOutboxCommand): void {
 +  legacyMaxCustodyDiagnostics() {
 +    return { pendingWrites: this.legacyMaxWrites.size, writeFailures: this.legacyMaxWriteFailures };
@@ -6738,6 +6748,19 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..35820041ab1c186e27685cf67e5bb265
 +  persistOutboxCommand(command: SupportOutboxCommand): void;
 +  persistOutboxCommand(command: SupportOutboxCommand, operation?: LegacyMaxTransition,
 +    previous?: SupportOutboxCommand): void | Promise<SupportOutboxCommand> {
++    if (isLocalHistory(command.connector)) {
++      if (operation === 'enqueue') return this.webOutbox().enqueue(command);
++      if (operation) throw new ConflictException('WEB_OUTBOX_INVALID_OPERATION');
++      // Client/dialog reconciliation must never restore stale queue contents or status.
++      const { id, connector, clientId, dialogId } = command;
++      this.fireAndForget(async () => {
++        const owner = this.getBackendState(this.resolveBackendKeyForConnector(connector));
++        if (!owner?.db) throw new ServiceUnavailableException('WEB_OUTBOX_UNAVAILABLE');
++        await this.collection<SupportOutboxCommand>(owner, 'outbox').updateOne({ id, connector },
++          { $set: { clientId, dialogId } }, { timeoutMS: 3000 });
++      }, 'webOutboxMetadata');
++      return;
++    }
 +    if (isMaxConnector(command.connector) && maxOutboxMode() === 'legacy') {
 +      const snapshot = structuredClone(command);
 +      if (operation) return this.trackedLegacyMax(() =>
@@ -6760,11 +6783,11 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..35820041ab1c186e27685cf67e5bb265
 +      return;
 +    }
 +    if (operation) throw new ConflictException({ code: 'LEGACY_MAX_CUSTODY_MODE_REQUIRED' });
-@@ -917,2 +1448 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -917,2 +1470 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -      const target = isMaxConnector(command.connector) && maxOutboxMode() === 'receipt-v1' ? this.maxBackend()
 -        : this.resolveTargetBackendForConnector(command.connector);
 +      const target = this.resolveTargetBackendForConnector(command.connector);
-@@ -923,14 +1452,0 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -923,14 +1474,0 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -      if (isMaxConnector(command.connector) && maxOutboxMode() === 'receipt-v1') {
 -        // Enqueue only. Stale process-local snapshots must never overwrite a lease/receipt.
 -        const inserted = await this.collection<SupportOutboxCommand>(target, 'outbox').updateOne(
@@ -6779,7 +6802,7 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..35820041ab1c186e27685cf67e5bb265
 -        }
 -        return;
 -      }
-@@ -963,0 +1480,9 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -963,0 +1502,9 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 +  enqueueMaxOutbox(command: SupportOutboxCommand): Promise<SupportOutboxCommand> {
 +    const snapshot = structuredClone(command);
 +    return this.trackedLegacyMax(() => this.maxOperation(() => this.maxStore().enqueue(snapshot)));
@@ -6789,37 +6812,39 @@ index 8629aaa95d48fb82b6520e5be51948037e24790f..35820041ab1c186e27685cf67e5bb265
 +    return this.maxOperation(() => this.maxStore().health(connector));
 +  }
 +
-@@ -971 +1496 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+@@ -971 +1518 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
 -    return this.maxOperation(async () => !!await this.collection<SupportOutboxCommand>(target, 'outbox').findOne({ id,
 +    return this.maxOperation(async () => !!await this.collection<SupportOutboxCommand>(target, 'outbox').findOne({ id, ...maxOutboxEligible(),
 diff --git a/src/support/support.controller.ts b/src/support/support.controller.ts
-index ab98ee736e9d3d4bee3c549ce9f72e9175340ae7..2b3e85019a1f9778f29ce5a3f15dd95d2d9bd91b 100644
+index ab98ee736e9d3d4bee3c549ce9f72e9175340ae7..c82bde138866abfa418f6794511f31dd5c7fded7 100644
 --- a/src/support/support.controller.ts
 +++ b/src/support/support.controller.ts
-@@ -2 +2,2 @@ import { MaxReceipt, isMaxConnector } from './max-outbox-store';
+@@ -0,0 +1 @@
++import { isLocalHistory } from './message-change';
+@@ -2 +3,2 @@ import { MaxReceipt, isMaxConnector } from './max-outbox-store';
 -import { maxOutboxMode } from '../common/release-capabilities';
 +import { timingSafeEqual } from 'node:crypto';
 +import { containsMaxReceiptFields, maxOutboxMode } from '../common/release-capabilities';
-@@ -6,0 +8,2 @@ import {
+@@ -6,0 +9,2 @@ import {
 +  Delete,
 +  ConflictException,
-@@ -17 +20,2 @@ import {
+@@ -17 +21,2 @@ import {
 -  UnauthorizedException
 +  UnauthorizedException,
 +  UseInterceptors
-@@ -18,0 +23 @@ import {
+@@ -18,0 +24 @@ import {
 +import { SupportMediaInterceptor } from './support-media.interceptor';
-@@ -24,0 +30 @@ import { IngestSupportEventDto } from './dto/ingest-support-event.dto';
+@@ -24,0 +31 @@ import { IngestSupportEventDto } from './dto/ingest-support-event.dto';
 +import { ConfirmMaxStationContactDto } from './dto/confirm-max-station-contact.dto';
-@@ -39,0 +46 @@ import {
+@@ -39,0 +47 @@ import {
 +@UseInterceptors(SupportMediaInterceptor)
-@@ -67 +74,2 @@ export class SupportController {
+@@ -67 +75,2 @@ export class SupportController {
 -    @Body() dto: IngestSupportEventDto
 +    @Body() dto: IngestSupportEventDto,
 +    @Headers('x-support-media-token') mediaToken?: string
-@@ -69,0 +78 @@ export class SupportController {
+@@ -69,0 +79 @@ export class SupportController {
 +    if (dto.attachments?.length) this.supportService.authorizeMediaIngest(dto, mediaToken ?? token);
-@@ -72,0 +82,27 @@ export class SupportController {
+@@ -72,0 +83,27 @@ export class SupportController {
 +  @Post('max/station-contact')
 +  async confirmMaxStationContact(
 +    @Headers('x-max-station-contact-token') token: string | undefined,
@@ -6847,7 +6872,7 @@ index ab98ee736e9d3d4bee3c549ce9f72e9175340ae7..2b3e85019a1f9778f29ce5a3f15dd95d
 +    };
 +  }
 +
-@@ -220,0 +257,18 @@ export class SupportController {
+@@ -220,0 +258,18 @@ export class SupportController {
 +  @Patch('dialogs/:dialogId/messages/:messageId')
 +  @Permissions('dialogs:write')
 +  @Roles(Role.SUPER_ADMIN, Role.SUPPORT, Role.STATION_ADMIN, Role.MANAGER)
@@ -6866,13 +6891,13 @@ index ab98ee736e9d3d4bee3c549ce9f72e9175340ae7..2b3e85019a1f9778f29ce5a3f15dd95d
 +    return this.supportService.changeMessage(dialogId, messageId, 'DELETE', body, user);
 +  }
 +
-@@ -228 +282 @@ export class SupportController {
+@@ -228 +283 @@ export class SupportController {
 -  ): SupportDialogSummary {
 +  ): Promise<SupportDialogSummary> {
-@@ -273 +327 @@ export class SupportController {
+@@ -273 +328 @@ export class SupportController {
 -  ): SupportDialogsExportResult {
 +  ): Promise<SupportDialogsExportResult> {
-@@ -296,0 +351,9 @@ export class SupportController {
+@@ -296,0 +352,9 @@ export class SupportController {
 +  @Get('outbox/health')
 +  getMaxOutboxHealth(
 +    @Headers('x-integration-token') token: string | undefined,
@@ -6882,21 +6907,34 @@ index ab98ee736e9d3d4bee3c549ce9f72e9175340ae7..2b3e85019a1f9778f29ce5a3f15dd95d
 +    return this.supportService.getMaxOutboxHealth(connector);
 +  }
 +
-@@ -306 +369,2 @@ export class SupportController {
+@@ -306 +370,3 @@ export class SupportController {
 -    this.assertIntegrationToken(token, maxOutboxMode() === 'receipt-v1' && isMaxConnector(connector));
 +    if (maxOutboxMode() === 'receipt-v1' && isMaxConnector(connector)) this.assertMaxOutboxIntegrationToken(token);
++    else if (isLocalHistory(connector)) this.assertWebOutboxToken(token);
 +    else this.assertIntegrationToken(token);
-@@ -318 +382,3 @@ export class SupportController {
+@@ -318 +384,5 @@ export class SupportController {
 -    this.assertIntegrationToken(token, maxOutboxMode() === 'receipt-v1' && body?.leaseToken !== undefined);
++    if (id.startsWith('lk-') && containsMaxReceiptFields(body)) throw new ConflictException('WEB_OUTBOX_RECEIPT_INVALID');
 +    this.assertDedicatedReceiptShape(token, body);
 +    if (maxOutboxMode() === 'receipt-v1' && containsMaxReceiptFields(body)) this.assertMaxOutboxIntegrationToken(token);
++    else if (id.startsWith('lk-')) this.assertWebOutboxToken(token);
 +    else this.assertIntegrationToken(token, body?.providerMessageId !== undefined);
-@@ -328 +394,3 @@ export class SupportController {
+@@ -328 +398,5 @@ export class SupportController {
 -    this.assertIntegrationToken(token, maxOutboxMode() === 'receipt-v1' && body?.leaseToken !== undefined);
++    if (id.startsWith('lk-') && containsMaxReceiptFields(body)) throw new ConflictException('WEB_OUTBOX_RECEIPT_INVALID');
 +    this.assertDedicatedReceiptShape(token, body);
 +    if (maxOutboxMode() === 'receipt-v1' && containsMaxReceiptFields(body)) this.assertMaxOutboxIntegrationToken(token);
++    else if (id.startsWith('lk-')) this.assertWebOutboxToken(token);
 +    else this.assertIntegrationToken(token);
-@@ -343,0 +412,18 @@ export class SupportController {
+@@ -331,0 +406,7 @@ export class SupportController {
++  private assertWebOutboxToken(token?: string): void {
++    if (!process.env.SUPPORT_INTEGRATION_TOKEN?.trim()) {
++      throw new ServiceUnavailableException({ code: 'WEB_OUTBOX_INTEGRATION_UNCONFIGURED' });
++    }
++    this.assertIntegrationToken(token);
++  }
++
+@@ -343,0 +425,18 @@ export class SupportController {
 +  private assertDedicatedReceiptShape(token: string | undefined, body: unknown): void {
 +    const dedicated = String(process.env.SUPPORT_MAX_OUTBOX_INTEGRATION_TOKEN ?? '').trim();
 +    const ingress = String(process.env.SUPPORT_INTEGRATION_TOKEN ?? '').trim();
@@ -6933,12 +6971,13 @@ index 924cbe4fce37b946aa4bba83c064b813e35b7e73..9851f7a22271811ee5b1a5bdc2f638fc
 -  exports: [SupportService]
 +  exports: [SupportService, SupportMediaService, SupportMediaInterceptor]
 diff --git a/src/support/support.service.ts b/src/support/support.service.ts
-index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84a2199623 100644
+index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..e46afde5d832d22b52aee4b3ec0cbe861b46c077 100644
 --- a/src/support/support.service.ts
 +++ b/src/support/support.service.ts
-@@ -1 +1,10 @@
+@@ -1 +1,11 @@
 -import { supportClientReplyBinding } from './support-persistence.service';
 +import { ChangeAction, isLocalHistory, messageActions, parseChange, providerId, transportFor } from './message-change';
++import { webCommandId } from './web-outbox-store';
 +import { commitMessageChange } from './message-change-store';
 +import {
 +  SupportDialogResolutionChange,
@@ -6948,33 +6987,33 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +} from './support-persistence.service';
 +import { performance } from 'node:perf_hooks';
 +import { isDeepStrictEqual } from 'node:util';
-@@ -3,0 +13 @@ import { MaxReceipt, isMaxConnector } from './max-outbox-store';
+@@ -3,0 +14 @@ import { MaxReceipt, isMaxConnector } from './max-outbox-store';
 +import { legacyMaxHeld } from './legacy-max-custody';
-@@ -4,0 +15,2 @@ import { supportDiagnostics } from './support-diagnostics';
+@@ -4,0 +16,2 @@ import { supportDiagnostics } from './support-diagnostics';
 +import { SupportMediaService } from './support-media.service';
 +import { authorizeSupportMedia } from './support-media-auth';
-@@ -33,0 +46 @@ import { IngestSupportEventDto } from './dto/ingest-support-event.dto';
+@@ -33,0 +47 @@ import { IngestSupportEventDto } from './dto/ingest-support-event.dto';
 +import { ConfirmMaxStationContactDto } from './dto/confirm-max-station-contact.dto';
-@@ -40,0 +54,2 @@ import {
+@@ -40,0 +55,2 @@ import {
 +  SupportDialogSummaryClient,
 +  SupportDialogsExportWindow,
-@@ -147,0 +163 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -147,0 +164 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private nextDialogsExportAt = 0;
-@@ -150,0 +167 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -150,0 +168 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private storedResolutionWrites = 0;
-@@ -160 +177,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -160 +178,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    private readonly quickReplies: QuickRepliesService
 +    private readonly quickReplies: QuickRepliesService,
 +    private readonly media: SupportMediaService = new SupportMediaService()
-@@ -195,0 +214 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -195,0 +215 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    const persistedClientIds = new Set(state.clients.map(client => client.id));
-@@ -225 +244,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -225 +245,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -        message as unknown as Record<string, unknown>
 +        message as unknown as Record<string, unknown>,
 +        persistedClientIds.has(normalizedMessage.clientId)
-@@ -315,0 +336 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -315,0 +337 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    legacyMaxCustody: { states: Record<string, number>; held: number; pendingWrites: number; writeFailures: number };
-@@ -327,0 +349,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -327,0 +350,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    const legacyMaxStates: Record<string, number> = { PENDING: 0, LEASED: 0, SENT: 0, FAILED: 0 };
 +    let held = 0;
 +    for (const command of this.outbox.values()) if (isMaxConnector(command.connector)) {
@@ -6982,23 +7021,23 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +      legacyMaxStates[state] = (legacyMaxStates[state] ?? 0) + 1;
 +      if (legacyMaxHeld(command)) held++;
 +    }
-@@ -349 +377,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -349 +378,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      connectors: this.connectorRegistry.listEntries()
 +      connectors: this.connectorRegistry.listEntries(),
 +      legacyMaxCustody: { states: legacyMaxStates, held, ...this.persistence.legacyMaxCustodyDiagnostics() }
-@@ -359 +388 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -359 +389 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (!this.persistence.isEnabled() || this.isPersistenceSyncInProgress) {
 +    if (!this.persistence.isEnabled() || this.isPersistenceSyncInProgress || this.storedResolutionWrites > 0) {
-@@ -415 +444 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -415 +445 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      this.sweepNoReplyQuickReplies();
 +      void this.sweepNoReplyQuickReplies().catch(() => this.logger.error('SUPPORT_QUICK_REPLY_WRITE_UNKNOWN'));
-@@ -419 +448 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -419 +449 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private sweepNoReplyQuickReplies(): void {
 +  private async sweepNoReplyQuickReplies(): Promise<void> {
-@@ -465 +494 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -465 +495 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      this.sendQuickReplyAutoResponse(
 +      await this.sendQuickReplyAutoResponse(
-@@ -526,0 +556,25 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -526,0 +557,25 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  authorizeMediaIngest(dto: IngestSupportEventDto, token?: string): void {
 +    if (!this.media.managedIngestEnabled) return;
 +    const connector = this.resolveIncomingConnector(dto);
@@ -7024,7 +7063,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +    }, true);
 +  }
 +
-@@ -527,0 +582,14 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -527,0 +583,14 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    return this.ingestEventInternal(dto, false);
 +  }
 +
@@ -7039,14 +7078,14 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +          Object.prototype.hasOwnProperty.call(a, 'mediaRef') || Object.prototype.hasOwnProperty.call(a, 'mediaScope')))) {
 +      throw new BadRequestException({ code: 'SUPPORT_MEDIA_INPUT_INVALID', message: 'Прикрепите фото заново с устройства.' });
 +    }
-@@ -528,0 +597,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -528,0 +598,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (dto.attachments?.length && this.media.managedIngestEnabled &&
 +        (this.isMaxConnector(normalizedDto.connector) || this.isLkConnector(normalizedDto.connector))) {
 +      normalizedDto.attachments = await this.media.prepare(dto.attachments,
 +        JSON.stringify([normalizedDto.connector, normalizedDto.externalUserId, normalizedDto.externalChatId]),
 +        this.isMaxConnector(normalizedDto.connector));
 +    }
-@@ -535,0 +610,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -535,0 +611,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    let phoneOwners: SupportClientProfile[] = [];
 +    if (verifiedMaxContact) {
 +      try {
@@ -7055,7 +7094,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +        throw new ServiceUnavailableException('Support phone ownership lookup is unavailable');
 +      }
 +    }
-@@ -537 +619,9 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -537 +620,9 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (!identityOwner) {
 +    if (verifiedMaxContact && normalizedPhone) {
 +      const phone = normalizedPhone;
@@ -7066,28 +7105,28 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +        throw new ConflictException({ code: 'MAX_STATION_CONTACT_CONFLICT' });
 +      }
 +    } else if (!identityOwner) {
-@@ -547 +637 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -547 +638 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      incomingKind === SupportMessageKind.CONTACT &&
 +      !verifiedMaxContact && incomingKind === SupportMessageKind.CONTACT &&
-@@ -583 +673,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -583 +674,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      ownedContact ? identityOwner.id : undefined
 +      // A validated channel owner outranks incidental phone/email matches for
 +      // every event, including text. Never merge historical profiles on send.
 +      identityOwner?.id ?? (verifiedMaxContact ? null : undefined)
-@@ -610 +701,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -610 +702,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      this.persistClient(client);
-@@ -611,0 +703,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -611,0 +704,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    // Queue one profile snapshot after applying the station to avoid an older
 +    // asynchronous write restoring the previous station.
 +    this.persistClient(client);
-@@ -700,2 +794 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -700,2 +795 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -          this.outbox.set(outbox.id, outbox);
 -          this.persistence.persistOutboxCommand(outbox);
 +          outbox = await this.acceptOutbox(outbox);
-@@ -711 +804 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -711 +805 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -        const autoReplyOutbox = this.trySendQuickReplyAutoResponse(
 +        const autoReplyOutbox = await this.trySendQuickReplyAutoResponse(
-@@ -834,0 +928,110 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -834,0 +929,110 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  async listDialogsWindowWithReadThrough(
 +    user: RequestUser, filters: SupportDialogFilters = {}, targetCount = 0, phone?: string
 +  ): Promise<SupportDialogSummary[]> {
@@ -7198,13 +7237,13 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +    return this.normalizeLoadedDialog(dialog, false);
 +  }
 +
-@@ -880 +1083,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -880 +1084,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    filters: SupportDialogFilters = {}
 +    filters: SupportDialogFilters = {},
 +    targetCount = 200
-@@ -891 +1094,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -891 +1095,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    let dialogs: SupportDialog[] = [];
-@@ -893,13 +1096 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -893,13 +1097 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      try {
 -        const candidateIds = await this.persistence.findDialogIdsByPhone(normalizedPhone, {
 -          connector: filters.connector,
@@ -7219,7 +7258,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 -        this.logger.error(`Support dialog phone lookup failed: ${String(error)}`);
 -      }
 +      return this.listDialogsWindowWithReadThrough(user, filters, targetCount, normalizedPhone);
-@@ -908,5 +1099,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -908,5 +1100,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (dialogs.length === 0) {
 -      dialogs = this.listAccessibleDialogs(user, filters).filter((dialog) =>
 -        this.dialogMatchesPhone(dialog, normalizedPhone)
@@ -7228,11 +7267,11 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +    const dialogs = this.listAccessibleDialogs(user, filters).filter(dialog =>
 +      this.dialogMatchesPhone(dialog, normalizedPhone)
 +    );
-@@ -928,0 +1118,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -928,0 +1119,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (this.persistence.isEnabled()) {
 +      return this.listPersistedDialogMessages(dialogId, user, options);
 +    }
-@@ -966,0 +1159,163 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -966,0 +1160,175 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private async listPersistedDialogMessages(
 +    dialogId: string, user: RequestUser, options: SupportMessagesListOptions
 +  ): Promise<SupportMessage[]> {
@@ -7361,6 +7400,9 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +    if (remote && !mid) throw new ConflictException('MESSAGE_BINDING_MISSING');
 +    const latest = await readDialog();
 +    authorize(latest);
++    const queue = isLocalHistory(current.connector) ? this.persistence.webOutbox() : undefined;
++    const held = await queue?.reserve(current);
++    if (held) this.outbox.set(held.id, held);
 +    const updated = await commitMessageChange(messages, current, action, request.text, remote && mid ? async () => {
 +      try { authorize(await readDialog()); } catch { return 'REJECTED'; }
 +      const payload = this.buildOutboundClientPayload({ ...current, text: request.text }, current.connector);
@@ -7368,6 +7410,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +        providerChatId: current.providerChatId,
 +        text: payload.formattedText ?? payload.text, format: payload.format });
 +    } : undefined).catch(error => {
++      if (held) this.logger.warn('SUPPORT_WEB_OUTBOX_HELD');
 +      if (remote) this.logger.warn(error instanceof ConflictException ? 'SUPPORT_MAX_CHANGE_REJECTED' : 'SUPPORT_MAX_CHANGE_UNCERTAIN');
 +      throw error;
 +    });
@@ -7391,22 +7434,30 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +        this.logger.warn('SUPPORT_MESSAGE_PREVIEW_PENDING');
 +      }
 +    }
++    if (held && queue) {
++      try {
++        this.outbox.set(held.id, await queue.publish(held, updated));
++      } catch {
++        this.logger.warn('SUPPORT_WEB_OUTBOX_HELD');
++        throw new ServiceUnavailableException('WEB_OUTBOX_RESULT_UNKNOWN');
++      }
++    }
 +    // Never return private material after the provider round trip or report a
 +    // failed mutation because a secondary read/projection is unavailable.
 +    return { id: messageId, revision: result.revision, editedAt: result.editedAt, deletedAt: result.deletedAt, previewPending };
 +  }
 +
-@@ -995 +1350,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -995 +1363,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      // No await is allowed between choosing current objects and the existing synchronous send.
 +      // Photo replies perform another bounded binding read after materialization; text keeps the
 +      // existing synchronous path between choosing the cached objects and appending the reply.
-@@ -1020 +1376 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1020 +1389 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  replyToDialog(
 +  async replyToDialog(
-@@ -1024 +1380 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1024 +1393 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): { dialog: SupportDialog; message: SupportMessage; outbox?: SupportOutboxCommand } {
 +  ): Promise<{ dialog: SupportDialog; message: SupportMessage; outbox?: SupportOutboxCommand }> {
-@@ -1042 +1398,26 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1042 +1411,26 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const attachments = this.normalizeMessageAttachments(dto.attachments);
 +    const binding = supportClientReplyBinding(this.clients.get(dialog.clientId)!);
 +    const dialogBinding = supportDialogHistoryBinding(dialog);
@@ -7434,9 +7485,9 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +      this.ensureReplyRecipient(currentClient, connector);
 +    };
 +    recheckRecipient();
-@@ -1055,0 +1437 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1055,0 +1450 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      stationId: dialog.stationId,
-@@ -1062 +1444,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1062 +1457,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    this.appendMessage(dialog, message);
 +    const awaitStorage = (isMaxConnector(connector) || isLocalHistory(connector)) && this.persistence.isEnabled();
 +    if (awaitStorage) {
@@ -7444,14 +7495,14 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +      recheckRecipient();
 +    }
 +    this.appendMessage(dialog, message, awaitStorage);
-@@ -1085,2 +1472 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1085,2 +1485 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      this.outbox.set(outbox.id, outbox);
 -      this.persistence.persistOutboxCommand(outbox);
 +      outbox = await this.acceptOutbox(outbox);
-@@ -1100 +1486 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1100 +1499 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  setDialogResolution(
 +  async setDialogResolution(
-@@ -1104 +1490,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1104 +1503,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): SupportDialogSummary {
 +  ): Promise<SupportDialogSummary> {
 +    const cached = this.dialogs.get(dialogId);
@@ -7459,7 +7510,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +      return this.setStoredDialogResolution(dialogId, resolved, user);
 +    }
 +
-@@ -1105,0 +1497,41 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1105,0 +1510,41 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    this.ensureDialogResolutionAccess(dialog, user);
 +    Object.assign(dialog, this.dialogResolutionChange(resolved, user.id));
 +    this.persistDialog(dialog);
@@ -7501,9 +7552,9 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +  }
 +
 +  private ensureDialogResolutionAccess(dialog: SupportDialog, user: RequestUser): void {
-@@ -1110,0 +1543 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1110,0 +1556 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  }
-@@ -1112,12 +1545,4 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1112,12 +1558,4 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const now = new Date().toISOString();
 -    if (resolved) {
 -      dialog.isResolved = true;
@@ -7520,7 +7571,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +    const updatedAt = new Date().toISOString();
 +    if (!resolved) {
 +      return { isResolved: false, resolvedAt: undefined, resolvedByUserId: undefined, updatedAt };
-@@ -1125,8 +1550,11 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1125,8 +1563,11 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    dialog.updatedAt = now;
 -    this.persistDialog(dialog);
 -
@@ -7540,11 +7591,19 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +      waitingForStaffSince: undefined,
 +      updatedAt
 +    };
-@@ -1153,0 +1582 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1153,0 +1595,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    if (isLocalHistory(connector)) {
++      if (!this.persistence.isEnabled()) throw new ServiceUnavailableException('WEB_OUTBOX_UNAVAILABLE');
++      return this.persistence.webOutbox().pull(connector, limit, leaseSec).then(rows => {
++        for (const row of rows) this.outbox.set(row.id, row);
++        return rows;
++      });
++    }
 +    if (isMaxConnector(connector)) return this.pullLegacyMax(connector, limit, leaseSec);
-@@ -1187,0 +1617,47 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1187,0 +1637,48 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private async acceptOutbox(command: SupportOutboxCommand): Promise<SupportOutboxCommand> {
-+    if (isMaxConnector(command.connector) && maxOutboxMode() === 'legacy') {
++    if ((isLocalHistory(command.connector) && this.persistence.isEnabled()) ||
++        (isMaxConnector(command.connector) && maxOutboxMode() === 'legacy')) {
 +      const durable = await this.persistence.persistOutboxCommand(command, 'enqueue');
 +      this.outbox.set(durable.id, durable);
 +      return durable;
@@ -7590,7 +7649,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +    return commands;
 +  }
 +
-@@ -1225,0 +1702,11 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1225,0 +1723,18 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private async bindMaxDelivery(command: SupportOutboxCommand) {
 +    if (!command.supportMessageId || !transportFor(command.connector)?.configured(command.connector)) return;
 +    if (!command.providerMessageId) {
@@ -7602,13 +7661,24 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +    } catch { this.logger.warn('SUPPORT_MAX_BINDING_FAILED'); }
 +  }
 +
-@@ -1231 +1718,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++  private async finishWebOutbox(id: string, success: boolean) {
++    if (!this.persistence.isEnabled() || !id.startsWith('lk-')) throw new ConflictException('WEB_OUTBOX_UNBOUND');
++    const row = await this.persistence.webOutbox().finish(id, success);
++    this.outbox.set(id, row);
++    return row;
++  }
++
+@@ -1226,0 +1742 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    if (id.startsWith('lk-')) return this.finishWebOutbox(id, true);
+@@ -1231 +1747,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (maxOutboxMode() === 'receipt-v1' && (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id))) {
 +    if (maxOutboxMode() === 'receipt-v1' && (containsMaxReceiptFields(receipt)
 +      || (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id)))) {
-@@ -1233,0 +1722 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1233,0 +1751 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      await this.bindMaxDelivery(command);
-@@ -1242,0 +1732,16 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1236,0 +1755 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    if (isLocalHistory(command.connector)) throw new ConflictException('WEB_OUTBOX_UNBOUND');
+@@ -1242,0 +1762,16 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (isMaxConnector(command.connector)) {
 +      const mid = providerId(receipt?.providerMessageId);
 +      if (mid) {
@@ -7625,11 +7695,15 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +      await this.bindMaxDelivery(durable);
 +      return durable;
 +    }
-@@ -1255 +1760,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1250,0 +1786 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    if (id.startsWith('lk-')) return this.finishWebOutbox(id, false);
+@@ -1255 +1791,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (maxOutboxMode() === 'receipt-v1' && (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id))) {
 +    if (maxOutboxMode() === 'receipt-v1' && (containsMaxReceiptFields(receipt)
 +      || (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id)))) {
-@@ -1266,0 +1773,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1260,0 +1798 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    if (isLocalHistory(command.connector)) throw new ConflictException('WEB_OUTBOX_UNBOUND');
+@@ -1266,0 +1805,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (isMaxConnector(command.connector)) {
 +      // The legacy failure body carries no attempt token or classified provider evidence.
 +      // Even requeue=true cannot prove that the original provider send did not succeed.
@@ -7637,17 +7711,17 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +      this.outbox.set(durable.id, durable);
 +      return durable;
 +    }
-@@ -1463 +1976 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1463 +2008 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  getDialogsExport(
 +  async getDialogsExport(
-@@ -1470 +1983 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1470 +2015 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): SupportDialogsExportResult {
 +  ): Promise<SupportDialogsExportResult> {
-@@ -1474,0 +1988,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1474,0 +2020,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (!this.hasDialogPermission(user, 'dialogs:read')) {
 +      throw new ForbiddenException('Dialog read permission required');
 +    }
-@@ -1481 +1997,19 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1481 +2029,19 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const accessibleDialogs = this.listAccessibleDialogs(user);
 +    let persisted: Awaited<ReturnType<SupportService['loadPersistedDialogsExport']>> | undefined;
 +    if (this.persistence.isConfigured()) {
@@ -7668,18 +7742,18 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +      }
 +    }
 +    const accessibleDialogs = persisted?.dialogs ?? this.listAccessibleDialogs(user);
-@@ -1508 +2042 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1508 +2074 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      const sourceMessages = this.messages.get(dialog.id) ?? [];
 +      const sourceMessages = (persisted?.messages ?? this.messages).get(dialog.id) ?? [];
-@@ -1614 +2148,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1614 +2180,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      const client = this.clients.get(dialog.clientId);
 +      const clientDisplayName = persisted
 +        ? persisted.clientNames.get(dialog.id)
 +        : this.clients.get(dialog.clientId)?.displayName;
-@@ -1618 +2154 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1618 +2186 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -        clientDisplayName: client?.displayName,
 +        clientDisplayName,
-@@ -1711,0 +2248,85 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1711,0 +2280,85 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private async loadPersistedDialogsExport(
 +    range: SupportDialogsExportWindow, includeService: boolean, user: RequestUser
 +  ): Promise<{
@@ -7765,31 +7839,31 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +    return { dialogs, messages, clientNames };
 +  }
 +
-@@ -2078 +2699 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2078 +2731 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    ownedContactClientId?: string
 +    identityOwnerClientId?: string | null
-@@ -2121 +2742 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2121 +2774 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (ownedContactClientId) {
 +    if (identityOwnerClientId !== undefined) {
-@@ -2123 +2744 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2123 +2776 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      matchingIds.add(ownedContactClientId);
 +      if (identityOwnerClientId !== null) matchingIds.add(identityOwnerClientId);
-@@ -2186,2 +2806,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2186,2 +2838,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    this.persistClient(client);
 -    this.collapseOpenDialogsForClient(client.id, dto.connector);
-@@ -2429 +3048 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2429 +3080 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private trySendQuickReplyAutoResponse(
 +  private async trySendQuickReplyAutoResponse(
-@@ -2433 +3052 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2433 +3084 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): SupportOutboxCommand | undefined {
 +  ): Promise<SupportOutboxCommand | undefined> {
-@@ -2457 +3076 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2457 +3108 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private sendQuickReplyAutoResponse(
 +  private async sendQuickReplyAutoResponse(
-@@ -2479 +3098 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2479 +3130 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): SupportOutboxCommand | undefined {
 +  ): Promise<SupportOutboxCommand | undefined> {
-@@ -2482 +3101,23 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2482 +3133,23 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const attachments = this.normalizeMessageAttachments(rule.responseAttachments);
 +    let attachments = this.normalizeMessageAttachments(rule.responseAttachments);
 +    if (attachments.length && this.isMaxConnector(connector) && this.media.managedIngestEnabled) {
@@ -7814,46 +7888,49 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +        return undefined;
 +      }
 +    }
-@@ -2508 +3149 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2508 +3181 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const outbox = this.createOutboxCommand(dialog, serviceMessage, connector);
 +    let outbox = this.createOutboxCommand(dialog, serviceMessage, connector);
-@@ -2510,2 +3151 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2510,2 +3183 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      this.outbox.set(outbox.id, outbox);
 -      this.persistence.persistOutboxCommand(outbox);
 +      outbox = await this.acceptOutbox(outbox);
-@@ -2599 +3239 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2599 +3271 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private appendMessage(dialog: SupportDialog, message: SupportMessage): void {
 +  private appendMessage(dialog: SupportDialog, message: SupportMessage, stored = false): void {
-@@ -2647 +3287 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2647 +3319 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    this.persistence.persistMessage(message);
 +    if (!stored) this.persistence.persistMessage(message);
-@@ -2815,0 +3456 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2816 +3488,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      id: randomUUID(),
 +      ...(isMaxConnector(connector) && message.senderRole !== 'SYSTEM' ? { supportMessageId: message.id } : {}),
-@@ -3124 +3765,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++      ...(isLocalHistory(connector) ? { id: webCommandId(message.id), supportMessageId: message.id,
++        messageRevision: message.revision ?? 0 } : { id: randomUUID() }),
+@@ -3124 +3798,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    user?: RequestUser
 +    user?: RequestUser,
 +    responseClient?: SupportDialogSummaryClient | null,
 +    persistedPreview = false
-@@ -3127 +3770 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3127 +3803 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const client = this.clients.get(dialog.clientId);
 +    const client = responseClient === undefined ? this.clients.get(dialog.clientId) : responseClient ?? undefined;
-@@ -3140 +3783 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3140 +3816 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (lastMessageText === undefined || lastMessageSenderRole === undefined) {
 +    if (!persistedPreview && (lastMessageText === undefined || lastMessageSenderRole === undefined)) {
-@@ -3324 +3967 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3324 +4000 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private normalizeLoadedDialog(dialog: SupportDialog): SupportDialog {
 +  private normalizeLoadedDialog(dialog: SupportDialog, trackUnreadRebuild = true): SupportDialog {
-@@ -3367 +4010 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3367 +4043 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (shouldRebuildUnreadCount) {
 +    if (trackUnreadRebuild && shouldRebuildUnreadCount) {
-@@ -3369 +4012 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3369 +4045 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    } else {
 +    } else if (trackUnreadRebuild) {
-@@ -3608 +4251,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3608 +4284,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    rawMessage: Record<string, unknown>
 +    rawMessage: Record<string, unknown>,
 +    hasPersistedProfile: boolean
-@@ -3654,4 +4298,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3654,4 +4331,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      current.authStatus =
 -        current.authStatus === SupportClientAuthStatus.VERIFIED || authStatus === SupportClientAuthStatus.VERIFIED
 -          ? SupportClientAuthStatus.VERIFIED
@@ -7861,7 +7938,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +      // Stored profiles own their current authentication and channel bindings.
 +      // Message snapshots describe history, including bindings later removed by
 +      // a repair. Hydration must not re-grant them or expand contact ownership.
-@@ -3659,11 +4302,10 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3659,11 +4335,10 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      current.primaryPhone = current.primaryPhone ?? snapshotPhone ?? message.phone;
 -      current.phones = this.mergeStrings(
 -        current.phones,
@@ -7883,16 +7960,16 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 +        current.phones = this.mergeStrings(current.phones, [snapshotPhone, message.phone].filter(Boolean) as string[]);
 +        current.emails = this.mergeStrings(current.emails, [snapshotEmail, message.email].filter(Boolean) as string[]);
 +        if (identity) current.identities = this.upsertIdentity(current.identities, identity);
-@@ -3865 +4507 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3865 +4540 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      rawSender?.['role'] ?? rawMessage['authorType'],
 +      rawMessage['senderRole'] ?? rawSender?.['role'] ?? rawMessage['authorType'],
-@@ -3888,0 +4531,5 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3888,0 +4564,5 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      revision: Number.isSafeInteger(rawMessage.revision) ? Number(rawMessage.revision) : 0,
 +      editedAt: this.readStringValue(rawMessage.editedAt),
 +      deletedAt: this.readStringValue(rawMessage.deletedAt),
 +      changeState: rawMessage.changeState === 'PENDING' || rawMessage.changeState === 'UNKNOWN' ? rawMessage.changeState : undefined,
 +      deliveryConfirmed: rawMessage.deliveryConfirmed === true,
-@@ -4733,9 +5380 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -4733,9 +5413 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private collapseOpenDialogsForClient(
 -    clientId: string,
 -    connector?: SupportConnectorRoute
@@ -7903,51 +7980,51 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84
 -    }
 -
 +  private collapseOpenDialogsForClient(clientId: string): void {
-@@ -5161 +5800,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5161 +5833,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      size
 +      size,
 +      ...(typeof source['mediaRef'] === 'string' ? { mediaRef: source['mediaRef'] } : {}),
 +      ...(typeof source['mediaScope'] === 'string' ? { mediaScope: source['mediaScope'] } : {})
-@@ -5171,0 +5813 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5171,0 +5846 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      if (/^cup-media:v1:[A-Za-z0-9_-]+\.[a-f0-9]{64}$/.test(normalizedUrl)) return true;
-@@ -5270 +5912,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5270 +5945,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    user: RequestUser
 +    user: RequestUser,
 +    includePersistence = true
-@@ -5286 +5929 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5286 +5962 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (this.persistence.isEnabled()) {
 +    if (includePersistence && this.persistence.isEnabled()) {
-@@ -5344 +5987,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5344 +6020,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    before?: string
 +    before?: string,
 +    deadline?: number
-@@ -5351 +5995,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5351 +6028,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -          beforeTs
 +          beforeTs,
 +          deadline
-@@ -5367,0 +6013 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5367,0 +6046 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      deadline?: number;
-@@ -5374 +6020,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5374 +6053,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -          before: options.before
 +          before: options.before,
 +          deadline: options.deadline
-@@ -5384,0 +6032,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5384,0 +6065,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +        if (options.deadline !== undefined) {
 +          throw new ServiceUnavailableException({ code: 'SUPPORT_HISTORY_UNAVAILABLE' });
 +        }
-@@ -5406 +6056,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5406 +6089,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      if (!existing || this.toTimestamp(message.createdAt) >= this.toTimestamp(existing.createdAt)) {
 +      if (!existing || (message.revision ?? 0) > (existing.revision ?? 0) ||
 +          ((message.revision ?? 0) === (existing.revision ?? 0) &&
 +            this.toTimestamp(message.createdAt) >= this.toTimestamp(existing.createdAt))) {
-@@ -5511 +6163 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5511 +6196 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    client: SupportClientProfile | undefined,
 +    client: SupportDialogSummaryClient | undefined,
-@@ -5523 +6175 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5523 +6208 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    client: SupportClientProfile | undefined,
 +    client: SupportDialogSummaryClient | undefined,
 diff --git a/src/support/support.types.ts b/src/support/support.types.ts
-index ff309321cfa473628cbded2176ebd20a2bcef350..75c9171fcbf642a9c105e6deac3eebcbedfc16cf 100644
+index ff309321cfa473628cbded2176ebd20a2bcef350..eb0b6ccce184640e5ec1cf9a8e54bf05a46f6a8b 100644
 --- a/src/support/support.types.ts
 +++ b/src/support/support.types.ts
 @@ -178,0 +179,7 @@ export interface SupportMessage {
@@ -7958,6 +8035,150 @@ index ff309321cfa473628cbded2176ebd20a2bcef350..75c9171fcbf642a9c105e6deac3eebcb
 +  deliveryConfirmed?: boolean;
 +  canEdit?: boolean;
 +  canDelete?: boolean;
-@@ -414,0 +422,2 @@ export interface SupportOutboxCommand {
+@@ -414,0 +422,3 @@ export interface SupportOutboxCommand {
++  messageRevision?: number;
 +  supportMessageId?: string;
 +  providerMessageId?: string;
+diff --git a/src/support/web-outbox-store.ts b/src/support/web-outbox-store.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c163cd78a117c93c8b7f26948b71603f5858fc3
+--- /dev/null
++++ b/src/support/web-outbox-store.ts
+@@ -0,0 +1,137 @@
++import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
++import { createHash } from 'node:crypto';
++import type { Collection } from 'mongodb';
++import type { StoredMessage } from './message-change-store';
++import { isLocalHistory } from './message-change';
++import { SupportConnectorRoute, SupportMessageDirection, SupportOutboxCommand as Command, SupportOutboxStatus as Status } from './support.types';
++
++const read = { timeoutMS: 3000, readPreference: 'primary' as const, readConcern: { level: 'majority' as const } };
++const write = { timeoutMS: 3000, writeConcern: { w: 'majority' as const, j: true } };
++const after = { ...write, returnDocument: 'after' as const, projection: { _id: 0 }, includeResultMetadata: false as const };
++const conflict = () => new ConflictException('WEB_OUTBOX_DELIVERY_CONFLICT');
++const redact = { attachments: '', format: '', meta: '', lastError: '', leasedUntil: '' } as const;
++
++export const webCommandId = (id: string) => 'lk-' + id;
++
++// A single Mongo document serializes dispatch and edits even on standalone Mongo.
++// Never reclaim an expired lease: the worker may already have the original body.
++export class WebOutboxStore {
++  constructor(private readonly queue: Collection<Command>, private readonly messages: Collection<StoredMessage>) {}
++
++  async enqueue(command: Command) {
++    if (!isLocalHistory(command.connector) || !command.supportMessageId ||
++        command.id !== webCommandId(command.supportMessageId) || command.status !== Status.PENDING ||
++        command.messageRevision !== 0 || command.attempts !== 0) throw conflict();
++    await this.queue.insertOne({ ...command }, { ...write, ignoreUndefined: true });
++    return command;
++  }
++
++  async reserve(current: StoredMessage) {
++    const { id, connector, dialogId, clientId, revision = 0 } = current;
++    if (!current.webOutboxBound) {
++      // Old commands have no stable relationship to a message. Never guess by time/text.
++      // An earlier worker may still be holding a copy, including after lease expiry.
++      const legacy = await this.queue.findOne({ connector, dialogId,
++        status: { $in: [Status.PENDING, Status.LEASED] },
++        $or: [{ supportMessageId: { $exists: false } }, { supportMessageId: id }] },
++      { ...read, projection: { _id: 1 } });
++      if (legacy) throw conflict();
++      return;
++    }
++    const identity = { id: webCommandId(id), connector, dialogId, clientId, supportMessageId: id };
++    const held = await this.queue.findOneAndUpdate(
++      { ...identity, messageRevision: revision, status: Status.PENDING, attempts: 0 },
++      { $set: { status: Status.FAILED, terminalReason: 'LK_CHANGE_HELD', text: '' }, $unset: redact }, after);
++    if (held) return held;
++    // Confirmed deliveries are terminal, and never become eligible again.
++    if (await this.queue.findOne({ ...identity, status: Status.SENT, attempts: 1 }, read)) return;
++    throw conflict();
++  }
++
++  async publish(held: Command, changed: StoredMessage) {
++    const revision = changed.revision!;
++    if (revision !== held.messageRevision! + 1 || changed.id !== held.supportMessageId ||
++        changed.connector !== held.connector || changed.clientId !== held.clientId || changed.dialogId !== held.dialogId) throw conflict();
++    const row = await this.queue.findOneAndUpdate({
++      id: held.id, connector: held.connector, dialogId: held.dialogId, clientId: held.clientId,
++      supportMessageId: changed.id, messageRevision: held.messageRevision, attempts: 0,
++      status: Status.FAILED, terminalReason: 'LK_CHANGE_HELD'
++    }, changed.deletedAt ? {
++      $set: { messageRevision: revision, terminalReason: 'LK_MESSAGE_DELETED' }
++    } : {
++      $set: { messageRevision: revision, status: Status.PENDING, text: changed.text ?? '',
++        ...(changed.attachments?.length ? { attachments: changed.attachments } : {}) },
++      $unset: { terminalReason: '' }
++    }, after);
++    if (!row) throw new ServiceUnavailableException('WEB_OUTBOX_CHANGE_HELD');
++    return row;
++  }
++
++  // Operator-only recovery. A stopped writer and a verified committed revision are required.
++  // Never synthesize a replacement from the old outbox body, including on an ambiguous timeout.
++  async recoverCommittedEdit(id: string, previousRevision: number) {
++    const held = await this.queue.findOne({ id: webCommandId(id), supportMessageId: id,
++      messageRevision: previousRevision, status: Status.FAILED, attempts: 0, terminalReason: 'LK_CHANGE_HELD' }, read);
++    if (!held || !isLocalHistory(held.connector)) throw conflict();
++    const current = await this.messages.findOne({ id, dialogId: held.dialogId, clientId: held.clientId,
++      connector: held.connector, revision: previousRevision + 1, webOutboxBound: true,
++      direction: SupportMessageDirection.OUTBOUND, changeState: { $exists: false }, deleted: { $ne: true } }, read);
++    const audit = current?.changeLog?.at(-1);
++    if (!current || !audit || audit.outcome !== 'APPLIED' || audit.revision !== previousRevision ||
++        audit.actor !== current.senderId || (current.deletedAt ? audit.action !== 'DELETE' :
++          audit.action !== 'EDIT' || !current.text ||
++          audit.digest !== createHash('sha256').update(current.text).digest('hex'))) throw conflict();
++    return this.publish(held, current);
++  }
++
++  async pull(connector: SupportConnectorRoute, limit: number, leaseSec: number) {
++    const result: Command[] = [];
++    const size = Math.min(100, Math.max(1, limit));
++    // The eligibility filter deliberately excludes all unbound historical snapshots.
++    const cursor = this.queue.find({ connector, status: Status.PENDING, attempts: 0,
++      supportMessageId: { $type: 'string' }, messageRevision: { $gte: 0 }, terminalReason: { $exists: false }
++    }, { ...read, sort: { createdAt: 1 }, limit: size + 10 });
++    for await (const candidate of cursor) {
++      const { id, dialogId, clientId, supportMessageId, messageRevision } = candidate;
++      const message = supportMessageId && id === webCommandId(supportMessageId) && Number.isSafeInteger(messageRevision)
++        ? await this.messages.findOne({ id: supportMessageId, dialogId, clientId, connector,
++          direction: { $in: [SupportMessageDirection.OUTBOUND, SupportMessageDirection.SYSTEM] },
++          deleted: { $ne: true }, deletedAt: { $exists: false }, changeState: { $exists: false } }, read)
++        : null;
++      if (!message || (!message.webOutboxBound && message.direction !== SupportMessageDirection.SYSTEM &&
++          !message.externalMessageId && !message.externalUserId && message.senderRole !== 'SYSTEM') ||
++          (message.revision ?? 0) !== messageRevision || (message.text ?? '').trim() !== candidate.text) {
++        // A system response can be enqueued just before its asynchronous history insert.
++        if (!message && Date.parse(candidate.createdAt) > Date.now() - 60000) continue;
++        await this.queue.updateOne({ id, dialogId, clientId, connector, supportMessageId, messageRevision,
++          status: Status.PENDING, attempts: 0, text: candidate.text, terminalReason: { $exists: false } },
++        { $set: { status: Status.FAILED, terminalReason: 'LK_BINDING_UNVERIFIED', text: '' }, $unset: redact }, write);
++        continue;
++      }
++      const row = await this.queue.findOneAndUpdate({ id, dialogId, clientId, connector, supportMessageId,
++        messageRevision, status: Status.PENDING, attempts: 0, terminalReason: { $exists: false }, text: candidate.text },
++      { $set: { status: Status.LEASED, attempts: 1, leasedUntil: new Date(Date.now() + Math.max(5, leaseSec) * 1000).toISOString() } }, after);
++      if (row) {
++        // Only the canonical history may supply a caption or attachment to the worker.
++        if (row.meta) delete row.meta.formattedText;
++        row.attachments = message.attachments;
++        result.push(row);
++        if (result.length >= size) break;
++      }
++    }
++    return result;
++  }
++
++  async finish(id: string, success: boolean) {
++    const selector = { id, connector: { $in: [SupportConnectorRoute.LK_WEB_MESSENGER, SupportConnectorRoute.LK_ACADEMY_WEB_MESSENGER] },
++      supportMessageId: id.slice(3), attempts: 1 };
++    const status = success ? Status.SENT : Status.FAILED;
++    const updated = await this.queue.findOneAndUpdate({ ...selector, status: Status.LEASED }, {
++      $set: { status, text: '', ...(!success ? { terminalReason: 'LK_DELIVERY_UNCERTAIN' } : {}) }, $unset: redact
++    }, after);
++    if (updated) return updated;
++    const prior = await this.queue.findOne({ ...selector, status }, { ...read, projection: { _id: 0 } });
++    if (!prior) throw conflict();
++    return prior;
++  }
++}

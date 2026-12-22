@@ -1,4 +1,5 @@
-import { verifyMaxDelivery } from './message-change';
+import { WebOutboxStore } from './web-outbox-store';
+import { isLocalHistory, verifyMaxDelivery } from './message-change';
 import { SupportOutboxStatus } from './support.types';
 import type { StoredMessage } from './message-change-store';
 import { isDeepStrictEqual } from 'node:util';
@@ -1255,10 +1256,18 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy 
     { timeoutMS: 2000 });
   }
 
+  webOutbox() {
+    const backend = this.getBackendState(this.resolveBackendKeyForConnector(SupportConnectorRoute.LK_WEB_MESSENGER));
+    if (!backend?.db) throw new ServiceUnavailableException('WEB_OUTBOX_UNAVAILABLE');
+    return new WebOutboxStore(this.collection<SupportOutboxCommand>(backend, 'outbox'),
+      this.collection<StoredMessage>(backend, 'messages'));
+  }
+
   async insertReply(message: SupportMessage) {
     const backend = this.getBackendState(this.resolveBackendKeyForConnector(message.connector));
     if (!backend?.db) throw new ServiceUnavailableException('MESSAGE_OWNER_UNAVAILABLE');
-    await this.collection<SupportMessage>(backend, 'messages').insertOne({ ...message },
+    await this.collection<StoredMessage>(backend, 'messages').insertOne({ ...message,
+      ...(isLocalHistory(message.connector) ? { webOutboxBound: true } : {}) },
       { ignoreUndefined: true, writeConcern: { w: 'majority', j: true }, timeoutMS: 3000 });
   }
 
@@ -1420,6 +1429,19 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy 
   persistOutboxCommand(command: SupportOutboxCommand): void;
   persistOutboxCommand(command: SupportOutboxCommand, operation?: LegacyMaxTransition,
     previous?: SupportOutboxCommand): void | Promise<SupportOutboxCommand> {
+    if (isLocalHistory(command.connector)) {
+      if (operation === 'enqueue') return this.webOutbox().enqueue(command);
+      if (operation) throw new ConflictException('WEB_OUTBOX_INVALID_OPERATION');
+      // Client/dialog reconciliation must never restore stale queue contents or status.
+      const { id, connector, clientId, dialogId } = command;
+      this.fireAndForget(async () => {
+        const owner = this.getBackendState(this.resolveBackendKeyForConnector(connector));
+        if (!owner?.db) throw new ServiceUnavailableException('WEB_OUTBOX_UNAVAILABLE');
+        await this.collection<SupportOutboxCommand>(owner, 'outbox').updateOne({ id, connector },
+          { $set: { clientId, dialogId } }, { timeoutMS: 3000 });
+      }, 'webOutboxMetadata');
+      return;
+    }
     if (isMaxConnector(command.connector) && maxOutboxMode() === 'legacy') {
       const snapshot = structuredClone(command);
       if (operation) return this.trackedLegacyMax(() =>

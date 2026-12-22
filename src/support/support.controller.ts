@@ -1,3 +1,4 @@
+import { isLocalHistory } from './message-change';
 import { MaxReceipt, isMaxConnector } from './max-outbox-store';
 import { timingSafeEqual } from 'node:crypto';
 import { containsMaxReceiptFields, maxOutboxMode } from '../common/release-capabilities';
@@ -367,6 +368,7 @@ export class SupportController {
     @Query('receiptProtocol') receiptProtocol?: string
   ): Promise<{ commands: SupportOutboxCommand[] }> {
     if (maxOutboxMode() === 'receipt-v1' && isMaxConnector(connector)) this.assertMaxOutboxIntegrationToken(token);
+    else if (isLocalHistory(connector)) this.assertWebOutboxToken(token);
     else this.assertIntegrationToken(token);
     return {
       commands: await this.supportService.pullOutbox(connector, limit ?? 20, leaseSec ?? 30, receiptProtocol)
@@ -379,8 +381,10 @@ export class SupportController {
     @Param('id') id: string,
     @Body() body: MaxReceipt = {}
   ): Promise<SupportOutboxCommand> {
+    if (id.startsWith('lk-') && containsMaxReceiptFields(body)) throw new ConflictException('WEB_OUTBOX_RECEIPT_INVALID');
     this.assertDedicatedReceiptShape(token, body);
     if (maxOutboxMode() === 'receipt-v1' && containsMaxReceiptFields(body)) this.assertMaxOutboxIntegrationToken(token);
+    else if (id.startsWith('lk-')) this.assertWebOutboxToken(token);
     else this.assertIntegrationToken(token, body?.providerMessageId !== undefined);
     return this.supportService.ackOutbox(id, body);
   }
@@ -391,10 +395,19 @@ export class SupportController {
     @Param('id') id: string,
     @Body() body: MaxReceipt & { error?: string; requeue?: boolean } = {}
   ): Promise<SupportOutboxCommand> {
+    if (id.startsWith('lk-') && containsMaxReceiptFields(body)) throw new ConflictException('WEB_OUTBOX_RECEIPT_INVALID');
     this.assertDedicatedReceiptShape(token, body);
     if (maxOutboxMode() === 'receipt-v1' && containsMaxReceiptFields(body)) this.assertMaxOutboxIntegrationToken(token);
+    else if (id.startsWith('lk-')) this.assertWebOutboxToken(token);
     else this.assertIntegrationToken(token);
     return this.supportService.failOutbox(id, body?.error, body?.requeue !== false, body);
+  }
+
+  private assertWebOutboxToken(token?: string): void {
+    if (!process.env.SUPPORT_INTEGRATION_TOKEN?.trim()) {
+      throw new ServiceUnavailableException({ code: 'WEB_OUTBOX_INTEGRATION_UNCONFIGURED' });
+    }
+    this.assertIntegrationToken(token);
   }
 
   private assertIntegrationToken(token?: string, requireConfigured = false): void {

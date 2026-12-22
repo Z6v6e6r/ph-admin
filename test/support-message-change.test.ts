@@ -1,4 +1,5 @@
 import assert = require('node:assert/strict');
+import { webCommandId } from '../src/support/web-outbox-store';
 import { MaxOutboxStore } from '../src/support/max-outbox-store';
 import { LegacyMaxCustodyStore } from '../src/support/legacy-max-custody';
 import type { SupportOutboxCommand } from '../src/support/support.types';
@@ -38,12 +39,22 @@ async function main() {
       senderRole: Role.STATION_ADMIN, connector, createdAt: at, kind: Kind.TEXT,
       direction: Direction.OUTBOUND, text: 'original', ...patch };
     await persistence.insertReply(row);
+    if ([Route.LK_WEB_MESSENGER, Route.LK_ACADEMY_WEB_MESSENGER].includes(connector)) {
+      await persistence.persistOutboxCommand({
+        id: webCommandId(id), connector, dialogId, clientId: row.clientId, supportMessageId: id,
+        messageRevision: 0, text: row.text!, attachments: row.attachments, createdAt: at,
+        meta: { formattedText: 'original' }, status: Delivery.PENDING, attempts: 0
+      }, 'enqueue');
+    }
     return row;
   };
   const edit = (row: StoredMessage, who = user, text = 'replacement', revision = 0) =>
     service().changeMessage(row.dialogId, row.id, 'EDIT', { revision, text }, who);
   const remove = (row: StoredMessage, revision = 0) =>
     service().changeMessage(row.dialogId, row.id, 'DELETE', { revision }, user);
+  const queue = db.collection<SupportOutboxCommand>('outbox');
+  await queue.createIndex({ id: 1 }, { unique: true });
+  const queued = (row: StoredMessage) => queue.findOne({ id: webCommandId(row.id) });
   const originalFetch = global.fetch;
   let calls = 0, mode = 'ok';
   const operations: string[] = [];
@@ -72,6 +83,9 @@ async function main() {
     assert.throws(() => parseChange('DELETE', { revision: 0, text: 'extra' }));
     for (const connector of [Route.LK_WEB_MESSENGER, Route.LK_ACADEMY_WEB_MESSENGER]) {
       const row = await seed(connector, { kind: Kind.MEDIA, attachments: [{ id: 'photo' }], textPreview: 'original' });
+      const before = (await queued(row))!;
+      const stale = service();
+      (stale as any).outbox.set(before.id, before);
       const history = await service().listMessages(row.dialogId, user);
       assert.equal(history[0]?.canEdit, true);
       for (const patch of [{ id: 'other' }, { stationIds: ['another'] }, { permissions: ['dialogs:read'] },
@@ -83,16 +97,130 @@ async function main() {
       assert.equal(saved?.revision, 1);
       assert.equal(saved?.attachments?.length, 1);
       assert.equal(saved?.textPreview, undefined);
+      const revised = (await queued(row))!;
+      assert.equal(revised.text, saved?.text);
+      assert.equal(revised.messageRevision, 1);
+      assert.equal(revised.attachments?.length, 1);
+      assert.doesNotMatch(JSON.stringify(revised), /original/);
+      await assert.rejects(stale.failOutbox(before.id, 'late failure', true), /CONFLICT/);
       assert.equal((await dialogs.findOne({ id: row.dialogId }))?.lastMessageText, saved?.text);
       await assert.rejects(remove(row), /REVISION/);
       const result = await remove(row, 1);
       assert.equal((await messages.findOne({ id: row.id }))?.text, 'Сообщение удалено');
       assert.equal(result.revision, 2);
+      const terminal = (await queued(row))!;
+      assert.equal(terminal.status, Delivery.FAILED);
+      assert.equal(terminal.terminalReason, 'LK_MESSAGE_DELETED');
+      assert.equal(terminal.messageRevision, 2);
+      assert.doesNotMatch(JSON.stringify(terminal), /original|replacement|competing|photo/);
+      await assert.rejects(stale.ackOutbox(before.id), /CONFLICT/);
+      await assert.rejects(stale.failOutbox(before.id, 'late failure', true), /CONFLICT/);
+      assert.deepEqual(await stale.pullOutbox(connector), []);
+      assert.deepEqual(await service().pullOutbox(connector), []);
       assert.equal((await messages.findOne({ id: row.id }))?.attachments, undefined);
       await assert.rejects(edit(row, user, 'restore', 2));
       const loaded = await service().listMessages(row.dialogId, user);
       assert.equal(loaded[0].deletedAt, result.deletedAt);
       assert.doesNotMatch(JSON.stringify(loaded), /changeLog|original|competing|replacement|photo/);
+    }
+    for (const connector of [Route.LK_WEB_MESSENGER, Route.LK_ACADEMY_WEB_MESSENGER]) {
+      const row = await seed(connector);
+      await edit(row);
+      const [a, b] = await Promise.all([service().pullOutbox(connector), service().pullOutbox(connector)]);
+      assert.equal(a.length + b.length, 1);
+      const [lease] = [...a, ...b];
+      assert.equal(lease.text, 'replacement');
+      assert.equal(lease.supportMessageId, row.id);
+      assert.equal(lease.messageRevision, 1);
+      await assert.rejects(remove(row, 1), /DELIVERY_CONFLICT/);
+      await queue.updateOne({ id: lease.id }, { $set: { leasedUntil: '2000-01-01T00:00:00Z' } });
+      await assert.rejects(edit(row, user, 'second', 1), /DELIVERY_CONFLICT/);
+      assert.deepEqual(await service().pullOutbox(connector), []);
+      assert.equal((await service().ackOutbox(lease.id)).status, Delivery.SENT);
+      await remove(row, 1);
+      assert.equal((await service().ackOutbox(lease.id)).status, Delivery.SENT);
+      await assert.rejects(service().failOutbox(lease.id, 'late', true), /CONFLICT/);
+      assert.deepEqual(await service().pullOutbox(connector), []);
+
+      const failed = await seed(connector);
+      const [claimed] = await service().pullOutbox(connector);
+      assert.equal(claimed.supportMessageId, failed.id);
+      assert.equal((await service().failOutbox(claimed.id, 'timeout', true)).status, Delivery.FAILED);
+      assert.equal((await service().failOutbox(claimed.id, 'again', true)).status, Delivery.FAILED);
+      await assert.rejects(service().ackOutbox(claimed.id), /CONFLICT/);
+      assert.deepEqual(await service().pullOutbox(connector), []);
+
+      const held = await seed(connector);
+      await persistence.webOutbox().reserve((await messages.findOne({ id: held.id }))!);
+      assert.deepEqual(await service().pullOutbox(connector), [], 'crash between writes remains fenced');
+      await assert.rejects(edit(held), /DELIVERY_CONFLICT/);
+
+      await assert.rejects(persistence.webOutbox().recoverCommittedEdit(held.id, 0), /CONFLICT/);
+      for (let i = 0; i < 3; i++) {
+        const bad = await seed(connector);
+        await queue.updateOne({ id: webCommandId(bad.id) }, {
+          $set: { text: 'stale body', createdAt: '2020-01-01T00:00:00.000Z' }
+        });
+      }
+      const good = await seed(connector);
+      const [next] = await service().pullOutbox(connector, 1);
+      assert.equal(next.supportMessageId, good.id);
+      assert.equal(await queue.countDocuments({ connector, terminalReason: 'LK_BINDING_UNVERIFIED' }), 3);
+      await service().ackOutbox(next.id);
+
+      const legacy = await seed(connector);
+      const oldId = randomUUID();
+      await messages.updateOne({ id: legacy.id }, { $unset: { webOutboxBound: '' } });
+      await queue.updateOne({ id: webCommandId(legacy.id) }, {
+        $set: { id: oldId }, $unset: { messageRevision: '', supportMessageId: '' }
+      });
+      await assert.rejects(edit(legacy), /DELIVERY_CONFLICT/);
+      assert.deepEqual(await service().pullOutbox(connector), [], 'unbound history is never guessed');
+      await queue.updateOne({ id: oldId }, { $set: { status: Delivery.LEASED } });
+      await assert.rejects(remove(legacy), /DELIVERY_CONFLICT/);
+      await queue.updateOne({ id: oldId }, { $set: { status: Delivery.SENT } });
+      await edit(legacy);
+      await remove(legacy, 1);
+      assert.equal((await queue.findOne({ id: oldId }))?.status, Delivery.SENT);
+
+      const missing = await seed(connector);
+      await queue.deleteOne({ id: webCommandId(missing.id) });
+      await assert.rejects(edit(missing), /DELIVERY_CONFLICT/);
+      const lost = await seed(connector);
+      const store = persistence.webOutbox();
+      store.publish = async () => { throw new Error('injected interruption'); };
+      persistence.webOutbox = () => store;
+      await assert.rejects(edit(lost), /RESULT_UNKNOWN/);
+      delete persistence.webOutbox;
+      assert.equal((await queued(lost))?.terminalReason, 'LK_CHANGE_HELD');
+      assert.equal((await messages.findOne({ id: lost.id }))?.revision, 1);
+      assert.deepEqual(await service().pullOutbox(connector), []);
+
+      const recovery = persistence.webOutbox();
+      await messages.updateOne({ id: lost.id }, { $set: { text: 'mismatch' } });
+      await assert.rejects(recovery.recoverCommittedEdit(lost.id, 0), /CONFLICT/);
+      await messages.updateOne({ id: lost.id }, { $set: { text: 'replacement' } });
+      assert.equal((await recovery.recoverCommittedEdit(lost.id, 0)).text, 'replacement');
+      await assert.rejects(recovery.recoverCommittedEdit(lost.id, 0), /CONFLICT/);
+      await remove(lost, 1);
+
+      const parallel = await seed(connector);
+      const edits = await Promise.allSettled([remove(parallel), edit(parallel)]);
+      assert.equal(edits.filter(r => r.status === 'fulfilled').length, 1);
+      if (edits[1].status === 'fulfilled') await remove(parallel, 1);
+      assert.deepEqual(await service().pullOutbox(connector), []);
+      for (let i = 0; i < 6; i++) {
+        const racing = await seed(connector);
+        const [outcome, claim] = await Promise.allSettled([remove(racing), service().pullOutbox(connector)]);
+        assert.equal(claim.status, 'fulfilled');
+        if (outcome.status === 'fulfilled') assert.deepEqual(claim.value, []);
+        else {
+          assert.match(String(outcome.reason), /DELIVERY_CONFLICT/);
+          assert.equal(claim.value.length, 1);
+          assert.equal(claim.value[0].supportMessageId, racing.id);
+          await service().ackOutbox(claim.value[0].id);
+        }
+      }
     }
     for (const patch of [{ senderRole: 'SYSTEM' }, { direction: Direction.INBOUND }, { stationId: 'other' },
       { externalMessageId: 'external' }, { kind: Kind.SYSTEM }]) await assert.rejects(edit(await seed(Route.LK_WEB_MESSENGER, patch)));
@@ -185,6 +313,7 @@ async function main() {
       assert.equal((await svc.ackOutbox(legacy.id, ack)).status, Delivery.SENT);
       await assert.rejects(svc.ackOutbox(legacy.id, { ...ack, providerMessageId: 'mid.other' }));
     }
+    delete persistence.persistOutboxCommand; // Remove the MAX custody stub before exercising LK again.
     const projection = await seed(Route.LK_WEB_MESSENGER);
     persistence.updateMessagePreview = async () => { throw Error('projection timeout'); };
     assert.equal((await edit(projection)).previewPending, true);

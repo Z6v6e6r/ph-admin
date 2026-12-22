@@ -35,7 +35,7 @@ function fixture() {
     persistDialog: (row: any) => upsert('dialogs', row),
     insertReply: async (row: any) => { events.push('message'); upsert('messages', row); },
     persistMessage: (row: any) => { events.push('message'); upsert('messages', row); },
-    persistOutboxCommand: (row: any) => { events.push('outbox'); upsert('outbox', row); },
+    persistOutboxCommand: (row: any) => { events.push('outbox'); upsert('outbox', row); return row; },
     persistServiceMessage: () => assert.fail('No service-message fixture'),
     persistResponseMetric: () => assert.fail('No response-metric fixture'),
     hasMaxOutbox: () => assert.fail('Web history must not consult MAX receipt storage'),
