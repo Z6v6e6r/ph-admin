@@ -12,7 +12,7 @@ import {
   OnModuleDestroy
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
-import { rememberLunda, lundaReference } from './lunda-reference';
+import { rememberLunda, lundaReference, lundaProof } from './lunda-reference';
 import { hasAdminPermission, getStationScopeForPermission } from '../common/rbac/permissions';
 import { RequestUser } from '../common/rbac/request-user.interface';
 import { reportRecheck, RecheckReason } from './recheck-diagnostics';
@@ -192,7 +192,7 @@ function occurrenceIssue(occurrence: ScheduleOccurrence): { issue: string | null
 }
 
 function toView(occurrence: ScheduleOccurrence): ScheduleOccurrenceView {
-  return rememberLunda({ ...occurrence, ...occurrenceIssue(occurrence) }, lundaReference(occurrence));
+  return rememberLunda({ ...occurrence, ...occurrenceIssue(occurrence) }, lundaReference(occurrence), lundaProof(occurrence));
 }
 
 @Injectable()

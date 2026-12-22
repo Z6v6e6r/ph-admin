@@ -25,7 +25,7 @@ type OccurrenceDocument = ScheduleOccurrence & {
 
 function occurrenceRow(doc: OccurrenceDocument): ScheduleOccurrence {
   const { _id, lundaUid, lundaJob, lundaReceipts, ...row } = doc;
-  return rememberLunda(row, lundaUid);
+  return rememberLunda(row, lundaUid, lundaJob?.placeholderProof);
 }
 
 export const SCHEDULING_STORE = Symbol('SCHEDULING_STORE');
@@ -105,6 +105,7 @@ export class MemorySchedulingStore implements SchedulingStore {
     if (!row || row.version !== version || !job || job.lease !== lundaJob.lease) return;
     row.lundaSync = result.state;
     if (result.uid) this.uids.set(id, result.uid);
+    if (result.placeholderProof) job.placeholderProof = result.placeholderProof;
     job.due = result.due ?? Number.MAX_SAFE_INTEGER;
     if (result.state !== 'PENDING') job.verifyOnly = true;
     delete job.lease;
@@ -125,12 +126,12 @@ export class MemorySchedulingStore implements SchedulingStore {
     return Array.from(this.occurrences.values())
       .filter((item) => item.stationId === stationId && item.date === date)
       .sort((a, b) => a.courtId.localeCompare(b.courtId) || a.startMinute - b.startMinute)
-      .map(item => rememberLunda(clone(item), this.uids.get(item.id)));
+      .map(item => rememberLunda(clone(item), this.uids.get(item.id), this.jobs.get(item.id)?.placeholderProof));
   }
 
   async getById(id: string): Promise<ScheduleOccurrence | null> {
     const found = this.occurrences.get(id);
-    return found ? rememberLunda(clone(found), this.uids.get(found.id)) : null;
+    return found ? rememberLunda(clone(found), this.uids.get(found.id), this.jobs.get(found.id)?.placeholderProof) : null;
   }
 
   async listEvents(occurrenceId: string): Promise<ScheduleEvent[]> {
@@ -339,7 +340,7 @@ export class MongoSchedulingStore implements SchedulingStore {
     return this.guard(async () => {
       const collection = await this.occurrences();
       const rows = await collection
-        .find({ stationId, date }, { projection: { _id: 0, lundaJob: 0, lundaReceipts: 0 } })
+        .find({ stationId, date }, { projection: { _id: 0, lundaReceipts: 0 } })
         .sort({ courtId: 1, startMinute: 1 })
         .toArray();
       return rows.map(occurrenceRow);
@@ -349,7 +350,7 @@ export class MongoSchedulingStore implements SchedulingStore {
   async getById(id: string): Promise<ScheduleOccurrence | null> {
     return this.guard(async () => {
       const collection = await this.occurrences();
-      const row = await collection.findOne({ _id: id as never }, { projection: { _id: 0, lundaJob: 0, lundaReceipts: 0 } });
+      const row = await collection.findOne({ _id: id as never }, { projection: { _id: 0, lundaReceipts: 0 } });
       return row ? occurrenceRow(row) : null;
     });
   }
@@ -557,6 +558,7 @@ export class MongoSchedulingStore implements SchedulingStore {
     await this.guard(async () => {
       const fields: Record<string, unknown> = { lundaSync: result.state };
       if (result.uid) fields.lundaUid = result.uid;
+      if (result.placeholderProof) fields['lundaJob.placeholderProof'] = result.placeholderProof;
       if (result.state !== 'PENDING') fields['lundaJob.verifyOnly'] = true;
       fields['lundaJob.due'] = result.due ?? Number.MAX_SAFE_INTEGER;
       const receipt = {

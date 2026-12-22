@@ -4,7 +4,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { ScheduleOccurrence } from './scheduling.types';
 
-import { lundaReference } from './lunda-reference';
+import { lundaReference, lundaProof } from './lunda-reference';
 
 export type Slot = { courtUid: string; begin: string; duration: number };
 export type LundaJob = {
@@ -16,6 +16,7 @@ export type LundaJob = {
   sent?: boolean;
   lease?: string;
   verifyOnly?: boolean;
+  placeholderProof?: string;
 };
 export type Claim = {
   id: string;
@@ -29,6 +30,7 @@ export type Resolution = {
   state: 'SYNCED' | 'CONFLICT' | 'REVIEW' | 'PENDING';
   uid?: string;
   due?: number;
+  placeholderProof?: string;
 };
 export type Block = { technical?: boolean; courtId: string; startMinute: number; durationMinutes: number };
 type Reservation = {
@@ -41,6 +43,7 @@ type Reservation = {
   listedAt?: string;
   displayClosure: boolean;
   technical: boolean;
+  placeholderProof?: string;
   cancelled: boolean;
   slots: Slot[];
 };
@@ -194,7 +197,7 @@ export class LundaClub {
         body: parameters ? JSON.stringify({ parameters }) : undefined,
         signal: AbortSignal.timeout(3500), redirect: 'error'
       });
-      if (!response.ok) {
+      if (!response.ok || response.status !== 200) {
         if (response.status === 429) {
           const value = response.headers.get('retry-after') || '60';
           const wait = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
@@ -232,9 +235,53 @@ export class LundaClub {
     for (const uid of this.courts.values()) ensure(list.some(c => c?.uid === uid && c.active === true));
   }
 
+  // Zavidovo can attach its own customer to an empty placeholder. Only an
+  // acknowledged create may establish the proof. A lookup alone cannot adopt it.
+  private decode(raw: any): Reservation {
+    const item = reservation(raw);
+    const customer = raw.customer;
+    if (this.station === 'Zavidovo' && item.placeholder === true && identifier(item.externalId) &&
+        item.status === 'NOT_PAID' && item.slots.length === 1 && raw.totalPrice === 0 &&
+        raw.forSplitGame === false && raw.cancellation == null && raw.payedSum === 0 &&
+        (raw.slotsPriceAdjustment === undefined || raw.slotsPriceAdjustment === 0) &&
+        [raw.payments, raw.extraServices].every(v => Array.isArray(v) && !v.length) &&
+        customer && typeof customer === 'object' && !Array.isArray(customer) &&
+        Object.keys(customer).sort().join(',') === 'name,phone' &&
+        [customer.name, customer.phone].every(v => typeof v === 'string' && v.trim() && v.length <= 256)) {
+      item.placeholderProof = createHmac('sha256', this.key).update(JSON.stringify([
+        'zavidovo-placeholder-v1', this.binding, item.uid, item.externalId, customer.name, customer.phone
+      ])).digest('hex');
+      item.displayClosure = true;
+    }
+    return item;
+  }
+
+  // The list and the detail have distinct clocks. Accept only the observed
+  // millisecond skew on a fully matched slot. This does not confer ownership.
+  private matchesListLag(row: any, item: Reservation, raw: any) {
+    if (this.station !== 'Zavidovo' || !raw || item.uid !== row.uid) return false;
+    const known = (uid: string) => [...this.courts.values()].includes(uid);
+    if (!item.placeholderProof) return matchesUnpaidObservation(row, raw, known);
+    const ms = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
+    if (typeof row.updatedAt !== 'string' || typeof item.updatedAt !== 'string' ||
+        !ms.test(row.updatedAt) || !ms.test(item.updatedAt)) return false;
+    cursorValue(row.updatedAt);
+    cursorValue(item.updatedAt);
+    const lag = Date.parse(row.updatedAt) - Date.parse(item.updatedAt);
+    return lag >= 1 && lag <= 5 && row.placeholder === true && row.status === 'NOT_PAID' &&
+      row.externalId === item.externalId && row.payedSum === 0 &&
+      typeof row.begin === 'string' && typeof row.end === 'string' &&
+      sameInterval(row, item.slots) && known(item.slots[0].courtUid);
+  }
+
+  private isTechnical(item: Reservation, proof?: string) {
+    return proof === undefined ? item.technical :
+      this.station === 'Zavidovo' && /^[a-f0-9]{64}$/.test(proof) && item.placeholderProof === proof;
+  }
+
   private async load(query: string) {
     const raw = await this.loadRaw(query);
-    return raw === null ? null : reservation(raw);
+    return raw === null ? null : this.decode(raw);
   }
 
   private async loadRaw(query: string) {
@@ -294,14 +341,20 @@ export class LundaClub {
           ensure(typeof row.begin === 'string' && row.begin < row.end);
         }
         const cached = joint?.fresh ? undefined : this.details.get(row.uid);
-        const item = cached && cached.revision === row.updatedAt && cached.until > Date.now()
-          ? cached.item : await this.load('uid=' + row.uid);
+        const hit = cached && cached.revision === row.updatedAt && cached.until > Date.now() &&
+          !cached.item.placeholderProof ? cached.item : undefined;
+        const raw = hit ? null : await this.loadRaw('uid=' + row.uid);
+        const item = hit ?? (raw === null ? null : this.decode(raw));
         // A list revision is not proof of the revision returned by load, even on a cache hit.
         if (!item || item.uid !== row.uid || item.status !== row.status ||
             (row.placeholder !== undefined && item.placeholder !== row.placeholder) ||
             (row.payedSum !== undefined && item.payedSum !== row.payedSum) ||
             (row.externalId !== undefined && (row.externalId ?? undefined) !== item.externalId) ||
-            (row.updatedAt !== undefined && item.updatedAt !== undefined && item.updatedAt !== row.updatedAt) ||
+            (row.updatedAt !== undefined && item.updatedAt !== undefined && item.updatedAt !== row.updatedAt &&
+              !this.matchesListLag(row, item, raw)) ||
+            (item.placeholderProof && (row.externalId !== item.externalId || row.placeholder !== true ||
+              row.payedSum !== 0 || !row.updatedAt || !item.updatedAt || !row.begin || !row.end ||
+              !sameInterval(row, item.slots))) ||
             (this.station === 'Lyubertsy' && (typeof row.placeholder !== 'boolean' ||
               typeof row.updatedAt !== 'string' || !row.updatedAt.endsWith('Z') || !Number.isFinite(Date.parse(row.updatedAt)) ||
               row.updatedAt !== item.updatedAt ||
@@ -311,7 +364,7 @@ export class LundaClub {
         }
         if (!item.cancelled) {
           found.set(item.uid, item);
-          if (typeof row.updatedAt === 'string' && row.updatedAt && item.updatedAt === row.updatedAt && cached?.item !== item) {
+          if (!item.placeholder && typeof row.updatedAt === 'string' && row.updatedAt && item.updatedAt === row.updatedAt && cached?.item !== item) {
             if (this.details.size >= 500) this.details.delete(this.details.keys().next().value!);
             this.details.set(row.uid, { revision: row.updatedAt, item, until: Date.now() + 60000 });
           }
@@ -334,7 +387,7 @@ export class LundaClub {
   private async observedDetail(row: any): Promise<Reservation> {
     ensure(identifier(row?.uid));
     const raw = await this.loadRaw('uid=' + row.uid);
-    const current = raw === null ? null : reservation(raw);
+    const current = raw === null ? null : this.decode(raw);
     if (!current && row.status === 'CANCELLED') {
       cursorValue(row.updatedAt);
       return reservation(row);
@@ -344,7 +397,7 @@ export class LundaClub {
       const version = cursorValue(current.updatedAt);
       const listed = cursorValue(row.updatedAt);
       ensure(version >= listed || (this.singleCourtPilot &&
-        matchesUnpaidObservation(row, raw, uid => uid === this.courts.get('court-1'))));
+        this.matchesListLag(row, current, raw)));
       if (version < listed) current.listedAt = row.updatedAt;
       if (version === listed) {
         ensure(current.status === row.status &&
@@ -461,7 +514,7 @@ export class LundaClub {
       const own = local.find(o => o.lundaSync && o.status === 'CONFIRMED' && o.id === item.externalId);
       if (own && own.stationId === this.station && own.lundaSync === 'SYNCED' &&
           references.get(own.id) === 1 && lundaReference(own) === item.uid &&
-          item.technical && matches(item, this.target(own))) {
+          this.isTechnical(item, lundaProof(own)) && matches(item, this.target(own))) {
         verified.add(own.id);
         continue;
       }
@@ -490,11 +543,26 @@ export class LundaClub {
     if (this.mode !== 'mirror' || (previous && previous.lundaSync !== 'SYNCED')) blocked();
     // For Lyubertsy the partner contract does not yet establish atomic placeholder moves.
     if (this.station === 'Lyubertsy' && previous && next.status !== 'CANCELLED') blocked();
+    const proof = previous && lundaProof(previous);
     return {
       binding: this.binding, attempts: 0, due: Date.now(),
       ...(previous ? { previous: this.target(previous) } : {}),
+      ...(proof !== undefined ? { placeholderProof: proof } : {}),
       ...(next.status === 'CONFIRMED' ? { target: this.target(next) } : {})
     };
+  }
+
+  // Deleted placeholders return 404. Require the exact cancel acknowledgement,
+  // both absent lookups and a complete list without either identifier.
+  private async absentFromDay(previous: Slot, uid: string, externalId: string) {
+    const start = Date.parse(previous.begin.slice(0, 10) + 'T00:00:00Z');
+    const dateFrom = new Date(start - 86400000).toISOString().slice(0, 19);
+    const dateTo = new Date(start + 86400000).toISOString().slice(0, 19);
+    const query = new URLSearchParams({ dateFrom, dateTo, offset: '0', limit: '100' });
+    const page = await this.request('bookings?' + query);
+    return page?.hasNext === false && Array.isArray(page.items) && page.items.length <= 100 &&
+      new Set(page.items.map((r: any) => r?.uid)).size === page.items.length &&
+      page.items.every((r: any) => identifier(r?.uid) && r.uid !== uid && r.externalId !== externalId);
   }
 
   // Persist dispatch before POST. Expired claims and uncertain responses may only read back.
@@ -505,17 +573,21 @@ export class LundaClub {
     if ((!job.previous && !job.target) || this.mode !== 'mirror' || claim.stationId !== this.station || job.binding !== this.binding || !identifier(externalId)) return review;
     if (this.station === 'Lyubertsy' && job.previous && job.target && !job.sent) return review;
     const requireCreateUid = this.station === 'Lyubertsy' && !job.previous && !!job.target;
-    let createdUid = requireCreateUid && job.sent ? claim.lundaUid : undefined;
+    let proof = job.placeholderProof;
+    let createdUid = (requireCreateUid || proof !== undefined) && job.sent && !job.previous ? claim.lundaUid : undefined;
+    if (proof !== undefined && (!identifier(claim.lundaUid) || (!job.previous && !job.sent))) return review;
     // A replay without an acknowledged create identity is not proof of ownership.
     if (requireCreateUid && (job.sent || job.verifyOnly) && !identifier(createdUid)) return review;
     const read = () => this.load('externalId=' + externalId);
-    const owned = (r: Reservation) => r.externalId === externalId && r.technical &&
-      (!job.previous || r.uid === claim.lundaUid) && (!requireCreateUid || r.uid === createdUid);
+    const owned = (r: Reservation) => r.externalId === externalId && this.isTechnical(r, proof) &&
+      (!job.previous || r.uid === claim.lundaUid) &&
+      (!!job.previous || (!requireCreateUid && proof === undefined) || r.uid === createdUid);
     // A missing lookup (including HTTP 404) cannot establish successful cancellation.
     const confirmed = (r: Reservation | null) => r && owned(r) && (job.target
       ? !r.cancelled && matches(r, job.target)
       : r.cancelled);
-    const success = (r: Reservation | null): Resolution => ({ state: 'SYNCED', uid: r?.uid });
+    const identity = (uid?: string) => ({ uid, ...(proof ? { placeholderProof: proof } : {}) });
+    const success = (r: Reservation | null): Resolution => ({ state: 'SYNCED', ...identity(r?.uid) });
     const retry = (): Resolution => job.verifyOnly || job.attempts >= 5 ? review : {
       state: 'PENDING', due: Math.max(this.pauseUntil, Date.now() + 2000 * (2 ** job.attempts))
     };
@@ -532,19 +604,26 @@ export class LundaClub {
       if (this.station === 'Lyubertsy' && !job.target) return review;
       if (!await markSent()) return review;
       this.details.clear();
+      let deletionAcknowledged = false;
       try {
-        if (!job.target) await this.request('bookings/cancel', { uid: before!.uid });
+        if (!job.target) {
+          const reply = await this.request('bookings/cancel', { uid: before!.uid });
+          deletionAcknowledged = this.station === 'Zavidovo' && reply?.uid === before!.uid &&
+            reply.externalId === externalId && reply.placeholder === true;
+        }
         else if (before) await this.request('bookings/update', {
-          uid: before.uid, slots: [job.target], slotsPriceAdjustment: 0
+          uid: before.uid, slots: [job.target]
         });
         else {
           const reply = await this.request('bookings/create', {
             externalId, placeholder: true, slots: [job.target], extraServices: [], payments: []
           });
-          if (requireCreateUid) {
-            const created = reservation(reply);
-            if (!created.technical || created.cancelled || created.externalId !== externalId ||
-                !matches(created, job.target)) return review;
+          if (requireCreateUid || reply?.customer != null) {
+            let created: Reservation;
+            try { created = this.decode(reply); } catch { return review; }
+            if (created.cancelled || created.externalId !== externalId || !matches(created, job.target) ||
+                (!created.technical && !created.placeholderProof)) return review;
+            proof = created.placeholderProof;
             createdUid = created.uid;
           }
         }
@@ -558,9 +637,12 @@ export class LundaClub {
       }
       const after = await read();
       if (confirmed(after)) return success(after);
-      if (createdUid) return { ...(after ? review : retry()), uid: createdUid };
+      if (deletionAcknowledged && !after && before && job.previous &&
+          !await this.load('uid=' + before.uid) &&
+          await this.absentFromDay(job.previous, before.uid, externalId)) return success(before);
+      if (createdUid) return { ...(after ? review : retry()), ...identity(createdUid) };
       return retry();
-    } catch { return createdUid ? { ...retry(), uid: createdUid } : retry(); }
+    } catch { return createdUid ? { ...retry(), ...identity(createdUid) } : retry(); }
   }
 }
 
