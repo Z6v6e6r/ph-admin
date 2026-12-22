@@ -234,7 +234,7 @@ async function expandedCatalogue() {
 
 async function sixCourtCatalogueReader() {
   const extra=['second','third','fourth','fifth','sixth'];
-  const roster=[active,...extra.map((uid,i)=>({uid,name:'Корт №'+(i+2),number:i+2,active:true}))];
+  const roster=[active,...extra.map((uid,i)=>({uid,name:i===4?'Сингл корт №1':'Корт №'+(i+2),number:i+2,active:true}))];
   let calls=0;
   const club=LundaClub.courtOneReader(settings.apiKey,settings.courtUid,async()=>{},async (target,init)=>{
     assert(init && allowsLundaRead(target,init)); calls++;
