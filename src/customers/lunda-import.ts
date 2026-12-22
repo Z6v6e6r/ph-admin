@@ -1,3 +1,4 @@
+import { matchesUnpaidObservation } from '../integrations/lunda-observation';
 import { createHmac, sign, type KeyObject } from 'node:crypto';
 
 // Server-only port of the scheduling owner. No API credentials, writes, or arbitrary URLs.
@@ -104,7 +105,7 @@ export function lyubertsyEligibility(input: { useVivaVisit: boolean; sharedPool:
 }
 
 type ReadBinding = Omit<Binding, 'signingKey'>;
-function readOrders(config: ReadBinding) {
+function readOrders(config: ReadBinding, preview = false) {
   const { tenant, station, account, pseudonymKey, read, stillCurrent, amountUnit } = config;
   const courts = new Map(config.courts);
   const ledger = config.signedLedgerVerified === true;
@@ -141,6 +142,7 @@ function readOrders(config: ReadBinding) {
     ensure(!before || (after && after > before));
     const orders = [];
     const scanKeys = new Set<string>();
+    const revisions: string[] = [];
     let placeholders = 0;
     for (const raw of list.items) {
       const row = record(raw);
@@ -151,6 +153,7 @@ function readOrders(config: ReadBinding) {
         .update(JSON.stringify([tenant, station, account, row.uid])).digest('hex');
       ensure(!scanKeys.has(booking));
       scanKeys.add(booking);
+      if (preview) revisions.push(updated);
       if (row.placeholder) {
         // Never skip an apparent customer payment while moving the cursor.
         ensure((row.status === 'NOT_PAID' || row.status === 'CANCELLED') &&
@@ -162,7 +165,8 @@ function readOrders(config: ReadBinding) {
       ensure((row.payedSum === undefined || row.payedSum === item.payedSum) &&
         (row.externalId === undefined || row.externalId === item.externalId));
       ensure(item.uid === row.uid && item.placeholder === false && item.status === row.status &&
-        utc(item.updatedAt) === updated && typeof item.status === 'string' &&
+        (utc(item.updatedAt) === updated || (preview && !changes &&
+          matchesUnpaidObservation(row, item, uid => courts.has(uid)))) && typeof item.status === 'string' &&
         ['NOT_PAID','PAID','DEPOSIT','OVERPAYMENT','CANCELLED'].includes(item.status));
       const slots = item.slots ?? [];
       ensure(Array.isArray(slots) && slots.length <= 24 && (item.status === 'CANCELLED' || slots.length));
@@ -180,7 +184,7 @@ function readOrders(config: ReadBinding) {
     }
     ensure(await stillCurrent() === true);
     const position = changes ? { before, after } : null;
-    return { idle:false as const, orders, position, scanKeys, placeholders, after, more:list.hasNext,
+    return { idle:false as const, orders, position, scanKeys, revisions, placeholders, after, more:list.hasNext,
       offset:changes ? null : input.offset + list.items.length };
   };
 }
@@ -211,7 +215,7 @@ export function createLundaPageReader(config: Binding) {
 export async function inspectLundaWindow(config: ReadBinding, dateFrom: string, dateTo: string) {
   const span = Date.parse(local(dateTo)) - Date.parse(local(dateFrom));
   ensure(span > 0 && span <= 14 * 86400000);
-  const read = readOrders(config);
+  const read = readOrders(config, true);
   async function scan() {
     const seen = new Set<string>();
     const totals = { orders:0, cancelled:0, slots:0, placeholders:0, unknownAmounts:0 };
@@ -224,7 +228,7 @@ export async function inspectLundaWindow(config: ReadBinding, dateFrom: string, 
         ensure(!seen.has(key));
         seen.add(key);
       }
-      digest.update(JSON.stringify([[...page.scanKeys], page.orders]));
+      digest.update(JSON.stringify([[...page.scanKeys], page.revisions, page.orders]));
       totals.placeholders += page.placeholders;
       for (const order of page.orders) {
         totals.orders++;

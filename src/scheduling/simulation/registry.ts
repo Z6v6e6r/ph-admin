@@ -17,12 +17,12 @@ type Status = 'PENDING' | 'SIMULATED' | 'CONFLICT' | 'MISSING' | 'CANCELLED' | '
 type Entry = Slot & {
   id:string; source:Source; binding:string; owner?:string; revision:number; seen:number;
   recovery?:Recovery; fromCard?:boolean;
-  observedAt?:string; observedShape?:string; status:Status; cancelled:boolean; missing:boolean; technical:boolean;
+  observedAt?:string; listedAt?:string; observedShape?:string; status:Status; cancelled:boolean; missing:boolean; technical:boolean;
 };
 type Copy = {origin:string; target:Target; slot:Slot; revision:number};
 type Day = {checked:number; failed:boolean; blocks:Interval[]; offers:Interval[]; unknown:string[]};
 type State = {
-  departed?: Record<string, {version:string; shape:string; at:number}>;
+  departed?: Record<string, {version:string; listedAt?:string; shape:string; at:number}>;
   entries:Entry[]; copies:Copy[]; days:Record<string,Day>; feed?:ChangeState; plans?:Preview[]};
 type Statement = {
   run(...args:(string|number)[]):unknown;
@@ -161,6 +161,7 @@ export class SimulationRegistry {
         for (const [key,mark] of Object.entries(departed ?? {})) {
           valid(/^[a-f0-9]{64}$/.test(key) && /^[a-f0-9]{64}$/.test(mark.shape) && Number.isSafeInteger(mark.at));
           cursorValue(mark.version);
+          if (mark.listedAt!==undefined) valid(cursorValue(mark.listedAt)>cursorValue(mark.version));
         }
       }
       if (binding!==feed?.binding || !!binding!==!!feed) throw Error('SIMULATION_BINDING');
@@ -179,6 +180,8 @@ export class SimulationRegistry {
       for (const e of entries) {
         simulationDate(e.date); validateInterval(e);
         if (e.observedAt!==undefined) cursorValue(e.observedAt);
+        if (e.listedAt!==undefined) valid(cursorValue(e.listedAt)>cursorValue(e.observedAt));
+        if (e.observedShape!==undefined) valid(/^[a-f0-9]{64}$/.test(e.observedShape));
         if (e.recovery!==undefined) valid(isRecovery(e.recovery) && !!e.owner && destinations(e.source).includes(e.recovery.target));
         valid(['CUP','VIVA','LUNDA'].includes(e.source) && typeof e.binding==='string' && Number.isInteger(e.revision));
       }
@@ -300,12 +303,19 @@ export class SimulationRegistry {
       // Compare the entire source version before clipping slots. A midnight boundary
       // can reveal a new half of the same booking without a change at the provider.
       const shape=version && hash(JSON.stringify([b.cancelled,b.slots]));
-      const verify=(stamp:string, priorShape?:string)=>{
+      // Neither clock may go backwards. A newer detail alone must not replace
+      // a booking from a newer list, including after cancellation or restart.
+      const listed=b.listedAt===undefined ? version : cursorValue(b.listedAt);
+      if (b.listedAt!==undefined) valid(this.horizon===14 && listed && version && listed>version);
+      const verify=(stamp:string, priorShape?:string, priorList?:string)=>{
         const prior=cursorValue(stamp);
-        valid(version && (version>prior || (version===prior && shape===priorShape)));
+        const high=priorList===undefined ? prior : cursorValue(priorList);
+        valid(version && listed && version>=prior && listed>=high &&
+          ((version>prior && listed>high) || shape===priorShape));
       };
       for (const old of previous) {
-        if (old.observedAt) verify(old.observedAt,old.observedShape);
+        if (old.observedAt) verify(old.observedAt,old.observedShape,old.listedAt);
+        old.listedAt=b.listedAt;
         old.observedAt=b.updatedAt;
         old.observedShape=shape;
       }
@@ -314,9 +324,9 @@ export class SimulationRegistry {
       if (this.horizon===14) {
         valid(b.updatedAt && shape && b.slots.every(s=>s.courtId==='court-1'));
         const mark=state.departed?.[b.key];
-        if (mark) verify(mark.version,mark.shape);
+        if (mark) verify(mark.version,mark.shape,mark.listedAt);
         if (!b.slots.some(s=>inside(s.date))) {
-          (state.departed ??= {})[b.key]={version:b.updatedAt,shape,at:now};
+          (state.departed ??= {})[b.key]={version:b.updatedAt,listedAt:b.listedAt,shape,at:now};
         } else if (mark) delete state.departed![b.key];
         // Retire only the affected indices on a move outside this window.
         // This is not a cancellation and must never generate a REMOVE plan.
@@ -349,7 +359,7 @@ export class SimulationRegistry {
           Object.assign(old,slot(s),{cancelled:false,missing:false,technical:s.technical,revision:old.revision+1,status:'PENDING'});
           this.log(old,now,'UPDATE','CUP');
         } else {
-          const e:Entry={...slot(s),id:randomUUID(),source:'LUNDA',binding,revision:1,seen:now,observedAt:b.updatedAt,observedShape:shape,
+          const e:Entry={...slot(s),id:randomUUID(),source:'LUNDA',binding,revision:1,seen:now,observedAt:b.updatedAt,listedAt:b.listedAt,observedShape:shape,
             technical:s.technical,cancelled:false,missing:false,status:'PENDING'};
           state.entries.push(e);
           this.log(e,now,'IMPORT','CUP');

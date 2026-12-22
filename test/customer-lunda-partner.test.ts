@@ -130,3 +130,31 @@ test('customer preflight compares both scans without signing, writing, or disclo
   await assert.rejects(preview(),/LUNDA_READ_UNAVAILABLE/);
   assert.equal(requests,before);
 });
+
+test('only unsigned double-read accepts a matching unpaid detail 1–3 ms behind its list', async () => {
+  const c = { ...config(), tenant:randomUUID(), courts:new Map([['court',randomUUID()]]),
+    pseudonymKey:generateKeySync('hmac',{length:256}) };
+  const window={dateFrom:'2030-12-24T00:00',dateTo:'2030-12-25T00:00'};
+  const row = {uid:'fixture',status:'NOT_PAID',placeholder:false,payedSum:0,
+    begin:'2030-12-24T12:00:00',end:'2030-12-24T13:00:00',updatedAt:'2030-12-24T08:00:01.003Z'};
+  const detail = {...row,updatedAt:'2030-12-24T08:00:01.000Z',forSplitGame:false,payments:[],
+    slots:[{courtUid:'court',begin:row.begin,duration:60}]};
+  let pass = 0, drift = false;
+  const transport:typeof fetch = async input => {
+    const load = new URL(String(input)).pathname.endsWith('/load');
+    if (!load && drift && ++pass===2) row.updatedAt='2030-12-24T08:00:01.001Z';
+    return Response.json({result:load ? detail : {items:[row],hasNext:false}});
+  };
+  const preview=()=>previewLundaCustomers(c,window,transport);
+  assert.deepEqual(await preview(),{orders:1,cancelled:0,slots:1,placeholders:0,unknownAmounts:1});
+  const signed=createLundaPageReader({...c,read:createLundaPartnerRead(c,transport),
+    signingKey:generateKeyPairSync('ed25519').privateKey});
+  await assert.rejects(signed({...window,offset:0}), /LUNDA_PAGE_REVIEW/);
+  drift=true;
+  await assert.rejects(preview(), /LUNDA_PAGE_REVIEW/);
+  drift=false;
+  row.status=detail.status='CANCELLED';
+  assert.equal((await preview()).cancelled,1);
+  row.end='2030-12-24T13:30:00';
+  await assert.rejects(preview(), /LUNDA_PAGE_REVIEW/);
+});

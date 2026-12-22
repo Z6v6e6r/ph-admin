@@ -102,8 +102,62 @@ function outsideVersions() {
   } finally { registry.close(); }
 }
 
+async function listDetailLag() {
+  const row={uid,updatedAt:'2030-12-24T05:10:01.003Z',placeholder:false,status:'NOT_PAID',payedSum:0,
+    begin:date+'T12:00:00',end:date+'T13:00:00'};
+  const slot={courtUid:active.uid,begin:row.begin,duration:60};
+  const item={...row,updatedAt:'2030-12-24T05:10:01.000Z',slots:[slot],forSplitGame:false,payments:[]};
+  let patch:Record<string,unknown>={};
+  const club=LundaClub.courtOneReader(settings.apiKey,active.uid,async()=>{},async (target,init)=>{
+    assert(init && allowsLundaRead(target,init));
+    clock+=150;
+    const path=new URL(String(target)).pathname;
+    return Response.json({result:path==='/v1/courts' ? [active] : path.endsWith('/load') ? {...item,...patch} :
+      {items:[row],hasNext:false,nextCursor:row.updatedAt}});
+  });
+  assert.equal((await club.observedDay(date))[0].updatedAt,item.updatedAt);
+  const event=await club.changes();
+  assert.equal(event.bookings[0].updatedAt,item.updatedAt);
+  assert.equal(event.next,row.updatedAt);
+  assert.equal(event.bookings[0].listedAt,row.updatedAt);
+  const file=join(dir,'lag.sqlite');
+  prepareSimulation(file,club.observationBinding);
+  let registry=new SimulationRegistry(file,club.observationBinding,14);
+  registry.applyChanges(event);
+  registry.close();
+  registry=new SimulationRegistry(file,club.observationBinding,14);
+  try {
+    const before=registry.courtOneReport();
+    const moved={...event.bookings[0],slots:[{...event.bookings[0].slots[0],startMinute:900}]};
+    for (const [listedAt,updatedAt] of [
+      ['2030-12-24T05:10:01.002Z','2030-12-24T05:10:01.001Z'],
+      ['2030-12-24T05:10:01.003Z','2030-12-24T05:10:01.002Z']
+    ]) {
+      assert.throws(()=>registry.applyChanges({cursor:event.next,next:v3,more:false,bookings:[{...moved,listedAt,updatedAt}]}));
+      assert.equal(registry.feedState()?.cursor,event.next);
+      assert.deepEqual(registry.courtOneReport(),before);
+    }
+    registry.applyChanges({cursor:event.next,next:v3,more:false,bookings:[{...moved,listedAt:undefined,updatedAt:v3}]});
+    assert.equal(registry.courtOneReport()[0].intervals[0].startMinute,900);
+  } finally {registry.close();}
+  for(patch of [
+    {updatedAt:'2030-12-24T05:10:00.999Z'}, {updatedAt:'2030-12-24T05:10:01.002999Z'},
+    {status:'CANCELLED'}, {externalId:'another'}, {payedSum:10}, {payments:[{}]}, {payments:undefined},
+    {placeholder:true}, {forSplitGame:true}, {slots:[slot,slot]}, {slots:[{...slot,duration:90}]},
+    {slots:[{...slot,begin:date+'T13:00:00'}]}, {slots:[{...slot,courtUid:'foreign'}]}
+  ]) await assert.rejects(club.observedDay(date), /LUNDA_UNAVAILABLE/);
+  patch={};
+  row.status=item.status='PAID';
+  await assert.rejects(club.changes(),/LUNDA_CHANGE_INVALID/);
+  row.status=item.status='CANCELLED';
+  assert.equal((await club.observedDay(date))[0].cancelled,true);
+  patch={slots:[{...slot,courtUid:'foreign'}]};
+  await assert.rejects(club.observedDay(date));
+}
+
 async function run(){
   Date.now=()=>clock;
+  await listDetailLag();
   outsideVersions();
   prepareCourtOneReview(settings);
   assert.throws(()=>openCourtOneReview({...settings,courtUid:'wrong'},sources),/BINDING/);

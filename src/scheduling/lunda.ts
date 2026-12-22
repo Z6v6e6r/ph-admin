@@ -1,3 +1,4 @@
+import { matchesUnpaidObservation } from '../integrations/lunda-observation';
 import { ChangePage, cursorValue, ObservedBooking } from './simulation/observed';
 import { createHmac, randomUUID } from 'node:crypto';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
@@ -37,6 +38,7 @@ type Reservation = {
   placeholder?: boolean;
   payedSum?: number;
   updatedAt?: string;
+  listedAt?: string;
   displayClosure: boolean;
   technical: boolean;
   cancelled: boolean;
@@ -231,8 +233,15 @@ export class LundaClub {
   }
 
   private async load(query: string) {
+    const raw = await this.loadRaw(query);
+    return raw === null ? null : reservation(raw);
+  }
+
+  private async loadRaw(query: string) {
     try {
-      return reservation(await this.request('bookings/load?' + query));
+      const raw = await this.request('bookings/load?' + query);
+      ensure(raw && typeof raw === 'object');
+      return raw;
     } catch (e) {
       if (e instanceof LundaError && e.status === 404) return null;
       throw e;
@@ -324,7 +333,8 @@ export class LundaClub {
 
   private async observedDetail(row: any): Promise<Reservation> {
     ensure(identifier(row?.uid));
-    const current = await this.load('uid=' + row.uid);
+    const raw = await this.loadRaw('uid=' + row.uid);
+    const current = raw === null ? null : reservation(raw);
     if (!current && row.status === 'CANCELLED') {
       cursorValue(row.updatedAt);
       return reservation(row);
@@ -333,7 +343,9 @@ export class LundaClub {
     if (this.singleCourtPilot || (row.updatedAt !== undefined && current.updatedAt !== undefined)) {
       const version = cursorValue(current.updatedAt);
       const listed = cursorValue(row.updatedAt);
-      ensure(version >= listed);
+      ensure(version >= listed || (this.singleCourtPilot &&
+        matchesUnpaidObservation(row, raw, uid => uid === this.courts.get('court-1'))));
+      if (version < listed) current.listedAt = row.updatedAt;
       if (version === listed) {
         ensure(current.status === row.status &&
           (row.placeholder === undefined || row.placeholder === current.placeholder) &&
@@ -364,6 +376,7 @@ export class LundaClub {
     });
     slots.sort((a,b)=>a.date.localeCompare(b.date)||a.courtId.localeCompare(b.courtId)||a.startMinute-b.startMinute);
     return {key,cancelled:item.cancelled,slots,
+      ...(item.listedAt !== undefined ? {listedAt:item.listedAt} : {}),
       ...(item.updatedAt !== undefined ? {updatedAt:item.updatedAt} : {})};
   }
 
