@@ -232,10 +232,28 @@ async function expandedCatalogue() {
   } finally { registry.close(); }
 }
 
+async function sixCourtCatalogueReader() {
+  const extra=['second','third','fourth','fifth','sixth'];
+  const roster=[active,...extra.map((uid,i)=>({uid,name:'Корт №'+(i+2),number:i+2,active:true}))];
+  let calls=0;
+  const club=LundaClub.courtOneReader(settings.apiKey,settings.courtUid,async()=>{},async (target,init)=>{
+    assert(init && allowsLundaRead(target,init)); calls++;
+    const path=new URL(String(target)).pathname;
+    if(path==='/v1/courts') return Response.json({result:roster});
+    assert.equal(path,'/v1/bookings/changes');
+    return Response.json({result:{items:[],hasNext:false,nextCursor:v1}});
+  },extra);
+  const page=await club.changes();
+  assert.equal(page.bookings.length,0);
+  assert.equal(calls,2);
+  assert.throws(()=>LundaClub.courtOneReader(settings.apiKey,settings.courtUid,async()=>{},async()=>new Response('{}'),['second','third','fourth','fifth']));
+}
+
 async function run(){
   Date.now=()=>clock;
   await listDetailLag();
   await expandedCatalogue();
+  await sixCourtCatalogueReader();
   outsideVersions();
   prepareCourtOneReview(settings);
   assert.throws(()=>openCourtOneReview({...settings,courtUid:'wrong'},sources),/BINDING/);

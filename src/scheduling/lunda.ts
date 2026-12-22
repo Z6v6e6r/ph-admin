@@ -194,11 +194,11 @@ export class LundaClub {
   // Separate, narrow capability for the standalone reader. Never pass a one-court
   // map to the six-court desk or expose resolve()/job() to this caller.
   static courtOneReader(key: string, uid: string, govern: Governor, transport: typeof fetch,
-    otherCourts?: readonly [string, string, string]) {
+    otherCourts?: readonly string[]) {
     ensure(typeof key === 'string' && /^[!-~]{1,2048}$/.test(key) && identifier(uid) &&
       typeof govern === 'function' && typeof transport === 'function');
-    // An expanded catalogue requires a separately pinned server-side binding.
-    ensure(otherCourts===undefined || (Array.isArray(otherCourts) && otherCourts.length===3));
+    // Expanded four-court and six-court catalogues require a separately pinned server-side binding.
+    ensure(otherCourts===undefined || (Array.isArray(otherCourts) && (otherCourts.length===3 || otherCourts.length===5)));
     const uids = [uid,...(otherCourts ?? [])];
     ensure(uids.every(identifier) && new Set(uids).size===uids.length);
     const courts = new Map(uids.map((value,i)=>['court-'+(i+1),value]));
@@ -434,7 +434,7 @@ export class LundaClub {
 
   // Key rotation or a different mapping requires a fresh, explicitly prepared registry.
   get observationBinding() {
-    if (this.pinnedMirror) return createHmac('sha256',this.binding).update('Zavidovo/mirror/4').digest('hex');
+    if (this.pinnedMirror) return createHmac('sha256',this.binding).update('Zavidovo/mirror/6').digest('hex');
     if (this.singleCourtPilot) return createHmac('sha256', this.binding).update('court-1/read/14').digest('hex');
     ensure(this.station==='Zavidovo' && this.mode==='observe' && this.courts.size===6);
     return this.binding;

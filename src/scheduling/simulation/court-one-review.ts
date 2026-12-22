@@ -7,7 +7,7 @@ import { prepareSimulation, SimulationRegistry } from './registry';
 
 const courtId = 'court-1';
 const days = 14;
-type Settings = { apiKey: string; courtUid: string; otherCourts?: readonly [string, string, string]; file: string };
+type Settings = { apiKey: string; courtUid: string; otherCourts?: readonly string[]; file: string };
 type Sources = {
   viva: Pick<ZavidovoSchedule, 'simulationDay'>;
   store: Required<Pick<SchedulingStore, 'listByDay' | 'governLunda'>>;

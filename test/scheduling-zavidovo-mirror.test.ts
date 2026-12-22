@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { MongoSchedulingStore,MemorySchedulingStore } from '../src/scheduling/scheduling.store';
 import { Logger } from '@nestjs/common';
 import { VivaAdminService,ZAVIDOVO_STUDIO_ID as studioId } from '../src/integrations/viva/viva-admin.service';
-import { closureSlots,mirrorRoom,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
+import { closureSlots,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
 import { openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror } from '../src/scheduling/zavidovo-mirror';
 
 const original=global.fetch,realNow=Date.now,dir=mkdtempSync(join(realpathSync(tmpdir()),'mirror-'));
@@ -67,7 +67,7 @@ const viva={async simulationDay(d:string){
   return {observations:exercise===undefined?[]:[{key:vivaKey,slot:exercise}],
     snapshot:{slots:exercise?[exercise]:[],closures:closureSlots(breaks,date),
       checkedAt:new Date(clock-(stale?31000:0)).toISOString(),unverifiedCourts:unavailable?[courtId]:[],
-      offers:[720,840,930].flatMap(startMinute=>['court-1','court-6'].map(courtId=>({courtId,startMinute,durationMinutes:90})))}};
+      offers:[720,840,930].flatMap(startMinute=>['court-1','court-5','court-6'].map(courtId=>({courtId,startMinute,durationMinutes:90})))}};
 }};
 const attempts=new Set<string>();
 const http:typeof fetch=async(target,init)=>{
@@ -88,6 +88,7 @@ const http:typeof fetch=async(target,init)=>{
   if (init.method==='DELETE'){
     assert.equal(url.pathname,'/api/v1/breaks/'+appId);
     assert.equal(init.body,undefined);
+    if(fail==='nodelete') return Response.json({}, {status:200});
     breaks=[];
     return Response.json({}, {status:200});
   }
@@ -118,6 +119,7 @@ async function run(){
     transport,authorize:()=>true}));
   assert.throws(()=>prepareZavidovoMirror(settings('direct')));
   assert.throws(()=>openZavidovoMirror({...settings('direct'),courts:[...courts].reverse()},{store,admin,viva,transport,authorize:()=>authorized}));
+  assert.throws(()=>prepareZavidovoMirror({...settings('five'),courts:courts.slice(0,5)}));
   record=booking('14:00');
   let task=worker.syncNext(date);
   assert.equal(await worker.syncNext(date),'BUSY');
@@ -233,9 +235,34 @@ async function run(){
   record.slots[0].courtUid=courts[5];
   const sixth=create('sixth');
   assert.equal(await sixth.syncNext(date),'SYNCED');
-  assert.equal(breaks[0].roomId,mirrorRoom('court-6'));
+  assert.equal(breaks[0].roomId,'7240febc-d242-4735-b90c-8c8770d842fc');
   assert.equal(breaks[0].timeFrom,date+'T14:00+03:00');
   sixth.close();
+  breaks=[];exercise=undefined;others=[];record=booking('14:00');
+  record.slots[0].courtUid=courts[4];
+  const fifth=create('fifth');
+  assert.equal(await fifth.syncNext(date),'SYNCED');
+  assert.equal(breaks[0].roomId,'1779c4a4-fd48-477f-bd2d-25706611172e');
+  fifth.close();
+  breaks=[];record=undefined;others=[];exercise={courtId:'court-5',startMinute:720,durationMinutes:60,kind:'rental'};
+  const fifthReverse=create('fifth-reverse');
+  assert.equal(await fifthReverse.syncNext(date),'SYNCED');
+  assert.equal(record.slots[0].courtUid,courts[4]);
+  fifthReverse.close();
+  breaks=[];record=undefined;exercise={courtId:'court-6',startMinute:720,durationMinutes:60,kind:'rental'};
+  const sixthReverse=create('sixth-reverse');
+  assert.equal(await sixthReverse.syncNext(date),'SYNCED');
+  assert.equal(record.slots[0].courtUid,courts[5]);
+  sixthReverse.close();
+  // A 200 {} DELETE that did not actually remove the break must not become SYNCED.
+  breaks=[];exercise=undefined;others=[];record=booking('14:00');
+  const nodelete=create('nodelete');
+  assert.equal(await nodelete.syncNext(date),'SYNCED');
+  record={...record,status:'CANCELLED',updatedAt:new Date(Date.parse(record.updatedAt)+1).toISOString()};
+  fail='nodelete';
+  assert.equal(await nodelete.syncNext(date),'UNKNOWN');
+  assert.equal(breaks.length,1);
+  nodelete.close();fail='';
   console.log('Mirror: both directions, create/move/remove, restart, ownership, lost ack, collision, stale and redaction OK');
 }
 run().finally(()=>{global.fetch=original;Date.now=realNow;rmSync(dir,{recursive:true,force:true});})
