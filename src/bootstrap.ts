@@ -5,27 +5,16 @@ import { AuthPersistenceService } from './auth/auth-persistence.service';
 import { AuthService } from './auth/auth.service';
 import { releaseMaintenanceEnabled, releaseMaintenanceFence } from './common/release-maintenance';
 import { validateReleaseCapabilities } from './common/release-capabilities';
+import { ReleaseDrain } from './common/release-drain';
 
-export async function createApplication(): Promise<INestApplication> {
+export async function createApplication(drain?: ReleaseDrain): Promise<INestApplication> {
   validateReleaseCapabilities();
   const maintenance = releaseMaintenanceEnabled();
   const root = maintenance
     ? (await import('./release-maintenance.module')).ReleaseMaintenanceModule
     : (await import('./app.module')).AppModule;
   const app = await NestFactory.create(root, { bodyParser: false, abortOnError: false });
-  if (maintenance) app.use(releaseMaintenanceFence());
-  const requestBodyLimit = String(process.env.REQUEST_BODY_LIMIT ?? '20mb').trim() || '20mb';
-  app.use(json({ limit: requestBodyLimit }));
-  app.use(urlencoded({ extended: true, limit: requestBodyLimit }));
-  const trustProxy = String(process.env.TRUST_PROXY ?? '').toLowerCase();
-  if (trustProxy === '1' || trustProxy === 'true' || trustProxy === 'yes') {
-    const httpAdapter = app.getHttpAdapter();
-    if (httpAdapter.getType() === 'express') {
-      httpAdapter.getInstance().set('trust proxy', 1);
-    }
-  }
-  app.setGlobalPrefix('api');
-  app.enableCors({
+  const cors = {
     origin: true,
     credentials: true,
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -38,7 +27,25 @@ export async function createApplication(): Promise<INestApplication> {
       'x-connector-route', 'x-connector-routes', 'x-station-id', 'x-station-ids'
     ],
     exposedHeaders: ['X-Correlation-Id', 'Idempotency-Replayed']
-  });
+  };
+  if (drain) {
+    app.enableCors(cors);
+    app.use(drain.admit);
+    app.useGlobalInterceptors(drain);
+  }
+  if (maintenance) app.use(releaseMaintenanceFence());
+  const requestBodyLimit = String(process.env.REQUEST_BODY_LIMIT ?? '20mb').trim() || '20mb';
+  app.use(json({ limit: requestBodyLimit }));
+  app.use(urlencoded({ extended: true, limit: requestBodyLimit }));
+  const trustProxy = String(process.env.TRUST_PROXY ?? '').toLowerCase();
+  if (trustProxy === '1' || trustProxy === 'true' || trustProxy === 'yes') {
+    const httpAdapter = app.getHttpAdapter();
+    if (httpAdapter.getType() === 'express') {
+      httpAdapter.getInstance().set('trust proxy', 1);
+    }
+  }
+  app.setGlobalPrefix('api');
+  if (!drain) app.enableCors(cors);
   app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }));
   try {
     if (maintenance) await app.get(AuthPersistenceService).onModuleInit();

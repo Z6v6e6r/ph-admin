@@ -35,6 +35,8 @@ jobs:
           node-version: 22.13.1
           cache: npm
       - run: npm ci --ignore-scripts
+      - name: Verify CUP request drain across HTTP and Unix control
+        run: node --test --test-timeout=20000 -r ts-node/register test/release-drain.test.ts
       - name: Verify bounded Viva request governor and retry ownership
         run: |
           npx ts-node test/viva-request-governor.test.ts
