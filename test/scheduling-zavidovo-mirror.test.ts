@@ -263,6 +263,17 @@ async function run(){
   assert.equal(await nodelete.syncNext(date),'UNKNOWN');
   assert.equal(breaks.length,1);
   nodelete.close();fail='';
+  // Viva games/splits arrive as kind 'busy' but still occupy the court and
+  // must receive a Lunda placeholder. Only closures are excluded.
+  breaks=[];record=undefined;others=[];
+  exercise={courtId:'court-1',startMinute:720,durationMinutes:60,kind:'busy'};
+  const busy=create('busy');
+  const busyWrites=writes.length;
+  assert.equal(await busy.syncNext(date),'SYNCED');
+  assert.equal(writes[busyWrites],'LUNDA create');
+  assert.equal(record.slots[0].begin,date+'T12:00:00');
+  assert.equal(await busy.syncNext(date),'CURRENT');
+  busy.close();
   console.log('Mirror: both directions, create/move/remove, restart, ownership, lost ack, collision, stale and redaction OK');
 }
 run().finally(()=>{global.fetch=original;Date.now=realNow;rmSync(dir,{recursive:true,force:true});})
