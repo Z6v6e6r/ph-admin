@@ -20,6 +20,10 @@ const specialTariffId = 'd087196f-3de6-4098-bd64-2a8748192c95';
 const promoFixture: { discountPrice?: unknown; discountPercent?: unknown } = {};
 if (fixture) assert.match(new URL(fixture).href, /^mongodb:\/\/127\.0\.0\.1:\d+\/\?replicaSet=(?:r3isolated|residency_test)$/);
 const event = { tenantKey: 'fixture-tenant', tournamentId: 'fixture-tournament', exerciseId: 'exercise-new', studioId: 'studio-a' };
+const piterEvent = { ...event, tenantKey: 'iSkq6G', studioId: '1ea77cbf-bc36-49a1-96d6-f35c216a409b' };
+const piterOffer = { id: '774eecdc-fc2c-4a89-b147-821f0931c724', productType: 'SERVICE', cost: 200_000, trialCost: 50_000 };
+const piterType = { exerciseTypeId: '1013', directionId: '5550' };
+
 const now = Date.now();
 const confirmedEventKeys = [fprVivaEventKey(event)];
 const publicationDigest = (scope: unknown[], keys = confirmedEventKeys) => fprDigest([
@@ -437,11 +441,13 @@ async function withFprFixture(run: (fixtureContext: {
   changeCurrency: (value: string | undefined) => void;
   changeAmount: (value: number) => void;
   changeTrialCost: (value: number) => void;
-  useSpecialTariff: (directionId: number) => void;
+  useSpecialTariff: (directionId: number, serviceId?: string) => void;
   extendPublication: (exerciseId: string) => void;
   changeCatalogue: (value?: VivaExerciseTypeCatalog) => void;
   getProviderReads: () => number;
-}) => Promise<void>) {
+}) => Promise<void>, target = event) {
+  const event = target;
+  const confirmedEventKeys = [fprVivaEventKey(event)];
   const dbName = 'r3_fpr_' + process.pid;
   const effectiveAt = at(-1);
   process.env.TOURNAMENTS_MONGODB_URI = fixture!;
@@ -450,7 +456,7 @@ async function withFprFixture(run: (fixtureContext: {
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_ENABLED = 'false';
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CONFIRMED_EVENTS = JSON.stringify(confirmedEventKeys);
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_PUBLICATION_DIGEST = publicationDigest(
-    [effectiveAt, organizationId, [event.tenantKey], categoryIds]);
+    [effectiveAt, organizationId, [event.tenantKey], categoryIds], confirmedEventKeys);
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_TENANTS = event.tenantKey;
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_CATALOG_ORGANIZATION = organizationId;
   process.env.SUBSCRIPTIONS_RESIDENCY_FPR_V5_TOURNAMENT_CATEGORY_IDS = categoryIds.join(',');
@@ -501,7 +507,7 @@ async function withFprFixture(run: (fixtureContext: {
     const readCatalog = async (studioScope: unknown) => {
       assert.deepEqual(studioScope, { studioId: event.studioId, organizationId });
       providerReads++;
-      return currentCatalogue ?? catalog(Date.now());
+      return currentCatalogue ?? { ...catalog(Date.now()), studioScope };
     };
     const service = new TournamentCheckoutService(canonical ?? authorities as never, storage, {
       ...provider,
@@ -527,7 +533,7 @@ async function withFprFixture(run: (fixtureContext: {
       return path.includes('/products/')
         ? { products: [{ id: tariffId, productType: 'SERVICE', cost: amount,
           currency: tariffCurrency, trialCost, ...promo }], totalElements: 1 }
-        : { ...exercise, id: exerciseId, direction: { id: tariffDirection } };
+        : { ...exercise, id: exerciseId, studio: { id: event.studioId }, direction: { id: tariffDirection } };
     };
     return service;
   };
@@ -556,10 +562,10 @@ async function withFprFixture(run: (fixtureContext: {
       },
       changeCatalogue: value => { currentCatalogue = value; },
       changeAmount: value => { amount = value; }, changeTrialCost: value => { trialCost = value; },
-      useSpecialTariff: directionId => {
-        tariffId = specialTariffId;
+      useSpecialTariff: (directionId, serviceId = specialTariffId) => {
+        tariffId = serviceId;
         tariffDirection = directionId;
-        currentCatalogue = catalog(Date.now());
+        currentCatalogue = { ...catalog(Date.now()), studioScope: { studioId: event.studioId, organizationId } };
         for (const type of currentCatalogue.types) type.directions = [{ name: 'Fixture', directionId: directionId, deleted: false }];
       },
       getProviderReads: () => providerReads });
@@ -1393,14 +1399,18 @@ test('FPR quotes and reserves confirmed ordinary Viva prices independently of tr
 });
 
 test('FPR uses the confirmed ordinary price through the booking-bound Viva payment adapter', { skip: !fixture }, async () => {
-  for (const adminCost of [400_000, 600_000]) {
+  const standard = { target: event, direction: 5280, productId: specialTariffId, base: 400_000, trial: 600_000 };
+  const piter = { target: piterEvent, direction: 5550, productId: piterOffer.id, base: 200_000, trial: 50_000 };
+  for (const { target, direction, productId, base, trial, adminCost } of [
+    { ...standard, adminCost: 400_000 }, { ...standard, adminCost: 600_000 },
+    { ...piter, adminCost: 200_000 }, { ...piter, adminCost: 50_000 },
+  ]) {
     await withFprFixture(async ({ persistence, makeService, setPublication, changeAmount, changeTrialCost, useSpecialTariff }) => {
       setPublication(true);
-      changeAmount(400_000);
-      changeTrialCost(600_000);
-      useSpecialTariff(5280);
+      changeAmount(base);
+      changeTrialCost(trial);
+      useSpecialTariff(direction, productId);
       const bookingId = 'trial-offer-booking', transactionId = 'trial-offer-transaction';
-      const productId = specialTariffId;
       const provider = new VivaAdminService();
       let booking: Record<string, unknown> | undefined;
       let transaction: Record<string, unknown> | undefined;
@@ -1415,20 +1425,20 @@ test('FPR uses the confirmed ordinary price through the booking-bound Viva payme
         },
         fetchAdminJsonWithBody: async (path: string, _token: string, _base: string, body: Record<string, any>) => {
           if (path === '/api/v1/products/available/by-booking') {
-            assert.deepEqual(body, { clientId: 'client-a', studioId: event.studioId, bookingIds: [bookingId] });
+            assert.deepEqual(body, { clientId: 'client-a', studioId: target.studioId, bookingIds: [bookingId] });
             return [{ id: productId, productType: 'SERVICE', cost: adminCost,
               pricingDetails: [{ clientBookingId: bookingId }] }];
           }
           assert.equal(path, '/api/v1/transactions');
           assert.equal(body.clientId, 'client-a');
-          assert.equal(body.studioId, event.studioId);
+          assert.equal(body.studioId, target.studioId);
           assert.deepEqual(body.products, [
-            { id: productId, type: 'SERVICE', count: 1, customAmount: null, discount: 200_000, bookingIds: [bookingId] },
+            { id: productId, type: 'SERVICE', count: 1, customAmount: null, discount: base / 2, bookingIds: [bookingId] },
           ]);
           transactionPosts++;
           booking = { ...booking, transactionId };
-          transaction = { id: transactionId, clientId: 'client-a', studioId: event.studioId, currency: 'RUB',
-            paymentMethod: 'SMS', discountReason: body.discountReason, sum: 400_000, toPay: 200_000, status: 'UNPAID',
+          transaction = { id: transactionId, clientId: 'client-a', studioId: target.studioId, currency: 'RUB',
+            paymentMethod: 'SMS', discountReason: body.discountReason, sum: base, toPay: base / 2, status: 'UNPAID',
             products: body.products };
           return transaction;
         },
@@ -1436,7 +1446,7 @@ test('FPR uses the confirmed ordinary price through the booking-bound Viva payme
       const service = makeService(persistence, {
         createExerciseBooking: async () => {
           bookingPosts++;
-          booking = { id: bookingId, exerciseId: event.exerciseId, clientId: 'client-a', studioId: event.studioId,
+          booking = { id: bookingId, exerciseId: event.exerciseId, clientId: 'client-a', studioId: target.studioId,
             isCancelled: false };
           return { outcome: 'CREATED', bookingId };
         },
@@ -1449,7 +1459,7 @@ test('FPR uses the confirmed ordinary price through the booking-bound Viva payme
       const readback = () => service.reconcileFprV5(wire[0], wire[1], wire[2], original);
       const quote = await service.residencyFprV5(...wire, key, false, true);
       assert.equal(quote.state, 'QUOTED');
-      assert.equal(quote.priceMinor, 200_000);
+      assert.equal(quote.priceMinor, base / 2);
       const original = { ...key, quoteDigest: quote.quoteDigest };
       assert.equal((await service.residencyFprV5(...wire, original)).state, 'RESERVED');
       await service.dispatchFprV5(...wire, { ...original, phase: 'BOOKING' });
@@ -1457,13 +1467,13 @@ test('FPR uses the confirmed ordinary price through the booking-bound Viva payme
       assert.equal((await readback()).state, 'BOOKING_ACKNOWLEDGED');
       await service.dispatchFprV5(...wire, { ...original, phase: 'PAYMENT' });
       await service.dispatchFprV5(...wire, { ...original, phase: 'PAYMENT' });
-      assert.equal(transactionPosts, adminCost === 400_000 ? 1 : 0);
-      if (adminCost === 400_000) {
+      assert.equal(transactionPosts, adminCost === base ? 1 : 0);
+      if (adminCost === base) {
         assert.deepEqual(await readback(), { state: 'PAYMENT_PENDING', bookingId, transactionId });
       } else {
         assert.equal((await readback()).state, 'PENDING_CONFIRMATION');
       }
-    });
+    }, target);
   }
 });
 
@@ -1661,6 +1671,47 @@ test('ordinary Viva tariff rejects contradictory or ambiguous offers', () => {
     [{ ...offer, discountPrice: 9000 }],
     [{ ...offer, discountParts: [{ amount: 2 }] }]
   ]) assert.throws(() => read(payload));
+});
+
+test('FPR halves the verified Piter ordinary tariff, never the trial price', async () => {
+  const checkout = new TournamentCheckoutService(undefined as never, undefined as never) as any;
+  let reads = 0;
+  checkout.http = async (url: string, auth: unknown, body: unknown) => {
+    assert.equal(url, `https://api.vivacrm.ru/end-user/api/v2/iSkq6G/products/one-times?exerciseId=${event.exerciseId}`);
+    assert.equal(auth, undefined);
+    assert.equal(body, undefined);
+    reads++;
+    return [piterOffer];
+  };
+  assert.deepEqual(await checkout.readFprPrice([piterOffer], piterEvent, undefined, piterType),
+    { id: piterOffer.id, amounts: { baseMinor: 200_000, priceMinor: 100_000 } });
+  // The personal offer can omit trial metadata. The public tariff must still confirm it.
+  const returning = await checkout.readFprPrice([{ ...piterOffer, trialCost: undefined }], piterEvent, undefined, piterType);
+  assert.equal(returning.amounts.priceMinor, 100_000);
+  assert.equal(reads, 2);
+  const promotion = { tariffId: piterOffer.id, baseMinor: 200_000, availableMinor: 50_000 };
+  await assert.rejects(checkout.readFprPrice([{ ...piterOffer, cost: 50_000 }], piterEvent, promotion, piterType),
+    (error: any) => error.getResponse().code === 'FPR_PROMOTION_BEST_PRICE');
+});
+
+test('FPR rejects changed Piter scope, service, prices and conflicting public offers', async () => {
+  const checkout = new TournamentCheckoutService(undefined as never, undefined as never) as any;
+  const refused = (error: any) => error.getResponse().code === 'FPR_PRICE_UNVERIFIED';
+  checkout.http = async () => assert.fail('unexpected public read');
+  for (const [target, offer, type] of [
+    [{ ...piterEvent, studioId: 'other-studio' }, piterOffer, piterType],
+    [{ ...piterEvent, tenantKey: 'other-widget' }, piterOffer, piterType],
+    [piterEvent, piterOffer, { ...piterType, exerciseTypeId: '839' }],
+    [piterEvent, piterOffer, { ...piterType, directionId: '5280' }],
+    [piterEvent, { ...piterOffer, id: specialTariffId }, piterType],
+    [piterEvent, { ...piterOffer, cost: 250_000 }, piterType],
+    [piterEvent, { ...piterOffer, cost: 50_000 }, piterType],
+    [piterEvent, { ...piterOffer, trialCost: 75_000 }, piterType],
+  ]) await assert.rejects(checkout.readFprPrice([offer], target, undefined, type), refused);
+  for (const change of [{ id: 'other' }, { cost: 250_000 }, { trialCost: 60_000 }, { trialCost: null }, { currency: 'USD' }]) {
+    checkout.http = async () => [{ ...piterOffer, ...change }];
+    await assert.rejects(checkout.readFprPrice([piterOffer], piterEvent, undefined, piterType), refused);
+  }
 });
 
 test('FPR trial offer requires the same clean public tariff and ordinary price', async () => {
