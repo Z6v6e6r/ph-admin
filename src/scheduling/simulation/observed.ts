@@ -1,7 +1,7 @@
 import type { Interval } from '../viva-grid';
 
 export type ObservedSlot = Interval & { date:string; technical:boolean };
-export type ObservedBooking = { key:string; cancelled:boolean; slots:ObservedSlot[] };
+export type ObservedBooking = { key:string; updatedAt?:string; listedAt?:string; cancelled:boolean; slots:ObservedSlot[] };
 export type ChangePage = { cursor?:string; next:string; more:boolean; bookings:ObservedBooking[] };
 export type ChangeState = {
   binding:string; cursor?:string; more:boolean; pending:string[];
@@ -23,12 +23,12 @@ export function operationalDay(now:number,offset=0) {
   return new Date(now+10800000+offset*86400000).toISOString().slice(0,10);
 }
 
-export function sweep(feed:ChangeState,now:number) {
-  enqueueDays(feed,Array.from({length:183},(_,i)=>operationalDay(now,i)),now);
+export function sweep(feed:ChangeState,now:number,days=183) {
+  enqueueDays(feed,Array.from({length:days},(_,i)=>operationalDay(now,i)),now,false,days);
   feed.sweep=now;
 }
 
-export function enqueueDays(feed:ChangeState,dates:string[],now:number,urgent=false) {
-  const first=operationalDay(now), last=operationalDay(now,182);
+export function enqueueDays(feed:ChangeState,dates:string[],now:number,urgent=false,days=183) {
+  const first=operationalDay(now), last=operationalDay(now,days-1);
   feed.pending=[...new Set(urgent ? [...dates,...feed.pending] : [...feed.pending,...dates])].filter(d=>d>=first && d<=last);
 }

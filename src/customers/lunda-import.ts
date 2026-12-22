@@ -1,3 +1,4 @@
+import { matchesUnpaidObservation } from '../integrations/lunda-observation';
 import { createHmac, sign, type KeyObject } from 'node:crypto';
 
 // Server-only port of the scheduling owner. No API credentials, writes, or arbitrary URLs.
@@ -103,19 +104,20 @@ export function lyubertsyEligibility(input: { useVivaVisit: boolean; sharedPool:
   return 'OWNER_CHECK_REQUIRED';
 }
 
-export function createLundaPageReader(config: Binding) {
-  const { tenant, station, account, signingKey, pseudonymKey, read, stillCurrent, amountUnit } = config;
+type ReadBinding = Omit<Binding, 'signingKey'>;
+function readOrders(config: ReadBinding, preview = false) {
+  const { tenant, station, account, pseudonymKey, read, stillCurrent, amountUnit } = config;
   const courts = new Map(config.courts);
   const ledger = config.signedLedgerVerified === true;
   ensure(amountUnit === undefined || amountUnit === 'RUB' || amountUnit === 'KOPECK');
-  ensure([tenant, station, account].every(v => uuid.test(v)) && signingKey.type === 'private' &&
-    signingKey.asymmetricKeyType === 'ed25519' && pseudonymKey.type === 'secret' &&
+  ensure([tenant, station, account].every(v => uuid.test(v)) &&
+    pseudonymKey.type === 'secret' &&
     Number(pseudonymKey.symmetricKeySize) >= 32 && courts.size && new Set(courts.values()).size === courts.size &&
     [...courts].every(([external, internal]) => identifier.test(external) && uuid.test(internal)));
   const get = async (path: Parameters<Read>[0], query: Record<string, string>) => {
     const signal = AbortSignal.timeout(5000);
     try {
-      if (!await stillCurrent()) throw new Error();
+      if (await stillCurrent() !== true) throw new Error();
       const raw = record(await read(path, query, signal));
       ensure(!signal.aborted && !raw.errorType);
       return record('result' in raw ? raw.result : raw);
@@ -140,16 +142,18 @@ export function createLundaPageReader(config: Binding) {
     ensure(!before || (after && after > before));
     const orders = [];
     const scanKeys = new Set<string>();
+    const revisions: string[] = [];
     let placeholders = 0;
     for (const raw of list.items) {
       const row = record(raw);
       ensure(typeof row.uid === 'string' && identifier.test(row.uid) && typeof row.placeholder === 'boolean');
       const updated = utc(row.updatedAt);
-      ensure(!after || updated <= after);
+      ensure((!after || updated <= after) && (!before || updated >= before));
       const booking = createHmac('sha256', pseudonymKey)
         .update(JSON.stringify([tenant, station, account, row.uid])).digest('hex');
       ensure(!scanKeys.has(booking));
       scanKeys.add(booking);
+      if (preview) revisions.push(updated);
       if (row.placeholder) {
         // Never skip an apparent customer payment while moving the cursor.
         ensure((row.status === 'NOT_PAID' || row.status === 'CANCELLED') &&
@@ -158,8 +162,11 @@ export function createLundaPageReader(config: Binding) {
         continue;
       }
       const item = await get('/v1/bookings/load', { uid: row.uid });
+      ensure((row.payedSum === undefined || row.payedSum === item.payedSum) &&
+        (row.externalId === undefined || row.externalId === item.externalId));
       ensure(item.uid === row.uid && item.placeholder === false && item.status === row.status &&
-        utc(item.updatedAt) === updated && typeof item.status === 'string' &&
+        (utc(item.updatedAt) === updated || (preview && !changes &&
+          matchesUnpaidObservation(row, item, uid => courts.has(uid)))) && typeof item.status === 'string' &&
         ['NOT_PAID','PAID','DEPOSIT','OVERPAYMENT','CANCELLED'].includes(item.status));
       const slots = item.slots ?? [];
       ensure(Array.isArray(slots) && slots.length <= 24 && (item.status === 'CANCELLED' || slots.length));
@@ -175,8 +182,21 @@ export function createLundaPageReader(config: Binding) {
         ...money(item, amountUnit, ledger)
       });
     }
-    ensure(await stillCurrent());
+    ensure(await stillCurrent() === true);
     const position = changes ? { before, after } : null;
+    return { idle:false as const, orders, position, scanKeys, revisions, placeholders, after, more:list.hasNext,
+      offset:changes ? null : input.offset + list.items.length };
+  };
+}
+
+export function createLundaPageReader(config: Binding) {
+  const { tenant, station, account, signingKey, pseudonymKey } = config;
+  ensure(signingKey.type === 'private' && signingKey.asymmetricKeyType === 'ed25519');
+  const read = readOrders(config);
+  return async (input: Window) => {
+    const result = await read(input);
+    if (result.idle) return { idle:true as const, after:result.after };
+    const { orders, position, scanKeys, placeholders, after, more, offset } = result;
     // Keep the receipt key stable across process restarts and re-signing after a lost reply.
     const raw = createHmac('sha256', pseudonymKey).update(JSON.stringify([
       'cup.lunda.page.v1', tenant, station, account, position, orders
@@ -186,6 +206,42 @@ export function createLundaPageReader(config: Binding) {
       issued: Date.now(), position, orders });
     ensure(Buffer.byteLength(payload) <= 131072);
     return { idle: false as const, payload, signature: sign(null, Buffer.from(payload), signingKey).toString('base64url'),
-      scanKeys, placeholders, after, more: list.hasNext, offset: changes ? null : input.offset + list.items.length };
+      scanKeys, placeholders, after, more, offset };
   };
+}
+
+// Readiness check before connecting the customer receiver. No signing key, receiver,
+// durable cursor or identity matching. Never return individual orders or identifiers.
+export async function inspectLundaWindow(config: ReadBinding, dateFrom: string, dateTo: string) {
+  const span = Date.parse(local(dateTo)) - Date.parse(local(dateFrom));
+  ensure(span > 0 && span <= 14 * 86400000);
+  const read = readOrders(config, true);
+  async function scan() {
+    const seen = new Set<string>();
+    const totals = { orders:0, cancelled:0, slots:0, placeholders:0, unknownAmounts:0 };
+    const digest = createHmac('sha256', config.pseudonymKey);
+    let offset = 0;
+    for (let i=0; i<20; i++) {
+      const page = await read({ dateFrom, dateTo, offset });
+      ensure(!page.idle && page.offset !== null && (!offset || page.scanKeys.size));
+      for (const key of page.scanKeys) {
+        ensure(!seen.has(key));
+        seen.add(key);
+      }
+      digest.update(JSON.stringify([[...page.scanKeys], page.revisions, page.orders]));
+      totals.placeholders += page.placeholders;
+      for (const order of page.orders) {
+        totals.orders++;
+        totals.slots += order.slots.length;
+        if (order.status === 'CANCELLED') totals.cancelled++;
+        if (order.netMinor === null) totals.unknownAmounts++;
+      }
+      if (!page.more) return { totals, fingerprint:digest.digest('hex') };
+      offset = page.offset;
+    }
+    throw Error('LUNDA_PAGE_REVIEW');
+  }
+  const first = await scan(), second = await scan();
+  ensure(first.fingerprint === second.fingerprint);
+  return second.totals;
 }

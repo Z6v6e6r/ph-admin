@@ -61,7 +61,7 @@ const transport:typeof fetch=async (target,init)=>{
     case '/v1/bookings/load':
       assert.equal(url.searchParams.get('uid'),uid);
       if (missing) return new Response(null,{status:404});
-      return reply({uid,status:detailCancelled?'CANCELLED':status,placeholder,customer:placeholder?null:{name:'not-in-registry'},
+      return reply({uid,updatedAt:begin.endsWith('T16:00:00') && desired==='2027-01-03T06:00:03Z' ? '2027-01-03T06:00:03.5Z' : desired,status:detailCancelled?'CANCELLED':status,placeholder,customer:placeholder?null:{name:'not-in-registry'},
         slots:[{courtUid:malformed?'unmapped':courtUid,begin,duration:60}]});
     default:throw Error('unexpected path');
   }
@@ -257,7 +257,7 @@ async function desk() {
     svc.saveCard(user,holdId,{version:0,customer:'Private example',phone:'',coach:'',note:'',
       participants:2,activity:'COURT_RENTAL',priceKopecks:0,payment:'FREE'},randomUUID());
     const confirm={stationId,source:'CUP',action:'CONFIRM',holdId,cardVersion:1,date};
-    begin=date+'T12:00:00';now+=21000;
+    begin=date+'T12:00:00';desired='2027-01-03T06:00:22Z';now+=21000;
     await (svc as any).reviewHeldCourts();
     assert.equal((await day()).desk?.holds[0].availability,'BUSY');
     await assert.rejects(svc.simulate(user,confirm,randomUUID()),(e:any)=>{assert.equal(e.getResponse().code,'SIMULATION_BUSY');return true;});
@@ -268,7 +268,7 @@ async function desk() {
     assert(!unavailable.lunda?.available && !unavailable.viva?.reviewStarts.length);
     assert(unavailable.desk?.journal.some(j=>j.reason==='LUNDA_READ'));
     await assert.rejects(svc.simulate(user,confirm,randomUUID()));
-    offline=false;now+=61000;begin=date+'T14:00:00';
+    offline=false;now+=61000;begin=date+'T14:00:00';desired='2027-01-03T06:01:23Z';
     const key=randomUUID();
     const outcome=await svc.simulate(user,confirm,key);
     assert.equal(outcome.status,'SIMULATED');
