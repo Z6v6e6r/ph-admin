@@ -6933,7 +6933,7 @@ index 924cbe4fce37b946aa4bba83c064b813e35b7e73..9851f7a22271811ee5b1a5bdc2f638fc
 -  exports: [SupportService]
 +  exports: [SupportService, SupportMediaService, SupportMediaInterceptor]
 diff --git a/src/support/support.service.ts b/src/support/support.service.ts
-index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a31ad9008 100644
+index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..dc7420d281655905e038b7b838b1df84a2199623 100644
 --- a/src/support/support.service.ts
 +++ b/src/support/support.service.ts
 @@ -1 +1,10 @@
@@ -7232,7 +7232,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +    if (this.persistence.isEnabled()) {
 +      return this.listPersistedDialogMessages(dialogId, user, options);
 +    }
-@@ -966,0 +1159,161 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -966,0 +1159,163 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private async listPersistedDialogMessages(
 +    dialogId: string, user: RequestUser, options: SupportMessagesListOptions
 +  ): Promise<SupportMessage[]> {
@@ -7308,7 +7308,9 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +  }
 +
 +  private withMessageActions(dialog: SupportDialog, message: SupportMessage, user: RequestUser) {
-+    const allowed = user.storedRightsConfirmed !== false && hasAdminPermission(user.permissions, 'dialogs:write') &&
++    // The pinned recovery runtime predates this optional auth-store signal.
++    const allowed = !('storedRightsConfirmed' in user && user.storedRightsConfirmed === false) &&
++      hasAdminPermission(user.permissions, 'dialogs:write') &&
 +      (dialog as SupportDialog & { archived?: boolean }).archived !== true &&
 +      dialog.status === SupportDialogStatus.OPEN && this.isDialogActiveForUser(dialog, user) &&
 +      dialog.id === message.dialogId && dialog.clientId === message.clientId &&
@@ -7394,17 +7396,17 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +    return { id: messageId, revision: result.revision, editedAt: result.editedAt, deletedAt: result.deletedAt, previewPending };
 +  }
 +
-@@ -995 +1348,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -995 +1350,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      // No await is allowed between choosing current objects and the existing synchronous send.
 +      // Photo replies perform another bounded binding read after materialization; text keeps the
 +      // existing synchronous path between choosing the cached objects and appending the reply.
-@@ -1020 +1374 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1020 +1376 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  replyToDialog(
 +  async replyToDialog(
-@@ -1024 +1378 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1024 +1380 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): { dialog: SupportDialog; message: SupportMessage; outbox?: SupportOutboxCommand } {
 +  ): Promise<{ dialog: SupportDialog; message: SupportMessage; outbox?: SupportOutboxCommand }> {
-@@ -1042 +1396,26 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1042 +1398,26 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const attachments = this.normalizeMessageAttachments(dto.attachments);
 +    const binding = supportClientReplyBinding(this.clients.get(dialog.clientId)!);
 +    const dialogBinding = supportDialogHistoryBinding(dialog);
@@ -7432,9 +7434,9 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +      this.ensureReplyRecipient(currentClient, connector);
 +    };
 +    recheckRecipient();
-@@ -1055,0 +1435 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1055,0 +1437 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      stationId: dialog.stationId,
-@@ -1062 +1442,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1062 +1444,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    this.appendMessage(dialog, message);
 +    const awaitStorage = (isMaxConnector(connector) || isLocalHistory(connector)) && this.persistence.isEnabled();
 +    if (awaitStorage) {
@@ -7442,14 +7444,14 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +      recheckRecipient();
 +    }
 +    this.appendMessage(dialog, message, awaitStorage);
-@@ -1085,2 +1470 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1085,2 +1472 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      this.outbox.set(outbox.id, outbox);
 -      this.persistence.persistOutboxCommand(outbox);
 +      outbox = await this.acceptOutbox(outbox);
-@@ -1100 +1484 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1100 +1486 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  setDialogResolution(
 +  async setDialogResolution(
-@@ -1104 +1488,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1104 +1490,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): SupportDialogSummary {
 +  ): Promise<SupportDialogSummary> {
 +    const cached = this.dialogs.get(dialogId);
@@ -7457,7 +7459,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +      return this.setStoredDialogResolution(dialogId, resolved, user);
 +    }
 +
-@@ -1105,0 +1495,41 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1105,0 +1497,41 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    this.ensureDialogResolutionAccess(dialog, user);
 +    Object.assign(dialog, this.dialogResolutionChange(resolved, user.id));
 +    this.persistDialog(dialog);
@@ -7499,9 +7501,9 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +  }
 +
 +  private ensureDialogResolutionAccess(dialog: SupportDialog, user: RequestUser): void {
-@@ -1110,0 +1541 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1110,0 +1543 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  }
-@@ -1112,12 +1543,4 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1112,12 +1545,4 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const now = new Date().toISOString();
 -    if (resolved) {
 -      dialog.isResolved = true;
@@ -7518,7 +7520,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +    const updatedAt = new Date().toISOString();
 +    if (!resolved) {
 +      return { isResolved: false, resolvedAt: undefined, resolvedByUserId: undefined, updatedAt };
-@@ -1125,8 +1548,11 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1125,8 +1550,11 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    dialog.updatedAt = now;
 -    this.persistDialog(dialog);
 -
@@ -7538,9 +7540,9 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +      waitingForStaffSince: undefined,
 +      updatedAt
 +    };
-@@ -1153,0 +1580 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1153,0 +1582 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (isMaxConnector(connector)) return this.pullLegacyMax(connector, limit, leaseSec);
-@@ -1187,0 +1615,47 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1187,0 +1617,47 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private async acceptOutbox(command: SupportOutboxCommand): Promise<SupportOutboxCommand> {
 +    if (isMaxConnector(command.connector) && maxOutboxMode() === 'legacy') {
 +      const durable = await this.persistence.persistOutboxCommand(command, 'enqueue');
@@ -7588,7 +7590,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +    return commands;
 +  }
 +
-@@ -1225,0 +1700,11 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1225,0 +1702,11 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private async bindMaxDelivery(command: SupportOutboxCommand) {
 +    if (!command.supportMessageId || !transportFor(command.connector)?.configured(command.connector)) return;
 +    if (!command.providerMessageId) {
@@ -7600,13 +7602,13 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +    } catch { this.logger.warn('SUPPORT_MAX_BINDING_FAILED'); }
 +  }
 +
-@@ -1231 +1716,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1231 +1718,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (maxOutboxMode() === 'receipt-v1' && (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id))) {
 +    if (maxOutboxMode() === 'receipt-v1' && (containsMaxReceiptFields(receipt)
 +      || (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id)))) {
-@@ -1233,0 +1720 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1233,0 +1722 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      await this.bindMaxDelivery(command);
-@@ -1242,0 +1730,16 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1242,0 +1732,16 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (isMaxConnector(command.connector)) {
 +      const mid = providerId(receipt?.providerMessageId);
 +      if (mid) {
@@ -7623,11 +7625,11 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +      await this.bindMaxDelivery(durable);
 +      return durable;
 +    }
-@@ -1255 +1758,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1255 +1760,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (maxOutboxMode() === 'receipt-v1' && (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id))) {
 +    if (maxOutboxMode() === 'receipt-v1' && (containsMaxReceiptFields(receipt)
 +      || (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id)))) {
-@@ -1266,0 +1771,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1266,0 +1773,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (isMaxConnector(command.connector)) {
 +      // The legacy failure body carries no attempt token or classified provider evidence.
 +      // Even requeue=true cannot prove that the original provider send did not succeed.
@@ -7635,17 +7637,17 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +      this.outbox.set(durable.id, durable);
 +      return durable;
 +    }
-@@ -1463 +1974 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1463 +1976 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  getDialogsExport(
 +  async getDialogsExport(
-@@ -1470 +1981 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1470 +1983 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): SupportDialogsExportResult {
 +  ): Promise<SupportDialogsExportResult> {
-@@ -1474,0 +1986,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1474,0 +1988,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +    if (!this.hasDialogPermission(user, 'dialogs:read')) {
 +      throw new ForbiddenException('Dialog read permission required');
 +    }
-@@ -1481 +1995,19 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1481 +1997,19 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const accessibleDialogs = this.listAccessibleDialogs(user);
 +    let persisted: Awaited<ReturnType<SupportService['loadPersistedDialogsExport']>> | undefined;
 +    if (this.persistence.isConfigured()) {
@@ -7666,18 +7668,18 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +      }
 +    }
 +    const accessibleDialogs = persisted?.dialogs ?? this.listAccessibleDialogs(user);
-@@ -1508 +2040 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1508 +2042 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      const sourceMessages = this.messages.get(dialog.id) ?? [];
 +      const sourceMessages = (persisted?.messages ?? this.messages).get(dialog.id) ?? [];
-@@ -1614 +2146,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1614 +2148,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      const client = this.clients.get(dialog.clientId);
 +      const clientDisplayName = persisted
 +        ? persisted.clientNames.get(dialog.id)
 +        : this.clients.get(dialog.clientId)?.displayName;
-@@ -1618 +2152 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1618 +2154 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -        clientDisplayName: client?.displayName,
 +        clientDisplayName,
-@@ -1711,0 +2246,85 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -1711,0 +2248,85 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +  private async loadPersistedDialogsExport(
 +    range: SupportDialogsExportWindow, includeService: boolean, user: RequestUser
 +  ): Promise<{
@@ -7763,31 +7765,31 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +    return { dialogs, messages, clientNames };
 +  }
 +
-@@ -2078 +2697 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2078 +2699 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    ownedContactClientId?: string
 +    identityOwnerClientId?: string | null
-@@ -2121 +2740 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2121 +2742 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (ownedContactClientId) {
 +    if (identityOwnerClientId !== undefined) {
-@@ -2123 +2742 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2123 +2744 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      matchingIds.add(ownedContactClientId);
 +      if (identityOwnerClientId !== null) matchingIds.add(identityOwnerClientId);
-@@ -2186,2 +2804,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2186,2 +2806,0 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    this.persistClient(client);
 -    this.collapseOpenDialogsForClient(client.id, dto.connector);
-@@ -2429 +3046 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2429 +3048 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private trySendQuickReplyAutoResponse(
 +  private async trySendQuickReplyAutoResponse(
-@@ -2433 +3050 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2433 +3052 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): SupportOutboxCommand | undefined {
 +  ): Promise<SupportOutboxCommand | undefined> {
-@@ -2457 +3074 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2457 +3076 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private sendQuickReplyAutoResponse(
 +  private async sendQuickReplyAutoResponse(
-@@ -2479 +3096 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2479 +3098 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  ): SupportOutboxCommand | undefined {
 +  ): Promise<SupportOutboxCommand | undefined> {
-@@ -2482 +3099,23 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2482 +3101,23 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const attachments = this.normalizeMessageAttachments(rule.responseAttachments);
 +    let attachments = this.normalizeMessageAttachments(rule.responseAttachments);
 +    if (attachments.length && this.isMaxConnector(connector) && this.media.managedIngestEnabled) {
@@ -7812,46 +7814,46 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +        return undefined;
 +      }
 +    }
-@@ -2508 +3147 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2508 +3149 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const outbox = this.createOutboxCommand(dialog, serviceMessage, connector);
 +    let outbox = this.createOutboxCommand(dialog, serviceMessage, connector);
-@@ -2510,2 +3149 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2510,2 +3151 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      this.outbox.set(outbox.id, outbox);
 -      this.persistence.persistOutboxCommand(outbox);
 +      outbox = await this.acceptOutbox(outbox);
-@@ -2599 +3237 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2599 +3239 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private appendMessage(dialog: SupportDialog, message: SupportMessage): void {
 +  private appendMessage(dialog: SupportDialog, message: SupportMessage, stored = false): void {
-@@ -2647 +3285 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2647 +3287 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    this.persistence.persistMessage(message);
 +    if (!stored) this.persistence.persistMessage(message);
-@@ -2815,0 +3454 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -2815,0 +3456 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      ...(isMaxConnector(connector) && message.senderRole !== 'SYSTEM' ? { supportMessageId: message.id } : {}),
-@@ -3124 +3763,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3124 +3765,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    user?: RequestUser
 +    user?: RequestUser,
 +    responseClient?: SupportDialogSummaryClient | null,
 +    persistedPreview = false
-@@ -3127 +3768 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3127 +3770 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    const client = this.clients.get(dialog.clientId);
 +    const client = responseClient === undefined ? this.clients.get(dialog.clientId) : responseClient ?? undefined;
-@@ -3140 +3781 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3140 +3783 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (lastMessageText === undefined || lastMessageSenderRole === undefined) {
 +    if (!persistedPreview && (lastMessageText === undefined || lastMessageSenderRole === undefined)) {
-@@ -3324 +3965 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3324 +3967 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private normalizeLoadedDialog(dialog: SupportDialog): SupportDialog {
 +  private normalizeLoadedDialog(dialog: SupportDialog, trackUnreadRebuild = true): SupportDialog {
-@@ -3367 +4008 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3367 +4010 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (shouldRebuildUnreadCount) {
 +    if (trackUnreadRebuild && shouldRebuildUnreadCount) {
-@@ -3369 +4010 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3369 +4012 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    } else {
 +    } else if (trackUnreadRebuild) {
-@@ -3608 +4249,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3608 +4251,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    rawMessage: Record<string, unknown>
 +    rawMessage: Record<string, unknown>,
 +    hasPersistedProfile: boolean
-@@ -3654,4 +4296,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3654,4 +4298,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      current.authStatus =
 -        current.authStatus === SupportClientAuthStatus.VERIFIED || authStatus === SupportClientAuthStatus.VERIFIED
 -          ? SupportClientAuthStatus.VERIFIED
@@ -7859,7 +7861,7 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +      // Stored profiles own their current authentication and channel bindings.
 +      // Message snapshots describe history, including bindings later removed by
 +      // a repair. Hydration must not re-grant them or expand contact ownership.
-@@ -3659,11 +4300,10 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3659,11 +4302,10 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      current.primaryPhone = current.primaryPhone ?? snapshotPhone ?? message.phone;
 -      current.phones = this.mergeStrings(
 -        current.phones,
@@ -7881,16 +7883,16 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 +        current.phones = this.mergeStrings(current.phones, [snapshotPhone, message.phone].filter(Boolean) as string[]);
 +        current.emails = this.mergeStrings(current.emails, [snapshotEmail, message.email].filter(Boolean) as string[]);
 +        if (identity) current.identities = this.upsertIdentity(current.identities, identity);
-@@ -3865 +4505 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3865 +4507 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      rawSender?.['role'] ?? rawMessage['authorType'],
 +      rawMessage['senderRole'] ?? rawSender?.['role'] ?? rawMessage['authorType'],
-@@ -3888,0 +4529,5 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -3888,0 +4531,5 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      revision: Number.isSafeInteger(rawMessage.revision) ? Number(rawMessage.revision) : 0,
 +      editedAt: this.readStringValue(rawMessage.editedAt),
 +      deletedAt: this.readStringValue(rawMessage.deletedAt),
 +      changeState: rawMessage.changeState === 'PENDING' || rawMessage.changeState === 'UNKNOWN' ? rawMessage.changeState : undefined,
 +      deliveryConfirmed: rawMessage.deliveryConfirmed === true,
-@@ -4733,9 +5378 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -4733,9 +5380 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -  private collapseOpenDialogsForClient(
 -    clientId: string,
 -    connector?: SupportConnectorRoute
@@ -7901,47 +7903,47 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..b65105ade7503c330c47d1de44339c0a
 -    }
 -
 +  private collapseOpenDialogsForClient(clientId: string): void {
-@@ -5161 +5798,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5161 +5800,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      size
 +      size,
 +      ...(typeof source['mediaRef'] === 'string' ? { mediaRef: source['mediaRef'] } : {}),
 +      ...(typeof source['mediaScope'] === 'string' ? { mediaScope: source['mediaScope'] } : {})
-@@ -5171,0 +5811 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5171,0 +5813 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      if (/^cup-media:v1:[A-Za-z0-9_-]+\.[a-f0-9]{64}$/.test(normalizedUrl)) return true;
-@@ -5270 +5910,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5270 +5912,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    user: RequestUser
 +    user: RequestUser,
 +    includePersistence = true
-@@ -5286 +5927 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5286 +5929 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    if (this.persistence.isEnabled()) {
 +    if (includePersistence && this.persistence.isEnabled()) {
-@@ -5344 +5985,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5344 +5987,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    before?: string
 +    before?: string,
 +    deadline?: number
-@@ -5351 +5993,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5351 +5995,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -          beforeTs
 +          beforeTs,
 +          deadline
-@@ -5367,0 +6011 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5367,0 +6013 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +      deadline?: number;
-@@ -5374 +6018,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5374 +6020,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -          before: options.before
 +          before: options.before,
 +          deadline: options.deadline
-@@ -5384,0 +6030,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5384,0 +6032,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +        if (options.deadline !== undefined) {
 +          throw new ServiceUnavailableException({ code: 'SUPPORT_HISTORY_UNAVAILABLE' });
 +        }
-@@ -5406 +6054,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5406 +6056,3 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -      if (!existing || this.toTimestamp(message.createdAt) >= this.toTimestamp(existing.createdAt)) {
 +      if (!existing || (message.revision ?? 0) > (existing.revision ?? 0) ||
 +          ((message.revision ?? 0) === (existing.revision ?? 0) &&
 +            this.toTimestamp(message.createdAt) >= this.toTimestamp(existing.createdAt))) {
-@@ -5511 +6161 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5511 +6163 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    client: SupportClientProfile | undefined,
 +    client: SupportDialogSummaryClient | undefined,
-@@ -5523 +6173 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+@@ -5523 +6175 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    client: SupportClientProfile | undefined,
 +    client: SupportDialogSummaryClient | undefined,
 diff --git a/src/support/support.types.ts b/src/support/support.types.ts

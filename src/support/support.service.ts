@@ -1231,7 +1231,9 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
   }
 
   private withMessageActions(dialog: SupportDialog, message: SupportMessage, user: RequestUser) {
-    const allowed = user.storedRightsConfirmed !== false && hasAdminPermission(user.permissions, 'dialogs:write') &&
+    // The pinned recovery runtime predates this optional auth-store signal.
+    const allowed = !('storedRightsConfirmed' in user && user.storedRightsConfirmed === false) &&
+      hasAdminPermission(user.permissions, 'dialogs:write') &&
       (dialog as SupportDialog & { archived?: boolean }).archived !== true &&
       dialog.status === SupportDialogStatus.OPEN && this.isDialogActiveForUser(dialog, user) &&
       dialog.id === message.dialogId && dialog.clientId === message.clientId &&
