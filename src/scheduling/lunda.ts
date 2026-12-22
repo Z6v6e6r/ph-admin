@@ -281,7 +281,8 @@ export class LundaClub {
       if (this.singleCourtPilot || this.pinnedMirror) {
         for (let number=1; number<=this.courts.size; number++) {
           const court = list.find(c=>c.active && c.uid===this.courts.get('court-'+number));
-          ensure(court?.number===number && court.name==='Корт №'+number);
+          const name=number===6?'Сингл корт №1':'Корт №'+number;
+          ensure(court?.number===number && court.name===name);
         }
       }
     }

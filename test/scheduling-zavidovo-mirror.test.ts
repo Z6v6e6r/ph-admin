@@ -37,7 +37,7 @@ const transport:typeof fetch=async (target,init)=>{
   assert.equal(u.origin,'https://partner-api.lundapadel.app');
   assert.equal(init?.redirect,'error');
   if (init?.method==='GET') {
-    if (op==='courts') return provider(courts.map((uid,i)=>({uid,number:i+1,name:'Корт №'+(i+1),active:!wrong||i!==2})));
+    if (op==='courts') return provider(courts.map((uid,i)=>({uid,number:i+1,name:i===5?'Сингл корт №1':'Корт №'+(i+1),active:!wrong||i!==2})));
     if (op==='bookings') return provider({items:[...others,...(record?[record]:[])],hasNext:false});
     assert.equal(op,'load');
     const other=others.find(r=>u.searchParams.get('uid')===r.uid);
