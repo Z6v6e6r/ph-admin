@@ -153,10 +153,16 @@ export class LundaClub {
 
   // Separate, narrow capability for the standalone reader. Never pass a one-court
   // map to the six-court desk or expose resolve()/job() to this caller.
-  static courtOneReader(key: string, uid: string, govern: Governor, transport: typeof fetch) {
+  static courtOneReader(key: string, uid: string, govern: Governor, transport: typeof fetch,
+    otherCourts?: readonly [string, string, string]) {
     ensure(typeof key === 'string' && /^[!-~]{1,2048}$/.test(key) && identifier(uid) &&
       typeof govern === 'function' && typeof transport === 'function');
-    const club = new LundaClub('observe', key, new Map([['court-1', uid]]), 'Zavidovo', govern, transport);
+    // An expanded catalogue requires a separately pinned server-side binding.
+    ensure(otherCourts===undefined || (Array.isArray(otherCourts) && otherCourts.length===3));
+    const uids = [uid,...(otherCourts ?? [])];
+    ensure(uids.every(identifier) && new Set(uids).size===uids.length);
+    const courts = new Map(uids.map((value,i)=>['court-'+(i+1),value]));
+    const club = new LundaClub('observe', key, courts, 'Zavidovo', govern, transport);
     club.singleCourtPilot = true;
     return Object.freeze({
       observationBinding: club.observationBinding,
@@ -228,8 +234,10 @@ export class LundaClub {
       ensure(new Set(list.map(c => c.uid)).size === list.length);
       ensure(list.filter(c => c.active).length === this.courts.size);
       if (this.singleCourtPilot) {
-        const one = list.find(c => c.active);
-        ensure(one?.number === 1 && one.name === 'Корт №1' && one.uid === this.courts.get('court-1'));
+        for (let number=1; number<=this.courts.size; number++) {
+          const court = list.find(c=>c.active && c.uid===this.courts.get('court-'+number));
+          ensure(court?.number===number && court.name==='Корт №'+number);
+        }
       }
     }
     for (const uid of this.courts.values()) ensure(list.some(c => c?.uid === uid && c.active === true));
@@ -428,7 +436,12 @@ export class LundaClub {
         startMinute:0,durationMinutes:s.duration-durationMinutes,technical}];
     });
     slots.sort((a,b)=>a.date.localeCompare(b.date)||a.courtId.localeCompare(b.courtId)||a.startMinute-b.startMinute);
-    return {key,cancelled:item.cancelled,slots,
+    // Keep an explicit departure when a booking moves away. Never translate
+    // a move to a neighbouring court into a cancellation or mirror its hours.
+    const outside = this.singleCourtPilot && slots.some(s=>s.courtId!=='court-1');
+    if (outside) ensure(slots.every(s=>s.courtId!=='court-1'));
+    return {key,cancelled:item.cancelled,slots:outside ? [] : slots,
+      ...(outside ? {outsideCourt:true as const} : {}),
       ...(item.listedAt !== undefined ? {listedAt:item.listedAt} : {}),
       ...(item.updatedAt !== undefined ? {updatedAt:item.updatedAt} : {})};
   }
@@ -438,7 +451,7 @@ export class LundaClub {
     const cancelled:Reservation[]=[];
     const rows=await this.fetchDay(date,{fresh:true},cancelled);
     return [...rows,...cancelled].map(item=>this.observed(item))
-      .filter(b=>b.cancelled || b.slots.some(s=>s.date===date));
+      .filter(b=>b.cancelled || b.outsideCourt || b.slots.some(s=>s.date===date));
   }
 
   // One bounded page per pass. Fetch the latest detail, never apply a stale summary

@@ -7,7 +7,7 @@ import { prepareSimulation, SimulationRegistry } from './registry';
 
 const courtId = 'court-1';
 const days = 14;
-type Settings = { apiKey: string; courtUid: string; file: string };
+type Settings = { apiKey: string; courtUid: string; otherCourts?: readonly [string, string, string]; file: string };
 type Sources = {
   viva: Pick<ZavidovoSchedule, 'simulationDay'>;
   store: Required<Pick<SchedulingStore, 'listByDay' | 'governLunda'>>;
@@ -19,7 +19,7 @@ const first = (s: { courtId: string }) => s.courtId === courtId;
 // identifiers in the returned interface. The full station still requires six courts.
 export function prepareCourtOneReview(settings: Settings) {
   const offline = async (): Promise<never> => { throw Error('OFFLINE'); };
-  const club = LundaClub.courtOneReader(settings.apiKey, settings.courtUid, offline, offline);
+  const club = LundaClub.courtOneReader(settings.apiKey, settings.courtUid, offline, offline, settings.otherCourts);
   prepareSimulation(settings.file, club.observationBinding);
 }
 
@@ -30,7 +30,7 @@ export function openCourtOneReview(settings: Settings, sources: Sources) {
     store.governLunda.bind(store), async (url, init) => {
       if (closed || !init || !allowsLundaRead(url, init)) throw Error('LUNDA_READ_ONLY');
       return transport(url, init);
-    });
+    }, settings.otherCourts);
   const registry = new SimulationRegistry(settings.file, club.observationBinding, days);
   const monitor = new SimulationMonitor(registry, {
     async simulationDay(date) {

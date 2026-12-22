@@ -1,7 +1,7 @@
 import type { Interval } from '../viva-grid';
 
 export type ObservedSlot = Interval & { date:string; technical:boolean };
-export type ObservedBooking = { key:string; updatedAt?:string; listedAt?:string; cancelled:boolean; slots:ObservedSlot[] };
+export type ObservedBooking = { key:string; outsideCourt?:true; updatedAt?:string; listedAt?:string; cancelled:boolean; slots:ObservedSlot[] };
 export type ChangePage = { cursor?:string; next:string; more:boolean; bookings:ObservedBooking[] };
 export type ChangeState = {
   binding:string; cursor?:string; more:boolean; pending:string[];

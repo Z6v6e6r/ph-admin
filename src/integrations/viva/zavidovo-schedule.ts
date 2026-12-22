@@ -14,6 +14,7 @@ const rooms = [
   '7240febc-d242-4735-b90c-8c8770d842fc'
 ];
 
+export const zavidovoCourtOneRoomId = rooms[0];
 export const zavidovoCourts = rooms.map((_, index) => ({
   id: 'court-' + (index + 1),
   name: index === 5 ? 'Сингл №1' : 'Корт №' + (index + 1),
