@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { Collection } from 'mongodb';
 import { evaluate, Lookup, products, uuid } from './checkout-policy';
-import { exactProviderId, providerObject, residencyClientAliases, residencyTransactionAliases } from './residency-provider-observation';
+import { PAID_RESIDENCY_ORDER_AMOUNT_MINOR, exactProviderId, providerObject, residencyClientAliases, residencyTransactionAliases } from './residency-provider-observation';
 import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 
 const offers = ['residency', 'ra', 'energy5', 'friendship-two-hours'] as const;
@@ -39,6 +39,45 @@ const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const read = { readConcern: { level: 'majority' as const }, maxTimeMS: 3000 };
 const write = { writeConcern: { w: 'majority' as const, j: true, wtimeoutMS: 4000 }, maxTimeMS: 4500 };
 export const unavailable = { state: 'unavailable', code: 'INVOICE_RECONCILIATION_REQUIRED' } as const;
+
+// A distinct hash domain records a verified promo preview without storing the code.
+// Existing invoice refs and fingerprints remain replayable with their original hashes.
+function residencyPromoHash(owner: string, amount: number, at: number) {
+  const sum = PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
+  return sha(JSON.stringify(['residency-promo-v1', owner, products.residency, sum, sum - amount, amount, at]));
+}
+
+function sharedStorefrontJournal() {
+  return (process.env.TOURNAMENTS_MONGODB_DB || 'games') === 'games'
+    && (!process.env.TOURNAMENTS_MONGODB_URI || process.env.TOURNAMENTS_MONGODB_URI === process.env.MONGODB_URI)
+    && (process.env.VIVA_END_USER_WIDGET_ID || tenant) === tenant;
+}
+
+/** Trusted lookup by actor and exact transaction, independent of the current browser ref. */
+export async function residencyPromoAmount(journal: Collection<InvoiceJournal>, clientId: string,
+  transactionId: string, amount: number, deadline: number) {
+  if (!uuid(clientId) || !uuid(transactionId) || !Number.isSafeInteger(amount)
+    || amount <= 0 || amount >= PAID_RESIDENCY_ORDER_AMOUNT_MINOR || !sharedStorefrontJournal()) return;
+  const _id = sha(JSON.stringify(['subhab/v1', tenant, clientId, products.residency]));
+  const scope = { _id, tenant_id: tenant, offer: 'residency' as const };
+  const maxTimeMS = Math.min(read.maxTimeMS, Math.floor(deadline - Date.now()));
+  if (!(maxTimeMS > 0)) return;
+  const row = await journal.findOne(scope, { ...read, maxTimeMS, timeoutMS: maxTimeMS });
+  if (!row || row._id !== _id || row.tenant_id !== tenant || row.offer !== scope.offer
+    || !Array.isArray(row.attempts) || row.attempts.length > 512 || Date.now() >= deadline) return;
+  // An unrelated subsequent claim may still be pending. Only trust the committed prefix.
+  const complete = row.attempts.length * 2;
+  if (row.revision !== complete && row.revision !== complete - 1) return;
+  const matches = row.attempts.filter(a => a.transactionId === transactionId);
+  if (matches.length !== 1) return;
+  const [a] = matches;
+  if (row.attempts.indexOf(a) >= Math.floor(row.revision / 2)) return;
+  if (!(a.quotedAt instanceof Date) || !(a.started instanceof Date)) return;
+  const quoted = a.quotedAt.getTime(), started = a.started.getTime();
+  if (a.amount === amount && Number.isSafeInteger(quoted) && Number.isSafeInteger(started)
+    && quoted <= started && started - quoted <= 5000 && started <= Date.now()
+    && a.quoteHash === residencyPromoHash(_id, amount, quoted)) return amount;
+}
 
 export function directIntent(body: unknown, key: string, origin: string): Intent | null {
   if (
@@ -277,13 +316,16 @@ export async function directInvoice(
       return unavailable;
   }
   const quote = await viva.storefrontQuote(auth, actor.phone, productId, input.promoCode);
+  const started = new Date();
+  const partialResidency = offer === 'residency' && amountMinor > 0 && amountMinor < PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
   if (
     !quote ||
+    (partialResidency && (!input.promoCode || quote.sum !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR || !sharedStorefrontJournal())) ||
     quote.productId !== productId ||
     quote.amount !== amountMinor ||
     !Number.isSafeInteger(quote.at) ||
-    quote.at > Date.now() ||
-    Date.now() - quote.at > 5000 ||
+    quote.at > started.getTime() ||
+    started.getTime() - quote.at > 5000 ||
     Date.now() >= deadline ||
     !Number.isSafeInteger(quote.sum) ||
     !Number.isSafeInteger(quote.discount) ||
@@ -294,14 +336,15 @@ export async function directInvoice(
   ) {
     return { state: 'unavailable', code: 'INVOICE_QUOTE_UNVERIFIED', providerAttempted: false, offer, paymentRef } as const;
   }
-  const quoteHash = sha(JSON.stringify([_id, productId, quote.sum, quote.discount, quote.amount, quote.at]));
+  const quoteHash = partialResidency ? residencyPromoHash(_id, amountMinor, quote.at)
+    : sha(JSON.stringify([_id, productId, quote.sum, quote.discount, quote.amount, quote.at]));
   const attempt: Attempt = {
     ref,
     amount: amountMinor,
     fingerprint: fingerprint(quoteHash),
     quoteHash,
     quotedAt: new Date(quote.at),
-    started: new Date(),
+    started,
   };
   if (snapshot) {
     const claim = await journal.updateOne(

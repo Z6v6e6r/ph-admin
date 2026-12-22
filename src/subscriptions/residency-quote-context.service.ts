@@ -16,7 +16,7 @@ import { resolveSubscriptionSalePeriod } from './subscription-sale-period-resolv
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/;
 const MAX_EVIDENCE_AGE_MS = 30_000;
 const DEADLINE_MS = 8_000;
-const ACQUISITION_FIELDS = ['transactionId', 'purchasedAt', 'windowOrigin', 'paymentDateRaw', 'acquisitionInstantNs'] as const;
+const ACQUISITION_FIELDS = ['transactionId', 'purchaseAmountMinor', 'purchasedAt', 'windowOrigin', 'paymentDateRaw', 'acquisitionInstantNs'] as const;
 
 function unavailable(reason: string): never {
   throw new ServiceUnavailableException({ code: `RESIDENCY_QUOTE_CONTEXT_${reason}` });
