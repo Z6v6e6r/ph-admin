@@ -1,3 +1,5 @@
+import { ChangeAction, isLocalHistory, messageActions, parseChange, providerId, transportFor } from './message-change';
+import { commitMessageChange } from './message-change-store';
 import {
   SupportDialogResolutionChange,
   supportClientReplyBinding,
@@ -1224,7 +1226,95 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
         current.hasUnreadMessages = false;
       }
     }
-    return messages.length <= limit ? messages : messages.slice(-limit);
+    return (messages.length <= limit ? messages : messages.slice(-limit))
+      .map(message => this.withMessageActions(dialog, message, user));
+  }
+
+  private withMessageActions(dialog: SupportDialog, message: SupportMessage, user: RequestUser) {
+    const allowed = user.storedRightsConfirmed !== false && hasAdminPermission(user.permissions, 'dialogs:write') &&
+      (dialog as SupportDialog & { archived?: boolean }).archived !== true &&
+      dialog.status === SupportDialogStatus.OPEN && this.isDialogActiveForUser(dialog, user) &&
+      dialog.id === message.dialogId && dialog.clientId === message.clientId &&
+      dialog.connectors.includes(message.connector) && this.isConnectorAllowedForUser(user, message.connector) &&
+      (!message.stationId || message.stationId === SUPPORT_UNASSIGNED_STATION_ID || dialog.stationId === message.stationId) &&
+      message.direction === SupportMessageDirection.OUTBOUND && message.senderId === user.id && !!user.id &&
+      message.senderRole !== 'SYSTEM' && STAFF_ROLES.includes(message.senderRole) &&
+      !message.externalMessageId && !message.externalUserId && !this.isQuickReplyAutoResponseMessage(message) &&
+      [SupportMessageKind.TEXT, SupportMessageKind.MEDIA].includes(message.kind);
+    return { ...message, revision: message.revision ?? 0,
+      ...(allowed ? messageActions(message) : { canEdit: false, canDelete: false }) };
+  }
+
+  async changeMessage(dialogId: string, messageId: string, action: ChangeAction, body: unknown, user: RequestUser) {
+    const request = parseChange(action, body);
+    this.ensureStaff(user);
+    if (!this.persistence.isEnabled()) throw new ServiceUnavailableException('MESSAGE_STORE_REQUIRED');
+    const readDialog = async () => {
+      const row = await this.persistence.loadHistoryDialog(dialogId, performance.now() + 4000);
+      if (!row) throw new NotFoundException('DIALOG_NOT_FOUND');
+      const dialog = this.normalizeLoadedDialog(row);
+      this.ensureDialogAccess(dialog, user);
+      const cached = this.dialogs.get(dialogId);
+      if (cached) {
+        this.ensureDialogAccess(cached, user);
+        if (supportDialogHistoryBinding(cached) !== supportDialogHistoryBinding(dialog) || cached.status !== dialog.status) {
+          throw new ConflictException('MESSAGE_CONTEXT_CHANGED');
+        }
+      }
+      return dialog;
+    };
+    const dialog = await readDialog();
+    const found = await this.persistence.messageForChange(dialog, messageId);
+    if (!found || found.current.deleted) throw new NotFoundException('MESSAGE_NOT_FOUND');
+    const { current, messages } = found;
+    const authorize = (context: SupportDialog) => {
+      const rights = this.withMessageActions(context, current, user);
+      if (action === 'EDIT' ? !rights.canEdit : !rights.canDelete) throw new ForbiddenException('MESSAGE_CHANGE_FORBIDDEN');
+      if (request.revision !== rights.revision || supportDialogHistoryBinding(context) !== supportDialogHistoryBinding(dialog)) {
+        throw new ConflictException('MESSAGE_REVISION_CONFLICT');
+      }
+    };
+    authorize(dialog);
+    if (action === 'EDIT' && request.text === current.text) throw new ConflictException('MESSAGE_UNCHANGED');
+    const remote = transportFor(current.connector);
+    if (!remote && !isLocalHistory(current.connector)) throw new ForbiddenException('MESSAGE_CHANGE_FORBIDDEN');
+    const mid = remote ? providerId(current.providerMessageId) : undefined;
+    if (remote && !mid) throw new ConflictException('MESSAGE_BINDING_MISSING');
+    const latest = await readDialog();
+    authorize(latest);
+    const updated = await commitMessageChange(messages, current, action, request.text, remote && mid ? async () => {
+      try { authorize(await readDialog()); } catch { return 'REJECTED'; }
+      const payload = this.buildOutboundClientPayload({ ...current, text: request.text }, current.connector);
+      return remote.change({ action, connector: current.connector, providerMessageId: mid, dialogId,
+        providerChatId: current.providerChatId,
+        text: payload.formattedText ?? payload.text, format: payload.format });
+    } : undefined).catch(error => {
+      if (remote) this.logger.warn(error instanceof ConflictException ? 'SUPPORT_MAX_CHANGE_REJECTED' : 'SUPPORT_MAX_CHANGE_UNCERTAIN');
+      throw error;
+    });
+    const result = this.normalizeLoadedMessage(updated as unknown as Record<string, unknown>)!;
+    const history = this.messages.get(dialogId);
+    const index = history?.findIndex(row => row.id === messageId) ?? -1;
+    if (history && index >= 0 && (history[index].revision ?? 0) < result.revision!) history[index] = result;
+    const isPreview = (row: SupportDialog) =>
+      (row.lastRankingMessageAt || row.lastMessageAt) === current.createdAt &&
+      row.lastMessageText === this.formatDialogPreview(current);
+    const cached = this.dialogs.get(dialogId);
+    if (cached && isPreview(cached)) {
+      cached.lastMessageText = result.text;
+      cached.updatedAt = result.deletedAt ?? result.editedAt!;
+    }
+    let previewPending = false;
+    if (isPreview(latest)) {
+      try { await this.persistence.updateMessagePreview(latest, current, result); }
+      catch {
+        previewPending = true;
+        this.logger.warn('SUPPORT_MESSAGE_PREVIEW_PENDING');
+      }
+    }
+    // Never return private material after the provider round trip or report a
+    // failed mutation because a secondary read/projection is unavailable.
+    return { id: messageId, revision: result.revision, editedAt: result.editedAt, deletedAt: result.deletedAt, previewPending };
   }
 
   async listServiceMessages(
@@ -1316,15 +1406,19 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       }
     }
     // S3 and image decoding yield. Recheck the reply authority and recipient after those awaits.
-    const currentDialog = this.getDialogOrThrow(dialogId);
-    this.ensureDialogAccess(currentDialog, user);
-    if (currentDialog !== dialog || currentDialog.status === SupportDialogStatus.CLOSED || !this.isDialogActiveForUser(currentDialog, user) ||
-        supportDialogHistoryBinding(currentDialog) !== dialogBinding ||
-        supportClientReplyBinding(this.clients.get(dialog.clientId)!) !== binding) {
-      throw new ConflictException({ code: 'SUPPORT_REPLY_CONTEXT_CONFLICT' });
-    }
-    this.resolveAllowedReplyConnector(dialog, user, connector);
-    this.ensureReplyRecipient(this.clients.get(dialog.clientId), connector);
+    const recheckRecipient = () => {
+      const currentDialog = this.getDialogOrThrow(dialogId);
+      this.ensureDialogAccess(currentDialog, user);
+      const currentClient = this.clients.get(dialog.clientId);
+      if (currentDialog !== dialog || currentDialog.status === SupportDialogStatus.CLOSED || !this.isDialogActiveForUser(currentDialog, user) ||
+          supportDialogHistoryBinding(currentDialog) !== dialogBinding || !currentClient ||
+          supportClientReplyBinding(currentClient) !== binding) {
+        throw new ConflictException({ code: 'SUPPORT_REPLY_CONTEXT_CONFLICT' });
+      }
+      this.resolveAllowedReplyConnector(dialog, user, connector);
+      this.ensureReplyRecipient(currentClient, connector);
+    };
+    recheckRecipient();
     const text = String(dto.text ?? '').trim();
     const lastClientMessage = this.getLatestClientMessage(dialog.id);
     this.ensureMessageHasBody(text, attachments);
@@ -1338,13 +1432,19 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       text: text || undefined,
       attachments: attachments.length > 0 ? attachments : undefined,
       createdAt,
+      stationId: dialog.stationId,
       senderId: user.id,
       senderRole,
       senderName: this.buildStaffSenderName(user, senderRole),
       meta: this.buildStaffMessageMeta(user)
     };
 
-    this.appendMessage(dialog, message);
+    const awaitStorage = (isMaxConnector(connector) || isLocalHistory(connector)) && this.persistence.isEnabled();
+    if (awaitStorage) {
+      await this.persistence.insertReply(message);
+      recheckRecipient();
+    }
+    this.appendMessage(dialog, message, awaitStorage);
     dialog.lastStaffMessageAt = createdAt;
     dialog.lastReplyConnector = connector;
     dialog.unreadCount = 0;
@@ -1597,6 +1697,17 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     }
   }
 
+  private async bindMaxDelivery(command: SupportOutboxCommand) {
+    if (!command.supportMessageId || !transportFor(command.connector)?.configured(command.connector)) return;
+    if (!command.providerMessageId) {
+      this.logger.warn('SUPPORT_MAX_ACK_MISSING_ID');
+      return;
+    }
+    try {
+      if (!await this.persistence.confirmMessageDelivery(command)) this.logger.warn('SUPPORT_MAX_BINDING_UNVERIFIED');
+    } catch { this.logger.warn('SUPPORT_MAX_BINDING_FAILED'); }
+  }
+
   async ackOutbox(id: string, receipt: MaxReceipt = {}): Promise<SupportOutboxCommand> {
     if (maxOutboxMode() === 'legacy' && containsMaxReceiptFields(receipt)) {
       throw new ConflictException({ code: 'MAX_OUTBOX_RECEIPT_MODE_DISABLED' });
@@ -1606,6 +1717,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       || (known ? isMaxConnector(known.connector) : await this.persistence.hasMaxOutbox(id)))) {
       const command = await this.persistence.acceptMaxReceipt(id, 'ack', receipt);
       this.observeMaxReceipt(command);
+      await this.bindMaxDelivery(command);
       return command;
     }
     const command = this.getOutboxOrThrow(id);
@@ -1616,8 +1728,19 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       lastError: undefined
     };
     if (isMaxConnector(command.connector)) {
+      const mid = providerId(receipt?.providerMessageId);
+      if (mid) {
+        if (!command.supportMessageId || !command.meta?.legacyMaxLeaseId ||
+          receipt.legacyLeaseId !== command.meta.legacyMaxLeaseId ||
+          !(command.status === SupportOutboxStatus.SENT ? command.providerMessageId === mid :
+            command.status === SupportOutboxStatus.LEASED && Date.parse(command.leasedUntil ?? '') > Date.now())) {
+          throw new ConflictException('OUTBOX_LEASE_STALE');
+        }
+        updated.providerMessageId = mid;
+      }
       const durable = await this.persistence.persistOutboxCommand(updated, 'ack', command);
       this.outbox.set(durable.id, durable);
+      await this.bindMaxDelivery(durable);
       return durable;
     }
     this.outbox.set(updated.id, updated);
@@ -3111,7 +3234,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     return Math.floor(elapsedMs / 60000);
   }
 
-  private appendMessage(dialog: SupportDialog, message: SupportMessage): void {
+  private appendMessage(dialog: SupportDialog, message: SupportMessage, stored = false): void {
     const existing = this.messages.get(dialog.id) ?? [];
     const messageTs = this.toTimestamp(message.createdAt);
     const currentLastMessageTs = this.toTimestamp(dialog.lastMessageAt);
@@ -3159,7 +3282,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       this.notifyMessageObservers(dialog, message);
       return;
     }
-    this.persistence.persistMessage(message);
+    if (!stored) this.persistence.persistMessage(message);
     this.notifyMessageObservers(dialog, message);
   }
 
@@ -3328,6 +3451,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     const outboundPayload = this.buildOutboundClientPayload(message, connector);
 
     const diagnosticCommand: SupportOutboxCommand = {
+      ...(isMaxConnector(connector) && message.senderRole !== 'SYSTEM' ? { supportMessageId: message.id } : {}),
       id: randomUUID(),
       dialogId: dialog.id,
       clientId: dialog.clientId,
@@ -4378,7 +4502,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       this.readStringValue(rawMessage['senderName']) ??
       this.readStringValue(rawSender?.['name']);
     const senderRole = this.normalizeLoadedSenderRole(
-      rawSender?.['role'] ?? rawMessage['authorType'],
+      rawMessage['senderRole'] ?? rawSender?.['role'] ?? rawMessage['authorType'],
       direction
     );
     const senderId =
@@ -4402,6 +4526,11 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 
     return {
       id: normalizedId,
+      revision: Number.isSafeInteger(rawMessage.revision) ? Number(rawMessage.revision) : 0,
+      editedAt: this.readStringValue(rawMessage.editedAt),
+      deletedAt: this.readStringValue(rawMessage.deletedAt),
+      changeState: rawMessage.changeState === 'PENDING' || rawMessage.changeState === 'UNKNOWN' ? rawMessage.changeState : undefined,
+      deliveryConfirmed: rawMessage.deliveryConfirmed === true,
       dialogId,
       clientId,
       connector,
@@ -5922,7 +6051,9 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     const byId = new Map<string, SupportMessage>();
     for (const message of messages) {
       const existing = byId.get(message.id);
-      if (!existing || this.toTimestamp(message.createdAt) >= this.toTimestamp(existing.createdAt)) {
+      if (!existing || (message.revision ?? 0) > (existing.revision ?? 0) ||
+          ((message.revision ?? 0) === (existing.revision ?? 0) &&
+            this.toTimestamp(message.createdAt) >= this.toTimestamp(existing.createdAt))) {
         byId.set(message.id, message);
       }
     }

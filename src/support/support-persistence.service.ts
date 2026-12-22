@@ -1,3 +1,6 @@
+import { verifyMaxDelivery } from './message-change';
+import { SupportOutboxStatus } from './support.types';
+import type { StoredMessage } from './message-change-store';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import { LegacyMaxCustodyStore, LegacyMaxImportManifest, LegacyMaxTransition, validateLegacyMaxSnapshot } from './legacy-max-custody';
@@ -1209,6 +1212,56 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy 
     }, 'deleteDialog');
   }
 
+  async messageForChange(dialog: SupportDialog, id: string) {
+    const found = [];
+    for (const backend of this.historyBackends()) {
+      const messages = this.collection<StoredMessage>(backend, 'messages');
+      const current = await messages.findOne({ id, dialogId: dialog.id, clientId: dialog.clientId },
+        { timeoutMS: 2000, readConcern: { level: 'majority' }, readPreference: 'primary' });
+      if (current) {
+        if (backend.config.key !== this.resolveBackendKeyForConnector(current.connector)) {
+          throw new ConflictException('MESSAGE_OWNER_CONFLICT');
+        }
+        found.push({ current, messages });
+      }
+    }
+    if (found.length > 1) throw new ConflictException('MESSAGE_OWNER_CONFLICT');
+    return found[0];
+  }
+
+  async confirmMessageDelivery(command: SupportOutboxCommand) {
+    const { supportMessageId: id, connector, providerMessageId, dialogId, clientId, createdAt } = command;
+    if (!id || !providerMessageId || command.status !== SupportOutboxStatus.SENT) return;
+    // A provider lookup failure must never requeue an already sent message.
+    if (!await verifyMaxDelivery(command)) return;
+    const { owner } = this.legacyMaxStore(connector);
+    const result = await this.collection<StoredMessage>(owner, 'messages').updateOne({
+      id, connector, dialogId, clientId, createdAt, direction: SupportMessageDirection.OUTBOUND,
+      $or: [{ providerMessageId: { $exists: false } }, { providerMessageId }]
+    }, { $set: { providerMessageId, deliveryConfirmed: true } },
+    { writeConcern: { w: 'majority', j: true }, timeoutMS: 3000 });
+    if (!result.matchedCount) throw new ConflictException('MESSAGE_BINDING_CONFLICT');
+    return true;
+  }
+
+  async updateMessagePreview(dialog: SupportDialog, original: SupportMessage, changed: SupportMessage) {
+    const owner = this.getBackendState(this.resolveBackendKeyForConnector(this.extractDialogPrimaryConnector(dialog)));
+    if (!owner?.db) throw new ServiceUnavailableException('MESSAGE_OWNER_UNAVAILABLE');
+    await this.collection<SupportDialog>(owner, 'dialogs').updateOne({
+      id: dialog.id, clientId: dialog.clientId, lastMessageText: dialog.lastMessageText,
+      ...(dialog.lastRankingMessageAt ? { lastRankingMessageAt: original.createdAt } :
+        { lastRankingMessageAt: { $exists: false }, lastMessageAt: original.createdAt })
+    }, { $set: { lastMessageText: changed.text }, $max: { updatedAt: changed.deletedAt ?? changed.editedAt! } },
+    { timeoutMS: 2000 });
+  }
+
+  async insertReply(message: SupportMessage) {
+    const backend = this.getBackendState(this.resolveBackendKeyForConnector(message.connector));
+    if (!backend?.db) throw new ServiceUnavailableException('MESSAGE_OWNER_UNAVAILABLE');
+    await this.collection<SupportMessage>(backend, 'messages').insertOne({ ...message },
+      { ignoreUndefined: true, writeConcern: { w: 'majority', j: true }, timeoutMS: 3000 });
+  }
+
   persistMessage(message: SupportMessage): void {
     this.fireAndForget(async () => {
       const target = this.resolveTargetBackendForConnector(message.connector);
@@ -1216,10 +1269,12 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy 
         return;
       }
 
+      // Appends and ownership moves may arrive after an edit or deletion.
+      const { clientId, dialogId, ...initial } = message;
       await this.collection<SupportMessage>(target, 'messages').updateOne(
         { id: message.id },
-        { $set: message },
-        { upsert: true }
+        { $set: { clientId, dialogId }, $setOnInsert: initial },
+        { upsert: true, ignoreUndefined: true }
       );
 
       await this.deleteFromOtherBackends(target.config.key, 'messages', message.id);

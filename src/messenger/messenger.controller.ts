@@ -742,7 +742,7 @@ export class MessengerController {
     });
     const updatedSinceTs = this.parseUpdatedSince(updatedSince);
     const changed = updatedSinceTs > 0
-      ? source.filter((message) => Date.parse(message.createdAt || '') > updatedSinceTs)
+      ? source.filter((message) => Date.parse(message.deletedAt || message.editedAt || message.createdAt || '') > updatedSinceTs)
       : source;
     const messages = changed.length <= limit ? changed : changed.slice(changed.length - limit);
 
@@ -1301,6 +1301,12 @@ export class MessengerController {
     return {
       id: message.id,
       threadId: message.dialogId,
+      revision: message.revision,
+      editedAt: message.editedAt,
+      deletedAt: message.deletedAt,
+      changeState: message.changeState,
+      canEdit: message.canEdit,
+      canDelete: message.canDelete,
       senderId: message.senderId,
       senderRole: this.mapSupportSenderRole(message.senderRole) || Role.SUPPORT,
       senderRoleRaw: message.senderRole,

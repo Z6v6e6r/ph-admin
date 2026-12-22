@@ -33,6 +33,7 @@ function fixture() {
     findHistoryMessages: async (dialog: any) => structuredClone(state.messages.filter((row: any) => row.dialogId === dialog.id)),
     markHistoryRead: async () => true,
     persistDialog: (row: any) => upsert('dialogs', row),
+    insertReply: async (row: any) => { events.push('message'); upsert('messages', row); },
     persistMessage: (row: any) => { events.push('message'); upsert('messages', row); },
     persistOutboxCommand: (row: any) => { events.push('outbox'); upsert('outbox', row); },
     persistServiceMessage: () => assert.fail('No service-message fixture'),

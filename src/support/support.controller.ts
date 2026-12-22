@@ -5,6 +5,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   ConflictException,
   ForbiddenException,
   Get,
@@ -253,6 +254,24 @@ export class SupportController {
     return this.supportService.replyToDialogWithReadThrough(dialogId, dto, user);
   }
 
+  @Patch('dialogs/:dialogId/messages/:messageId')
+  @Permissions('dialogs:write')
+  @Roles(Role.SUPER_ADMIN, Role.SUPPORT, Role.STATION_ADMIN, Role.MANAGER)
+  editMessage(@Param('dialogId') dialogId: string, @Param('messageId') messageId: string,
+    @Body() body: unknown, @CurrentUser() user?: RequestUser) {
+    if (!user) throw new UnauthorizedException();
+    return this.supportService.changeMessage(dialogId, messageId, 'EDIT', body, user);
+  }
+
+  @Delete('dialogs/:dialogId/messages/:messageId')
+  @Permissions('dialogs:write')
+  @Roles(Role.SUPER_ADMIN, Role.SUPPORT, Role.STATION_ADMIN, Role.MANAGER)
+  deleteMessage(@Param('dialogId') dialogId: string, @Param('messageId') messageId: string,
+    @Body() body: unknown, @CurrentUser() user?: RequestUser) {
+    if (!user) throw new UnauthorizedException();
+    return this.supportService.changeMessage(dialogId, messageId, 'DELETE', body, user);
+  }
+
   @Patch('dialogs/:dialogId/resolution')
   @Permissions('dialogs:write')
   @Roles(Role.SUPER_ADMIN, Role.SUPPORT, Role.STATION_ADMIN, Role.MANAGER)
@@ -362,7 +381,7 @@ export class SupportController {
   ): Promise<SupportOutboxCommand> {
     this.assertDedicatedReceiptShape(token, body);
     if (maxOutboxMode() === 'receipt-v1' && containsMaxReceiptFields(body)) this.assertMaxOutboxIntegrationToken(token);
-    else this.assertIntegrationToken(token);
+    else this.assertIntegrationToken(token, body?.providerMessageId !== undefined);
     return this.supportService.ackOutbox(id, body);
   }
 
