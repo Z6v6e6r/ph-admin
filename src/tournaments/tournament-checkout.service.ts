@@ -19,6 +19,10 @@ type CheckoutContext = Awaited<ReturnType<TournamentsService['resolveCheckoutIde
 const fprUnverified = { state: 'PENDING_CONFIRMATION', code: 'FPR_ORIGINAL_STATE_UNVERIFIED' } as const;
 const FPR_SPECIAL_TOURNAMENT_SERVICE = 'd087196f-3de6-4098-bd64-2a8748192c95';
 const FPR_VERIFIED_SPECIAL_BASES = new Map([['5280', 400_000], ['3284', 300_000]]);
+const FPR_PITER_SPECIAL = {
+  tenantKey: 'iSkq6G', studioId: '1ea77cbf-bc36-49a1-96d6-f35c216a409b', directionId: '5550',
+  tariffId: '774eecdc-fc2c-4a89-b147-821f0931c724', baseMinor: 200_000, trialMinor: 50_000
+} as const;
 const record = (x: unknown): x is Row => !!x && typeof x === 'object' && !Array.isArray(x);
 const str = (x: Row, keys: string[]) => keys.map(k => x?.[k]).find(v => typeof v === 'string' && v.trim())?.trim();
 const id = (x: unknown): x is string => typeof x === 'string' && /^[A-Za-z0-9._:-]{1,200}$/.test(x);
@@ -1562,15 +1566,21 @@ export class TournamentCheckoutService {
     promotion?: ReturnType<typeof fprV5Publication>['verifiedPromotion'],
     classification?: Pick<FprClassification, 'exerciseTypeId' | 'directionId'>) {
     const tariff = this.readFprTariff(payload, event, promotion);
-    if (!promotion && tariff.trialCost != null && tariff.trialCost !== tariff.cost) {
-      // Only these two special-tournament offers have a verified ordinary price when a trial price is present.
-      const verifiedBase = classification?.exerciseTypeId === '1013'
-        ? FPR_VERIFIED_SPECIAL_BASES.get(classification.directionId) : undefined;
-      if (verifiedBase === undefined || tariff.id !== FPR_SPECIAL_TOURNAMENT_SERVICE || tariff.cost !== verifiedBase) {
+    const special = classification?.exerciseTypeId === '1013';
+    const piter = special && classification.directionId === FPR_PITER_SPECIAL.directionId
+      && event.tenantKey === FPR_PITER_SPECIAL.tenantKey && event.studioId === FPR_PITER_SPECIAL.studioId;
+    // Piter's trial price is lower. Never halve it, even when Viva returns it as the actual cost.
+    if (!promotion && (piter || (tariff.trialCost != null && tariff.trialCost !== tariff.cost))) {
+      const verifiedBase = piter ? FPR_PITER_SPECIAL.baseMinor
+        : special ? FPR_VERIFIED_SPECIAL_BASES.get(classification.directionId) : undefined;
+      const serviceId = piter ? FPR_PITER_SPECIAL.tariffId : FPR_SPECIAL_TOURNAMENT_SERVICE;
+      if (verifiedBase === undefined || tariff.id !== serviceId || tariff.cost !== verifiedBase
+        || (piter && tariff.trialCost != null && tariff.trialCost !== FPR_PITER_SPECIAL.trialMinor)) {
         throw new ConflictException({ code: 'FPR_PRICE_UNVERIFIED' });
       }
       const ordinary = this.readFprTariff(await this.http(this.fprVivaOfferUrl(event), undefined), event);
-      if (ordinary.id !== tariff.id || ordinary.cost !== tariff.cost) {
+      if (ordinary.id !== tariff.id || ordinary.cost !== tariff.cost
+        || (piter && ordinary.trialCost !== FPR_PITER_SPECIAL.trialMinor)) {
         throw new ConflictException({ code: 'FPR_PRICE_UNVERIFIED' });
       }
     }
