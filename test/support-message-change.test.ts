@@ -1,5 +1,5 @@
 import assert = require('node:assert/strict');
-import { webCommandId } from '../src/support/web-outbox-store';
+import { WebOutboxStore, webCommandId } from '../src/support/web-outbox-store';
 import { MaxOutboxStore } from '../src/support/max-outbox-store';
 import { LegacyMaxCustodyStore } from '../src/support/legacy-max-custody';
 import type { SupportOutboxCommand } from '../src/support/support.types';
@@ -76,6 +76,26 @@ async function main() {
   process.env.SUPPORT_MAX_CHANGE_TOKEN = 'synthetic-main';
   process.env.SUPPORT_MAX_ACADEMY_CHANGE_TOKEN = 'synthetic-academy';
   try {
+    for (const connector of [Route.LK_WEB_MESSENGER, Route.LK_ACADEMY_WEB_MESSENGER]) {
+      const pair = [await seed(connector), await seed(connector)];
+      let reads = 0;
+      const history = Object.create(messages);
+      history.findOne = (query: any, options: any) => {
+        if (++reads === 2) throw Error('second history read failed');
+        return messages.findOne(query, options);
+      };
+      const store = new WebOutboxStore(queue, history);
+      const first = await store.pull(connector, 20, 30);
+      assert.equal(first.length, 1);
+      const other = pair.find(row => row.id !== first[0].supportMessageId)!;
+      await assert.rejects(store.pull(connector, 20, 30), /second history read failed/);
+      assert.equal((await queued(other))?.status, Delivery.PENDING);
+      assert.equal((await queued(other))?.attempts, 0);
+      const next = await store.pull(connector, 20, 30);
+      assert.deepEqual(next.map(row => row.supportMessageId), [other.id]);
+      for (const command of [...first, ...next]) await service().ackOutbox(command.id);
+      assert.deepEqual(await store.pull(connector, 20, 30), []);
+    }
     for (const body of [null, {}, { revision: -1 }, { revision: 1.5 }, { revision: 0, text: '  ' },
       { revision: 0, text: 'x'.repeat(2001) }, { revision: 0, text: 'a', senderId: 'other' }]) {
       assert.throws(() => parseChange('EDIT', body));

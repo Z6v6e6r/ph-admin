@@ -116,7 +116,9 @@ export class WebOutboxStore {
         if (row.meta) delete row.meta.formattedText;
         row.attachments = message.attachments;
         result.push(row);
-        if (result.length >= size) break;
+        // Never start a second fallible read after leasing a command. An
+        // undelivered lease cannot be safely reclaimed or replayed.
+        break;
       }
     }
     return result;
