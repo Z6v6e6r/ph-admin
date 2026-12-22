@@ -13,7 +13,8 @@ import { Collection, Db, MongoClient } from 'mongodb';
 import { DEFAULT_DIALOGS_MONGODB_DB } from '../../common/constants/dialogs-mongo.constants';
 import { ensureMongoIndex, isMongoIndexReadinessError } from '../../common/mongo-index.guard';
 import { RESIDENCY_PRODUCT_ID } from '../../subscriptions/residency-booking-policy';
-import { confirmedFreeResidency, exactProviderId, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
+import { residencyPromoAmount, type InvoiceJournal } from '../../subscriptions/direct-invoice';
+import { PAID_RESIDENCY_ORDER_AMOUNT_MINOR, confirmedFreeResidency, exactProviderId, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
   residencyFailure, residencyTransactionAliases, validateResidencyPublicPayment } from '../../subscriptions/residency-provider-observation';
 import type { TournamentMechanicsParticipant } from '../../tournaments/tournaments.types';
 import { VIVA_RESIDENT_DAY_SERVICE } from '../../tournaments/residency-7291-viva-evidence';
@@ -1295,10 +1296,19 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  // The invoice journal is authoritative only on the same configured MongoDB deployment.
+  private async paidResidencyPromo(tx: Record<string, unknown>, clientId: string, deadline: number) {
+    if (tx.status !== 'PAID' || typeof tx.toPay !== 'number' || !(tx.toPay > 0 && tx.toPay < PAID_RESIDENCY_ORDER_AMOUNT_MINOR)) return;
+    exactProviderId(residencyClientAliases(tx), clientId);
+    const id = exactProviderId([tx.id, tx.uuid, tx.transactionId, tx.transactionUuid]);
+    const journal = this.requireDb().client.db('games').collection<InvoiceJournal>('lk_storefront_invoice_v1');
+    return residencyPromoAmount(journal, clientId, id, tx.toPay, deadline);
+  }
+
   /** GET-only, exact owned-client coverage. Never exports an admin token or unrelated subscriptions. */
   private async readResidencyEvidence(input: ResidencyEvidenceReadInput, purpose: 'sync' | 'quote'): Promise<{
     subscription: Record<string, unknown>; transaction: Record<string, unknown>;
-    instanceObservedAt: string; productObservedAt: string; productEvidenceRef: string;
+    instanceObservedAt: string; productObservedAt: string; productEvidenceRef: string; promoAmount?: number;
   }> {
     this.assertResidencyReadEnabled(purpose);
     const id = (v: string) => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,199}$/.test(v);
@@ -1333,7 +1343,9 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const productEvidenceRef = 'evidence:residency-product:' + createHash('sha256')
       .update(JSON.stringify({ productId, validityDays: 30, allStations: true,
         studioId: input.studioId, observedAt: productStartedAt, raw: product })).digest('hex');
-    return { subscription, transaction, instanceObservedAt: startedAt,
+    const promoAmount = input.requireUniqueTransaction
+      ? await this.paidResidencyPromo(transaction, input.clientId, deadline) : undefined;
+    return { subscription, transaction, ...(promoAmount ? { promoAmount } : {}), instanceObservedAt: startedAt,
       productObservedAt: productStartedAt, productEvidenceRef };
   }
 
@@ -1372,7 +1384,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const tx = providerObject(transaction);
     exactProviderId([tx.id, tx.uuid, tx.transactionId], input.transactionId);
     exactProviderId(residencyClientAliases(tx), input.clientId);
-    const payment = validateResidencyPublicPayment(tx, Date.now());
+    const promoAmount = await this.paidResidencyPromo(tx, input.clientId, deadline);
+    const payment = validateResidencyPublicPayment(tx, Date.now(), promoAmount);
     if (!payment && !(includeFree && confirmedFreeResidency(tx, Date.now()))) return null;
     const subscriptions = await this.residencyOwnedSubscriptions(read, input.clientId);
     const matches = this.residencyTransactionMatches(subscriptions, input.transactionId);

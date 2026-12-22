@@ -116,6 +116,14 @@ async function main() {
     const originalPaid = await repo.persist(b, observation(b, { paymentDate: paidRaw }));
     b = await repo.binding(actor.tenantId);
     const originalFence = await db.collection('subscription_projection_fences').findOne({});
+    const repriced = observation(b, { paymentDate: paidRaw });
+    repriced.facts.purchaseAmountMinor = 71100;
+    await assert.rejects(repo.persist(b, repriced, Date.now() + 5000, true, { funding: 'promo-card' }),
+      (e: any) => e.getResponse?.().code === 'RESIDENCY_SYNC_IMMUTABLE_PURCHASE_CHANGED');
+    assert.equal(await mappingRevision(), 2);
+    assert.deepEqual(await db.collection('subscription_projection_fences').findOne({}), originalFence);
+    assert.equal((await db.collection(RESIDENCY_OBSERVATION_COLLECTION).findOne({}))!.facts.purchaseAmountMinor, 79000);
+    cases++;
     for (const paymentDate of [purchaseTime.replace('Z', '002Z'), paidRaw.replace('Z', '+00:00')]) {
       const edited = observation(b, { paymentDate });
       assert.equal(edited.facts.purchasedAt, originalPaid.facts.purchasedAt);

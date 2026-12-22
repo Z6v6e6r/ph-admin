@@ -136,6 +136,7 @@ if (require.main === module) {
     const cases: Array<[string, (fixture: ReturnType<typeof quoteFixture>) => void]> = [
       ['RESIDENCY_QUOTE_CONTEXT_PURCHASE_BINDING_CHANGED', f => { f.observation.binding.policyVersion++; }],
       ['RESIDENCY_QUOTE_CONTEXT_PURCHASE_BINDING_CHANGED', f => { f.observation.facts.acquisitionInstantNs += '1'; }],
+      ['RESIDENCY_QUOTE_CONTEXT_PURCHASE_BINDING_CHANGED', f => { f.observation.facts.purchaseAmountMinor = 71100; }],
       ['RESIDENCY_QUOTE_CONTEXT_NOT_ACTIVE', f => { f.source.subscription.status = 'HOLD'; }],
       ['RESIDENCY_SYNC_PROVIDER_IDENTITY', f => { f.source.transaction.client.id = 'client:foreign'; }],
       ['RESIDENCY_QUOTE_CONTEXT_OBSERVATION_EXPIRED', f => { f.source.productObservedAt = '2026-11-10T12:59:30.000Z'; }],

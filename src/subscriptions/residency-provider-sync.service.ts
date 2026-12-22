@@ -10,7 +10,7 @@ import { RESIDENCY_FPR_EVENT_TYPES, RESIDENCY_PRODUCT_ID, residencyBookingCompat
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
 import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import { ResidencyBindingSnapshot, ResidencyObservationRepository } from './residency-observation.repository';
-import { confirmedFreeResidency, hasResidencyDepositFunding, normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
+import { hasConfirmedResidencyCard, confirmedFreeResidency, hasResidencyDepositFunding, normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
   PAID_RESIDENCY_ORDER_AMOUNT_MINOR, ResidencyProviderFacts, StoredResidencyObservation, validateResidencyPublicPayment } from './residency-provider-observation';
 import { resolveSubscriptionSalePeriod } from './subscription-sale-period-resolver';
 import { subscriptionProjectionFenceBinding, subscriptionProjectionFenceBindingDigest,
@@ -29,29 +29,6 @@ function residencyPublicExactPaymentEnabled() {
   return process.env[RESIDENCY_PUBLIC_EXACT_PAYMENT_FLAG] === 'true';
 }
 
-
-/** The payment channel is not Viva's evidence of the funding instrument. */
-function hasConfirmedResidencyCard(transaction: Record<string, unknown>): boolean {
-  const amount = PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
-  const { paymentMethod, paymentLegs, cardPaymentInfo, deposit, organization } = transaction;
-  if ((paymentMethod !== 'SMS' && paymentMethod !== 'WIDGET')
-    || (deposit != null && deposit !== 0) || !Array.isArray(paymentLegs) || paymentLegs.length !== 1
-    || !cardPaymentInfo || typeof cardPaymentInfo !== 'object' || Array.isArray(cardPaymentInfo)
-    || (organization != null && (typeof organization !== 'object' || Array.isArray(organization)))) return false;
-  const [leg] = paymentLegs;
-  if (!leg || typeof leg !== 'object' || Array.isArray(leg)) return false;
-  const card = cardPaymentInfo as Record<string, unknown>;
-  const organizationCurrency = (organization as Record<string, unknown> | null | undefined)?.currency;
-  return leg.source === 'CARD_ONLINE' && leg.amountKopecks === amount && card.status === 'CONFIRMED'
-    && (leg.type === undefined || leg.type === 'CARD')
-    && (leg.status === undefined || leg.status === 'PAID')
-    && (leg.amount === undefined || leg.amount === amount)
-    && (leg.currency == null || leg.currency === 'RUB')
-    && (card.amountKopecks == null || card.amountKopecks === amount)
-    && (card.currency == null || card.currency === 'RUB')
-    && (organizationCurrency == null || organizationCurrency === 'RUB')
-    && card.declineReason == null && card.declineOutcome == null && card.declineMessage == null;
-}
 
 function hasConfirmedZeroReplacementEvidence(transaction: Record<string, unknown>): boolean {
   const { products, paymentLegs, deposit, cardPaymentInfo, acquiringRrnCode, acquiringAuthCode, organization } = transaction;
@@ -139,13 +116,13 @@ export class ResidencyProviderSyncService {
       const deadline = Date.now() + 8000;
       const evidence = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline, false, true);
       const { facts, source } = evidence;
-      if (!facts.eligible || facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+      if (!facts.eligible || facts.purchaseAmountMinor !== (source.promoAmount ?? PAID_RESIDENCY_ORDER_AMOUNT_MINOR)
         || !facts.activeFrom || !facts.activeTo || source.subscription.isFrozen === true
         || source.subscription.frozen === true) return { state: 'UNCONFIRMED' as const };
 
       // An exact confirmed card payment can precede the worker. Other funding
       // requires a matching, already bound right as well as fresh Viva evidence.
-      if (hasConfirmedResidencyCard(source.transaction)) {
+      if (hasConfirmedResidencyCard(source.transaction, source.promoAmount)) {
         const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
         this.bindPurchase(snapshot, facts);
       } else {
@@ -217,9 +194,9 @@ export class ResidencyProviderSyncService {
         throw new ConflictException({ code: 'RESIDENCY_7291_INSTANCE_UNVERIFIED' });
       }
     } else {
-      if (facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
-        || (pendingFpr && !hasConfirmedResidencyCard(source.transaction))
-        || !validateResidencyPublicPayment(source.transaction, this.now().getTime())) {
+      if (facts.purchaseAmountMinor !== (source.promoAmount ?? PAID_RESIDENCY_ORDER_AMOUNT_MINOR)
+        || (pendingFpr && !hasConfirmedResidencyCard(source.transaction, source.promoAmount))
+        || !validateResidencyPublicPayment(source.transaction, this.now().getTime(), source.promoAmount)) {
         throw new ConflictException({ code: 'RESIDENCY_7291_INSTANCE_UNVERIFIED' });
       }
       const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
@@ -429,13 +406,16 @@ export class ResidencyProviderSyncService {
       || !saved.facts || saved.facts.providerClientId !== actor.providerClientId
       || saved.facts.clientSubscriptionId !== clientSubscriptionId || saved.facts.providerProductId !== RESIDENCY_PRODUCT_ID
       || saved.facts.eligible !== true || saved.facts.denialReason !== null
-      || (proof.providerTransactionId !== undefined && (saved.facts.transactionId !== proof.providerTransactionId
-        || saved.facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR))) return null;
+      || (proof.providerTransactionId !== undefined && saved.facts.transactionId !== proof.providerTransactionId)) return null;
+
+    const partial = saved.facts.purchaseAmountMinor > 0 && saved.facts.purchaseAmountMinor < PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
+    if (proof.providerTransactionId !== undefined && !partial
+      && saved.facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR) return null;
 
     if (!this.hasValidStoredEvidence(saved, actor)) residencyFailure('STORED_OBSERVATION_INVALID');
 
     const { source, facts, earliest } = verified?.evidence ?? await this.readEvidence(actor, clientSubscriptionId, studioId, deadline,
-      'publicPayment' in proof && proof.publicPayment === true);
+      partial || ('publicPayment' in proof && proof.publicPayment === true));
     const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
     const { publication, binding } = this.bindPurchase(snapshot, facts);
     if (!isDeepStrictEqual(saved.binding, binding) || saved.evidence.mappingRevision > snapshot.mapping.revision
@@ -522,7 +502,7 @@ export class ResidencyProviderSyncService {
       ...(exact ? { requireUniqueTransaction: true } : {})
     }), deadline);
     const now = this.now();
-    if (publicPayment && !validateResidencyPublicPayment(source.transaction, now.getTime())) {
+    if (publicPayment && !validateResidencyPublicPayment(source.transaction, now.getTime(), source.promoAmount)) {
       residencyFailure('PUBLIC_PAYMENT_INELIGIBLE');
     }
     const facts = normalizeResidencyProviderFacts({
@@ -531,12 +511,12 @@ export class ResidencyProviderSyncService {
     });
     // Unpaid, refunded or foreign evidence keeps its existing denial code on the buyer path.
     // Eligible zero-price evidence is checked separately against the existing right.
-    // All other eligible evidence must match the published 790 RUB payment tuple.
+    // The full price is mandatory unless the exact paid invoice has a server-verified promo quote.
     if (exactPublicPayment && facts.eligible && facts.purchaseAmountMinor !== 0) {
-      if (facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR) {
+      if (facts.purchaseAmountMinor !== (source.promoAmount ?? PAID_RESIDENCY_ORDER_AMOUNT_MINOR)) {
         throw new ConflictException({ code: 'RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH' });
       }
-      if (!validateResidencyPublicPayment(source.transaction, now.getTime())) {
+      if (!validateResidencyPublicPayment(source.transaction, now.getTime(), source.promoAmount)) {
         residencyFailure('PUBLIC_PAYMENT_INELIGIBLE');
       }
     }
@@ -643,7 +623,8 @@ export class ResidencyProviderSyncService {
           throw new ConflictException({ code: 'RESIDENCY_ACTIVATION_TRANSACTION_MISMATCH' });
         }
         if (!facts.eligible) throw new ForbiddenException({ code: 'RESIDENCY_SYNC_' + facts.denialReason });
-        if (facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR) {
+        if (facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+          && !(publicPayment && facts.purchaseAmountMinor === source.promoAmount)) {
           throw new ConflictException({ code: 'RESIDENCY_ACTIVATION_AMOUNT_MISMATCH' });
         }
       }
@@ -653,7 +634,8 @@ export class ResidencyProviderSyncService {
       const observation = this.buildObservation(actor, evidence, snapshot, binding);
       let stored: StoredResidencyObservation;
       const paymentAdmission = publicPayment ? {
-        funding: depositFunded ? 'deposit' as const : hasConfirmedResidencyCard(source.transaction) ? 'card' as const : null
+        funding: depositFunded ? 'deposit' as const : source.promoAmount ? 'promo-card' as const
+          : hasConfirmedResidencyCard(source.transaction) ? 'card' as const : null
       } : depositFunded ? 'deposit-readback' : false;
       try { stored = await this.repository.persist(snapshot, observation, deadline, paidOrder, paymentAdmission); }
       catch (error) {
