@@ -300,6 +300,11 @@ async function plainObserveListLag() {
   assert.equal(rows[0].cancelled,true);
   assert.equal(rows[0].listedAt,listAt);
   assert.equal(rows[0].slots.length,0);
+  const regFile=join(root,'plain-observe-lag.sqlite');
+  prepareSimulation(regFile,club.observationBinding);
+  const registry=new SimulationRegistry(regFile,club.observationBinding);
+  try { assert.equal(registry.ingest(date,frame(),[],rows),true); }
+  finally { registry.close(); }
 }
 async function run() {
   Logger.overrideLogger(false);
