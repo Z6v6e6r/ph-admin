@@ -89,7 +89,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     }
     for (const item of observations) {
       if (!item.slot) inputs.push({source:'VIVA',key:item.key});
-      else if (mapped(item.slot) && item.slot.kind!=='closure' && item.slot.kind!=='busy')
+      else if (mapped(item.slot) && item.slot.kind!=='closure')
         inputs.push({source:'VIVA',key:item.key,slot:slot(item.slot,date)});
     }
     for (const b of bookings) {
