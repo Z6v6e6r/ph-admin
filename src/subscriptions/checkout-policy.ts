@@ -27,7 +27,7 @@ export type Lookup = {
   resume: boolean;
 };
 type RecordData = Record<string, any>;
-function hasReversal(row: RecordData) {
+export function hasReversal(row: RecordData) {
   return (row.refundStatus != null && row.refundStatus !== 'NONE') ||
     (row.refunded != null && row.refunded !== false) || row.refundedAt || row.refundDate ||
     row.refundSum || row.refundedAmount || row.cancelledAt || row.canceledAt || row.cancellationDate ||
