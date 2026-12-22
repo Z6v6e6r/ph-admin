@@ -7,6 +7,7 @@ import type { ScheduleOccurrence } from '../scheduling.types';
 import { deskActor, ReviewDesk } from '../review-desk';
 import { attempt, Failure, isRecovery, Recovery, Target } from './recovery';
 import { ChangePage, ChangeState, cursorValue, enqueueDays, ObservedBooking, operationalDay, sweep } from './observed';
+import { describeVivaBreak } from './viva-breaks';
 import { planCommands, Preview } from './dispatch-preview';
 import { Interval, overlaps } from '../viva-grid';
 
@@ -274,8 +275,13 @@ export class SimulationRegistry {
       const feed=state.feed!;
       valid(feed && feed.cursor===page.cursor);
       const next=cursorValue(page.next);
-      valid(!feed.cursor || next>cursorValue(feed.cursor) ||
-        (next===cursorValue(feed.cursor) && !page.bookings.length && !page.more));
+      if (feed.cursor && next<=cursorValue(feed.cursor)) {
+        valid(next===cursorValue(feed.cursor) && !page.more);
+        // Keep the entire inclusive boundary. A different booking can have
+        // exactly the same timestamp. importBookings checks both saved clocks.
+        if (page.bookings.length) valid(this.horizon===14 && page.bookings.length<10 &&
+          page.bookings.every(b=>cursorValue(b.listedAt ?? b.updatedAt)===next));
+      }
       this.importBookings(state,page.bookings,now);
       if (!feed.cursor || feed.failed || !feed.sweep || operationalDay(now)!==operationalDay(feed.sweep) ||
           (feed.checked && now-feed.checked>60000)) sweep(feed,now,this.horizon);
@@ -295,7 +301,9 @@ export class SimulationRegistry {
     const seen=new Set<string>();
     const dirty=new Set<string>();
     for (const b of bookings) {
-      valid(/^[a-f0-9]{64}$/.test(b.key) && !seen.has(b.key) && b.cancelled===(b.slots.length===0));
+      valid(/^[a-f0-9]{64}$/.test(b.key) && !seen.has(b.key) &&
+        (b.outsideCourt===undefined ? b.cancelled===(b.slots.length===0) :
+          this.horizon===14 && b.outsideCourt===true && b.cancelled===false && !b.slots.length));
       seen.add(b.key);
       const prefix='l/'+b.key+'/';
       const previous=state.entries.filter(e=>e.binding.startsWith(prefix));
@@ -333,7 +341,7 @@ export class SimulationRegistry {
         const retired=new Set<string>();
         for (const old of previous) {
           const s=b.slots[Number(old.binding.slice(prefix.length))];
-          if (s && !inside(s.date)) { dirty.add(old.date); retired.add(old.id); }
+          if (b.outsideCourt || (s && !inside(s.date))) { dirty.add(old.date); retired.add(old.id); }
         }
         if (retired.size) {
           state.entries=state.entries.filter(e=>!retired.has(e.id));
@@ -705,10 +713,11 @@ export class SimulationRegistry {
       valid(this.horizon===14 && feed);
       const connection = feed.failed ? 'FAILED' : !feed.checked ? 'STARTING' :
         now-feed.checked>60000 || feed.checked>now ? 'STALE' : feed.more ? 'CATCHING_UP' : 'OBSERVED';
-      const plans=new Map<string, {target:Target; action:Preview['action']}[]>();
-      for (const {origin,target,action} of state.plans ?? []) {
+      const plans=new Map<string, Preview[]>();
+      for (const plan of state.plans ?? []) {
+        const {origin}=plan;
         const list=plans.get(origin) ?? [];
-        list.push({target,action});
+        list.push(plan);
         plans.set(origin,list);
       }
       return Array.from({length:this.horizon},(_,index)=>{
@@ -720,10 +729,18 @@ export class SimulationRegistry {
           current, feed:connection, reason:feed.reason, pendingDays:feed.pending.length,
           dispatch:'DISABLED' as const,
           closures:(day?.blocks ?? []).filter(b=>b.courtId==='court-1').map(interval),
-          intervals:rows.map(({id,source,startMinute,durationMinutes,status,technical})=>({
-            source,startMinute,durationMinutes,status,technical,
-            preview:current ? plans.get(id) ?? [] : []
-          }))
+          intervals:rows.map(e=>{
+            const {id,source,startMinute,durationMinutes,status,technical}=e;
+            const commands=current ? plans.get(id) ?? [] : [];
+            const plan=commands.find(p=>p.target==='VIVA');
+            const inspect=source==='LUNDA' && e.observedAt && !technical && !e.missing && !e.owner &&
+              !e.recovery && plan && plan.revision===e.revision && !day.unknown.includes(e.courtId) &&
+              (e.cancelled ? status==='CANCELLED' && plan.action==='REMOVE' && plan.previous && same(e,plan.previous)
+                : status==='SIMULATED' && plan.desired && same(e,plan.desired));
+            return {source,startMinute,durationMinutes,status,technical,
+              preview:commands.map(({target,action})=>({target,action})),
+              ...(inspect && plan ? {vivaBreak:describeVivaBreak(plan,now)} : {})};
+          })
         };
       });
     },false);

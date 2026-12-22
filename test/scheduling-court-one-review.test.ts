@@ -108,12 +108,13 @@ async function listDetailLag() {
   const slot={courtUid:active.uid,begin:row.begin,duration:60};
   const item={...row,updatedAt:'2030-12-24T05:10:01.000Z',slots:[slot],forSplitGame:false,payments:[]};
   let patch:Record<string,unknown>={};
+  let more=false, size=1, boundary=row.updatedAt;
   const club=LundaClub.courtOneReader(settings.apiKey,active.uid,async()=>{},async (target,init)=>{
     assert(init && allowsLundaRead(target,init));
     clock+=150;
     const path=new URL(String(target)).pathname;
     return Response.json({result:path==='/v1/courts' ? [active] : path.endsWith('/load') ? {...item,...patch} :
-      {items:[row],hasNext:false,nextCursor:row.updatedAt}});
+      {items:Array(size).fill(row),hasNext:more,nextCursor:boundary}});
   });
   assert.equal((await club.observedDay(date))[0].updatedAt,item.updatedAt);
   const event=await club.changes();
@@ -128,6 +129,31 @@ async function listDetailLag() {
   registry=new SimulationRegistry(file,club.observationBinding,14);
   try {
     const before=registry.courtOneReport();
+    // Lunda returns the last summary again at the inclusive cursor, even after restart.
+    const repeated=await club.changes(event.next);
+    assert.deepEqual(repeated.bookings,event.bookings);
+    registry.applyChanges(repeated);
+    assert.equal(registry.feedState()?.cursor,event.next);
+    assert.deepEqual(registry.courtOneReport(),before);
+    assert.throws(()=>registry.applyChanges({...repeated,more:true}));
+    assert.throws(()=>registry.applyChanges({...repeated,bookings:[{...event.bookings[0],listedAt:undefined}]}));
+    const prior=event.bookings[0];
+    const changed={...prior,slots:[{...prior.slots[0],startMinute:900}]};
+    assert.throws(()=>registry.applyChanges({...repeated,bookings:[changed]}));
+    assert.deepEqual(registry.courtOneReport(),before);
+    more=true;
+    await assert.rejects(club.changes(event.next),/CHANGE_INVALID/);
+    more=false;size=10;
+    await assert.rejects(club.changes(event.next),/CHANGE_INVALID/);
+    size=1;boundary=v1;
+    await assert.rejects(club.changes(event.next),/CHANGE_INVALID/);
+    boundary=event.next;
+    const tied={...prior,key:'e'.repeat(64),slots:[{...prior.slots[0],startMinute:960}]};
+    registry.applyChanges({...repeated,bookings:[prior,tied]});
+    registry.applyChanges({...repeated,bookings:[tied,prior]});
+    assert.equal(registry.courtOneReport()[0].intervals.length,2);
+    assert.equal(registry.feedState()?.cursor,event.next);
+    const withTie=registry.courtOneReport();
     const moved={...event.bookings[0],slots:[{...event.bookings[0].slots[0],startMinute:900}]};
     for (const [listedAt,updatedAt] of [
       ['2030-12-24T05:10:01.002Z','2030-12-24T05:10:01.001Z'],
@@ -135,7 +161,7 @@ async function listDetailLag() {
     ]) {
       assert.throws(()=>registry.applyChanges({cursor:event.next,next:v3,more:false,bookings:[{...moved,listedAt,updatedAt}]}));
       assert.equal(registry.feedState()?.cursor,event.next);
-      assert.deepEqual(registry.courtOneReport(),before);
+      assert.deepEqual(registry.courtOneReport(),withTie);
     }
     registry.applyChanges({cursor:event.next,next:v3,more:false,bookings:[{...moved,listedAt:undefined,updatedAt:v3}]});
     assert.equal(registry.courtOneReport()[0].intervals[0].startMinute,900);
@@ -155,9 +181,79 @@ async function listDetailLag() {
   await assert.rejects(club.observedDay(date));
 }
 
+async function expandedCatalogue() {
+  const otherCourts=['second','third','fourth'] as const;
+  const four=[active,...otherCourts.map((uid,i)=>({uid,name:'Корт №'+(i+2),number:i+2,active:true}))];
+  const options={...settings,otherCourts,file:join(dir,'four.sqlite')};
+  prepareCourtOneReview(options);
+  assert.throws(()=>openCourtOneReview({...options,otherCourts:undefined},sources),/BINDING/);
+  assert.throws(()=>openCourtOneReview({...options,otherCourts:['third','second','fourth']},sources),/BINDING/);
+  assert.throws(()=>prepareCourtOneReview({...options,otherCourts:[active.uid,'third','fourth']}),/LUNDA/);
+  let roster=four.slice().reverse(), courts=[active.uid], stamp=v1;
+  const club=LundaClub.courtOneReader(settings.apiKey,active.uid,async()=>{},async (target,init)=>{
+    assert(init && allowsLundaRead(target,init));
+    clock+=150;
+    const path=new URL(String(target)).pathname;
+    const row={uid,updatedAt:stamp,status:'PAID',placeholder:false};
+    const slots=courts.map(courtUid=>({courtUid,begin,duration:90}));
+    return Response.json({result:path==='/v1/courts' ? roster : path.endsWith('/load') ? {...row,slots} :
+      {items:[row],hasNext:false,nextCursor:stamp}});
+  },otherCourts);
+  let registry=new SimulationRegistry(options.file,club.observationBinding,14);
+  try {
+    const first=await club.changes();
+    registry.applyChanges(first);
+    assert.equal(registry.courtOneReport()[0].intervals.length,1);
+    courts=['second']; stamp=v2;
+    const away=await club.changes(v1);
+    assert.deepEqual(away.bookings[0],{key:first.bookings[0].key,cancelled:false,slots:[],outsideCourt:true,updatedAt:v2});
+    assert.deepEqual(await club.observedDay(date),away.bookings);
+    registry.applyChanges(away);
+    registry.close();
+    registry=new SimulationRegistry(options.file,club.observationBinding,14);
+    assert(registry.courtOneReport().every(d=>!d.intervals.length));
+    assert.throws(()=>registry.applyChanges({...first,cursor:v2,next:v3}));
+    assert.throws(()=>registry.applyChanges({cursor:v2,next:v3,more:false,bookings:[{...away.bookings[0],cancelled:true}]}));
+    assert.equal(registry.feedState()?.cursor,v2);
+    courts=[active.uid,'second']; stamp=v3;
+    await assert.rejects(club.changes(v2),/CHANGE_INVALID/);
+    courts=['foreign'];
+    await assert.rejects(club.observedDay(date),/UNAVAILABLE/);
+    courts=[active.uid];
+    registry.applyChanges(await club.changes(v2));
+    assert.equal(registry.courtOneReport()[0].intervals.length,1);
+    for(const delta of [{name:'Сингл №1'},{uid:'unknown'},{number:3},{active:false},{uid:active.uid}]) {
+      roster=four.map((c,i)=>i===1 ? {...c,...delta} : c);
+      await assert.rejects(club.observedDay(date),/UNAVAILABLE/);
+    }
+    roster=four.slice(0,3);
+    await assert.rejects(club.changes(),/UNAVAILABLE/);
+    for(const raw of [uid,active.uid,...otherCourts]) assert(!readFileSync(options.file).includes(raw));
+  } finally { registry.close(); }
+}
+
+async function sixCourtCatalogueReader() {
+  const extra=['second','third','fourth','fifth','sixth'];
+  const roster=[active,...extra.map((uid,i)=>({uid,name:'Корт №'+(i+2),number:i+2,active:true}))];
+  let calls=0;
+  const club=LundaClub.courtOneReader(settings.apiKey,settings.courtUid,async()=>{},async (target,init)=>{
+    assert(init && allowsLundaRead(target,init)); calls++;
+    const path=new URL(String(target)).pathname;
+    if(path==='/v1/courts') return Response.json({result:roster});
+    assert.equal(path,'/v1/bookings/changes');
+    return Response.json({result:{items:[],hasNext:false,nextCursor:v1}});
+  },extra);
+  const page=await club.changes();
+  assert.equal(page.bookings.length,0);
+  assert.equal(calls,2);
+  assert.throws(()=>LundaClub.courtOneReader(settings.apiKey,settings.courtUid,async()=>{},async()=>new Response('{}'),['second','third','fourth','fifth']));
+}
+
 async function run(){
   Date.now=()=>clock;
   await listDetailLag();
+  await expandedCatalogue();
+  await sixCourtCatalogueReader();
   outsideVersions();
   prepareCourtOneReview(settings);
   assert.throws(()=>openCourtOneReview({...settings,courtUid:'wrong'},sources),/BINDING/);
@@ -174,9 +270,12 @@ async function run(){
     assert.equal(day().pendingDays,13);
     assert(day().current);
     assert.equal(day().dispatch,'DISABLED');
+    assert(day().intervals.filter(e=>e.source!=='LUNDA').every(e=>!e.vivaBreak));
+    assert(!JSON.stringify(day()).includes('PadlHub '));
     assert.deepEqual(day().closures,[{courtId,startMinute:1200,durationMinutes:60}]);
     assert.deepEqual(day().intervals.map(e=>e.source).sort(),['CUP','LUNDA','VIVA']);
     assert.deepEqual(remote().preview,[{target:'VIVA',action:'BLOCK'}]);
+    assert.deepEqual(remote().vivaBreak,{state:'PREVIEW',method:'POST',path:'/api/v1/breaks/batch'});
     assert.deepEqual(day().intervals.find(e=>e.source==='VIVA')!.preview,[{target:'LUNDA',action:'BLOCK'}]);
     for(let i=0;i<32;i++){clock+=10000;await reader.poll();}
     assert.deepEqual([...datesRead].sort(),days);
@@ -187,6 +286,7 @@ async function run(){
     assert.equal(cursor,v1);
     assert.equal(remote().startMinute,840);
     assert.deepEqual(remote().preview,[{target:'VIVA',action:'MOVE'}]);
+    assert.deepEqual(remote().vivaBreak,{state:'NEEDS_BINDING',method:'PUT',path:'/api/v1/breaks/batch'});
     await restart();
     // An obsolete full-day snapshot must not overwrite the committed move.
     version=summary=v1;begin=date+'T12:00:00';
@@ -195,6 +295,7 @@ async function run(){
     assert(!day().current);
     assert.equal(remote().startMinute,840);
     assert.deepEqual(remote().preview,[]);
+    assert.equal(remote().vivaBreak,undefined);
     version=summary=v2;begin=date+'T14:00:00';
     next=v3;failure='missing';await restart();
     await assert.rejects(reader.poll());
@@ -210,6 +311,7 @@ async function run(){
     await restart();await reader.poll();
     assert.equal(remote().status,'CANCELLED');
     assert.deepEqual(remote().preview,[{target:'VIVA',action:'REMOVE'}]);
+    assert.deepEqual(remote().vivaBreak,{state:'NEEDS_BINDING',method:'DELETE',path:'/api/v1/breaks/{id}'});
     failure='';cancelled=false;
     const move=async (time:string,second:number)=>{
       begin=time;
@@ -219,6 +321,7 @@ async function run(){
     await move(date+'T16:00:00',4);
     assert.equal(remote().status,'CONFLICT');
     assert.deepEqual(remote().preview,[]);
+    assert.equal(remote().vivaBreak,undefined);
     const later=days[2];
     await move(later+'T12:00:00',5);
     assert.equal(remote(),undefined);
@@ -235,6 +338,7 @@ async function run(){
     await move(date+'T11:00:00',7);
     assert.equal(remote().status,'CONFLICT');
     assert.deepEqual(remote().preview,[]);
+    assert.equal(remote().vivaBreak,undefined);
     await move(date+'T12:00:00',8);
     assert.equal(remote().status,'SIMULATED');
     assert.equal(remote().preview[0].target,'VIVA');

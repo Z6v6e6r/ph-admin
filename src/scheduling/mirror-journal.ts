@@ -1,0 +1,135 @@
+import { closeSync, fsyncSync, lstatSync, openSync, realpathSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { dirname, isAbsolute } from 'node:path';
+import { cursorValue } from './simulation/observed';
+import type { MirrorSlot } from './viva-break-command';
+
+export type Link = {
+  source:'LUNDA'|'VIVA'; key:string; origin:string; revision:number;
+  slot?:MirrorSlot; previous?:MirrorSlot; remote?:string; proof?:string;
+  version?:string; listed?:string; attempt:string;
+};
+type Phase='SENT'|'ACK'|'SYNCED'|'OBSERVED';
+type Row={seq:number; phase:Phase; data:string;source:string;identity:string;attempt:string};
+function decode(row:Row):Link {
+  const link:Link=JSON.parse(row.data);
+  check(link && link.source===row.source && link.attempt===row.attempt && link.key===row.identity &&
+    /^[a-f0-9]{64}$/.test(link.key) && Number.isSafeInteger(link.revision) && link.revision>0 &&
+    (link.slot || link.previous) && ['SENT','ACK','SYNCED','OBSERVED'].includes(row.phase));
+  if (row.phase!=='SENT' || link.previous) check(link.remote &&
+    (link.source==='LUNDA' || (link.proof && /^[a-f0-9]{64}$/.test(link.proof))));
+  return link;
+}
+type Database={
+  close():void; exec(sql:string):void;
+  prepare(sql:string):{
+    get(...values:(number|string)[]):Row|undefined;
+    all():Row[]; run(...values:(number|string)[]):unknown;
+  };
+};
+function check(ok:unknown):asserts ok { if (!ok) throw Error('MIRROR_JOURNAL'); }
+function parent(file:string) {
+  const dir=dirname(file), stat=lstatSync(dir);
+  check(isAbsolute(file) && realpathSync(dir)===dir && stat.isDirectory() &&
+    stat.uid===process.getuid?.() && !(stat.mode&0o077));
+  return dir;
+}
+function connect(file:string):Database {
+  parent(file);
+  const stat=lstatSync(file);
+  check(stat.isFile() && stat.nlink===1 && stat.uid===process.getuid?.() && (stat.mode&0o777)===0o600);
+  const db:Database=new (require('node:sqlite').DatabaseSync)(file);
+  try {
+    db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;');
+    return db;
+  } catch (e) {db.close();throw e;}
+}
+
+// Explicit, offline, single-owner provisioning. A missing journal must never mean
+// "no existing mirrors" to a running worker.
+export function prepareMirrorJournal(file:string,binding:string) {
+  check(/^[a-f0-9]{64}$/.test(binding));
+  const dir=parent(file);
+  closeSync(openSync(file,'wx',0o600));
+  const db=connect(file);
+  try {
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE owner(binding TEXT PRIMARY KEY) STRICT;
+      CREATE TABLE transitions(seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, attempt TEXT NOT NULL,
+        source TEXT NOT NULL CHECK(source IN ('VIVA','LUNDA')), identity TEXT NOT NULL CHECK(length(identity)=64),
+        phase TEXT NOT NULL CHECK(phase IN ('SENT','ACK','SYNCED','OBSERVED')), data TEXT NOT NULL CHECK(json_valid(data) AND
+          json_extract(data,'$.attempt') IS attempt AND json_extract(data,'$.source') IS source AND
+          json_extract(data,'$.key') IS identity),
+        UNIQUE(attempt,phase)) STRICT;
+      CREATE INDEX latest_link ON transitions(source,identity,seq);
+      PRAGMA application_id=1515408693; PRAGMA user_version=1;`);
+    db.prepare('INSERT INTO owner VALUES(?)').run(binding);
+    db.exec('COMMIT');
+  } finally {db.close();}
+  const fd=openSync(dir,'r');
+  try {fsyncSync(fd);} finally {closeSync(fd);}
+}
+
+export function openMirrorJournal(file:string,binding:string) {
+  const db=connect(file), original=lstatSync(file,{bigint:true});
+  const guard=()=>{
+    const stat=lstatSync(file,{bigint:true});
+    check(stat.ino===original.ino && stat.dev===original.dev && stat.nlink===1n &&
+      (stat.mode&0o777n)===0o600n && db.prepare('SELECT 1 FROM owner WHERE binding=?').get(binding));
+  };
+  try {
+    guard();
+    check(db.prepare('SELECT 1 FROM pragma_application_id WHERE application_id=1515408693').get() &&
+      db.prepare('SELECT 1 FROM pragma_user_version WHERE user_version=1').get() &&
+      db.prepare("SELECT 1 FROM pragma_quick_check WHERE quick_check='ok'").get());
+  } catch (e) {db.close();throw e;}
+  const last=()=>db.prepare('SELECT * FROM transitions ORDER BY seq DESC LIMIT 1').get();
+  const transaction=<T>(fn:()=>T)=>{
+    guard();
+    db.exec('BEGIN IMMEDIATE');
+    try {const value=fn();db.exec('COMMIT');return value;}
+    catch (e) {db.exec('ROLLBACK');throw e;}
+  };
+  return {
+    close:()=>db.close(),
+    snapshot:()=>transaction(()=>{
+      const tail=last();
+      const links:Link[]=db.prepare(`SELECT * FROM transitions WHERE seq IN
+        (SELECT max(seq) FROM transitions WHERE phase IN ('SYNCED','OBSERVED') GROUP BY source,identity)`).all()
+        .map(decode);
+      return {seq:tail?.seq ?? 0,links,
+        pending:tail && tail.phase!=='SYNCED' && tail.phase!=='OBSERVED' ? {phase:tail.phase,link:decode(tail)} : undefined};
+    }),
+    append:(seq:number,phase:Phase,link:Link)=>transaction(()=>{
+      const tail=last();
+      check((tail?.seq ?? 0)===seq);
+      if (phase==='SENT' || phase==='OBSERVED') {
+        check(!tail || tail.phase==='SYNCED' || tail.phase==='OBSERVED');
+        if (phase==='OBSERVED') {
+          const prior=db.prepare(`SELECT * FROM transitions WHERE source=? AND identity=?
+            AND phase IN ('SYNCED','OBSERVED') ORDER BY seq DESC LIMIT 1`).get(link.source,link.key);
+          check(prior && link.source==='LUNDA');
+          const saved=decode(prior);
+          check(cursorValue(link.version)>=cursorValue(saved.version) &&
+            cursorValue(link.listed)>=cursorValue(saved.listed) &&
+            cursorValue(link.listed)>=cursorValue(link.version));
+          const {version,listed,attempt}=link;
+          check(isDeepStrictEqual({...saved,version,listed,attempt},JSON.parse(JSON.stringify(link))));
+        }
+      } else {
+        check(tail && tail.phase===(phase==='ACK'?'SENT':'ACK'));
+        const before=decode(tail);
+        const after:Link=JSON.parse(JSON.stringify(link));
+        check(after.remote && (after.source==='LUNDA' || after.proof));
+        if (phase==='ACK' && !before.previous) {
+          before.remote=after.remote;
+          if (after.proof) before.proof=after.proof;
+        }
+        check(isDeepStrictEqual(before,after));
+      }
+      db.prepare('INSERT INTO transitions(at,attempt,source,identity,phase,data) VALUES(?,?,?,?,?,?)')
+        .run(Date.now(),link.attempt,link.source,link.key,phase,JSON.stringify(link));
+      return seq+1;
+    })
+  };
+}
