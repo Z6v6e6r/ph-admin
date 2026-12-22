@@ -1,3 +1,4 @@
+import { openCourtOneReview } from './simulation/court-one-review';
 import { SimulationMonitor } from './simulation/monitor';
 import { parseSimulationCommand, SimulationRegistry } from './simulation/registry';
 import {
@@ -243,6 +244,20 @@ export class SchedulingService implements OnModuleDestroy {
   }
 
   private simulation?: SimulationMonitor;
+  private courtOne?: ReturnType<typeof openCourtOneReview>;
+
+  // Explicit server-side opt-in for the isolated process. Never mounted on an HTTP route.
+  enableCourtOneReview(settings: Parameters<typeof openCourtOneReview>[0], transport: typeof fetch) {
+    if (this.courtOne || this.stopping || this.desk || this.simulation || this.clubs.size ||
+        !this.vivaPilot || this.vivaPrimary || this.vivaPublic || !this.viva || !this.store.governLunda)
+      throw Error('COURT_ONE_MODE');
+    this.courtOne=openCourtOneReview(settings, {
+      viva:this.viva, transport,
+      store:{listByDay:this.store.listByDay.bind(this.store), governLunda:this.store.governLunda.bind(this.store)}
+    });
+    this.courtOne.start();
+    return this.courtOne.report;
+  }
 
   // Explicit opt-in only from the isolated review launcher, never from SchedulingModule.
   enableSimulation(file:string) {
@@ -298,7 +313,7 @@ export class SchedulingService implements OnModuleDestroy {
   private stopping = false;
 
   enableReviewDesk(file: string) {
-    if (this.desk || !this.vivaPilot || this.vivaPrimary || this.vivaPublic || this.clubs.size || !this.viva)
+    if (this.courtOne || this.desk || !this.vivaPilot || this.vivaPrimary || this.vivaPublic || this.clubs.size || !this.viva)
       throw Error('SCHEDULE_DESK_MODE');
     this.startDesk(file,false);
   }
@@ -405,6 +420,7 @@ export class SchedulingService implements OnModuleDestroy {
     clearInterval(this.timer);
     this.stopping = true;
     clearInterval(this.deskTimer);
+    await this.courtOne?.close();
     await this.simulation?.close();
     await this.pendingReview;
     this.desk?.close();

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { checkLundaQuery } from './lunda-import';
+import { checkLundaQuery, inspectLundaWindow } from './lunda-import';
 import { createLundaSync, type LundaSyncConfig } from './lunda-sync';
 import { createLundaTransport } from './lunda-transport';
 
@@ -68,4 +68,26 @@ export function createLundaCustomerFeed(config: Feed & Partner & {
   const read = createLundaPartnerRead({ station, account, apiKey, govern, defer, stillCurrent:feed.stillCurrent });
   const ports = createLundaTransport({ ...receiver, tenant, station, account });
   return createLundaSync({ ...feed, tenant, station, account, ...ports, read });
+}
+
+// Explicit preflight only. Quota and authorization are shared with the actual import.
+export async function previewLundaCustomers(
+  config: Partner & Omit<Parameters<typeof inspectLundaWindow>[0], 'read'>,
+  window: { dateFrom: string; dateTo: string },
+  transport: typeof fetch = fetch
+) {
+  const signal = AbortSignal.timeout(60000);
+  const read = createLundaPartnerRead(config, transport);
+  const unavailable = new Promise<never>((_, reject) => {
+    signal.addEventListener('abort', () => reject(failure()), { once:true });
+  });
+  const result = inspectLundaWindow({
+    ...config, stillCurrent: async () => !signal.aborted && await config.stillCurrent() === true && !signal.aborted,
+    read: (path, query, parent) => read(path, query, AbortSignal.any([signal, parent]))
+  }, window.dateFrom, window.dateTo);
+  try { return await Promise.race([result, unavailable]); }
+  catch (error) {
+    if (error instanceof Error && error.message === 'LUNDA_PAGE_REVIEW') throw Error('LUNDA_PAGE_REVIEW');
+    throw failure();
+  }
 }

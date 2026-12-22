@@ -4,6 +4,7 @@ import { reportRecheck, RecheckReason } from '../recheck-diagnostics';
 import { scheduleFailure, VivaClosureReadError, ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule';
 import type { ScheduleOccurrence } from '../scheduling.types';
 import { SimulationRegistry, simulationDate } from './registry';
+import { operationalDay } from './observed';
 
 // A single reader serializes change pages with the full-day reconciliation.
 // Neither mode installs an outbound booking transport.
@@ -51,7 +52,7 @@ export class SimulationMonitor {
     }
     if (this.stopped || this.running || Date.now()<this.next) return;
     const now=Date.now();
-    const day=(offset:number)=>new Date(now+10800000+offset*86400000).toISOString().slice(0,10);
+    const day=(offset:number)=>operationalDay(now,offset);
     // Keep at least every other turn for normal coverage, even under failures.
     const retry=this.recoveryTurn && this.registry.dueRecovery(day(0));
     this.recoveryTurn=!retry;
@@ -64,7 +65,7 @@ export class SimulationMonitor {
     if (offset===4) {
       // Keep rechecking every tracked future date, even after the operator closes the UI.
       const dates=[...new Set([...Array.from({length:10},(_,i)=>day(i+4)),
-        ...this.registry.trackedDates(day(4))])];
+        ...this.registry.trackedDates(day(4)).filter(d=>d<day(this.registry.horizon))])];
       date=dates[this.future++%dates.length];
     }
     await this.refresh(date);
@@ -90,8 +91,9 @@ export class SimulationMonitor {
 
   async refresh(date:string) {
     simulationDate(date);
-    const distance=Date.parse(date+'T00:00:00+03:00')-Date.now();
-    if (distance< -86400000 || distance>=183*86400000) throw new ConflictException({code:'SIMULATION_DATE'});
+    const now=Date.now();
+    if (date<operationalDay(now) || date>=operationalDay(now,this.registry.horizon))
+      throw new ConflictException({code:'SIMULATION_DATE'});
     if (this.stopped || Date.now()<this.next) throw new ConflictException({code:'SIMULATION_RETRY'});
     if (this.running) {
       if (this.reading===date) return this.running;

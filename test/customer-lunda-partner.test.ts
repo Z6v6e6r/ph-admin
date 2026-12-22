@@ -2,7 +2,7 @@ import assert = require('node:assert/strict');
 import { createLundaPageReader } from '../src/customers/lunda-import';
 import { randomUUID, generateKeyPairSync, generateKeySync } from 'node:crypto';
 import { test } from 'node:test';
-import { createLundaPartnerRead } from '../src/customers/lunda-partner';
+import { createLundaPartnerRead, previewLundaCustomers } from '../src/customers/lunda-partner';
 
 const config = () => ({ apiKey:randomUUID(), station:randomUUID(), account:randomUUID(),
   stillCurrent:async () => true, govern:async () => {}, defer:async () => {} });
@@ -90,4 +90,43 @@ test('list and changes load the detail and drop guest contacts before signing', 
     assert.doesNotMatch(result.payload.toString(),/demo-|customer|phone/);
     assert.equal(JSON.parse(result.payload.toString()).orders[0].guest,null);
   }
+});
+
+test('customer preflight compares both scans without signing, writing, or disclosing orders', async () => {
+  let allowed = true, scans = 0, requests = 0, fault = '';
+  const c = { ...config(), tenant:randomUUID(), courts:new Map([['court',randomUUID()]]),
+    pseudonymKey:generateKeySync('hmac',{length:256}), stillCurrent:async()=>allowed };
+  const window={dateFrom:'2030-12-24T00:00',dateTo:'2031-01-07T00:00'};
+  const row={uid:'external-order',status:'PAID',updatedAt:'2030-12-24T12:00:00Z',placeholder:false};
+  const transport:typeof fetch = async (target,init)=>{
+    requests++;
+    assert.equal(init?.method,'GET');
+    const url=new URL(String(target));
+    const reply = (result:unknown)=>Response.json({result});
+    if (url.pathname==='/v1/bookings/load') {
+      if(fault==='revoked')allowed=false;
+      return reply({...row,payedSum:600,customer:{name:'hidden'},
+        slots:[{courtUid:'court',begin:'2030-12-31T23:30',duration:fault==='moved'&&scans===2?90:60}]});
+    }
+    assert.equal(url.pathname,'/v1/bookings');
+    if(url.searchParams.get('offset')==='0'){
+      scans++;
+      return reply({items:[{...row,payedSum:fault==='amount'?80:600}],hasNext:true});
+    }
+    assert.equal(url.searchParams.get('offset'),'1');
+    return reply({items:fault==='duplicate'?[row]:fault==='empty'?[]:[
+      {...row,uid:'block',placeholder:true,status:'NOT_PAID'}],hasNext:false});
+  };
+  const preview=()=>previewLundaCustomers(c,window,transport);
+  assert.deepEqual(await preview(),{orders:1,slots:1,cancelled:0,placeholders:1,unknownAmounts:1});
+  assert.equal(requests,6);
+  await assert.rejects(previewLundaCustomers(c,{...window,dateTo:'2031-01-08T00:00'},transport),/PAGE_REVIEW/);
+  assert.equal(requests,6);
+  for(fault of ['moved','amount','duplicate','empty','revoked']){
+    scans=0;
+    await assert.rejects(preview(),/LUNDA_PAGE_REVIEW/);
+  }
+  const before = requests;
+  await assert.rejects(preview(),/LUNDA_READ_UNAVAILABLE/);
+  assert.equal(requests,before);
 });

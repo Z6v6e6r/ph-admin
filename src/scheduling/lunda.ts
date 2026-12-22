@@ -144,6 +144,21 @@ async function boundedJson(response: Response, maxBytes: number) {
 // One client per club. Never forward provider payloads, errors, or identifiers to the browser.
 export class LundaClub {
   private readonly binding: string;
+  private singleCourtPilot = false;
+
+  // Separate, narrow capability for the standalone reader. Never pass a one-court
+  // map to the six-court desk or expose resolve()/job() to this caller.
+  static courtOneReader(key: string, uid: string, govern: Governor, transport: typeof fetch) {
+    ensure(typeof key === 'string' && /^[!-~]{1,2048}$/.test(key) && identifier(uid) &&
+      typeof govern === 'function' && typeof transport === 'function');
+    const club = new LundaClub('observe', key, new Map([['court-1', uid]]), 'Zavidovo', govern, transport);
+    club.singleCourtPilot = true;
+    return Object.freeze({
+      observationBinding: club.observationBinding,
+      changes: (cursor?: string) => club.changes(cursor),
+      observedDay: (date: string) => club.observedDay(date)
+    });
+  }
   private next = 0;
   private pauseUntil = 0;
   private failures = 0;
@@ -207,6 +222,10 @@ export class LundaClub {
       ensure(list.every(c => identifier(c?.uid) && typeof c.active === 'boolean'));
       ensure(new Set(list.map(c => c.uid)).size === list.length);
       ensure(list.filter(c => c.active).length === this.courts.size);
+      if (this.singleCourtPilot) {
+        const one = list.find(c => c.active);
+        ensure(one?.number === 1 && one.name === 'Корт №1' && one.uid === this.courts.get('court-1'));
+      }
     }
     for (const uid of this.courts.values()) ensure(list.some(c => c?.uid === uid && c.active === true));
   }
@@ -237,6 +256,16 @@ export class LundaClub {
       ensure(offset === 0 || page.items.length > 0);
       for (const row of page.items) {
         ensure(identifier(row?.uid) && Date.now() < deadline);
+        if (cancelled) {
+          // A stale summary (including yesterday's slot or a cancellation) must not
+          // conceal a later move. Resolve every listed booking before trusting the day.
+          ensure(!listed.has(row.uid));
+          listed.add(row.uid);
+          const detail = await this.observedDetail(row);
+          if (detail.cancelled) cancelled.push(detail);
+          else found.set(detail.uid, detail);
+          continue;
+        }
         if (row.status === 'CANCELLED' || listed.has(row.uid)) this.details.delete(row.uid);
         ensure(!listed.has(row.uid));
         listed.add(row.uid);
@@ -247,7 +276,6 @@ export class LundaClub {
         }
         if (joint) ensure(['NOT_PAID','PAID','DEPOSIT','OVERPAYMENT','CANCELLED'].includes(row.status));
         if (row.status === 'CANCELLED') {
-          if (cancelled) cancelled.push(reservation(row));
           continue;
         }
         // A previous-day summary may be stale after a move. Lyubertsy must check the detail.
@@ -259,14 +287,6 @@ export class LundaClub {
         const cached = joint?.fresh ? undefined : this.details.get(row.uid);
         const item = cached && cached.revision === row.updatedAt && cached.until > Date.now()
           ? cached.item : await this.load('uid=' + row.uid);
-        // The observation feed needs the latest detail, including a cancellation after listing.
-        if (cancelled && joint?.fresh && this.mode === 'observe' && this.station === 'Zavidovo') {
-          this.details.delete(row.uid);
-          ensure(item && item.uid === row.uid);
-          if (item.cancelled) cancelled.push(item);
-          else found.set(item.uid, item);
-          continue;
-        }
         // A list revision is not proof of the revision returned by load, even on a cache hit.
         if (!item || item.uid !== row.uid || item.status !== row.status ||
             (row.placeholder !== undefined && item.placeholder !== row.placeholder) ||
@@ -297,13 +317,38 @@ export class LundaClub {
 
   // Key rotation or a different mapping requires a fresh, explicitly prepared registry.
   get observationBinding() {
+    if (this.singleCourtPilot) return createHmac('sha256', this.binding).update('court-1/read/14').digest('hex');
     ensure(this.station==='Zavidovo' && this.mode==='observe' && this.courts.size===6);
     return this.binding;
+  }
+
+  private async observedDetail(row: any): Promise<Reservation> {
+    ensure(identifier(row?.uid));
+    const current = await this.load('uid=' + row.uid);
+    if (!current && row.status === 'CANCELLED') {
+      cursorValue(row.updatedAt);
+      return reservation(row);
+    }
+    ensure(current && current.uid === row.uid);
+    if (this.singleCourtPilot || (row.updatedAt !== undefined && current.updatedAt !== undefined)) {
+      const version = cursorValue(current.updatedAt);
+      const listed = cursorValue(row.updatedAt);
+      ensure(version >= listed);
+      if (version === listed) {
+        ensure(current.status === row.status &&
+          (row.placeholder === undefined || row.placeholder === current.placeholder) &&
+          (row.externalId === undefined || (row.externalId ?? undefined) === current.externalId) &&
+          (row.payedSum === undefined || row.payedSum === current.payedSum) &&
+          (current.cancelled || sameInterval(row, current.slots)));
+      }
+    }
+    return current;
   }
 
   private observed(item:Reservation):ObservedBooking {
     const key=createHmac('sha256',this.observationBinding).update(item.uid).digest('hex');
     ensure(item.slots.length<=100);
+    if (this.singleCourtPilot && !item.cancelled) ensure(typeof item.placeholder === 'boolean');
     const slots=item.slots.flatMap(s=>{
       const courtId=[...this.courts].find(([,uid])=>uid===s.courtUid)?.[0];
       ensure(courtId);
@@ -318,7 +363,8 @@ export class LundaClub {
         startMinute:0,durationMinutes:s.duration-durationMinutes,technical}];
     });
     slots.sort((a,b)=>a.date.localeCompare(b.date)||a.courtId.localeCompare(b.courtId)||a.startMinute-b.startMinute);
-    return {key,cancelled:item.cancelled,slots};
+    return {key,cancelled:item.cancelled,slots,
+      ...(item.updatedAt !== undefined ? {updatedAt:item.updatedAt} : {})};
   }
 
   async observedDay(date:string) {
@@ -346,22 +392,24 @@ export class LundaClub {
       ensure(!page.hasNext || page.items.length);
     } catch { throw new ChangeReadError('CURSOR'); }
     const bookings:ObservedBooking[]=[];
-    const ids=new Set<string>();
-    const deadline=Date.now()+22000;
+    const rows = new Map<string, any>();
     for (const row of page.items) {
-      ensure(identifier(row?.uid) && Date.now()<deadline);
-      if (ids.has(row.uid)) continue;
-      ids.add(row.uid);
+      ensure(identifier(row?.uid));
       try {
-        const current=await this.load('uid='+row.uid);
-        if (!current && row.status==='CANCELLED' && typeof row.updatedAt==='string' &&
-            cursorValue(row.updatedAt)<=cursorValue(page.nextCursor) &&
-            (!cursor || cursorValue(row.updatedAt)>=cursorValue(cursor))) {
-          bookings.push(this.observed(reservation(row)));
-          continue;
+        const version = cursorValue(row.updatedAt);
+        ensure(version <= cursorValue(page.nextCursor) && (!cursor || version >= cursorValue(cursor)));
+        const prior = rows.get(row.uid);
+        if (prior && cursorValue(prior.updatedAt) === version) {
+          ensure(prior.status === row.status && prior.placeholder === row.placeholder);
         }
-        ensure(current && current.uid===row.uid);
-        bookings.push(this.observed(current));
+        if (!prior || cursorValue(prior.updatedAt) < version) rows.set(row.uid, row);
+      } catch { throw new ChangeReadError('CURSOR'); }
+    }
+    const deadline=Date.now()+22000;
+    for (const row of rows.values()) {
+      ensure(Date.now()<deadline);
+      try {
+        bookings.push(this.observed(await this.observedDetail(row)));
       } catch (error) {
         if (error instanceof LundaTransportError || (error instanceof LundaError && error.status)) throw error;
         throw new ChangeReadError('DETAIL');
