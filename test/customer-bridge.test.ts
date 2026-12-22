@@ -146,6 +146,22 @@ async function main() {
       for (const action of restrictedActions) assert.equal(canRun(during,grant.userId,action),false,action);
       const pinnedRead = bindCustomerBridge(during,async()=>undefined);
       assert.equal(await pinnedRead.permits(readCard),true);
+      const strict = { ...shift, requiredRole: 'SUPER_ADMIN' as const };
+      await setPilot(strict);
+      await assert.rejects(customerBridge(), /UNAVAILABLE/);
+      process.env.CUSTOMER_PILOT_RUN = readShiftPin({ ...config, ...strict });
+      const strictBridge = (await customerBridge())!;
+      assert.equal(bindCustomerBridge(strictBridge, async()=>undefined).requiredRole, 'SUPER_ADMIN');
+      assert.ok(canRun(strictBridge,grant.userId,'card'));
+      for (const action of restrictedActions) assert.equal(canRun(strictBridge,grant.userId,action),false,action);
+      for (const invalid of [shift, {...strict,from:undefined}, {...strict,mode:'SUPPORT'},
+        {...strict,requiredRole:'MANAGER'}, {...strict,staff:['other']}]) {
+        await setPilot(invalid);
+        await assert.rejects(customerBridge(), /UNAVAILABLE/);
+      }
+      await writeFile(path, JSON.stringify({ ...config, pilot:shift, requiredRole:'SUPER_ADMIN' }));
+      await assert.rejects(customerBridge(), /UNAVAILABLE/);
+      process.env.CUSTOMER_PILOT_RUN = pin();
       await setPilot({...shift,mode:'STOP'});
       assert.equal(await pinnedRead.permits(readCard),false);
       for (const change of [{mode:'SUPPORT'}, {staff:[...shift.staff,'other']}, {from:shift.from-1},

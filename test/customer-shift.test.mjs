@@ -41,6 +41,26 @@ test('shift preparation rejects unsafe rosters, preserves existing output and wr
   assert.equal(fragment.pilot.mode, 'STOP');
   assert.equal(fragment.grants, undefined);
   assert.deepEqual(fragment.pilot.staff, [roster.manager, ...roster.administrators]);
+  const { manager, administrators, ...common } = roster;
+  for (const invalid of [{ ...roster, superAdmins:[manager] }, { ...common, superAdmins:[] },
+    { ...common, superAdmins:[manager,manager] }]) {
+    writeFileSync(input, JSON.stringify(invalid));
+    const result = spawnSync(process.execPath, [cli, input, join(dir,'other.json')]);
+    assert.equal(result.status, 2);
+  }
+  const superOutput = join(dir,'super.json');
+  writeFileSync(input, JSON.stringify({ ...common, superAdmins:administrators }));
+  const superResult = spawnSync(process.execPath, [cli,input,superOutput], { encoding:'utf8' });
+  assert.equal(superResult.status, 0);
+  assert.doesNotMatch(superResult.stdout, /test-admin/);
+  assert.match(JSON.parse(superResult.stdout).pin, /^super-admin-read-v1:[0-9a-f]{64}$/);
+  const superFragment = JSON.parse(readFileSync(superOutput));
+  assert.equal(superFragment.pilot.requiredRole, 'SUPER_ADMIN');
+  assert.equal(superFragment.pilot.mode, 'STOP');
+  assert.deepEqual(superFragment.pilot.staff, administrators);
+  assert.equal(superFragment.grants, undefined);
+  assert.equal(statSync(superOutput).mode & 0o777, 0o600);
+  writeFileSync(input, JSON.stringify(roster));
   writeFileSync(output, 'preserved');
   prepare();
   assert.equal(readFileSync(output, 'utf8'), 'preserved');

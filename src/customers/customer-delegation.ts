@@ -37,6 +37,7 @@ export type Binding = {
   key: KeyObject;
   analyticsSites?: { station: string; cupStation: string }[];
   directoryOnly?: boolean;
+  requiredRole?: 'SUPER_ADMIN';
   // Independent, server-owned allowlist. No role, even '*', activates this bridge by itself.
   permits: (scope: { tenant: string; station: string; cupStation: string;
     userId: string; action: Command['action']; command: Readonly<Command> }) => Promise<boolean>;
@@ -175,13 +176,14 @@ export async function runCustomerOperation<T>(
     if (command.action === 'events' && command.filters) Object.freeze(command.filters);
     action = command.action;
     current = async () => {
-      const user = await auth.resolveCustomerStaff(request);
+      const user = await auth.resolveCustomerStaff(request, binding.requiredRole ? cupStation : undefined);
       if (!user?.id || user.id === 'anonymous') return;
       const subject = createHash('sha256').update(JSON.stringify(['cup-staff-v1', tenant, user.id])).digest('hex');
       if (!staff) staff = subject;
       if (command.action === 'networkAnalytics' && (!binding.analyticsSites?.length ||
         !binding.analyticsSites.every(s => user.stationIds.includes(s.cupStation)))) return;
       if (!user.stationIds.includes(cupStation) || !user.roleIds?.length ||
+          (binding.requiredRole && !user.roleIds.includes(binding.requiredRole)) ||
           await permits({ tenant, station, cupStation, userId: user.id, action: command.action, command }) !== true) return;
       return subject;
     };

@@ -13,8 +13,9 @@ async function roster(path) {
     const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
     if (bytesRead !== stat.size) throw Error();
     const input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0,bytesRead)));
-    if (Object.keys(input).sort().join() !== 'administrators,from,manager,run,station,tenant,until' ||
-        !Array.isArray(input.administrators)) throw Error();
+    const keys = Object.keys(input).sort().join();
+    if (keys === 'from,run,station,superAdmins,tenant,until' && Array.isArray(input.superAdmins)) return input;
+    if (keys !== 'administrators,from,manager,run,station,tenant,until' || !Array.isArray(input.administrators)) throw Error();
     return input;
   } finally { await file.close(); }
 }
@@ -22,9 +23,10 @@ async function roster(path) {
 try {
   const [input, output] = process.argv.slice(2);
   if (process.argv.length !== 4 || !isAbsolute(input) || !isAbsolute(output)) throw Error();
-  const { run, tenant, station, from, until, manager, administrators } = await roster(input);
+  const { run, tenant, station, from, until, manager, administrators, superAdmins } = await roster(input);
   const scope = { tenant, station, cupStation: 'Lyubertsy', origin: 'https://padlhub.su' };
-  const pilot = { run, station, from, until, mode: 'STOP', staff: [manager,...administrators] };
+  const pilot = { run, station, from, until, mode: 'STOP', ...(superAdmins
+    ? { requiredRole: 'SUPER_ADMIN', staff: superAdmins } : { staff: [manager,...administrators] }) };
   const pin = readShiftPin({ ...scope, ...pilot });
   if (until <= Date.now()) throw Error();
   // Never overwrite an existing operator file or print staff identities.

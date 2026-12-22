@@ -412,10 +412,12 @@ export class UiController {
       : undefined;
     const customerConfig = authContext.user ? await customerBridge().catch(() => undefined) : undefined;
     const customerStaff = customerConfig
-      ? await this.authService.resolveCustomerStaff(request).catch(() => undefined)
+      ? await this.authService.resolveCustomerStaff(request,
+        customerConfig.pilot?.requiredRole ? customerConfig.cupStation : undefined).catch(() => undefined)
       : undefined;
     // Loading current roles can outlive a pilot or a configuration change.
     const customerStation = customerConfig && customerStaff?.roleIds?.length &&
+      (!customerConfig.pilot?.requiredRole || customerStaff.roleIds.includes(customerConfig.pilot.requiredRole)) &&
       customerStaff.id === authContext.user?.id && customerStaff.stationIds.includes(customerConfig.cupStation) &&
       isDeepStrictEqual(customerConfig, await customerBridge().catch(() => undefined)) &&
       canRun(customerConfig, customerStaff.id, 'search') ? customerConfig.cupStation : undefined;
