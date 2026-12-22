@@ -608,8 +608,24 @@ export class LundaClub {
       try {
         if (!job.target) {
           const reply = await this.request('bookings/cancel', { uid: before!.uid });
-          deletionAcknowledged = this.station === 'Zavidovo' && reply?.uid === before!.uid &&
-            reply.externalId === externalId && reply.placeholder === true;
+          // Only the acknowledged customer-bound variant supports physical deletion.
+          // Anonymous holds still require a CANCELLED readback. A changed or paid
+          // booking in the acknowledgement must never release the local hold.
+          if (proof === undefined && reply && Object.keys(reply).length) {
+            // Legacy servers may return {}. A populated reply must not
+            // contradict the subsequent CANCELLED readback.
+            let acknowledged: Reservation;
+            try { acknowledged = this.decode(reply); } catch { return review; }
+            if (!owned(acknowledged) || (!acknowledged.cancelled && !matches(acknowledged, job.previous)) ||
+                (reply.totalPrice !== undefined && reply.totalPrice !== 0) ||
+                (reply.slotsPriceAdjustment !== undefined && reply.slotsPriceAdjustment !== 0)) return review;
+          }
+          if (proof !== undefined) {
+            let removed: Reservation;
+            try { removed = this.decode(reply); } catch { return review; }
+            if (!owned(removed) || !matches(removed, job.previous)) return review;
+            deletionAcknowledged = true;
+          }
         }
         else if (before) await this.request('bookings/update', {
           uid: before.uid, slots: [job.target]

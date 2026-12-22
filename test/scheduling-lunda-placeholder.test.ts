@@ -26,6 +26,7 @@ async function run(){
   process.env.SCHEDULING_LUNDA_JSON=JSON.stringify({Zavidovo:settings});
   process.env.SCHEDULING_LUNDA_KEY_ZAVIDOVO='fake';
   let record:any, lag=4, fault='';
+  let changedAck:Record<string,unknown>|undefined;
   const writes:string[]=[];
   const shape=(externalId:string,slot:Slot=source)=>({externalId,uid,customer,placeholder:true,
     status:'NOT_PAID',totalPrice:0,payedSum:0,payments:[],forSplitGame:false,extraServices:[],
@@ -70,6 +71,11 @@ async function run(){
     assert.deepEqual(p,{uid});
     const old=record;
     record=undefined;
+    if(fault==='paid-legacy'){
+      record={...old,status:'CANCELLED'};
+      return json({...old,status:'PAID',payedSum:100,payments:[{}]});
+    }
+    if(changedAck)return json({...old,...changedAck});
     if(fault==='timeout')throw Error('lost');
     return json(fault==='foreign-ack'?{...old,uid:'foreign'}:old);
   };
@@ -159,6 +165,28 @@ async function run(){
     assert.notEqual(replay.state,'SYNCED');
     assert.equal(writes.length,n+1);
   }
+  fault='';
+  for(const patch of [{status:'PAID'},{payedSum:100},{payments:[{}]},{customer:null},
+    {customer:{...customer,name:'different'}},{slots:[target]},{externalId:'other'},
+    {extraServices:[{}]},{totalPrice:1},{forSplitGame:true},{slots:[]},{placeholder:false}]){
+    changedAck=patch;
+    record=originalRecord;
+    const n=writes.length;
+    assert.equal((await club.reconcile(cancel,async()=>true)).state,'REVIEW');
+    assert.equal(writes.length,n+1);
+    assert.notEqual((await club.reconcile({...cancel,lundaJob:{...cancel.lundaJob,sent:true}},
+      async()=>assert.fail('no retry'))).state,'SYNCED');
+    assert.equal(writes.length,n+1);
+  }
+  changedAck=undefined;
+  record={...originalRecord,customer:null,cancellation:null};
+  const prior=writes.length;
+  assert.notEqual((await club.reconcile(anonymous,async()=>true)).state,'SYNCED');
+  assert.equal(writes.length,prior+1);
+  fault='paid-legacy';
+  record={...originalRecord,customer:null,cancellation:null};
+  assert.equal((await club.reconcile(anonymous,async()=>true)).state,'REVIEW');
+  record=undefined;
   fault='no-ack';
   const beforeLost=writes.length;
   const create:Claim={...cancel,lundaUid:undefined,lundaJob:club.job(row)};
