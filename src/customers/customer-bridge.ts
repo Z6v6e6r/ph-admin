@@ -21,28 +21,32 @@ export interface Bridge {
   signingKey: string;
   dialogSources?: Array<{ binding: string; sourceId: string; expiresAt: number }>;
   analyticsSites?: { station: string; cupStation: string }[];
-  pilot?: { run: string; station: string; from?: number; until: number; mode: 'STOP'|'READ'|'SUPPORT'; staff: string[] };
+  pilot?: { run: string; station: string; from?: number; until: number; mode: 'STOP'|'READ'|'SUPPORT';
+    requiredRole?: 'SUPER_ADMIN'; staff: string[] };
   grants: Array<{ userId: string; actions: Grant[] }>;
 }
 
 const id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 type ReadShift = Pick<Bridge, 'tenant' | 'station' | 'cupStation' | 'origin'> &
-  Pick<NonNullable<Bridge['pilot']>, 'run' | 'from' | 'until' | 'staff'>;
+  Pick<NonNullable<Bridge['pilot']>, 'run' | 'from' | 'until' | 'staff' | 'requiredRole'>;
 
 // Independent of the mutable permissions file. STOP and individual grant revocation
 // must remain possible without changing the approved roster or the time window.
 export function readShiftPin(shift: ReadShift): string {
-  const { tenant, station, cupStation, origin, run, from, until, staff } = shift;
+  const { tenant, station, cupStation, origin, run, from, until, staff, requiredRole } = shift;
+  const superOnly = requiredRole === 'SUPER_ADMIN';
   if (![tenant,station,run].every(v => typeof v === 'string' && id.test(v)) ||
       typeof cupStation !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(cupStation) ||
       typeof origin !== 'string' || new URL(origin).origin !== origin ||
       !Number.isSafeInteger(from) || !from || from < 0 || !Number.isSafeInteger(until) ||
       until <= from || until > 8640000000000000 ||
-      !Array.isArray(staff) || staff.length < 2 || staff.length > 100 ||
+      (requiredRole !== undefined && !superOnly) ||
+      !Array.isArray(staff) || staff.length < (superOnly ? 1 : 2) || staff.length > 100 ||
       staff.some(s => typeof s !== 'string' || !s || s.trim() !== s || /[\x00-\x1f\x7f]/.test(s)) ||
       new Set(staff).size !== staff.length) throw new Error('CUSTOMER_SHIFT_INVALID');
-  return 'read-shift-v1:' + createHash('sha256').update(JSON.stringify([
+  const prefix = superOnly ? 'super-admin-read-v1:' : 'read-shift-v1:';
+  return prefix + createHash('sha256').update(JSON.stringify([
     tenant, station, cupStation, origin, run, from, until, [...staff].sort()
   ])).digest('hex');
 }
@@ -50,9 +54,9 @@ export function readShiftPin(shift: ReadShift): string {
 function pinned(config: Bridge, expected: string | undefined) {
   const pilot = config.pilot;
   if (!pilot || !expected || pilot.station !== config.station) return false;
-  if (pilot.from === undefined) return id.test(expected) && pilot.run === expected;
+  if (pilot.from === undefined) return pilot.requiredRole === undefined && id.test(expected) && pilot.run === expected;
   return (pilot.mode === 'STOP' || pilot.mode === 'READ') &&
-    readShiftPin({ ...config, ...pilot }) === expected;
+    readShiftPin({ ...config, ...pilot, requiredRole: pilot.requiredRole }) === expected;
 }
 
 export async function customerBridge(): Promise<Bridge | undefined> {
@@ -77,7 +81,7 @@ export async function customerBridge(): Promise<Bridge | undefined> {
     const expected = process.env.CUSTOMER_PILOT_RUN;
     if (expected !== undefined || pilot !== undefined) {
       if (!pilot || !pinned(config, expected) ||
-          Object.keys(pilot).some(k => !['run','station','mode','from','until','staff'].includes(k)) ||
+          Object.keys(pilot).some(k => !['run','station','mode','from','until','staff','requiredRole'].includes(k)) ||
           !['STOP','READ','SUPPORT'].includes(pilot.mode) || !Number.isSafeInteger(pilot.until) ||
           !Array.isArray(pilot.staff) || pilot.staff.length > 100 || !pilot.staff.every(s => typeof s === 'string' && s.length > 0) ||
           new Set(pilot.staff).size !== pilot.staff.length) throw new Error();
@@ -115,11 +119,13 @@ export function bindCustomerBridge(config: Bridge, audit: Binding['audit']): Bin
   return {
     tenant: config.tenant, station: config.station, cupStation: config.cupStation,
     analyticsSites: config.analyticsSites, directoryOnly: !!config.pilot,
+    requiredRole: config.pilot?.requiredRole,
     key: createPrivateKey(config.signingKey), audit,
     permits: async scope => {
       // Re-read policy on every challenge. Any change to the trusted endpoint invalidates this call.
       const current = await customerBridge();
-      if (!current || config.pilot?.run !== current.pilot?.run) return false;
+      if (!current || config.pilot?.run !== current.pilot?.run ||
+          config.pilot?.requiredRole !== current.pilot?.requiredRole) return false;
       const allowed = (action: Grant) => canRun(current, scope.userId, action);
       const cmd = scope.command;
       if (current.pilot && cmd.action === 'search' && (cmd.channel || cmd.level || cmd.activity || cmd.entitlement))

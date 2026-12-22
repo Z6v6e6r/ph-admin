@@ -378,7 +378,7 @@ export class AuthService implements OnModuleInit {
     };
   }
 
-  async resolveCustomerStaff(request: Request): Promise<RequestUser | undefined> {
+  async resolveCustomerStaff(request: Request, superAdminStation?: string): Promise<RequestUser | undefined> {
     if (!this.authEnabled || this.secret.length < 32 || !this.persistence.isConfigured?.()) return undefined;
     const resolved = await this.resolveUserFromRequest(request, {
       allowHeaderFallback: false,
@@ -391,6 +391,20 @@ export class AuthService implements OnModuleInit {
     // No configured bootstrap accounts, stale roles, or empty station intersections.
     const stored = await this.persistence.findUserById(resolved.user.id);
     if (!stored?.active || stored.id !== resolved.user.id) return undefined;
+    if (superAdminStation !== undefined) {
+      // Do not inherit a stale legacy role or a station assigned through a different role.
+      if (!Array.isArray(stored.roleIds) || !stored.roleIds.includes(Role.SUPER_ADMIN) ||
+          !this.persistence.isEnabled()) return undefined;
+      const roles = await this.loadCurrentRoles();
+      const role = roles.get(Role.SUPER_ADMIN);
+      if (!role?.permissions.includes('*') || !this.persistence.isEnabled()) return undefined;
+      const current = this.normalizeUserRecord(stored);
+      current.roleIds = current.roleIds.filter(id => id !== Role.CLIENT);
+      if (!this.toRequestUser(current, 'token', roles, true).stationIds.includes(superAdminStation)) return undefined;
+      const onlySuper = this.normalizeUserRecord({ ...stored, roles: [], roleIds: [Role.SUPER_ADMIN] });
+      const scoped = this.toRequestUser(onlySuper, 'token', roles, true);
+      return scoped.stationIds.includes(superAdminStation) ? scoped : undefined;
+    }
     const staff = this.normalizeUserRecord(stored);
     staff.roleIds = staff.roleIds.filter((role) => role !== Role.CLIENT);
     return this.toRequestUser(staff, 'token', await this.loadCurrentRoles(), true);
