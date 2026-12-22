@@ -144,7 +144,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
   async persist(
     snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
     deadline = Date.now() + 5000, paidOrder = false,
-    paymentAdmission: false | { funding: 'card' | 'deposit' | null } | 'deposit-readback' | 'legacy-zero-replacement' | 'issued-free' = false
+    paymentAdmission: false | { funding: 'card' | 'promo-card' | 'deposit' | null } | 'deposit-readback' | 'legacy-zero-replacement' | 'issued-free' = false
   ): Promise<StoredResidencyObservation> {
     const publicPayment = typeof paymentAdmission === 'object' ? paymentAdmission : false;
     const issuedFree = paymentAdmission === 'issued-free';
@@ -242,6 +242,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
         }
         if (existing && (existing.providerClientId !== observation.providerClientId
           || existing.clientRefHash !== observation.clientRefHash
+          || (observation.facts.eligible && existing.facts.purchaseAmountMinor !== observation.facts.purchaseAmountMinor)
           || existing.facts.purchasedAt !== observation.facts.purchasedAt
           || existing.facts.transactionId !== observation.facts.transactionId
           || existing.facts.windowOrigin !== observation.facts.windowOrigin
@@ -268,9 +269,15 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
           residencyFailure('ADMISSION_STOPPED');
         }
         const depositFunded = publicPayment && publicPayment.funding === 'deposit';
+        const promoCard = publicPayment && publicPayment.funding === 'promo-card';
+        const amount = observation.facts.purchaseAmountMinor;
+        if (promoCard && (!paidOrder || !observation.facts.eligible || observation.facts.paymentStatus !== 'PAID'
+          || !Number.isSafeInteger(amount) || amount <= 0 || amount >= PAID_RESIDENCY_ORDER_AMOUNT_MINOR)) {
+          residencyFailure('ADMISSION_STOPPED');
+        }
         const newPublicPayment = (!existing || depositFunded) && publicPayment && paidOrder && observation.facts.eligible
           && observation.facts.paymentStatus === 'PAID'
-          && observation.facts.purchaseAmountMinor === PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
+          && (promoCard || amount === PAID_RESIDENCY_ORDER_AMOUNT_MINOR);
         if ((zeroReplacement || !existing || observation.facts.eligible)
           && !await withinResidencyDeadline(() => issuedFree
             ? freeResidencyAdmitted(observation, true) : zeroReplacement

@@ -156,8 +156,30 @@ export function confirmedFreeResidency(t: ProviderObject, now: number): boolean 
     && BigInt(issued.exactNs) >= BigInt(providerPaymentInstant(t.createDate).exactNs);
 }
 
+/** The payment channel is not Viva's evidence of the funding instrument. */
+export function hasConfirmedResidencyCard(transaction: Record<string, unknown>, amount = PAID_RESIDENCY_ORDER_AMOUNT_MINOR): boolean {
+  const { paymentMethod, paymentLegs, cardPaymentInfo, deposit, organization } = transaction;
+  if ((paymentMethod !== 'SMS' && paymentMethod !== 'WIDGET')
+    || (deposit != null && deposit !== 0) || !Array.isArray(paymentLegs) || paymentLegs.length !== 1
+    || !cardPaymentInfo || typeof cardPaymentInfo !== 'object' || Array.isArray(cardPaymentInfo)
+    || (organization != null && (typeof organization !== 'object' || Array.isArray(organization)))) return false;
+  const [leg] = paymentLegs;
+  if (!leg || typeof leg !== 'object' || Array.isArray(leg)) return false;
+  const card = cardPaymentInfo as Record<string, unknown>;
+  const organizationCurrency = (organization as Record<string, unknown> | null | undefined)?.currency;
+  return leg.source === 'CARD_ONLINE' && leg.amountKopecks === amount && card.status === 'CONFIRMED'
+    && (leg.type === undefined || leg.type === 'CARD')
+    && (leg.status === undefined || leg.status === 'PAID')
+    && (leg.amount === undefined || leg.amount === amount)
+    && (leg.currency == null || leg.currency === 'RUB')
+    && (card.amountKopecks == null || card.amountKopecks === amount)
+    && (card.currency == null || card.currency === 'RUB')
+    && (organizationCurrency == null || organizationCurrency === 'RUB')
+    && card.declineReason == null && card.declineOutcome == null && card.declineMessage == null;
+}
+
 /** Admission for the exact paid public offer, including Viva deposit settlement. */
-export function validateResidencyPublicPayment(transaction: ProviderObject, now: number) {
+export function validateResidencyPublicPayment(transaction: ProviderObject, now: number, promoAmount?: number) {
   const status = exactProviderId([transaction.status, transaction.state, transaction.paymentStatus]);
   if (!Array.isArray(transaction.products)) residencyFailure('PAYMENT_LINES');
   const lines = transaction.products.map(providerObject);
@@ -170,7 +192,13 @@ export function validateResidencyPublicPayment(transaction: ProviderObject, now:
   const [line] = lines;
   if (lines.length !== 1 || line.type !== 'SUBSCRIPTION' || line.count !== 1) residencyFailure('PAYMENT_LINES');
   exactProviderId([line.id, line.uuid, line.productId, line.product?.id, transaction.productId], RESIDENCY_PRODUCT_ID);
-  if (!depositFunded && (transaction.toPay !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+  if (promoAmount !== undefined && (!Number.isSafeInteger(promoAmount) || promoAmount <= 0
+    || promoAmount >= PAID_RESIDENCY_ORDER_AMOUNT_MINOR || transaction.sum !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+    || transaction.paymentMethod !== 'WIDGET' || transaction.transactionFormat !== 'SUBSCRIPTION'
+    || transaction.deposit !== 0 || transaction.possibleDoublePayment !== false || transaction.promoUsageOverLimit !== false
+    || transaction.processingStatus != null || !Array.isArray(transaction.transactionRefunds) || transaction.transactionRefunds.length
+    || !hasConfirmedResidencyCard(transaction, promoAmount))) residencyFailure('PAYMENT_AMOUNTS');
+  if (!depositFunded && (transaction.toPay !== (promoAmount ?? PAID_RESIDENCY_ORDER_AMOUNT_MINOR)
     || !Number.isSafeInteger(line.cost) || !Number.isSafeInteger(line.discount)
     || line.discount < 0 || line.cost - line.discount !== transaction.toPay
     || transaction.sum !== line.cost || transaction.discount !== line.discount
