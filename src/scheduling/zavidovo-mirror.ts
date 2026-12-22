@@ -23,7 +23,7 @@ type Dependencies={
 type Observation=Pick<Link,'source'|'key'|'slot'|'version'|'listed'>;
 type State='CURRENT'|'SYNCED'|'CONFLICT'|'REVIEW'|'UNKNOWN'|'UNAVAILABLE'|'BUSY';
 const same=(a:Interval,b:Interval)=>a.courtId===b.courtId && a.startMinute===b.startMinute && a.durationMinutes===b.durationMinutes;
-const mapped=(s:Interval)=>/^court-[1-4]$/.test(s.courtId);
+const mapped=(s:Interval)=>/^court-[1-6]$/.test(s.courtId);
 const slot=(s:Interval,date:string):MirrorSlot=>({date,courtId:s.courtId,startMinute:s.startMinute,durationMinutes:s.durationMinutes});
 function check(ok:unknown):asserts ok {if(!ok) throw Error('MIRROR_REVIEW');}
 function fresh(at:number) {const age=Date.now()-at;check(age>=0 && age<30000);}

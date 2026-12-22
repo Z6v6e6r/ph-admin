@@ -1211,6 +1211,13 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         Authorization:authorization,'X-Correlation-ID':attempt,'Idempotency-Key':attempt}
     }).catch(()=>{throw Error('VIVA_BREAK_UNKNOWN');});
     if (method==='DELETE' && expected && response.status===204) return expected;
+    // The production API answers a successful break deletion with 200 {},
+    // not 204. The caller confirms the same id by a fresh read before SYNCED.
+    if (method==='DELETE' && expected && response.status===200 &&
+        response.headers.get('content-type')?.toLowerCase().includes('application/json')) {
+      await response.body?.cancel().catch(()=>undefined);
+      return expected;
+    }
     if (response.status!==200 && !(method==='POST' && response.status===201)) {
       await response.body?.cancel().catch(()=>undefined);
       throw Object.assign(Error('VIVA_BREAK_UNKNOWN'),{status:response.status});

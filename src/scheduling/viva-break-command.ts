@@ -24,7 +24,7 @@ const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 export function eligible(slot: Slot, now: number) {
   const { date, courtId, startMinute, durationMinutes } = slot;
   const midnight = Date.parse(date+'T00:00:00+03:00');
-  return /^court-[1-4]$/.test(courtId) && Number.isFinite(midnight) && operationalDay(midnight)===date &&
+  return /^court-[1-6]$/.test(courtId) && Number.isFinite(midnight) && operationalDay(midnight)===date &&
     date>=operationalDay(now) && date<=operationalDay(now,13) && midnight+startMinute*60000>now &&
     Number.isInteger(startMinute) && startMinute%30===0 && startMinute>=660 &&
     [60,90,120].includes(durationMinutes) && startMinute+durationMinutes<=1380;

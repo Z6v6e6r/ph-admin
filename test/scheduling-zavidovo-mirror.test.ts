@@ -6,12 +6,12 @@ import { join } from 'node:path';
 import { MongoSchedulingStore,MemorySchedulingStore } from '../src/scheduling/scheduling.store';
 import { Logger } from '@nestjs/common';
 import { VivaAdminService,ZAVIDOVO_STUDIO_ID as studioId } from '../src/integrations/viva/viva-admin.service';
-import { closureSlots,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
+import { closureSlots,mirrorRoom,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
 import { openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror } from '../src/scheduling/zavidovo-mirror';
 
 const original=global.fetch,realNow=Date.now,dir=mkdtempSync(join(realpathSync(tmpdir()),'mirror-'));
 let clock=Date.parse('2030-12-22T09:00:00Z');
-const date='2030-12-24',courtId='court-1',courts=['first','second','third','fourth'];
+const date='2030-12-24',courtId='court-1',courts=['first','second','third','fourth','fifth','sixth'];
 const stamp=()=>new Date(clock).toISOString();
 const writes:string[]=[];
 const settings=(file:string)=>({mode:'ZAVIDOVO_MIRROR' as const,file:join(dir,file),apiKey:'fixture-mirror',courts});
@@ -67,7 +67,7 @@ const viva={async simulationDay(d:string){
   return {observations:exercise===undefined?[]:[{key:vivaKey,slot:exercise}],
     snapshot:{slots:exercise?[exercise]:[],closures:closureSlots(breaks,date),
       checkedAt:new Date(clock-(stale?31000:0)).toISOString(),unverifiedCourts:unavailable?[courtId]:[],
-      offers:[720,840,930].map(startMinute=>({courtId,startMinute,durationMinutes:90}))}};
+      offers:[720,840,930].flatMap(startMinute=>['court-1','court-6'].map(courtId=>({courtId,startMinute,durationMinutes:90})))}};
 }};
 const attempts=new Set<string>();
 const http:typeof fetch=async(target,init)=>{
@@ -89,7 +89,7 @@ const http:typeof fetch=async(target,init)=>{
     assert.equal(url.pathname,'/api/v1/breaks/'+appId);
     assert.equal(init.body,undefined);
     breaks=[];
-    return new Response(null,{status:204});
+    return Response.json({}, {status:200});
   }
   assert.equal(url.pathname,'/api/v1/breaks/batch');
   const batch=JSON.parse(String(init.body));
@@ -227,6 +227,15 @@ async function run(){
   assert.deepEqual(reports,[date+' CURRENT']);
   assert.equal(writes.length,start+3);
   joint.close();
+  // After the owner adds court 5 and Single, a Lunda booking on court-6 must use
+  // the six-court map and the sixth Viva room.
+  breaks=[];exercise=undefined;others=[];record=booking('14:00');
+  record.slots[0].courtUid=courts[5];
+  const sixth=create('sixth');
+  assert.equal(await sixth.syncNext(date),'SYNCED');
+  assert.equal(breaks[0].roomId,mirrorRoom('court-6'));
+  assert.equal(breaks[0].timeFrom,date+'T14:00+03:00');
+  sixth.close();
   console.log('Mirror: both directions, create/move/remove, restart, ownership, lost ack, collision, stale and redaction OK');
 }
 run().finally(()=>{global.fetch=original;Date.now=realNow;rmSync(dir,{recursive:true,force:true});})

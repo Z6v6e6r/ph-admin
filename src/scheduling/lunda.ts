@@ -157,7 +157,7 @@ export class LundaClub {
   // Separate worker. Neither configuredClubs nor the read-only review creates it.
   static zavidovoMirror(key:string, uids:readonly string[], govern:Governor, transport:typeof fetch) {
     ensure(typeof key==='string' && /^[!-~]{1,2048}$/.test(key) && Array.isArray(uids) &&
-      uids.length===4 && uids.every(identifier) && new Set(uids).size===4 &&
+      uids.length===6 && uids.every(identifier) && new Set(uids).size===6 &&
       typeof govern==='function' && typeof transport==='function');
     const club=new LundaClub('mirror',key,new Map(uids.map((uid,i)=>['court-'+(i+1),uid])),
       'Zavidovo',govern,transport);
