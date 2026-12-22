@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { phonePattern, uuid } from '../../lk-identity/player-card-protocol';
+import { tenantMatches, type PlayerScope } from './viva-player-tenant';
 
 interface Account {
   baseUrl: string;
@@ -27,7 +28,7 @@ function matches(card: Record<string, unknown>, digits: string): boolean {
   return normalized === digits;
 }
 
-// Enable only for the operator-verified, single-organization CUP account.
+// Both scopes pin the operator-verified CUP login.
 // The credential stays in VivaAdminService. Never infer ownership from search order.
 export function playerAccount(config: Account): string | undefined {
   if (
@@ -44,25 +45,31 @@ export function playerAccount(config: Account): string | undefined {
     .digest('hex');
 }
 
-function withinScope(card: Record<string, unknown>, organization: string): boolean {
-  const ids = [card.organizationId, card.organization_id];
-  if (card.organization !== undefined) ids.push(record(card.organization).id ?? null);
-  const tenants = [card.tenantKey, card.tenant_key, card.widgetId];
-  return (
-    ids.every((id) => id === undefined || id === organization) &&
-    tenants.every((id) => id === undefined || id === 'iSkq6G') &&
-    card.organizations === undefined &&
-    card.organizationIds === undefined
-  );
+function withinScope(scope: PlayerScope, ...cards: Record<string, unknown>[]): boolean {
+  const ids: unknown[] = [];
+  for (const card of cards) {
+    if (!tenantMatches(card) || card.organizations !== undefined ||
+        card.organizationIds !== undefined || card.organization_ids !== undefined) return false;
+    ids.push(card.organizationId, card.organization_id);
+    if (card.organization !== undefined) {
+      const org = record(card.organization);
+      if (!tenantMatches(org)) return false;
+      ids.push(org.id ?? null);
+    }
+  }
+  const explicit = ids.filter(id => id !== undefined);
+  return new Set(explicit).size <= 1 &&
+    explicit.every(id => typeof id === 'string' &&
+      ('single' in scope ? id === scope.single : scope.shared.has(id)));
 }
 
 export async function readPlayerCard(
   token: string,
-  organization: string,
+  scope: PlayerScope,
   phone: string,
   signal: AbortSignal
 ): Promise<CardResult> {
-  if (!phonePattern.test(phone) || !organization || signal.aborted) throw Error('PLAYER_CARD_INVALID');
+  if (!phonePattern.test(phone) || !scope || signal.aborted) throw Error('PLAYER_CARD_INVALID');
   const get = async (url: URL) => {
     const res = await fetch(url, {
       method: 'GET',
@@ -70,7 +77,7 @@ export async function readPlayerCard(
       signal,
       headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' }
     });
-    if (!res.ok) {
+    if (res.status !== 200) {
       throw Error('PLAYER_CARD_UNAVAILABLE');
     }
     return record(await res.json());
@@ -98,12 +105,12 @@ export async function readPlayerCard(
   if (
     typeof id !== 'string' ||
     !uuid.test(id) ||
-    !withinScope(candidate, organization) ||
+    !withinScope(scope, candidate) ||
     !matches(candidate, digits)
   )
     return { kind: 'AMBIGUOUS' };
   const card = await get(new URL('/api/v1/clients/' + id, origin));
-  if (card.id !== id || !withinScope(card, organization) || !matches(card, digits))
+  if (card.id !== id || !withinScope(scope, candidate, card) || !matches(card, digits))
     return { kind: 'AMBIGUOUS' };
   return { kind: 'MATCHED', providerClientId: id };
 }

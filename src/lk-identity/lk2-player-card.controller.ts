@@ -12,6 +12,7 @@ import {
   UnauthorizedException
 } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
+import { playerScope } from '../integrations/viva/viva-player-tenant';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import {
   authentic,
@@ -26,13 +27,12 @@ import {
 function credentials() {
   const key = process.env.CUP_PLAYER_LOOKUP_SECRET;
   const account = process.env.CUP_PLAYER_LOOKUP_ACCOUNT_SHA256;
-  const organization = process.env.CUP_PLAYER_LOOKUP_ORGANIZATION_ID;
+  const scope = playerScope();
   if (
     process.env.CUP_PLAYER_LOOKUP_BINDING !== 'iSkq6G:local-padel' ||
     (process.env.LK_IDENTITY_EXPECTED_TENANT_KEY ?? 'iSkq6G') !== 'iSkq6G' ||
     (process.env.PADLHUB_PLAYER_LEVEL_PROJECTION_TENANT_KEY ?? 'local-padel') !== 'local-padel' ||
-    !organization ||
-    !/^[a-zA-Z0-9_-]{1,100}$/.test(organization) ||
+    !scope ||
     !key ||
     !/^[\w-]{43}$/.test(key) ||
     Buffer.from(key, 'base64url').toString('base64url') !== key ||
@@ -43,7 +43,7 @@ function credentials() {
   ) {
     throw new NotFoundException();
   }
-  return { key, account, organization };
+  return { key, account, scope };
 }
 
 function validateRequest(body: unknown, id: string, key: string) {
@@ -104,7 +104,7 @@ export class Lk2PlayerCardController {
   @HttpCode(200)
   @Header('Cache-Control', 'no-store')
   async resolve(@Headers('x-correlation-id') id: string, @Body() body: unknown) {
-    const { key, account, organization } = credentials();
+    const { key, account, scope } = credentials();
     if (
       !exactObject(body, ['nonce', 'phone', 'proof']) ||
       typeof body.nonce !== 'string' ||
@@ -132,7 +132,7 @@ export class Lk2PlayerCardController {
     this.pending++;
     try {
       const signal = AbortSignal.timeout(Math.max(1, Math.min(6000, ticket.expires - start)));
-      const result = await this.viva.lookupVerifiedPlayer(body.phone, account, organization, signal);
+      const result = await this.viva.lookupVerifiedPlayer(body.phone, account, scope, signal);
       if (signal.aborted || Date.now() >= ticket.expires) throw Error('EXPIRED');
       const clientId = result.kind === 'MATCHED' ? result.providerClientId : '';
       this.failures = 0;

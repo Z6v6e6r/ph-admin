@@ -8,6 +8,7 @@ import {
   ServiceUnavailableException
 } from '@nestjs/common';
 import { createHash } from 'crypto';
+import { verifyPlayerTenant, type PlayerScope } from './viva-player-tenant';
 import { playerAccount, readPlayerCard, type CardResult } from './viva-player-card';
 import { Collection, Db, MongoClient } from 'mongodb';
 import { DEFAULT_DIALOGS_MONGODB_DB } from '../../common/constants/dialogs-mongo.constants';
@@ -493,7 +494,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return request;
   }
 
-  async lookupVerifiedPlayer(phone: string, account: string, organization: string, signal: AbortSignal): Promise<CardResult> {
+  async lookupVerifiedPlayer(phone: string, account: string, scope: PlayerScope, signal: AbortSignal): Promise<CardResult> {
     const { config } = await this.getResolvedSettings();
     if (signal.aborted || !account || playerAccount(config) !== account) throw Error('PLAYER_CARD_ACCOUNT');
     // Use the normal CUP login (including its single-flight refresh), rechecking
@@ -501,7 +502,13 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const token = await this.resolveAccessToken();
     if (!token || this.tokenCache?.value !== token || this.tokenCache.playerAccount !== account ||
         playerAccount((await this.getResolvedSettings()).config) !== account) throw Error('PLAYER_CARD_ACCOUNT');
-    return readPlayerCard(token, organization, phone, signal);
+    const expires = 'shared' in scope
+      ? await verifyPlayerTenant(token, config.clientId, scope.shared, signal)
+      : undefined;
+    const result = await readPlayerCard(token, scope, phone, signal);
+    if (expires !== undefined && (Date.now() >= expires ||
+        playerAccount((await this.getResolvedSettings()).config) !== account)) throw Error('PLAYER_CARD_SCOPE');
+    return result;
   }
 
   async searchClients(query?: string): Promise<VivaAdminClientSearchResult[]> {
