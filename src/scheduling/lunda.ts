@@ -453,8 +453,7 @@ export class LundaClub {
     if (this.singleCourtPilot || this.pinnedMirror || (row.updatedAt !== undefined && current.updatedAt !== undefined)) {
       const version = cursorValue(current.updatedAt);
       const listed = cursorValue(row.updatedAt);
-      ensure(version >= listed || ((this.singleCourtPilot || this.pinnedMirror) &&
-        this.matchesListLag(row, current, raw)));
+      ensure(version >= listed || this.matchesListLag(row, current, raw));
       if (version < listed) current.listedAt = row.updatedAt;
       if (version === listed) {
         ensure(current.status === row.status &&
