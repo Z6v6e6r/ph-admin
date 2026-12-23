@@ -7,6 +7,7 @@ import { MongoSchedulingStore,MemorySchedulingStore } from '../src/scheduling/sc
 import { Logger } from '@nestjs/common';
 import { VivaAdminService,ZAVIDOVO_STUDIO_ID as studioId } from '../src/integrations/viva/viva-admin.service';
 import { closureSlots,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
+import { LundaClub } from '../src/scheduling/lunda';
 import { openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror,runZavidovoMirrorFeed } from '../src/scheduling/zavidovo-mirror';
 
 const original=global.fetch,realNow=Date.now,dir=mkdtempSync(join(realpathSync(tmpdir()),'mirror-'));
@@ -300,6 +301,7 @@ async function run(){
   await feedPaginationTest();
   await feedRolloverTest();
   await feedErrorTest();
+  await mirrorChangesBoundaryTest();
   console.log('Mirror: both directions, create/move/remove, restart, ownership, lost ack, collision, stale and redaction OK');
 }
 
@@ -402,6 +404,28 @@ async function feedErrorTest() {
   await stop();
   await new Promise(resolve=>setTimeout(resolve,50));
   assert.equal(willStop.length,3);
+}
+
+async function mirrorChangesBoundaryTest() {
+  const at='2030-12-24T06:00:00.000Z';
+  const named=courts.map((uid,i)=>({uid,active:true,number:i+1,name:i===5?'Сингл корт №1':'Корт №'+(i+1)}));
+  const detail={uid:'boundary-uid',status:'NOT_PAID',placeholder:false,payedSum:0,payments:[],forSplitGame:false,
+    extraServices:[],totalPrice:0,slots:[{courtUid:courts[0],begin:date+'T12:00:00',duration:60}],updatedAt:at};
+  const row={uid:'boundary-uid',status:'NOT_PAID',placeholder:false,payedSum:0,updatedAt:at,
+    begin:date+'T12:00:00',end:date+'T13:00:00'};
+  const t:typeof fetch=async (target)=>{
+    const u=new URL(String(target));
+    if(u.pathname==='/v1/courts') return Response.json({result:named});
+    if(u.pathname==='/v1/bookings/changes') return Response.json({result:{items:[row],hasNext:false,nextCursor:at}});
+    if(u.pathname==='/v1/bookings/load') return Response.json({result:detail});
+    throw Error('unexpected-path');
+  };
+  const club=LundaClub.zavidovoMirror('fixture-mirror',courts,async()=>{},t);
+  const first=await club.changes();
+  assert.equal(first.next,at);
+  const repeat=await club.changes(at);
+  assert.equal(repeat.next,at);
+  assert.equal(repeat.bookings.length,1);
 }
 run().finally(()=>{global.fetch=original;Date.now=realNow;rmSync(dir,{recursive:true,force:true});})
   .catch(e=>{console.error(e);process.exitCode=1;});
