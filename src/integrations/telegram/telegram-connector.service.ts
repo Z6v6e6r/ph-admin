@@ -111,6 +111,31 @@ export class TelegramConnectorService implements OnModuleInit {
     return { ok: true };
   }
 
+  /**
+   * Auth-only ingress for the staging intake relay. Telegram permits a single
+   * update consumer: cup-telegram-intake keeps polling and forwards updates
+   * here. Unlike the webhook above this method must never fall through to the
+   * legacy support flow; `handled` tells the caller whether auth consumed it.
+   */
+  async handleBotAuthRelay(
+    rawUpdate: unknown,
+    receivedSecret?: string
+  ): Promise<{ ok: true; handled: boolean }> {
+    this.assertWebhookSecret(receivedSecret);
+    const update = (rawUpdate ?? {}) as TelegramUpdate;
+    const message = update.message;
+    if (!message?.chat || message.chat.type !== 'private' || !message.chat.id) {
+      return { ok: true, handled: false };
+    }
+    const text = this.readMessageText(message);
+    const handled = await this.handleBotAuthMessage(
+      message.chat.id,
+      message,
+      text
+    );
+    return { ok: true, handled };
+  }
+
   private assertWebhookSecret(receivedSecret?: string): void {
     if (!this.webhookSecret) {
       return;
