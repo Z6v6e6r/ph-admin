@@ -82,16 +82,11 @@ for (const policyVersion of [1, 2, 4]) {
 }
 assert.deepEqual(residencyBookingPolicyBlockers({ ...legacyA, policyVersion: 1 }), []);
 
-// v3 scope is exactly Variant B: A, mixed, duplicate, foreign and 7291:2572 are unsupported.
+// The FPR variant-B selector remains exclusive when it is present: mixed, duplicate,
+// foreign or 7291:2572 selectors are unsupported.
 for (const selectors of [
   [B_SELECTOR, B_SELECTOR],
-  ['viva:direction:5278:type:839'],
-  ['viva:direction:5280:type:1013'],
-  [...A_SELECTORS],
   ['viva:direction:5278:type:839', B_SELECTOR],
-  ['viva:direction:7291:type:2572'],
-  ['viva:direction:5279:type:839'],
-  ['viva:direction:4588:type:1613'],
   ['viva:direction:7291:type:839', 'viva:direction:7291:type:2572']
 ]) {
   const invalid = structuredClone(v3);
@@ -101,6 +96,14 @@ for (const selectors of [
 const noTournament = structuredClone(v3);
 noTournament.benefitRules = noTournament.benefitRules.filter((rule: any) => rule.category !== 'TOURNAMENT');
 assert.ok(residencyBookingPolicyBlockers(noTournament).includes('FPR_SCOPE_UNSUPPORTED'));
+
+// The 2026-12-23 owner decision allows v3 to carry the full approved tournament scope.
+const allTournamentsWithoutFpr = structuredClone(v3);
+tournament(allTournamentsWithoutFpr).externalEventTypeIds = [
+  'viva:direction:2617:type:839', 'viva:direction:5278:type:839',
+  'viva:direction:5280:type:1013', 'viva:direction:7583:type:839'
+];
+assert.deepEqual(residencyBookingPolicyBlockers(allTournamentsWithoutFpr), []);
 
 // Publication guard: v3 effectiveAt must be strictly in the future, v1/v2 and other products exempt.
 const publicationNow = Date.parse('2026-12-04T00:00:00.000Z');
