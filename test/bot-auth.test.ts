@@ -136,6 +136,14 @@ async function main() {
       text: 'привет',
     });
     assert.equal(afterSuccess.handled, false);
+    const lateTelegramContact = await service.handleTelegramContact({
+      chatId: telegramChatId,
+      userId: telegramUserId,
+      contactUserId: telegramUserId,
+      phoneNumber: testPhone,
+    });
+    assert.equal(lateTelegramContact.handled, true);
+    assert.deepEqual(lateTelegramContact.replies, []);
 
     // MAX bot_started payload opens only the auth flow and sends its response via MAX API.
     calls.length = 0;
@@ -191,6 +199,25 @@ async function main() {
     assert.equal(calls.slice(beforeInvalid).filter((call) => call.url.includes('/auth/bot-attempts/')).length, 0);
     assert.match(JSON.parse(String(calls.at(-1)?.init?.body)).text, /Не удалось подтвердить/);
 
+    // A valid HMAC without max_info is not proof that the sender shared their own contact.
+    const withoutOwner = {
+      ...invalidContact,
+      message: {
+        ...invalidContact.message,
+        body: {
+          ...invalidContact.message.body,
+          attachments: [
+            { type: 'contact', payload: { vcf_info: vcfInfo, hash: validHash } },
+          ],
+        },
+      },
+    };
+    const beforeOwnerless = calls.length;
+    const afterOwnerless = await service.handleMaxUpdate(withoutOwner);
+    assert.equal(afterOwnerless.handled, true);
+    assert.equal(calls.slice(beforeOwnerless).filter((call) => call.url.includes('/auth/bot-attempts/')).length, 0);
+    assert.match(JSON.parse(String(calls.at(-1)?.init?.body)).text, /Не удалось подтвердить/);
+
     nextResponse = (url) =>
       url.includes('/phone')
         ? response(200, { state: 'APPROVED', completionCode: '112233' })
@@ -214,10 +241,10 @@ async function main() {
     const contactCall = calls.find((call) => call.url.includes('/phone'));
     assert.equal(JSON.parse(String(contactCall?.init?.body)).phoneE164, testPhone);
 
-    // No pending auth means a later contact belongs to the existing support contour again.
+    // A delayed replay of the same auth contact must not leak into support after success.
     nextResponse = () => response(200, {});
     const afterMaxSuccess = await service.handleMaxUpdate(goodContact);
-    assert.equal(afterMaxSuccess.handled, false);
+    assert.equal(afterMaxSuccess.handled, true);
 
     // Unknown non-auth bot_started payload is not swallowed.
     const plainStart = await service.handleMaxUpdate({

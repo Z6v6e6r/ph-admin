@@ -14,7 +14,8 @@ export interface BotAuthOutcome {
   replies: BotAuthReply[];
 }
 
-type PendingStage = 'presence' | 'contact';
+type PendingStage = 'presence' | 'contact' | 'completed';
+const COMPLETED_RETENTION_MS = 60 * 60 * 1000;
 
 interface PendingAuth {
   attemptId: string;
@@ -135,6 +136,7 @@ export class BotAuthService {
     userId: string,
     displayName?: string,
   ): BotAuthOutcome {
+    this.prunePending();
     this.pending.set(this.pendingKey(provider, chatId), {
       attemptId,
       provider,
@@ -160,6 +162,18 @@ export class BotAuthService {
 
   private cancelPending(pending: PendingAuth): void {
     this.pending.delete(this.pendingKey(pending.provider, pending.chatId));
+  }
+
+  private markCompleted(pending: PendingAuth): void {
+    pending.stage = 'completed';
+    pending.expiresAt = Date.now() + Math.max(this.pendingTtlMs(), COMPLETED_RETENTION_MS);
+  }
+
+  private prunePending(): void {
+    const now = Date.now();
+    for (const [key, pending] of this.pending) {
+      if (pending.expiresAt <= now) this.pending.delete(key);
+    }
   }
 
   private async callLk2(
@@ -256,7 +270,7 @@ export class BotAuthService {
       code === 'AUTH_PHONE_ALREADY_BOUND' ||
       code === 'AUTH_PHONE_INVALID'
     ) {
-      this.cancelPending(pending);
+      this.markCompleted(pending);
     }
     if (code === 'AUTH_CODE_EXPIRED') {
       return { handled: true, replies: [{ text: PENDING_EXPIRED }] };
@@ -302,10 +316,13 @@ export class BotAuthService {
     const pending = this.pendingFor('TELEGRAM', chatId);
     if (!pending) return { handled: false, replies: [] };
     if (this.expiredPending(pending)) {
-      this.cancelPending(pending);
+      this.markCompleted(pending);
       return { handled: true, replies: [{ text: PENDING_EXPIRED }] };
     }
     if (pending.userId !== userId) return { handled: true, replies: [{ text: PROMPT_CODE }] };
+    if (pending.stage === 'completed') {
+      return { handled: CODE_PATTERN.test(String(input.text ?? '').trim()), replies: [] };
+    }
     if (pending.stage === 'contact') {
       return { handled: true, replies: [{ text: PROMPT_CONTACT, requestContact: true }] };
     }
@@ -333,10 +350,11 @@ export class BotAuthService {
     const pending = this.pendingFor('TELEGRAM', chatId);
     if (!pending) return { handled: false, replies: [] };
     if (this.expiredPending(pending)) {
-      this.cancelPending(pending);
+      this.markCompleted(pending);
       return { handled: true, replies: [{ text: PENDING_EXPIRED }] };
     }
     if (pending.userId !== userId) return { handled: true, replies: [{ text: PROMPT_CODE }] };
+    if (pending.stage === 'completed') return { handled: true, replies: [] };
     if (pending.stage !== 'contact') {
       return { handled: true, replies: [{ text: PROMPT_CODE }] };
     }
@@ -349,7 +367,7 @@ export class BotAuthService {
     }
     const result = await this.callLk2Phone(pending, phone, input.displayName);
     if (!result.ok) return this.failureReplies(pending, result);
-    this.cancelPending(pending);
+    this.markCompleted(pending);
     return {
       handled: true,
       replies: [{ text: this.successText(result.completionCode), removeKeyboard: true }],
@@ -414,8 +432,8 @@ export class BotAuthService {
     const hash = stringValue(payload?.hash);
     if (!vcf || vcf.length > 4096 || !hash || !/^[a-f0-9]{64}$/i.test(hash)) return undefined;
     const maxInfo = record(payload?.max_info);
-    if (maxInfo) {
-      if (maxInfo.is_bot !== false || idValue(maxInfo.user_id) !== senderId) return undefined;
+    if (!maxInfo || maxInfo.is_bot !== false || idValue(maxInfo.user_id) !== senderId) {
+      return undefined;
     }
     const card = vcf.replace(/\\r\\n/g, '\r\n');
     const lines = card.trimEnd().split(/\r?\n/);
@@ -485,12 +503,16 @@ export class BotAuthService {
     const pending = this.pendingFor('MAX', chatId);
     if (!pending) return { handled: false };
     if (this.expiredPending(pending)) {
-      this.cancelPending(pending);
+      this.markCompleted(pending);
       await this.sendMaxReplies(chatId, [{ text: PENDING_EXPIRED }]);
       return { handled: true };
     }
     if (pending.userId !== userId) return { handled: true };
     const contactPresent = attachments.some((item) => record(item)?.type === 'contact');
+    const presenceCode = String(text ?? '').trim();
+    if (pending.stage === 'completed') {
+      return { handled: contactPresent || CODE_PATTERN.test(presenceCode) };
+    }
     const displayName = displayNameFromSender(sender) ?? pending.displayName;
     if (contactPresent) {
       if (pending.stage !== 'contact') {
@@ -508,7 +530,7 @@ export class BotAuthService {
         await this.sendMaxReplies(chatId, outcome.replies);
         return { handled: outcome.handled };
       }
-      this.cancelPending(pending);
+      this.markCompleted(pending);
       await this.sendMaxReplies(chatId, [{ text: this.successText(result.completionCode) }]);
       return { handled: true };
     }
@@ -516,7 +538,6 @@ export class BotAuthService {
       await this.sendMaxReplies(chatId, [{ text: PROMPT_CONTACT, requestContact: true }]);
       return { handled: true };
     }
-    const presenceCode = String(text ?? '').trim();
     if (!CODE_PATTERN.test(presenceCode)) {
       await this.sendMaxReplies(chatId, [{ text: PROMPT_CODE }]);
       return { handled: true };
