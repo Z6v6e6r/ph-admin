@@ -2898,6 +2898,21 @@
         border:1px solid rgba(83,95,111,.2);
         max-width:92%;
       }
+      .phab-admin-message-actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:3px}
+      .phab-admin-message-actions button{
+        color:inherit;background:transparent;border:0;padding:5px 0;font:inherit;font-size:12px;
+        text-decoration:underline;text-underline-offset:3px;cursor:pointer;min-height:32px;
+      }
+      .phab-admin-change{width:min(420px,90vw);border:0;border-radius:18px;padding:22px;box-sizing:border-box;
+        font:15px/1.45 system-ui,sans-serif;color:#301627;background:white;box-shadow:0 12px 50px #26051f40}
+      .phab-admin-change::backdrop{background:#210a215c}
+      .phab-admin-change h3{margin:0 0 14px;font-size:18px}
+      .phab-admin-change textarea{font:inherit;box-sizing:border-box;width:100%;padding:10px;border:1px solid #97788b;border-radius:10px;resize:vertical}
+      .phab-admin-change footer{display:flex;gap:8px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap}
+      .phab-admin-change button{border:0;padding:10px 16px;cursor:pointer;border-radius:10px;font:inherit}
+      .phab-admin-change button[type=submit]{background:#5f0636;color:white}
+      .phab-admin-change button:disabled{opacity:.55;cursor:default}
+      .phab-admin-change [role=alert]{color:#a01326}
       .phab-admin-message-meta{
         display:block;
         margin-top:4px;
@@ -8777,6 +8792,11 @@
           'POST',
           payload
         );
+      },
+      changeMessage: function (threadId, id, revision, text) {
+        var deleting = text === undefined;
+        return request('/support/dialogs/' + encodeURIComponent(threadId) + '/messages/' + encodeURIComponent(id),
+          deleting ? 'DELETE' : 'PATCH', deleting ? { revision: revision } : { revision: revision, text: text });
       },
       sendLegacyMessage: function (threadId, text, attachments, quickReplyRuleId) {
         var payload = { attachments: attachments };
@@ -22707,6 +22727,7 @@
             String(message && message.senderName || ''),
             String(message && message.connector || ''),
             String(message && message.kind || ''),
+            message.revision, message.editedAt, message.deletedAt, message.changeState, message.canEdit, message.canDelete,
             normalizeMessageAttachments(message && message.attachments).map(function (a) { return [a.id, a.url]; })
           ];
         })
@@ -23290,6 +23311,7 @@
           { dataSource: 'support' },
           message,
           {
+            originalText: String(message.text || ''),
             text: String(message.text || '').trim() || formatAttachmentPreview(attachments),
             attachments: attachments.length > 0 ? attachments : undefined,
             kind: String(message.kind || '').trim().toUpperCase() || (attachments.length > 0 ? 'MEDIA' : 'TEXT')
@@ -23310,6 +23332,13 @@
         return {
           id: message.id,
           dataSource: 'messenger',
+          revision: message.revision || 0,
+          editedAt: message.editedAt,
+          deletedAt: message.deletedAt,
+          changeState: message.changeState,
+          canEdit: message.canEdit === true,
+          canDelete: message.canDelete === true,
+          originalText: String(message.text || ''),
           text: text,
           attachments: attachments.length > 0 ? attachments : undefined,
           createdAt: message.createdAt,
@@ -23675,6 +23704,83 @@
       }
     }
 
+    var changeDialog = null;
+    function openMessageChange(message, deleting) {
+      var threadId = state.selectedThreadId;
+      if (!threadId || changeDialog) return;
+      var modal = document.createElement('dialog');
+      changeDialog = modal;
+      modal.className = 'phab-admin-change';
+      var title = deleting ? 'Удалить сообщение?' : 'Редактировать сообщение';
+      modal.setAttribute('aria-label', title);
+      modal.innerHTML = '<form><h3></h3><section></section><div role="alert"></div>' +
+        '<footer><button type="button">Отмена</button><button type="submit"></button></footer></form>';
+      var form = modal.querySelector('form');
+      var content = modal.querySelector('section');
+      var cancel = modal.querySelector('[type=button]');
+      var submit = modal.querySelector('[type=submit]');
+      var error = modal.querySelector('[role=alert]');
+      var busy = false;
+      var input;
+      modal.querySelector('h3').textContent = title;
+      submit.textContent = deleting ? 'Удалить' : 'Сохранить';
+      if (deleting) {
+        content.textContent = 'Текст и вложения исчезнут из переписки. Отменить удаление нельзя.';
+        cancel.autofocus = true;
+      } else {
+        input = document.createElement('textarea');
+        input.setAttribute('aria-label', 'Текст сообщения');
+        input.rows = 5;
+        input.maxLength = 2000;
+        input.autofocus = true;
+        input.value = message.originalText;
+        var counter = document.createElement('small');
+        function validate() {
+          counter.textContent = input.value.length + ' / 2000';
+          submit.disabled = busy || !input.value.trim() || input.value.trim() === message.originalText.trim() || input.value.length > 2000;
+        }
+        input.oninput = validate;
+        validate();
+        content.append(input, counter);
+      }
+      cancel.onclick = function () { modal.close(); };
+      modal.oncancel = function (event) { if (busy) event.preventDefault(); };
+      modal.onclose = function () { changeDialog = null; modal.remove(); };
+      form.onsubmit = async function (event) {
+        event.preventDefault();
+        if (busy || submit.disabled) return;
+        if (state.selectedThreadId !== threadId) {
+          error.textContent = 'Открыт другой диалог. Вернитесь к сообщению.';
+          submit.disabled = true;
+          return;
+        }
+        busy = true;
+        submit.disabled = cancel.disabled = true;
+        if (input) input.disabled = true;
+        try {
+          var saved = await api.changeMessage(threadId, message.id, message.revision, deleting ? undefined : input.value.trim());
+          modal.close();
+          setStatus(saved && saved.previewPending ? 'Изменения сохранены. Превью пока не обновилось.' :
+            deleting ? 'Сообщение удалено' : 'Изменения сохранены', false);
+        } catch (failure) {
+          busy = false;
+          cancel.disabled = false;
+          cancel.textContent = 'Закрыть';
+          error.textContent = failure.status === 403 ? 'Изменение больше недоступно.' :
+            failure.status === 409 ? 'Изменение отклонено. Проверьте текущую версию сообщения.' :
+            'Не удалось подтвердить изменение. Проверьте статус сообщения перед повтором.';
+        } finally {
+          clearCustomerThreadCache(threadId);
+          if (state.selectedThreadId === threadId) {
+            state.latestMessagesRequestToken = null;
+            refreshDialogsView().catch(handleError);
+          }
+        }
+      };
+      document.body.appendChild(modal);
+      modal.showModal();
+    }
+
     function MessageBubble(message) {
       var isSystem = message.direction === 'SYSTEM' || message.senderRole === 'SYSTEM';
       var own = !isSystem && message.direction !== 'INBOUND' && message.senderRole !== 'CLIENT';
@@ -23757,8 +23863,24 @@
         metaParts.push(message.kind);
       }
       metaParts.push(formatTime(message.createdAt));
+      if (message.editedAt && !message.deletedAt) metaParts.push('изменено');
+      if (message.changeState === 'PENDING') metaParts.push('ожидается подтверждение');
+      if (message.changeState === 'UNKNOWN') metaParts.push('результат не подтверждён, нужна проверка');
       meta.textContent = metaParts.join(' · ');
       div.appendChild(meta);
+      if (own && !message.deletedAt && !message.changeState && (message.canEdit || message.canDelete)) {
+        var actions = document.createElement('div');
+        actions.className = 'phab-admin-message-actions';
+        [false, true].forEach(function (deleting) {
+          if (!(deleting ? message.canDelete : message.canEdit)) return;
+          var button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = deleting ? 'Удалить' : 'Редактировать';
+          button.onclick = function () { openMessageChange(message, deleting); };
+          actions.appendChild(button);
+        });
+        div.appendChild(actions);
+      }
 
       return div;
     }
@@ -44657,6 +44779,7 @@
       trafficPane.setActive(false);
       if (customers) customers.destroy();
       if (customersPreview) customersPreview.destroy();
+      if (changeDialog) changeDialog.close();
       if (communityResultsExportDialog) communityResultsExportDialog.close();
       if (communityEventRegistrationsDialog) communityEventRegistrationsDialog.close();
       if (pollTimer) {
