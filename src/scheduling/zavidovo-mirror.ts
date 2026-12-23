@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
 import { closureSlots, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
 import { LundaClub } from './lunda';
 import { Link, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
 import { MongoSchedulingStore, type SchedulingStore } from './scheduling.store';
-import { cursorValue, operationalDay } from './simulation/observed';
+import { cursorValue, operationalDay, type ChangePage, type ObservedBooking } from './simulation/observed';
 import { breakMarker, eligible, matchesBreak, MirrorSlot, prepareBreak, BreakChange } from './viva-break-command';
 import { Interval, overlaps } from './viva-grid';
 
@@ -232,6 +232,23 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         catch {return 'UNKNOWN';}
       } finally {running=false;}
     },
+    changes(cursor?:string):Promise<ChangePage> { return club.changes(cursor); },
+    changeDates(bookings:readonly ObservedBooking[]):string[] {
+      const links=journal.snapshot().links;
+      const known=new Map<string,Link>();
+      for(const link of links) {
+        if(link.source==='LUNDA') known.set(link.key,link);
+        else if(link.remote) known.set(createHmac('sha256',club.binding).update(link.remote).digest('hex'),link);
+      }
+      const dates=new Set<string>();
+      for(const booking of bookings) {
+        for(const slot of booking.slots) dates.add(slot.date);
+        const link=known.get(booking.key);
+        if(link?.slot) dates.add(link.slot.date);
+        if(link?.previous) dates.add(link.previous.date);
+      }
+      return [...dates].sort();
+    },
     close(){check(!running && !closed);closed=true;journal.close();}
   });
 }
@@ -269,6 +286,104 @@ export function runZavidovoMirror(worker:ReturnType<typeof openZavidovoMirror>, 
   return async()=>{
     stopped=true;
     if (timer) clearTimeout(timer);
+    await running;
+  };
+}
+
+export type MirrorFeedOptions = {
+  pollMs?:number;
+  cursor?:string;
+  onCursor?:(cursor:string)=>void;
+  onFeedError?:(error:unknown,willStop:boolean)=>void;
+};
+
+// Event-driven companion for the same worker. /bookings/changes names the changed
+// booking; a fresh sync then reconciles only that date. The ordinary approved-day
+// sweep remains the fallback. A change-feed failure never authorizes a write.
+export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirror>,approvedDays:readonly string[],
+  report:(date:string,state:State)=>void,options:MirrorFeedOptions={}) {
+  const days=[...new Set(approvedDays)];
+  const now=Date.now();
+  check(days.length>0 && days.length<=14 && days.every(day=>/^\d{4}-\d\d-\d\d$/.test(day) &&
+    new Date(day).toISOString().startsWith(day) && day>=operationalDay(now) && day<=operationalDay(now,13)));
+  const pollMs=Math.max(100,Math.floor(options.pollMs??5000));
+  const allowed=new Set(days);
+  const pending:string[]=[];
+  let stopped=false,cursor=options.cursor,index=0,failures=0,feedFailures=0;
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  let running:Promise<void>|undefined;
+  const stop=()=>{if(stopped)return;stopped=true;if(timer)clearTimeout(timer);};
+  const add=(dates:readonly string[])=>{for(const date of dates) if(allowed.has(date)&&
+    date>=operationalDay(Date.now())&&!pending.includes(date)) pending.push(date);};
+  const tick=async()=>{
+    if(stopped)return;
+    const started=Date.now();
+    try {
+      for(;;) {
+        if(stopped)return;
+        let page;
+        try { page=await worker.changes(cursor); }
+        catch(error) {
+          if(stopped)return;
+          feedFailures++;
+          options.onFeedError?.(error,feedFailures>=3);
+          if(feedFailures>=3){stop();return;}
+          timer=setTimeout(run,Math.min(300000,pollMs*2**feedFailures));
+          return;
+        }
+        feedFailures=0;
+        add(worker.changeDates(page.bookings));
+        cursor=page.next;
+        options.onCursor?.(cursor);
+        if(!page.more) break;
+      }
+      while(!stopped&&pending.length) {
+        const date=pending[0];
+        if(date<operationalDay(Date.now())){pending.shift();continue;}
+        const state=await worker.syncNext(date);
+        report(date,state);
+        if(stopped)return;
+        if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}
+        if(state==='UNAVAILABLE') {
+          failures++;
+          if(failures>=3){stop();return;}
+          timer=setTimeout(run,15000*(2**failures));
+          return;
+        }
+        failures=0;
+        if(state==='CURRENT') pending.shift();
+      }
+      if(stopped)return;
+      if(!pending.length) {
+        while(days[index]<operationalDay(Date.now())) {
+          days.splice(index,1);
+          if(!days.length){stop();return;}
+          index%=days.length;
+        }
+        const date=days[index];
+        const state=await worker.syncNext(date);
+        report(date,state);
+        if(stopped)return;
+        if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}
+        if(state==='UNAVAILABLE') {
+          failures++;
+          if(failures>=3){stop();return;}
+          timer=setTimeout(run,15000*(2**failures));
+          return;
+        }
+        failures=0;
+        if(state==='CURRENT') index=(index+1)%days.length;
+      }
+      timer=setTimeout(run,Math.max(0,pollMs-(Date.now()-started)));
+    } catch(error) {
+      stop();
+      options.onFeedError?.(error,true);
+    }
+  };
+  function run(){if(stopped||running)return;running=tick().catch(()=>{stop();}).finally(()=>{running=undefined;});}
+  run();
+  return async()=>{
+    stop();
     await running;
   };
 }

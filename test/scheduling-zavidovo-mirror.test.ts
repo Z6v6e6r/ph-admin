@@ -1,5 +1,5 @@
 import * as assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { mkdtempSync,realpathSync,readFileSync,rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +7,7 @@ import { MongoSchedulingStore,MemorySchedulingStore } from '../src/scheduling/sc
 import { Logger } from '@nestjs/common';
 import { VivaAdminService,ZAVIDOVO_STUDIO_ID as studioId } from '../src/integrations/viva/viva-admin.service';
 import { closureSlots,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
-import { openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror } from '../src/scheduling/zavidovo-mirror';
+import { openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror,runZavidovoMirrorFeed } from '../src/scheduling/zavidovo-mirror';
 
 const original=global.fetch,realNow=Date.now,dir=mkdtempSync(join(realpathSync(tmpdir()),'mirror-'));
 let clock=Date.parse('2030-12-22T09:00:00Z');
@@ -274,7 +274,134 @@ async function run(){
   assert.equal(record.slots[0].begin,date+'T12:00:00');
   assert.equal(await busy.syncNext(date),'CURRENT');
   busy.close();
+  {
+    // Real changeDates: a Lunda-origin link matches by key; a VIVA-origin placeholder
+    // matches only through HMAC(binding, link.remote). Both must return the date for CANCELLED.
+    const DatabaseSync=require('node:sqlite').DatabaseSync;
+    const bdb=new DatabaseSync(settings('busy').file,{readOnly:true});
+    const binding=(bdb.prepare('SELECT binding FROM owner').get() as any).binding as string;
+    bdb.close();
+    const observedKey=createHmac('sha256',binding).update(record.uid).digest('hex');
+    const verifyBusy=open('busy');
+    assert.deepEqual(verifyBusy.changeDates([{key:observedKey,cancelled:true,slots:[]}]),[date]);
+    verifyBusy.close();
+    breaks=[];exercise=undefined;others=[];record=booking('14:00');
+    const lundaChange=create('change-dates-lunda');
+    assert.equal(await lundaChange.syncNext(date),'SYNCED');
+    const ldb=new DatabaseSync(settings('change-dates-lunda').file,{readOnly:true});
+    const rows=ldb.prepare('SELECT data FROM transitions ORDER BY seq').all() as any[];
+    ldb.close();
+    const link=rows.map(r=>JSON.parse(r.data)).find(x=>x.source==='LUNDA');
+    assert(link && typeof link.key==='string');
+    assert.deepEqual(lundaChange.changeDates([{key:link.key,cancelled:true,slots:[]}]),[date]);
+    lundaChange.close();
+  }
+  await feedOrchestratorTest();
+  await feedPaginationTest();
+  await feedRolloverTest();
+  await feedErrorTest();
   console.log('Mirror: both directions, create/move/remove, restart, ownership, lost ack, collision, stale and redaction OK');
+}
+
+async function feedOrchestratorTest() {
+  const events:string[]=[];
+  const reports:string[]=[];
+  const cursors:string[]=[];
+  const seenCursors:(string|undefined)[]=[];
+  const changeKey='c'.repeat(64), otherKey='d'.repeat(64);
+  let changesCalls=0,state='SYNCED';
+  const worker:any={
+    async changes(cursor?:string) {
+      changesCalls++; seenCursors.push(cursor); events.push('change');
+      if(changesCalls===1) return {cursor,next:'2030-12-22T09:00:01.000Z',more:false,bookings:[
+        {key:changeKey,cancelled:false,slots:[{date,courtId:'court-1',startMinute:720,durationMinutes:60,technical:false}]},
+        {key:otherKey,cancelled:false,slots:[{date:'2030-12-30',courtId:'court-1',startMinute:720,durationMinutes:60,technical:false}]}]};
+      return {cursor,next:'2030-12-22T09:00:01.000Z',more:false,bookings:[]};
+    },
+    changeDates(bookings:any[]) {
+      return [...new Set(bookings.flatMap((b:any)=>b.slots.map((s:any)=>s.date)))] as string[];
+    },
+    async syncNext(d:string) {
+      assert.equal(d,date);
+      events.push('sync');
+      if(state==='SYNCED'){state='CURRENT';return 'SYNCED';}
+      return 'CURRENT';
+    }
+  };
+  const stop=runZavidovoMirrorFeed(worker,[date],(d,s)=>reports.push(d+' '+s),
+    {pollMs:20,cursor:'start-cursor',onCursor:c=>cursors.push(c)});
+  for(let i=0;i<200&&!reports.includes(date+' SYNCED');i++) await new Promise(resolve=>setTimeout(resolve,5));
+  assert(reports.includes(date+' SYNCED'));
+  await stop();
+  const stoppedAt=events.length;
+  await new Promise(resolve=>setTimeout(resolve,30));
+  assert.equal(events.length,stoppedAt);
+  assert.equal(events[0],'change');
+  assert.equal(events[1],'sync');
+  assert.equal(seenCursors[0],'start-cursor');
+  assert(cursors.includes('2030-12-22T09:00:01.000Z'));
+  assert(reports.includes(date+' CURRENT'));
+}
+
+async function feedPaginationTest() {
+  const d2='2030-12-25', events:string[]=[], reports:string[]=[];
+  let calls=0;
+  const worker:any={
+    async changes(cursor?:string) {
+      calls++; events.push('change:'+cursor);
+      if(calls===1) return {cursor,next:'cursor-1',more:true,bookings:[
+        {key:'e'.repeat(64),cancelled:false,slots:[{date,courtId:'court-1',startMinute:720,durationMinutes:60,technical:false}]}]};
+      if(calls===2) return {cursor,next:'cursor-2',more:false,bookings:[
+        {key:'f'.repeat(64),cancelled:false,slots:[{date:d2,courtId:'court-1',startMinute:720,durationMinutes:60,technical:false}]}]};
+      return {cursor,next:'cursor-2',more:false,bookings:[]};
+    },
+    changeDates(bs:any[]) {return [...new Set(bs.flatMap((b:any)=>b.slots.map((s:any)=>s.date)))] as string[];},
+    async syncNext(d:string) {events.push('sync:'+d); return 'CURRENT';}
+  };
+  const stop=runZavidovoMirrorFeed(worker,[date,d2],(d,s)=>reports.push(d+' '+s),{pollMs:20,cursor:'cursor-0'});
+  for(let i=0;i<200&&!events.includes('sync:'+d2);i++) await new Promise(resolve=>setTimeout(resolve,5));
+  await stop();
+  assert.equal(events[0],'change:cursor-0');
+  assert.equal(events[1],'change:cursor-1');
+  assert.equal(events[2],'sync:'+date);
+  assert.equal(events[3],'sync:'+d2);
+  assert.deepEqual(reports.slice(0,2),[date+' CURRENT',d2+' CURRENT']);
+}
+
+async function feedRolloverTest() {
+  const prevNow=Date.now; let fakeNow=Date.parse('2030-12-22T09:00:00Z');
+  Date.now=()=>fakeNow;
+  const calls:string[]=[];
+  const worker:any={
+    async changes(cursor?:string) {return {cursor,next:'r1',more:false,bookings:[]};},
+    changeDates() {return [];},
+    async syncNext(d:string) {calls.push(d); return 'CURRENT';}
+  };
+  try {
+    const stop=runZavidovoMirrorFeed(worker,['2030-12-22','2030-12-23','2030-12-25'],()=>{}, {pollMs:20});
+    for(let i=0;i<200&&!calls.includes('2030-12-22');i++) await new Promise(resolve=>setTimeout(resolve,5));
+    fakeNow=Date.parse('2030-12-24T09:00:00Z');
+    for(let i=0;i<200&&!calls.includes('2030-12-25');i++) await new Promise(resolve=>setTimeout(resolve,5));
+    await stop();
+    assert(calls.includes('2030-12-25'));
+    assert(!calls.includes('2030-12-23'));
+  } finally {Date.now=prevNow;}
+}
+
+async function feedErrorTest() {
+  const willStop:boolean[]=[];
+  const worker:any={
+    async changes() {throw Error('feed-synthetic');},
+    changeDates() {return [];},
+    async syncNext() {assert.fail('syncNext must not run when changes fails');}
+  };
+  const stop=runZavidovoMirrorFeed(worker,[date],()=>{}, {pollMs:100,
+    onFeedError:(_error,shouldStop)=>willStop.push(shouldStop)});
+  for(let i=0;i<400&&willStop.length<3;i++) await new Promise(resolve=>setTimeout(resolve,5));
+  assert.deepEqual(willStop,[false,false,true]);
+  await stop();
+  await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal(willStop.length,3);
 }
 run().finally(()=>{global.fetch=original;Date.now=realNow;rmSync(dir,{recursive:true,force:true});})
   .catch(e=>{console.error(e);process.exitCode=1;});
