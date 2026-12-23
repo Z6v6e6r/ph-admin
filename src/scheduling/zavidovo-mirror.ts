@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
 import { closureSlots, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
@@ -235,7 +235,11 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     changes(cursor?:string):Promise<ChangePage> { return club.changes(cursor); },
     changeDates(bookings:readonly ObservedBooking[]):string[] {
       const links=journal.snapshot().links;
-      const known=new Map(links.filter(l=>l.source==='LUNDA').map(l=>[l.key,l]));
+      const known=new Map<string,Link>();
+      for(const link of links) {
+        if(link.source==='LUNDA') known.set(link.key,link);
+        else if(link.remote) known.set(createHmac('sha256',club.binding).update(link.remote).digest('hex'),link);
+      }
       const dates=new Set<string>();
       for(const booking of bookings) {
         for(const slot of booking.slots) dates.add(slot.date);
@@ -316,9 +320,11 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
     const started=Date.now();
     try {
       for(;;) {
+        if(stopped)return;
         let page;
         try { page=await worker.changes(cursor); }
         catch(error) {
+          if(stopped)return;
           feedFailures++;
           options.onFeedError?.(error,feedFailures>=3);
           if(feedFailures>=3){stop();return;}
@@ -349,13 +355,12 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
       }
       if(stopped)return;
       if(!pending.length) {
-        let date=days[index];
-        if(date<operationalDay(Date.now())) {
+        while(days[index]<operationalDay(Date.now())) {
           days.splice(index,1);
           if(!days.length){stop();return;}
           index%=days.length;
-          date=days[index];
         }
+        const date=days[index];
         const state=await worker.syncNext(date);
         report(date,state);
         if(stopped)return;
