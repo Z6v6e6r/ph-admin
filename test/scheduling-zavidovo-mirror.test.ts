@@ -7,7 +7,7 @@ import { MongoSchedulingStore,MemorySchedulingStore } from '../src/scheduling/sc
 import { Logger } from '@nestjs/common';
 import { VivaAdminService,ZAVIDOVO_STUDIO_ID as studioId } from '../src/integrations/viva/viva-admin.service';
 import { closureSlots,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
-import { openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror } from '../src/scheduling/zavidovo-mirror';
+import { openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror,runZavidovoMirrorFeed } from '../src/scheduling/zavidovo-mirror';
 
 const original=global.fetch,realNow=Date.now,dir=mkdtempSync(join(realpathSync(tmpdir()),'mirror-'));
 let clock=Date.parse('2030-12-22T09:00:00Z');
@@ -274,7 +274,48 @@ async function run(){
   assert.equal(record.slots[0].begin,date+'T12:00:00');
   assert.equal(await busy.syncNext(date),'CURRENT');
   busy.close();
+  await feedOrchestratorTest();
   console.log('Mirror: both directions, create/move/remove, restart, ownership, lost ack, collision, stale and redaction OK');
+}
+
+async function feedOrchestratorTest() {
+  const events:string[]=[];
+  const reports:string[]=[];
+  const cursors:string[]=[];
+  const seenCursors:(string|undefined)[]=[];
+  const changeKey='c'.repeat(64), otherKey='d'.repeat(64);
+  let changesCalls=0,state='SYNCED';
+  const worker:any={
+    async changes(cursor?:string) {
+      changesCalls++; seenCursors.push(cursor); events.push('change');
+      if(changesCalls===1) return {cursor,next:'2030-12-22T09:00:01.000Z',more:false,bookings:[
+        {key:changeKey,cancelled:false,slots:[{date,courtId:'court-1',startMinute:720,durationMinutes:60,technical:false}]},
+        {key:otherKey,cancelled:false,slots:[{date:'2030-12-30',courtId:'court-1',startMinute:720,durationMinutes:60,technical:false}]}]};
+      return {cursor,next:'2030-12-22T09:00:01.000Z',more:false,bookings:[]};
+    },
+    changeDates(bookings:any[]) {
+      return [...new Set(bookings.flatMap((b:any)=>b.slots.map((s:any)=>s.date)))] as string[];
+    },
+    async syncNext(d:string) {
+      assert.equal(d,date);
+      events.push('sync');
+      if(state==='SYNCED'){state='CURRENT';return 'SYNCED';}
+      return 'CURRENT';
+    }
+  };
+  const stop=runZavidovoMirrorFeed(worker,[date],(d,s)=>reports.push(d+' '+s),
+    {pollMs:20,cursor:'start-cursor',onCursor:c=>cursors.push(c)});
+  for(let i=0;i<200&&!reports.includes(date+' SYNCED');i++) await new Promise(resolve=>setTimeout(resolve,5));
+  assert(reports.includes(date+' SYNCED'));
+  await stop();
+  const stoppedAt=events.length;
+  await new Promise(resolve=>setTimeout(resolve,30));
+  assert.equal(events.length,stoppedAt);
+  assert.equal(events[0],'change');
+  assert.equal(events[1],'sync');
+  assert.equal(seenCursors[0],'start-cursor');
+  assert(cursors.includes('2030-12-22T09:00:01.000Z'));
+  assert(reports.includes(date+' CURRENT'));
 }
 run().finally(()=>{global.fetch=original;Date.now=realNow;rmSync(dir,{recursive:true,force:true});})
   .catch(e=>{console.error(e);process.exitCode=1;});

@@ -166,6 +166,7 @@ export class LundaClub {
     return Object.freeze({
       binding:club.observationBinding,
       read:(date:string)=>club.observedDay(date),
+      changes:(cursor?:string)=>club.changes(cursor),
       async apply(link:Link, sent:()=>void) {
         ensure(link.source==='VIVA' && (!link.previous || identifier(link.remote)));
         const job:LundaJob={binding:club.binding,attempts:0,due:Date.now(),
