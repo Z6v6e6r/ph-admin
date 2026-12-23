@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Get,
   Headers,
+  HttpCode,
   Param,
   ParseIntPipe,
   Post,
@@ -26,6 +27,15 @@ export class TelegramConnectorController {
     @Headers('x-telegram-bot-api-secret-token') secret?: string
   ): Promise<{ ok: true }> {
     return this.telegramConnectorService.handleWebhookUpdate(update, secret);
+  }
+
+  @Post('bot-auth/relay')
+  @HttpCode(200)
+  async botAuthRelay(
+    @Body() update: unknown,
+    @Headers('x-telegram-bot-api-secret-token') secret?: string
+  ): Promise<{ ok: true; handled: boolean }> {
+    return this.telegramConnectorService.handleBotAuthRelay(update, secret);
   }
 
   @Get('stations')
