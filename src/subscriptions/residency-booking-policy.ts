@@ -3,9 +3,11 @@ import type { CreatePolicyVersionDto } from './dto/create-policy-version.dto';
 import type { SubscriptionRuntimeCompatibility, SubscriptionRuntimeProjectionSnapshot } from './subscriptions.types';
 
 export const RESIDENCY_PRODUCT_ID = '4037a3a3-e551-4f9a-a9db-1410e46b8635';
-// Variant B is the only approved FPR tournament scope for residency v3. The product scope also
-// mentions type 2572, but no confirmed Viva DTO carries `viva:direction:7291:type:2572`; it must
-// stay a missing delta until the provider source is confirmed, not an allowlist entry.
+// Variant B is the only approved FPR tournament scope. The owner decision of 2026-12-23
+// also allows a v3 policy to carry the full approved tournament scope, which cannot mix
+// FPR variant B. The product scope also mentions type 2572, but no confirmed Viva DTO carries
+// `viva:direction:7291:type:2572`; it must stay a missing delta until the provider source is
+// confirmed, not an allowlist entry.
 export const RESIDENCY_FPR_EVENT_TYPES = ['viva:direction:7291:type:839'] as const;
 export const LK_NODE_RED_RESIDENCY_BOOKING_V1 = 'LK_NODE_RED_RESIDENCY_BOOKING_V1' as const;
 export const LK_NODE_RED_RESIDENCY_BOOKING_V2 = 'LK_NODE_RED_RESIDENCY_BOOKING_V2' as const;
@@ -74,8 +76,12 @@ export function residencyBookingPolicyBlockers(p: SubscriptionRuntimeProjectionS
   const tournament = rules.find(r => r.category === 'TOURNAMENT');
   const selectors = tournament?.externalEventTypeIds ?? [];
   const hasVariantB = RESIDENCY_FPR_EVENT_TYPES.some(selector => selectors.includes(selector));
-  if ((p.policyVersion === 3 || hasVariantB)
-    && (p.policyVersion !== 3 || !equal(selectors, RESIDENCY_FPR_EVENT_TYPES))) {
+  // v3 was initially limited to the FPR variant-B scope. The owner decision of
+  // 2026-12-23 allows v3 to carry the full approved tournament scope. FPR variant B
+  // remains exclusive when its selector is present; the separate 7291:839 Resident
+  // Day flow keeps its own right and is not part of that general scope.
+  if ((p.policyVersion === 3 && !tournament)
+    || (hasVariantB && (p.policyVersion !== 3 || !equal(selectors, RESIDENCY_FPR_EVENT_TYPES)))) {
     errors.push('FPR_SCOPE_UNSUPPORTED');
   }
   if (rules.length !== (tournament ? 3 : 2) || !game || !training

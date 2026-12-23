@@ -61,6 +61,12 @@ schema, identity checks, provider financial evidence and sale-period publication
 selection remain unchanged. A newer publication does not override an instance's
 pinned publication or policy version.
 
+Owner decision of 2026-12-23 allows a v3 residency policy to carry the complete
+reviewed tournament selector list (all stations), not only the FPR variant-B scope.
+FPR `viva:direction:7291:type:839` remains exclusive when present and is not mixed
+with the general tournament scope; the separate Resident Day flow keeps its own
+first-visit and subsequent-discount rule.
+
 Deploy compatible CUP readers and all four paired LK function validators before an
 explicitly authorized v2 publication. Verify refresh authentication independently;
 this source change neither reads/replaces real integration credentials nor fixes a
