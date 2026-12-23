@@ -309,7 +309,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   const pollMs=Math.max(100,Math.floor(options.pollMs??5000));
   const allowed=new Set(days);
   const pending:string[]=[];
-  let stopped=false,cursor=options.cursor,index=0,failures=0,feedFailures=0;
+  let stopped=false,cursor=options.cursor,index=0,failures=0,feedFailures=0,pageSignature='';
   let timer:ReturnType<typeof setTimeout>|undefined;
   let running:Promise<void>|undefined;
   const stop=()=>{if(stopped)return;stopped=true;if(timer)clearTimeout(timer);};
@@ -332,9 +332,10 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           return;
         }
         feedFailures=0;
-        add(worker.changeDates(page.bookings));
-        cursor=page.next;
-        options.onCursor?.(cursor);
+        const signature=JSON.stringify([page.next,page.more,page.bookings.map(b=>[
+          b.key,b.updatedAt??null,b.listedAt??null,b.cancelled,b.outsideCourt??false,b.slots])]);
+        if(signature!==pageSignature){pageSignature=signature;add(worker.changeDates(page.bookings));}
+        if(page.next!==cursor){cursor=page.next;options.onCursor?.(cursor);}
         if(!page.more) break;
       }
       while(!stopped&&pending.length) {
