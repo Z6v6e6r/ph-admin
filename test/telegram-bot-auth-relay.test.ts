@@ -62,6 +62,18 @@ async function main() {
       /Invalid telegram webhook secret/
     );
 
+    delete process.env.TELEGRAM_WEBHOOK_SECRET;
+    const unconfigured = new TelegramConnectorService(
+      messenger as never,
+      outbox,
+      botAuth
+    );
+    await assert.rejects(
+      () => unconfigured.handleBotAuthRelay(startUpdate(), undefined),
+      /Telegram webhook secret is not configured/
+    );
+    process.env.TELEGRAM_WEBHOOK_SECRET = secret;
+
     const start = await connector.handleBotAuthRelay(startUpdate(), secret);
     assert.deepEqual(start, { ok: true, handled: true });
     assert.equal(botAuthCalls.length, 1);
@@ -131,4 +143,3 @@ void main().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });
-

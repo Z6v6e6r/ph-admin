@@ -121,6 +121,9 @@ export class TelegramConnectorService implements OnModuleInit {
     rawUpdate: unknown,
     receivedSecret?: string
   ): Promise<{ ok: true; handled: boolean }> {
+    if (!this.webhookSecret) {
+      throw new ForbiddenException('Telegram webhook secret is not configured');
+    }
     this.assertWebhookSecret(receivedSecret);
     const update = (rawUpdate ?? {}) as TelegramUpdate;
     const message = update.message;
