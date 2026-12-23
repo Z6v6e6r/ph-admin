@@ -99,6 +99,13 @@ API работает на `http://localhost:3000/api`.
 - `TELEGRAM_STATION_MAPPINGS=<json>` (опционально, mapping station<->groupChat)
 - `TELEGRAM_DELIVERY_MODE=outbox|direct` (по умолчанию `outbox`; рекомендован для Node-RED)
 - `TELEGRAM_INTEGRATION_TOKEN=<token>` (опционально, защита outbox API для Node-RED)
+- `BOT_AUTH_ENABLED=false` (общий выключатель входа ЛК через ботов; CUP и LK2 включаются согласованно)
+- `BOT_AUTH_INTEGRATION_TOKEN=<32+ random chars>` (отдельный токен Node-RED → CUP `/api/integrations/bot-auth/max/update`)
+- `BOT_AUTH_CUP_INTEGRATION_TOKEN=<32+ random chars>` (тот же секрет, что в LK2; CUP → LK2 bot-auth API)
+- `BOT_AUTH_LK2_BASE_URL=https://api.padlhub.ru` (origin LK2 API без `/user/api/v1`)
+- `BOT_AUTH_TENANT_KEY=local-padel`, `BOT_AUTH_PENDING_TTL_SECONDS=600`, `BOT_AUTH_TIMEOUT_MS=3000`
+- `MAX_BOT_ACCESS_TOKEN=<bot_token>` (в CUP — только для проверки `hash` контакта MAX и ответов auth-бота; в Node-RED уже используется для отправки MAX)
+- Node-RED flow: `BOT_AUTH_INTEGRATION_TOKEN` должен совпадать с CUP-токеном; URL auth-пробы берётся из `SUPPORT_API_BASE_URL`.
 - `SUPPORT_INTEGRATION_TOKEN=<token>` (опционально, защита `support` integration endpoint'ов для Node-RED/внешних коннекторов)
 - `REQUEST_BODY_LIMIT=20mb` (опционально; лимит JSON body для текстов и фото-вложений в чатах)
 - `SUPPORT_MONGODB_URI=mongodb://...` (опционально; primary URI для `support`, иначе используется `MONGODB_URI`)

@@ -15,6 +15,7 @@ import {
   TelegramStationMapping
 } from './telegram-connector.types';
 import { TelegramOutboxService } from './telegram-outbox.service';
+import { BotAuthService } from '../../bot-auth/bot-auth.service';
 
 type TelegramUpdate = {
   callback_query?: {
@@ -25,10 +26,21 @@ type TelegramUpdate = {
   };
   message?: {
     chat?: { id?: number; type?: string };
-    from?: { id?: number; is_bot?: boolean };
+    from?: {
+      id?: number;
+      is_bot?: boolean;
+      first_name?: string;
+      last_name?: string;
+      username?: string;
+    };
     text?: string;
     caption?: string;
-    contact?: { phone_number?: string };
+    contact?: {
+      phone_number?: string;
+      user_id?: number;
+      first_name?: string;
+      last_name?: string;
+    };
     reply_to_message?: { text?: string; caption?: string };
   };
 };
@@ -49,7 +61,8 @@ export class TelegramConnectorService implements OnModuleInit {
 
   constructor(
     private readonly messengerService: MessengerService,
-    private readonly outboxService: TelegramOutboxService
+    private readonly outboxService: TelegramOutboxService,
+    private readonly botAuthService: BotAuthService
   ) {
     for (const mapping of this.stationMappings) {
       this.mappingByKey.set(mapping.key, mapping);
@@ -158,6 +171,10 @@ export class TelegramConnectorService implements OnModuleInit {
     }
 
     const text = this.readMessageText(message);
+    if (await this.handleBotAuthMessage(clientChatId, message, text)) {
+      return;
+    }
+
     const contactPhone = message.contact?.phone_number
       ? `Контакт клиента: ${message.contact.phone_number}`
       : '';
@@ -198,6 +215,54 @@ export class TelegramConnectorService implements OnModuleInit {
     const thread = this.findOrCreateClientThread(clientChatId, clientId, stationState);
     const dto: CreateMessageDto = { text: outgoingText };
     this.messengerService.sendMessage(thread.id, dto, this.buildClientUser(clientChatId));
+  }
+
+  private async handleBotAuthMessage(
+    clientChatId: number,
+    message: NonNullable<TelegramUpdate['message']>,
+    text: string
+  ): Promise<boolean> {
+    const from = message.from;
+    if (!from?.id || from.is_bot) return false;
+    const displayName =
+      [from.first_name, from.last_name].filter(Boolean).join(' ').trim() ||
+      from.username ||
+      undefined;
+    const common = {
+      chatId: String(clientChatId),
+      userId: String(from.id),
+      ...(displayName ? { displayName } : {})
+    };
+    const outcome = message.contact
+      ? await this.botAuthService.handleTelegramContact({
+          ...common,
+          ...(message.contact.user_id !== undefined
+            ? { contactUserId: String(message.contact.user_id) }
+            : {}),
+          ...(message.contact.phone_number
+            ? { phoneNumber: message.contact.phone_number }
+            : {})
+        })
+      : text
+        ? await this.botAuthService.handleTelegramText({ ...common, text })
+        : undefined;
+    if (!outcome?.handled) return false;
+    for (const reply of outcome.replies) {
+      const payload: Record<string, unknown> = { text: reply.text };
+      if (reply.requestContact) {
+        payload.reply_markup = {
+          keyboard: [
+            [{ text: 'Поделиться номером', request_contact: true }]
+          ],
+          resize_keyboard: true,
+          one_time_keyboard: true
+        };
+      } else if (reply.removeKeyboard) {
+        payload.reply_markup = { remove_keyboard: true };
+      }
+      await this.sendTelegramMessage(String(clientChatId), payload);
+    }
+    return true;
   }
 
   private async handleStationGroupMessage(

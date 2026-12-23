@@ -65,7 +65,7 @@
     "y": 220,
     "wires": [
       [
-        "2025295e66d2f02a"
+        "a7b3c9d4e5f60001"
       ],
       [
         "dd09ab2ffaf04681"
@@ -618,5 +618,69 @@
     "id": "55b05444842e7b84",
     "type": "maxbot-config",
     "name": "id7722810381_bot"
+  },
+  {
+    "id": "a7b3c9d4e5f60001",
+    "type": "function",
+    "z": "5dbcc1f4cc2dd19c",
+    "name": "Prepare MAX bot-auth probe",
+    "func": "const isObj = (value) => value && typeof value === \"object\" && !Array.isArray(value);\nconst toStr = (value) => {\n  if (value === null || value === undefined) return null;\n  const normalized = String(value).trim();\n  return normalized ? normalized : null;\n};\nconst apiBase = (() => {\n  try {\n    return toStr(env.get(\"SUPPORT_API_BASE_URL\")) || \"http://127.0.0.1:3000/api\";\n  } catch {\n    return \"http://127.0.0.1:3000/api\";\n  }\n})();\nconst authToken = (() => {\n  try {\n    return toStr(env.get(\"BOT_AUTH_INTEGRATION_TOKEN\"));\n  } catch {\n    return null;\n  }\n})();\nconst update = isObj(msg.maxRaw) ? msg.maxRaw : (isObj(msg.maxUpdate && msg.maxUpdate.raw) ? msg.maxUpdate.raw : null);\nif (!update) return null;\nmsg.method = \"POST\";\nmsg.url = apiBase + \"/integrations/bot-auth/max/update\";\nmsg.headers = Object.assign({ \"Content-Type\": \"application/json\", Accept: \"application/json\" }, authToken ? { \"x-bot-auth-token\": authToken } : {});\nmsg.reqTimeout = 5000;\nmsg.payload = update;\nreturn msg;",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 690,
+    "y": 40,
+    "wires": [
+      [
+        "a7b3c9d4e5f60002"
+      ]
+    ]
+  },
+  {
+    "id": "a7b3c9d4e5f60002",
+    "type": "http request",
+    "z": "5dbcc1f4cc2dd19c",
+    "name": "POST MAX bot-auth probe",
+    "method": "use",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "",
+    "tls": "",
+    "persist": false,
+    "proxy": "",
+    "insecureHTTPParser": false,
+    "authType": "",
+    "senderr": false,
+    "headers": [],
+    "x": 950,
+    "y": 40,
+    "wires": [
+      [
+        "a7b3c9d4e5f60003"
+      ]
+    ]
+  },
+  {
+    "id": "a7b3c9d4e5f60003",
+    "type": "function",
+    "z": "5dbcc1f4cc2dd19c",
+    "name": "MAX bot-auth probe gate",
+    "func": "// Only a confirmed non-handled 200 response may continue into support. Any other\n// status, missing/invalid response or network failure fails closed instead of\n// turning an authentication message into a support event.\nconst status = Number(msg.statusCode || 0);\nconst response = msg.payload;\nif (status !== 200 || !response || typeof response !== \"object\" || response.handled !== false) return null;\nreturn msg;",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 1210,
+    "y": 40,
+    "wires": [
+      [
+        "2025295e66d2f02a"
+      ]
+    ]
   }
 ]

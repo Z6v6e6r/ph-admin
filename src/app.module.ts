@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { AdvertisingModule } from './advertising/advertising.module';
 import { AuthModule } from './auth/auth.module';
+import { BotAuthModule } from './bot-auth/bot-auth.module';
 import { ClientScriptModule } from './client-script/client-script.module';
 import { CommunitiesModule } from './communities/communities.module';
 import { RequestMetricsInterceptor } from './common/observability/request-metrics.interceptor';
@@ -34,6 +35,7 @@ import { TrafficModule } from './traffic/traffic.module';
   imports: [
     AdvertisingModule,
     AuthModule,
+    BotAuthModule,
     ClientScriptModule,
     CommunitiesModule,
     GamesModule,
