@@ -24,8 +24,7 @@ const testPhone = '+79990000001';
 async function main() {
   const previous = { ...process.env };
   const calls: FetchCall[] = [];
-  let nextResponse: (url: string, body: any) => Response = () =>
-    response(200, { handled: false });
+  let nextResponse: (url: string, body: any) => Response = () => response(200, { handled: false });
   const originalFetch = global.fetch;
   global.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -82,7 +81,10 @@ async function main() {
     });
     assert.equal(wrongCode.handled, true);
     assert.match(wrongCode.replies[0]?.text ?? '', /не подошёл/);
-    assert.match(calls.at(-1)?.url ?? '', /\/lk\/integrations\/v1\/auth\/bot-attempts\/.+\/presence$/);
+    assert.match(
+      calls.at(-1)?.url ?? '',
+      /\/lk\/integrations\/v1\/auth\/bot-attempts\/.+\/presence$/,
+    );
     assert.deepEqual(JSON.parse(String(calls.at(-1)?.init?.body)).provider, 'TELEGRAM');
     assert.deepEqual(JSON.parse(String(calls.at(-1)?.init?.body)).providerSubject, telegramUserId);
     assert.deepEqual(JSON.parse(String(calls.at(-1)?.init?.body)).presenceCode, '000000');
@@ -126,7 +128,11 @@ async function main() {
     assert.equal(contact.replies[0]?.removeKeyboard, true);
     const phoneBody = JSON.parse(String(calls.at(-1)?.init?.body));
     assert.equal(phoneBody.phoneE164, testPhone);
-    assert.equal(calls.at(-1)?.init?.headers && (calls.at(-1)?.init?.headers as Record<string, string>)['x-cup-bot-auth-token'], 'bot-auth-cup-token-at-least-32-chars');
+    assert.equal(
+      calls.at(-1)?.init?.headers &&
+        (calls.at(-1)?.init?.headers as Record<string, string>)['x-cup-bot-auth-token'],
+      'bot-auth-cup-token-at-least-32-chars',
+    );
 
     // After success the next ordinary message is not an auth message.
     nextResponse = () => response(200, {});
@@ -158,7 +164,10 @@ async function main() {
     assert.equal(started.handled, true);
     assert.equal(calls.length, 1);
     assert.match(calls[0]?.url ?? '', /https:\/\/max\.example\.test\/messages\?chat_id=333$/);
-    assert.equal((calls[0]?.init?.headers as Record<string, string>)['Authorization'], 'synthetic-max-bot-token');
+    assert.equal(
+      (calls[0]?.init?.headers as Record<string, string>)['Authorization'],
+      'synthetic-max-bot-token',
+    );
     assert.match(JSON.parse(String(calls[0]?.init?.body)).text, /6-значный код/);
 
     const maxPresence = await service.handleMaxUpdate({
@@ -170,7 +179,9 @@ async function main() {
       },
     });
     assert.equal(maxPresence.handled, true);
-    const maxSentAfterPresence = calls.filter((call) => call.url.startsWith('https://max.example.test')).at(-1);
+    const maxSentAfterPresence = calls
+      .filter((call) => call.url.startsWith('https://max.example.test'))
+      .at(-1);
     const maxSentBody = JSON.parse(String(maxSentAfterPresence?.init?.body));
     assert.equal(maxSentBody.attachments?.[0]?.type, 'inline_keyboard');
     assert.equal(maxSentBody.attachments?.[0]?.payload?.buttons?.[0]?.[0]?.type, 'request_contact');
@@ -186,17 +197,26 @@ async function main() {
         recipient: { chat_id: Number(maxChatId), user_id: Number(maxUserId), chat_type: 'dialog' },
         body: {
           text: '',
-          attachments: [{
-            type: 'contact',
-            payload: { vcf_info: vcfInfo, hash: '0'.repeat(64), max_info: { user_id: Number(maxUserId), is_bot: false } },
-          }],
+          attachments: [
+            {
+              type: 'contact',
+              payload: {
+                vcf_info: vcfInfo,
+                hash: '0'.repeat(64),
+                max_info: { user_id: Number(maxUserId), is_bot: false },
+              },
+            },
+          ],
         },
       },
     };
     const beforeInvalid = calls.length;
     const badContact = await service.handleMaxUpdate(invalidContact);
     assert.equal(badContact.handled, true);
-    assert.equal(calls.slice(beforeInvalid).filter((call) => call.url.includes('/auth/bot-attempts/')).length, 0);
+    assert.equal(
+      calls.slice(beforeInvalid).filter((call) => call.url.includes('/auth/bot-attempts/')).length,
+      0,
+    );
     assert.match(JSON.parse(String(calls.at(-1)?.init?.body)).text, /Не удалось подтвердить/);
 
     // A valid HMAC without max_info is not proof that the sender shared their own contact.
@@ -206,16 +226,18 @@ async function main() {
         ...invalidContact.message,
         body: {
           ...invalidContact.message.body,
-          attachments: [
-            { type: 'contact', payload: { vcf_info: vcfInfo, hash: validHash } },
-          ],
+          attachments: [{ type: 'contact', payload: { vcf_info: vcfInfo, hash: validHash } }],
         },
       },
     };
     const beforeOwnerless = calls.length;
     const afterOwnerless = await service.handleMaxUpdate(withoutOwner);
     assert.equal(afterOwnerless.handled, true);
-    assert.equal(calls.slice(beforeOwnerless).filter((call) => call.url.includes('/auth/bot-attempts/')).length, 0);
+    assert.equal(
+      calls.slice(beforeOwnerless).filter((call) => call.url.includes('/auth/bot-attempts/'))
+        .length,
+      0,
+    );
     assert.match(JSON.parse(String(calls.at(-1)?.init?.body)).text, /Не удалось подтвердить/);
 
     nextResponse = (url) =>
@@ -228,10 +250,16 @@ async function main() {
         ...invalidContact.message,
         body: {
           ...invalidContact.message.body,
-          attachments: [{
-            type: 'contact',
-            payload: { vcf_info: vcfInfo, hash: validHash, max_info: { user_id: Number(maxUserId), is_bot: false } },
-          }],
+          attachments: [
+            {
+              type: 'contact',
+              payload: {
+                vcf_info: vcfInfo,
+                hash: validHash,
+                max_info: { user_id: Number(maxUserId), is_bot: false },
+              },
+            },
+          ],
         },
       },
     };
@@ -259,10 +287,22 @@ async function main() {
     process.env.BOT_AUTH_ENABLED = 'false';
     const disabledService = new BotAuthService();
     assert.deepEqual(
-      await disabledService.handleTelegramText({ chatId: '1', userId: '2', text: '/start auth_' + attemptId }),
+      await disabledService.handleTelegramText({
+        chatId: '1',
+        userId: '2',
+        text: '/start auth_' + attemptId,
+      }),
       { handled: false, replies: [] },
     );
-    assert.equal((await disabledService.handleMaxUpdate({ update_type: 'bot_started', payload: 'auth_' + attemptId })).handled, false);
+    assert.equal(
+      (
+        await disabledService.handleMaxUpdate({
+          update_type: 'bot_started',
+          payload: 'auth_' + attemptId,
+        })
+      ).handled,
+      false,
+    );
 
     // Node-RED must probe auth before its support resolve and may continue only on a real handled:false.
     const flow = JSON.parse(
@@ -282,7 +322,9 @@ async function main() {
     assert.match(probeGate.func ?? '', /status !== 200/);
     assert.match(probeGate.func ?? '', /response\.handled !== false/);
 
-    console.log('CUP bot auth: Telegram/MAX provider proof, state, replies and fail-closed gates PASS');
+    console.log(
+      'CUP bot auth: Telegram/MAX provider proof, state, replies and fail-closed gates PASS',
+    );
   } finally {
     global.fetch = originalFetch;
     for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];

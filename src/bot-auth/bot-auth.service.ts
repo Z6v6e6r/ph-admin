@@ -1,5 +1,10 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { ForbiddenException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 
 export type BotAuthProvider = 'MAX' | 'TELEGRAM';
 
@@ -35,9 +40,11 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const AUTH_START_PATTERN = /^\/start(?:@[A-Za-z0-9_]+)?$/;
 const CODE_PATTERN = /^\d{6}$/;
 const PROMPT_CODE = 'Введите 6-значный код из окна входа в ЛК.';
-const PROMPT_CONTACT = 'Код принят. Нажмите «Поделиться номером», чтобы подтвердить телефон и завершить вход.';
+const PROMPT_CONTACT =
+  'Код принят. Нажмите «Поделиться номером», чтобы подтвердить телефон и завершить вход.';
 const PENDING_EXPIRED = 'Вход через бота истёк. Вернитесь в личный кабинет и начните вход заново.';
-const INVALID_LINK = 'Ссылка для входа недействительна. Вернитесь в личный кабинет и начните вход заново.';
+const INVALID_LINK =
+  'Ссылка для входа недействительна. Вернитесь в личный кабинет и начните вход заново.';
 const CONTACT_INVALID = 'Не удалось подтвердить ваш номер. Нажмите «Поделиться номером» ещё раз.';
 const SERVICE_UNAVAILABLE = 'Вход через бота временно недоступен. Попробуйте позже.';
 
@@ -52,7 +59,8 @@ function stringValue(value: unknown): string | undefined {
 }
 
 function idValue(value: unknown): string | undefined {
-  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? String(value) : undefined;
+  if (typeof value === 'number')
+    return Number.isSafeInteger(value) && value > 0 ? String(value) : undefined;
   if (typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value)) return value;
   return undefined;
 }
@@ -84,7 +92,11 @@ export class BotAuthService {
   private readonly pending = new Map<string, PendingAuth>();
 
   public isEnabled(): boolean {
-    return String(process.env.BOT_AUTH_ENABLED ?? '').trim().toLowerCase() === 'true';
+    return (
+      String(process.env.BOT_AUTH_ENABLED ?? '')
+        .trim()
+        .toLowerCase() === 'true'
+    );
   }
 
   public assertIngressToken(provided: string | undefined): void {
@@ -106,7 +118,8 @@ export class BotAuthService {
 
   private pendingTtlMs(): number {
     const configured = Number(process.env.BOT_AUTH_PENDING_TTL_SECONDS ?? 600);
-    const seconds = Number.isFinite(configured) && configured > 0 ? Math.min(configured, 1800) : 600;
+    const seconds =
+      Number.isFinite(configured) && configured > 0 ? Math.min(configured, 1800) : 600;
     return seconds * 1000;
   }
 
@@ -119,8 +132,14 @@ export class BotAuthService {
     return String(process.env.BOT_AUTH_TENANT_KEY ?? 'local-padel').trim() || 'local-padel';
   }
 
-  private readAuthStart(text: string | undefined): { kind: 'none' | 'valid' | 'invalid'; attemptId?: string } {
-    const parts = String(text ?? '').trim().split(/\s+/).filter(Boolean);
+  private readAuthStart(text: string | undefined): {
+    kind: 'none' | 'valid' | 'invalid';
+    attemptId?: string;
+  } {
+    const parts = String(text ?? '')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
     if (!AUTH_START_PATTERN.test(parts[0] ?? '')) return { kind: 'none' };
     const payload = parts[1] ?? '';
     if (!payload.startsWith('auth_')) return { kind: 'none' };
@@ -181,7 +200,9 @@ export class BotAuthService {
     attemptId: string,
     body: Record<string, unknown>,
   ): Promise<Lk2CallResult> {
-    const base = String(process.env.BOT_AUTH_LK2_BASE_URL ?? '').trim().replace(/\/+$/, '');
+    const base = String(process.env.BOT_AUTH_LK2_BASE_URL ?? '')
+      .trim()
+      .replace(/\/+$/, '');
     const token = String(process.env.BOT_AUTH_CUP_INTEGRATION_TOKEN ?? '').trim();
     if (!base || !token) return { ok: false, status: 503, code: 'BOT_AUTH_CONFIGURATION' };
     const controller = new AbortController();
@@ -206,8 +227,7 @@ export class BotAuthService {
         },
       );
       const payload = (await response.json().catch(() => undefined)) as
-        | { code?: unknown; state?: unknown; completionCode?: unknown }
-        | undefined;
+        { code?: unknown; state?: unknown; completionCode?: unknown } | undefined;
       if (!response.ok) {
         return {
           ok: false,
@@ -284,14 +304,22 @@ export class BotAuthService {
       };
     }
     if (code === 'AUTH_CODE_INVALID') {
-      return { handled: true, replies: [{ text: 'Код не подошёл. Проверьте код из окна входа и попробуйте ещё раз.' }] };
+      return {
+        handled: true,
+        replies: [{ text: 'Код не подошёл. Проверьте код из окна входа и попробуйте ещё раз.' }],
+      };
     }
     if (
       code === 'AUTH_IDENTITY_CONFLICT' ||
       code === 'AUTH_PHONE_ALREADY_BOUND' ||
       code === 'AUTH_PHONE_INVALID'
     ) {
-      return { handled: true, replies: [{ text: 'Не удалось подтвердить этот номер. Попробуйте другой способ входа в ЛК.' }] };
+      return {
+        handled: true,
+        replies: [
+          { text: 'Не удалось подтвердить этот номер. Попробуйте другой способ входа в ЛК.' },
+        ],
+      };
     }
     if (code === 'BOT_AUTH_CONFIGURATION' || code === 'AUTH_PROVIDER_UNAVAILABLE') {
       return { handled: true, replies: [{ text: SERVICE_UNAVAILABLE }] };
@@ -375,7 +403,8 @@ export class BotAuthService {
   }
 
   private successText(completionCode: string | undefined): string {
-    const base = 'Телефон подтверждён. Вернитесь в окно входа в ЛК — оно завершит вход автоматически.';
+    const base =
+      'Телефон подтверждён. Вернитесь в окно входа в ЛК — оно завершит вход автоматически.';
     return completionCode
       ? base + ' Если страница не обновилась, введите код: ' + completionCode + '.'
       : base;
@@ -400,7 +429,9 @@ export class BotAuthService {
         {
           type: 'inline_keyboard',
           payload: {
-            buttons: [[{ type: 'request_contact', text: 'Поделиться номером', payload: 'share_contact' }]],
+            buttons: [
+              [{ type: 'request_contact', text: 'Поделиться номером', payload: 'share_contact' }],
+            ],
           },
         },
       ];
@@ -410,7 +441,11 @@ export class BotAuthService {
     try {
       const response = await fetch(base + '/messages?chat_id=' + encodeURIComponent(chatId), {
         method: 'POST',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: token },
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Authorization: token,
+        },
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -422,7 +457,11 @@ export class BotAuthService {
     }
   }
 
-  private verifyMaxContact(message: Record<string, unknown>, attachments: unknown[], senderId: string): string | undefined {
+  private verifyMaxContact(
+    message: Record<string, unknown>,
+    attachments: unknown[],
+    senderId: string,
+  ): string | undefined {
     const token = String(process.env.MAX_BOT_ACCESS_TOKEN ?? '').trim();
     if (!token || attachments.length !== 1 || message.link != null) return undefined;
     const attachment = record(attachments[0]);
@@ -445,7 +484,8 @@ export class BotAuthService {
     if (!match) return undefined;
     const expected = createHmac('sha256', token).update(card).digest();
     const supplied = Buffer.from(hash, 'hex');
-    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return undefined;
+    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))
+      return undefined;
     return normalizePhone(match[1]);
   }
 
@@ -487,12 +527,19 @@ export class BotAuthService {
     const userId = idValue(sender?.user_id);
     if (!chatId || !userId || sender?.is_bot === true) return { handled: false };
     if (recipient?.chat_type !== 'dialog') return { handled: false };
-    if (recipient?.user_id != null && idValue(recipient.user_id) !== userId) return { handled: false };
+    if (recipient?.user_id != null && idValue(recipient.user_id) !== userId)
+      return { handled: false };
     const text = stringValue(body?.text) ?? stringValue(message.text);
     const attachments = Array.isArray(body?.attachments) ? body.attachments : [];
     const start = this.readAuthStart(text);
     if (start.kind === 'valid' && start.attemptId) {
-      const outcome = this.startPending('MAX', start.attemptId, chatId, userId, displayNameFromSender(sender));
+      const outcome = this.startPending(
+        'MAX',
+        start.attemptId,
+        chatId,
+        userId,
+        displayNameFromSender(sender),
+      );
       await this.sendMaxReplies(chatId, outcome.replies);
       return { handled: true };
     }
