@@ -301,6 +301,7 @@ async function run(){
   await feedPaginationTest();
   await feedRolloverTest();
   await feedErrorTest();
+  await feedRepeatBoundaryTest();
   await mirrorChangesBoundaryTest();
   console.log('Mirror: both directions, create/move/remove, restart, ownership, lost ack, collision, stale and redaction OK');
 }
@@ -426,6 +427,24 @@ async function mirrorChangesBoundaryTest() {
   const repeat=await club.changes(at);
   assert.equal(repeat.next,at);
   assert.equal(repeat.bookings.length,1);
+}
+
+async function feedRepeatBoundaryTest() {
+  const d2='2030-12-25';
+  let dateLookups=0, syncs=0;
+  const page={next:'same-cursor',more:false,bookings:[
+    {key:'e'.repeat(64),cancelled:true,slots:[]}]};
+  const worker:any={
+    async changes(cursor?:string) {return {...page,cursor};},
+    changeDates() {dateLookups++; return [date];},
+    async syncNext(d:string) {syncs++; return 'CURRENT';}
+  };
+  const stop=runZavidovoMirrorFeed(worker,[date,d2],()=>{}, {pollMs:20,cursor:'same-cursor'});
+  for(let i=0;i<200&&dateLookups<1;i++) await new Promise(resolve=>setTimeout(resolve,5));
+  await new Promise(resolve=>setTimeout(resolve,80));
+  await stop();
+  assert.equal(dateLookups,1);
+  assert(syncs>=1);
 }
 run().finally(()=>{global.fetch=original;Date.now=realNow;rmSync(dir,{recursive:true,force:true});})
   .catch(e=>{console.error(e);process.exitCode=1;});
