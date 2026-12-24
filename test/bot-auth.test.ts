@@ -19,6 +19,7 @@ const telegramChatId = '222';
 const telegramUserId = '111';
 const maxChatId = '333';
 const maxUserId = '444';
+const maxBotUserId = '555';
 const testPhone = '+79990000001';
 
 async function main() {
@@ -174,7 +175,7 @@ async function main() {
       update_type: 'message_created',
       message: {
         sender: { user_id: Number(maxUserId), is_bot: false, first_name: 'Максим' },
-        recipient: { chat_id: Number(maxChatId), user_id: Number(maxUserId), chat_type: 'dialog' },
+        recipient: { chat_id: Number(maxChatId), user_id: Number(maxBotUserId), chat_type: 'dialog' },
         body: { mid: 'mid-presence', text: '123456' },
       },
     });
@@ -194,7 +195,7 @@ async function main() {
       update_type: 'message_created',
       message: {
         sender: { user_id: Number(maxUserId), is_bot: false },
-        recipient: { chat_id: Number(maxChatId), user_id: Number(maxUserId), chat_type: 'dialog' },
+        recipient: { chat_id: Number(maxChatId), user_id: Number(maxBotUserId), chat_type: 'dialog' },
         body: {
           text: '',
           attachments: [
