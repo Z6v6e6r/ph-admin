@@ -577,8 +577,8 @@ export class BotAuthService {
     const userId = idValue(sender?.user_id);
     if (!chatId || !userId || sender?.is_bot === true) return { handled: false };
     if (recipient?.chat_type !== 'dialog') return { handled: false };
-    if (recipient?.user_id != null && idValue(recipient.user_id) !== userId)
-      return { handled: false };
+    // MAX MessageRecipient.user_id, when present, identifies the receiving bot, not the sender.
+    // The authenticated webhook already binds this update to this bot; sender.user_id is checked above.
     const text = stringValue(body?.text) ?? stringValue(message.text);
     const attachments = Array.isArray(body?.attachments) ? body.attachments : [];
     const start = this.readAuthStart(text);
