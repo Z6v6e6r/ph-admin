@@ -135,6 +135,7 @@ export class BotAuthService {
   private readAuthStart(text: string | undefined): {
     kind: 'none' | 'valid' | 'invalid';
     attemptId?: string;
+    presenceCode?: string;
   } {
     const parts = String(text ?? '')
       .trim()
@@ -143,9 +144,22 @@ export class BotAuthService {
     if (!AUTH_START_PATTERN.test(parts[0] ?? '')) return { kind: 'none' };
     const payload = parts[1] ?? '';
     if (!payload.startsWith('auth_')) return { kind: 'none' };
-    const attemptId = payload.slice(5).toLowerCase();
-    if (parts.length !== 2 || !UUID_PATTERN.test(attemptId)) return { kind: 'invalid' };
-    return { kind: 'valid', attemptId };
+    const fields = payload.slice(5).toLowerCase().split('_');
+    const attemptId = fields[0] ?? '';
+    const presenceCode = fields[1];
+    if (
+      parts.length !== 2 ||
+      fields.length > 2 ||
+      !UUID_PATTERN.test(attemptId) ||
+      (presenceCode !== undefined && !CODE_PATTERN.test(presenceCode))
+    ) {
+      return { kind: 'invalid' };
+    }
+    return {
+      kind: 'valid',
+      attemptId,
+      ...(presenceCode ? { presenceCode } : {}),
+    };
   }
 
   private startPending(
@@ -166,6 +180,22 @@ export class BotAuthService {
       expiresAt: Date.now() + this.pendingTtlMs(),
     });
     return { handled: true, replies: [{ text: PROMPT_CODE }] };
+  }
+
+  /** The browser-facing bot link carries the one-time presence code; verify it without asking the user to type it. */
+  private async verifyLinkedPresence(
+    provider: BotAuthProvider,
+    chatId: string,
+    presenceCode: string,
+    displayName?: string,
+  ): Promise<BotAuthOutcome> {
+    const pending = this.pendingFor(provider, chatId);
+    if (!pending) return { handled: false, replies: [] };
+    const result = await this.callLk2Presence(pending, presenceCode, displayName);
+    if (!result.ok) return this.failureReplies(pending, result);
+    pending.stage = 'contact';
+    if (displayName) pending.displayName = displayName;
+    return { handled: true, replies: [{ text: PROMPT_CONTACT, requestContact: true }] };
   }
 
   private pendingFor(provider: BotAuthProvider, chatId: string): PendingAuth | undefined {
@@ -338,7 +368,15 @@ export class BotAuthService {
     const userId = String(input.userId);
     const start = this.readAuthStart(input.text);
     if (start.kind === 'valid' && start.attemptId) {
-      return this.startPending('TELEGRAM', start.attemptId, chatId, userId, input.displayName);
+      const outcome = this.startPending(
+        'TELEGRAM',
+        start.attemptId,
+        chatId,
+        userId,
+        input.displayName,
+      );
+      if (!start.presenceCode) return outcome;
+      return this.verifyLinkedPresence('TELEGRAM', chatId, start.presenceCode, input.displayName);
     }
     if (start.kind === 'invalid') return { handled: true, replies: [{ text: INVALID_LINK }] };
     const pending = this.pendingFor('TELEGRAM', chatId);
@@ -503,17 +541,29 @@ export class BotAuthService {
       const chatId = idValue(update.chat_id);
       const userId = idValue(user?.user_id);
       if (!chatId || !userId || user?.is_bot !== false) return { handled: true };
-      if (!UUID_PATTERN.test(payload.slice(5))) {
+      const start = this.readAuthStart('/start ' + payload);
+      if (start.kind !== 'valid' || !start.attemptId) {
         await this.sendMaxReplies(chatId, [{ text: INVALID_LINK }]);
         return { handled: true };
       }
+      const displayName = displayNameFromSender(user);
       const outcome = this.startPending(
         'MAX',
-        payload.slice(5).toLowerCase(),
+        start.attemptId,
         chatId,
         userId,
-        displayNameFromSender(user),
+        displayName,
       );
+      if (start.presenceCode) {
+        const linked = await this.verifyLinkedPresence(
+          'MAX',
+          chatId,
+          start.presenceCode,
+          displayName,
+        );
+        await this.sendMaxReplies(chatId, linked.replies);
+        return { handled: linked.handled };
+      }
       await this.sendMaxReplies(chatId, outcome.replies);
       return { handled: true };
     }
@@ -533,13 +583,24 @@ export class BotAuthService {
     const attachments = Array.isArray(body?.attachments) ? body.attachments : [];
     const start = this.readAuthStart(text);
     if (start.kind === 'valid' && start.attemptId) {
+      const displayName = displayNameFromSender(sender);
       const outcome = this.startPending(
         'MAX',
         start.attemptId,
         chatId,
         userId,
-        displayNameFromSender(sender),
+        displayName,
       );
+      if (start.presenceCode) {
+        const linked = await this.verifyLinkedPresence(
+          'MAX',
+          chatId,
+          start.presenceCode,
+          displayName,
+        );
+        await this.sendMaxReplies(chatId, linked.replies);
+        return { handled: linked.handled };
+      }
       await this.sendMaxReplies(chatId, outcome.replies);
       return { handled: true };
     }

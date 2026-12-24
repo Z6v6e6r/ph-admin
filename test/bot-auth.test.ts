@@ -283,6 +283,50 @@ async function main() {
     });
     assert.equal(plainStart.handled, false);
 
+    // (One-click flow)
+    // One-click deep link embeds the presence code: no manual code entry, go straight to contact.
+    const linkedAttemptId = '11111111-2222-4333-8444-555555555555';
+    calls.length = 0;
+    nextResponse = (url) =>
+      url.includes('/presence') ? response(200, { state: 'PRESENCE_VERIFIED' }) : response(200, {});
+    const linkedStart = await service.handleTelegramText({
+      chatId: '777',
+      userId: '777',
+      text: `/start auth_${linkedAttemptId}_123456`,
+      displayName: 'Ссылка',
+    });
+    assert.equal(linkedStart.handled, true);
+    assert.equal(linkedStart.replies[0]?.requestContact, true);
+    assert.equal(linkedStart.replies[0]?.text.includes('6-значный'), false);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0]?.url ?? '', /presence$/);
+    assert.equal(JSON.parse(String(calls[0]?.init?.body)).presenceCode, '123456');
+
+    const invalidLink = await service.handleTelegramText({
+      chatId: '778',
+      userId: '778',
+      text: `/start auth_${linkedAttemptId}_12345`,
+    });
+    assert.equal(invalidLink.handled, true);
+    assert.match(invalidLink.replies[0]?.text ?? '', /недействительна/);
+    assert.equal(calls.length, 1);
+
+    calls.length = 0;
+    nextResponse = (url) =>
+      url.startsWith('https://max.example.test') ? response(200, { ok: true }) : response(200, {});
+    const linkedMaxStart = await service.handleMaxUpdate({
+      update_type: 'bot_started',
+      user: { user_id: 8888, is_bot: false, first_name: 'Ссылка' },
+      chat_id: 8888,
+      payload: `auth_${linkedAttemptId}_654321`,
+    });
+    assert.equal(linkedMaxStart.handled, true);
+    assert.equal(calls.length, 2);
+    const linkedMaxPresence = calls.find((call) => call.url.includes('/presence'));
+    assert.equal(JSON.parse(String(linkedMaxPresence?.init?.body)).presenceCode, '654321');
+    const linkedMaxMessage = JSON.parse(String(calls.at(-1)?.init?.body));
+    assert.equal(linkedMaxMessage.attachments?.[0]?.payload?.buttons?.[0]?.[0]?.type, 'request_contact');
+
     // Disabled switch is a no-op for both providers.
     process.env.BOT_AUTH_ENABLED = 'false';
     const disabledService = new BotAuthService();
