@@ -397,14 +397,15 @@ export class AuthService implements OnModuleInit {
     const stored = await this.persistence.findUserById(resolved.user.id);
     if (!stored?.active || stored.id !== resolved.user.id) return undefined;
     if (superAdminStation !== undefined) {
-      // Do not inherit a stale legacy role or a station assigned through a different role.
-      if (!Array.isArray(stored.roleIds) || !stored.roleIds.includes(Role.SUPER_ADMIN) ||
-          !this.persistence.isEnabled()) return undefined;
+      if (!this.persistence.isEnabled()) return undefined;
+      const current = this.normalizeUserRecord(stored);
+      current.roleIds = current.roleIds.filter(id => id !== Role.CLIENT);
+      // Normalize legacy roles exactly like the rest of admin RBAC. Live CUP has
+      // SUPER_ADMIN accounts where the old roles field still supplies that role.
+      if (!current.roleIds.includes(Role.SUPER_ADMIN)) return undefined;
       const roles = await this.loadCurrentRoles();
       const role = roles.get(Role.SUPER_ADMIN);
       if (!role?.permissions.includes('*') || !this.persistence.isEnabled()) return undefined;
-      const current = this.normalizeUserRecord(stored);
-      current.roleIds = current.roleIds.filter(id => id !== Role.CLIENT);
       const roleScope = (ids: readonly string[]) => Array.from(new Set(
         ids.flatMap(id => this.normalizeStringList(roles.get(id)?.stationIds))
       ));

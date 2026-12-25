@@ -55,6 +55,17 @@ async function main() {
     const pin = readStandingSuperAdminPin({ ...scope, ...pilot });
     assert.match(pin, /^super-admin-read-standing-v1:[0-9a-f]{64}$/);
     assert.equal(pin, readStandingSuperAdminPin({ ...scope, ...pilot, staff: [...pilot.staff].reverse() }));
+    // Live CUP still has SUPER_ADMIN supplied by the legacy roles field. It counts
+    // exactly like every other normalized admin permission; a non-SUPER legacy
+    // role does not.
+    const savedRoleIds = user.roleIds, savedRoles = user.roles;
+    user.roleIds = [];
+    user.roles = [Role.SUPER_ADMIN];
+    assert.equal((await auth.resolveCustomerStaff(request, site))?.id, user.id);
+    user.roles = [Role.MANAGER];
+    assert.equal(await auth.resolveCustomerStaff(request, site), undefined);
+    user.roleIds = savedRoleIds;
+    user.roles = savedRoles;
 
     const config = { ...scope, host: 'localhost', port: 1, serverName: 'service.invalid',
       ca: 'test', cert: 'test', key: 'test',
@@ -99,6 +110,7 @@ async function main() {
     await runCustomerOperation(auth, request, binding, card, async (signed, check) => {
       assert.ok(await check(signed));
       user.roleIds = [Role.MANAGER]; // Current stored role changed after the session token was issued.
+      user.roles = [Role.MANAGER];
       assert.equal(await check(signed), false);
     });
     await assert.rejects(runCustomerOperation(auth, request, binding, card, async () => 'must-not-be-returned'),
@@ -106,7 +118,8 @@ async function main() {
     const hidden = await panel();
     assert.equal(hidden.includes('/api/client-script/customers.js'), false);
     assert.equal(JSON.parse(hidden.match(/window\.__PHAB_ADMIN_CONFIG__ = (\{.*\});/)![1]).customerStation, undefined);
-    user.roleIds = [Role.SUPER_ADMIN];
+    user.roleIds = [Role.SUPER_ADMIN, Role.MANAGER];
+    user.roles = [Role.SUPER_ADMIN, Role.MANAGER];
 
     for (const change of [
       { pilot: { ...pilot, from: Date.now() - 1000 } },
@@ -135,9 +148,11 @@ async function main() {
 
     // A non-SUPER_ADMIN with a global empty scope remains outside the special branch.
     user.roleIds = [Role.MANAGER];
+    user.roles = [Role.MANAGER];
     manager.stationIds = [];
     assert.equal(await auth.resolveCustomerStaff(request, site), undefined);
     user.roleIds = [Role.SUPER_ADMIN, Role.MANAGER];
+    user.roles = [Role.SUPER_ADMIN, Role.MANAGER];
     manager.stationIds = ['Other'];
 
     // A restricted account scope cannot become unrestricted after the SUPER_ADMIN check.

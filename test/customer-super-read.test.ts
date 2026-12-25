@@ -55,7 +55,7 @@ async function main() {
     };
     const events: string[] = [];
     let demoteOnIssue = false;
-    const demote = () => { user.roleIds = [Role.MANAGER]; };
+    const demote = () => { user.roleIds = [Role.MANAGER]; user.roles = [Role.MANAGER]; };
     const binding = bindCustomerBridge((await customerBridge())!, async e => {
       events.push(e.result);
       if (e.result === 'issued' && demoteOnIssue) demote();
@@ -73,6 +73,7 @@ async function main() {
     await denied();
     await panel(false);
     user.roleIds = [Role.SUPER_ADMIN, Role.MANAGER];
+    user.roles = [Role.SUPER_ADMIN, Role.MANAGER];
     admin.stationIds = ['Other'];
     await denied(); // Manager has the correct station but is not the authorizing role.
     admin.stationIds = [];
