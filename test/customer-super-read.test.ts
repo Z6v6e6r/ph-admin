@@ -80,7 +80,12 @@ async function main() {
     await denied(); // The original intersection is empty.
     manager.stationIds = [site];
     user.stationIds = [];
-    await denied(); // No explicit station on either the account or SUPER_ADMIN.
+    // A globally scoped current SUPER_ADMIN keeps the CUP meaning of an empty station scope.
+    await panel(true);
+    await runCustomerOperation(auth,request,binding,card, async (signed, check) => {
+      assert.ok(await check(signed));
+    });
+    assert.equal(events.at(-1), 'issued');
     user.stationIds = [site];
     admin.permissions = [];
     await denied();

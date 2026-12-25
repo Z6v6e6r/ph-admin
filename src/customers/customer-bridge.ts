@@ -21,8 +21,8 @@ export interface Bridge {
   signingKey: string;
   dialogSources?: Array<{ binding: string; sourceId: string; expiresAt: number }>;
   analyticsSites?: { station: string; cupStation: string }[];
-  pilot?: { run: string; station: string; from?: number; until: number; mode: 'STOP'|'READ'|'SUPPORT';
-    requiredRole?: 'SUPER_ADMIN'; staff: string[] };
+  pilot?: { run: string; station: string; from?: number; until?: number; mode: 'STOP'|'READ'|'SUPPORT';
+    requiredRole?: 'SUPER_ADMIN'; staff: string[]; standing?: true };
   grants: Array<{ userId: string; actions: Grant[] }>;
 }
 
@@ -39,7 +39,8 @@ export function readShiftPin(shift: ReadShift): string {
   if (![tenant,station,run].every(v => typeof v === 'string' && id.test(v)) ||
       typeof cupStation !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(cupStation) ||
       typeof origin !== 'string' || new URL(origin).origin !== origin ||
-      !Number.isSafeInteger(from) || !from || from < 0 || !Number.isSafeInteger(until) ||
+      typeof from !== 'number' || !Number.isSafeInteger(from) || !from || from < 0 ||
+      typeof until !== 'number' || !Number.isSafeInteger(until) ||
       until <= from || until > 8640000000000000 ||
       (requiredRole !== undefined && !superOnly) ||
       !Array.isArray(staff) || staff.length < (superOnly ? 1 : 2) || staff.length > 100 ||
@@ -51,9 +52,35 @@ export function readShiftPin(shift: ReadShift): string {
   ])).digest('hex');
 }
 
+type StandingSuperAdminRead = Pick<Bridge, 'tenant' | 'station' | 'cupStation' | 'origin'> &
+  Pick<NonNullable<Bridge['pilot']>, 'run' | 'staff'> & { requiredRole: 'SUPER_ADMIN' };
+
+// Indefinite read access for the reviewed SUPER_ADMIN roster. It has no time
+// window and is independent of the mutating grants; STOP stays just as cheap.
+export function readStandingSuperAdminPin(shift: StandingSuperAdminRead): string {
+  const { tenant, station, cupStation, origin, run, staff, requiredRole } = shift;
+  if (![tenant,station,run].every(v => typeof v === 'string' && id.test(v)) ||
+      typeof cupStation !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(cupStation) ||
+      typeof origin !== 'string' || new URL(origin).origin !== origin ||
+      requiredRole !== 'SUPER_ADMIN' ||
+      !Array.isArray(staff) || staff.length < 1 || staff.length > 100 ||
+      staff.some(s => typeof s !== 'string' || !s || s.trim() !== s || /[\x00-\x1f\x7f]/.test(s)) ||
+      new Set(staff).size !== staff.length) throw new Error('CUSTOMER_SHIFT_INVALID');
+  return 'super-admin-read-standing-v1:' + createHash('sha256').update(JSON.stringify([
+    tenant, station, cupStation, origin, run, [...staff].sort()
+  ])).digest('hex');
+}
+
 function pinned(config: Bridge, expected: string | undefined) {
   const pilot = config.pilot;
   if (!pilot || !expected || pilot.station !== config.station) return false;
+  if (pilot.standing === true) {
+    return pilot.from === undefined && pilot.until === undefined &&
+      pilot.requiredRole === 'SUPER_ADMIN' &&
+      (pilot.mode === 'STOP' || pilot.mode === 'READ') &&
+      readStandingSuperAdminPin({ ...config, ...pilot, requiredRole: 'SUPER_ADMIN' }) === expected;
+  }
+  if (pilot.standing !== undefined) return false;
   if (pilot.from === undefined) return pilot.requiredRole === undefined && id.test(expected) && pilot.run === expected;
   return (pilot.mode === 'STOP' || pilot.mode === 'READ') &&
     readShiftPin({ ...config, ...pilot, requiredRole: pilot.requiredRole }) === expected;
@@ -81,8 +108,13 @@ export async function customerBridge(): Promise<Bridge | undefined> {
     const expected = process.env.CUSTOMER_PILOT_RUN;
     if (expected !== undefined || pilot !== undefined) {
       if (!pilot || !pinned(config, expected) ||
-          Object.keys(pilot).some(k => !['run','station','mode','from','until','staff','requiredRole'].includes(k)) ||
-          !['STOP','READ','SUPPORT'].includes(pilot.mode) || !Number.isSafeInteger(pilot.until) ||
+          Object.keys(pilot).some(k => !['run','station','mode','from','until','staff','requiredRole','standing'].includes(k)) ||
+          (pilot.standing !== undefined && pilot.standing !== true) ||
+          !['STOP','READ','SUPPORT'].includes(pilot.mode) ||
+          (pilot.standing === true
+            ? pilot.from !== undefined || pilot.until !== undefined || pilot.requiredRole !== 'SUPER_ADMIN' ||
+              (pilot.mode !== 'STOP' && pilot.mode !== 'READ')
+            : !Number.isSafeInteger(pilot.until)) ||
           !Array.isArray(pilot.staff) || pilot.staff.length > 100 || !pilot.staff.every(s => typeof s === 'string' && s.length > 0) ||
           new Set(pilot.staff).size !== pilot.staff.length) throw new Error();
     }
@@ -107,8 +139,9 @@ export function canRun(config: Bridge, userId: string, action: Grant): boolean {
   const pilot = config.pilot;
   if (pilot || process.env.CUSTOMER_PILOT_RUN !== undefined) {
     const now = Date.now();
-    if (!pilot || !pinned(config, process.env.CUSTOMER_PILOT_RUN) ||
-        (pilot.from !== undefined && now < pilot.from) || pilot.until <= now || !pilot.staff.includes(userId) ||
+    const active = pilot !== undefined && (pilot.standing === true ||
+      (pilot.until !== undefined && (pilot.from === undefined || now >= pilot.from) && now < pilot.until));
+    if (!pilot || !pinned(config, process.env.CUSTOMER_PILOT_RUN) || !active || !pilot.staff.includes(userId) ||
         (pilot.mode !== 'READ' && pilot.mode !== 'SUPPORT') ||
         (!pilotRead.has(action) && !(pilot.mode === 'SUPPORT' && pilotSupport.has(action)))) return false;
   }

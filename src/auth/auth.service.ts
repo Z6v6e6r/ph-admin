@@ -400,14 +400,33 @@ export class AuthService implements OnModuleInit {
       if (!role?.permissions.includes('*') || !this.persistence.isEnabled()) return undefined;
       const current = this.normalizeUserRecord(stored);
       current.roleIds = current.roleIds.filter(id => id !== Role.CLIENT);
-      if (!this.toRequestUser(current, 'token', roles, true).stationIds.includes(superAdminStation)) return undefined;
+      const roleScope = (ids: readonly string[]) => Array.from(new Set(
+        ids.flatMap(id => this.normalizeStringList(roles.get(id)?.stationIds))
+      ));
+      const accountScope = this.normalizeStringList(current.stationIds);
+      if (!this.customerStationAllowed(
+        this.toRequestUser(current, 'token', roles, true), accountScope,
+        roleScope(current.roleIds), superAdminStation
+      )) return undefined;
       const onlySuper = this.normalizeUserRecord({ ...stored, roles: [], roleIds: [Role.SUPER_ADMIN] });
       const scoped = this.toRequestUser(onlySuper, 'token', roles, true);
-      return scoped.stationIds.includes(superAdminStation) ? scoped : undefined;
+      if (!this.customerStationAllowed(
+        scoped, accountScope, roleScope([Role.SUPER_ADMIN]), superAdminStation
+      )) return undefined;
+      return { ...scoped, stationIds: [superAdminStation] };
     }
     const staff = this.normalizeUserRecord(stored);
     staff.roleIds = staff.roleIds.filter((role) => role !== Role.CLIENT);
     return this.toRequestUser(staff, 'token', await this.loadCurrentRoles(), true);
+  }
+
+  // An empty account scope together with empty role scopes keeps the ordinary
+  // "all stations" meaning. An empty effective intersection is not unrestricted.
+  private customerStationAllowed(
+    view: RequestUser, accountScope: readonly string[], roleScope: readonly string[], station: string
+  ): boolean {
+    return view.stationIds.includes(station) ||
+      (view.stationIds.length === 0 && accountScope.length === 0 && roleScope.length === 0);
   }
 
   async resolveUserFromRequest(

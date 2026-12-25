@@ -9,7 +9,7 @@ const panel = read('client-sdk/phab-admin-panel.js');
 const window = {};
 // Keep pure protocol helpers private in the served SDK.
 runInNewContext(source.replace('Object.freeze({ enabled, sourceId, mount, objectRef, parseFactLink })',
-  'Object.freeze({ enabled, sourceId, mount, send, record, changeCommand, candidates, denied, objectRef, parseFactLink, directoryFilters, groupEvents, currency })'), { window });
+  'Object.freeze({ enabled, sourceId, mount, send, record, changeCommand, candidates, denied, objectRef, parseFactLink, directoryFilters, groupEvents, currency, pilotExpired })'), { window });
 const sdk = window.PHABCustomers;
 const id = n => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const item = { id: id(1), name: 'Тест', state: 'REVIEW', userId: null, version: 3, provider: 'LUNDA' };
@@ -55,6 +55,18 @@ test('an operator without dialogs opens the pilot directly and gets no hidden ch
     runInNewContext(routing,ctx);
     assert.equal(ctx.switchTab('messages'),expected);
   }
+});
+
+test('standing superadmin pilot stays active without an expiry and every other mode still expires', () => {
+  const now = Date.now();
+  assert.equal(sdk.pilotExpired({ mode: 'READ', standing: true }), false);
+  assert.equal(sdk.pilotExpired({ mode: 'READ', until: now + 60000 }), false);
+  assert.equal(sdk.pilotExpired({ mode: 'READ' }), true);
+  assert.equal(sdk.pilotExpired({ mode: 'READ', until: now - 1 }), true);
+  assert.equal(sdk.pilotExpired({ mode: 'STOP', standing: true }), true);
+  assert.equal(sdk.pilotExpired({ mode: 'SUPPORT', standing: true }), true);
+  assert.equal(sdk.pilotExpired(undefined), true);
+  assert.match(source, /if \(pilot\?\.standing === true\) return;/);
 });
 
 test('level navigation requires station permission and clears the previously selected player', () => {
