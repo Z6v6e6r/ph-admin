@@ -29,10 +29,12 @@ async function main() {
   try {
     const site = 'Lyubertsy';
     const user = { id: 'synthetic', login: 'synthetic', password: randomUUID(), active: true,
-      roleIds: [Role.SUPER_ADMIN], roles: [Role.SUPER_ADMIN], stationIds: [] as string[], connectorRoutes: [] as string[] };
+      roleIds: [Role.SUPER_ADMIN, Role.MANAGER], roles: [Role.SUPER_ADMIN, Role.MANAGER],
+      stationIds: [] as string[], connectorRoutes: [] as string[] };
     const admin = { id: Role.SUPER_ADMIN, name: 'Super', permissions: ['*'], stationIds: [] as string[] };
+    const manager = { id: Role.MANAGER, name: 'Manager', permissions: ['*'], stationIds: ['Other'] as string[] };
     const store = { isConfigured: () => true, isEnabled: () => true, ensureConnected: async () => true,
-      loadUsers: async () => [user], findUserById: async () => user, loadRoles: async () => [admin],
+      loadUsers: async () => [user], findUserById: async () => user, loadRoles: async () => [admin, manager],
       appendAudit: async () => undefined, seedRoles: async () => undefined, seedUsers: async () => undefined };
     process.env.ADMIN_AUTH_SECRET = randomUUID();
     process.env.ADMIN_AUTH_ENABLED = 'true';
@@ -45,7 +47,7 @@ async function main() {
     const tenant = randomUUID();
     const station = randomUUID();
     const run = randomUUID();
-    const scope = { tenant, station, cupStation: site, origin: 'https://cup.invalid' };
+    const scope = { tenant, station, cupStation: site, origin: 'https://padlhub.su' };
     const pilot = { run, station, standing: true as const, requiredRole: 'SUPER_ADMIN' as const,
       staff: [user.id], mode: 'READ' as const };
     const pin = readStandingSuperAdminPin({ ...scope, ...pilot });
@@ -127,6 +129,30 @@ async function main() {
     process.env.CUSTOMER_PILOT_RUN = pin;
     await write({ pilot: { ...pilot, mode: 'STOP' } });
     assert.equal(canRun((await customerBridge())!, user.id, 'search'), false);
+    await write();
+
+    // A non-SUPER_ADMIN with a global empty scope remains outside the special branch.
+    user.roleIds = [Role.MANAGER];
+    manager.stationIds = [];
+    assert.equal(await auth.resolveCustomerStaff(request, site), undefined);
+    user.roleIds = [Role.SUPER_ADMIN, Role.MANAGER];
+    manager.stationIds = ['Other'];
+
+    // A restricted account scope cannot become unrestricted after the SUPER_ADMIN check.
+    user.stationIds = ['Other'];
+    assert.equal(await auth.resolveCustomerStaff(request, site), undefined);
+    user.stationIds = [];
+
+    // A standing pin is bound to the run, station, tenant, approved station and staff.
+    assert.notEqual(readStandingSuperAdminPin({ ...scope, ...pilot, run: randomUUID() }), pin);
+    assert.notEqual(readStandingSuperAdminPin({ ...scope, ...pilot, station: randomUUID() }), pin);
+    assert.notEqual(readStandingSuperAdminPin({ ...scope, ...pilot, tenant: randomUUID() }), pin);
+    assert.notEqual(readStandingSuperAdminPin({ ...scope, ...pilot, staff: [...pilot.staff, 'other'] }), pin);
+    assert.throws(() => readStandingSuperAdminPin({ ...scope, ...pilot, cupStation: 'other' }));
+    assert.throws(() => readStandingSuperAdminPin({ ...scope, ...pilot, origin: 'https://other.invalid' }));
+    process.env.CUSTOMER_PILOT_RUN = pilot.run;
+    await assert.rejects(customerBridge(), /UNAVAILABLE/);
+    process.env.CUSTOMER_PILOT_RUN = pin;
     console.log('PASS standing SUPER_ADMIN no-expiry access, global station scope, UI, revocation and pin separation');
   } finally {
     for (const [key, value] of [

@@ -27,6 +27,8 @@ export interface Bridge {
 }
 
 const id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const STANDING_CUP_STATION = 'Lyubertsy';
+const STANDING_ORIGIN = 'https://padlhub.su';
 
 type ReadShift = Pick<Bridge, 'tenant' | 'station' | 'cupStation' | 'origin'> &
   Pick<NonNullable<Bridge['pilot']>, 'run' | 'from' | 'until' | 'staff' | 'requiredRole'>;
@@ -60,8 +62,7 @@ type StandingSuperAdminRead = Pick<Bridge, 'tenant' | 'station' | 'cupStation' |
 export function readStandingSuperAdminPin(shift: StandingSuperAdminRead): string {
   const { tenant, station, cupStation, origin, run, staff, requiredRole } = shift;
   if (![tenant,station,run].every(v => typeof v === 'string' && id.test(v)) ||
-      typeof cupStation !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(cupStation) ||
-      typeof origin !== 'string' || new URL(origin).origin !== origin ||
+      cupStation !== STANDING_CUP_STATION || origin !== STANDING_ORIGIN ||
       requiredRole !== 'SUPER_ADMIN' ||
       !Array.isArray(staff) || staff.length < 1 || staff.length > 100 ||
       staff.some(s => typeof s !== 'string' || !s || s.trim() !== s || /[\x00-\x1f\x7f]/.test(s)) ||
