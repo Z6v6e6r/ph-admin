@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
-import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,7 +36,9 @@ async function main() {
     const store = { isConfigured: () => true, isEnabled: () => true, ensureConnected: async () => true,
       loadUsers: async () => [user], findUserById: async () => user, loadRoles: async () => [admin, manager],
       appendAudit: async () => undefined, seedRoles: async () => undefined, seedUsers: async () => undefined };
-    process.env.ADMIN_AUTH_SECRET = randomUUID();
+    // Match the deployed CUP: its configured random base64url secret is 23 chars.
+    process.env.ADMIN_AUTH_SECRET = randomBytes(17).toString('base64url');
+    assert.equal(process.env.ADMIN_AUTH_SECRET.length, 23);
     process.env.ADMIN_AUTH_ENABLED = 'true';
     const auth = new AuthService(store as unknown as AuthPersistenceService);
     await auth.onModuleInit();

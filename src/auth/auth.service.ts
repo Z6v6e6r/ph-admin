@@ -379,7 +379,12 @@ export class AuthService implements OnModuleInit {
   }
 
   async resolveCustomerStaff(request: Request, superAdminStation?: string): Promise<RequestUser | undefined> {
-    if (!this.authEnabled || this.secret.length < 32 || !this.persistence.isConfigured?.()) return undefined;
+    // The production bootstrap already rejects the only built-in fallback secret.
+    // Do not reject a configured deployment secret for its length alone: CUP has
+    // accepted these tokens elsewhere, and a 23-character base64url value can
+    // already carry 128+ bits of randomness.
+    if (!this.authEnabled || this.secret === 'dev-insecure-admin-auth-secret' ||
+        !this.persistence.isConfigured?.()) return undefined;
     const resolved = await this.resolveUserFromRequest(request, {
       allowHeaderFallback: false,
       requireCurrentAccess: true
