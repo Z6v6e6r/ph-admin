@@ -61,7 +61,11 @@ async function main() {
     const savedRoleIds = user.roleIds, savedRoles = user.roles;
     user.roleIds = [];
     user.roles = [Role.SUPER_ADMIN];
+    user.active = undefined as unknown as boolean;
     assert.equal((await auth.resolveCustomerStaff(request, site))?.id, user.id);
+    user.active = false;
+    assert.equal(await auth.resolveCustomerStaff(request, site), undefined);
+    user.active = true;
     user.roles = [Role.MANAGER];
     assert.equal(await auth.resolveCustomerStaff(request, site), undefined);
     user.roleIds = savedRoleIds;

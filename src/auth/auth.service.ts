@@ -395,13 +395,15 @@ export class AuthService implements OnModuleInit {
     }
     // No configured bootstrap accounts, stale roles, or empty station intersections.
     const stored = await this.persistence.findUserById(resolved.user.id);
-    if (!stored?.active || stored.id !== resolved.user.id) return undefined;
+    if (!stored) return undefined;
+    const current = this.normalizeUserRecord(stored);
+    if (!current.active || current.id !== resolved.user.id) return undefined;
     if (superAdminStation !== undefined) {
       if (!this.persistence.isEnabled()) return undefined;
-      const current = this.normalizeUserRecord(stored);
       current.roleIds = current.roleIds.filter(id => id !== Role.CLIENT);
       // Normalize legacy roles exactly like the rest of admin RBAC. Live CUP has
-      // SUPER_ADMIN accounts where the old roles field still supplies that role.
+      // SUPER_ADMIN accounts where the old roles field still supplies that role
+      // and where an omitted active flag means active (as normalization does).
       if (!current.roleIds.includes(Role.SUPER_ADMIN)) return undefined;
       const roles = await this.loadCurrentRoles();
       const role = roles.get(Role.SUPER_ADMIN);
@@ -418,14 +420,13 @@ export class AuthService implements OnModuleInit {
       if (!globalSuper && !this.toRequestUser(current, 'token', roles, true).stationIds.includes(superAdminStation)) {
         return undefined;
       }
-      const onlySuper = this.normalizeUserRecord({ ...stored, roles: [], roleIds: [Role.SUPER_ADMIN] });
+      const onlySuper = this.normalizeUserRecord({ ...current, roles: [], roleIds: [Role.SUPER_ADMIN] });
       const scoped = this.toRequestUser(onlySuper, 'token', roles, true);
       if (!globalSuper && !scoped.stationIds.includes(superAdminStation)) return undefined;
       return { ...scoped, stationIds: [superAdminStation] };
     }
-    const staff = this.normalizeUserRecord(stored);
-    staff.roleIds = staff.roleIds.filter((role) => role !== Role.CLIENT);
-    return this.toRequestUser(staff, 'token', await this.loadCurrentRoles(), true);
+    current.roleIds = current.roleIds.filter((role) => role !== Role.CLIENT);
+    return this.toRequestUser(current, 'token', await this.loadCurrentRoles(), true);
   }
 
   async resolveUserFromRequest(
