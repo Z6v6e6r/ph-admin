@@ -495,6 +495,28 @@ export class BotAuthService {
     }
   }
 
+  // Match the support bridge's fallback fields for suppression only. These shapes
+  // are not proof of identity and must never be used to approve a login.
+  private isMaxAuthReplay(update: Record<string, unknown>, message: Record<string, unknown>): boolean {
+    const data = record(update.data);
+    const body = record(message.body) ?? record(data?.body) ?? record(update.body) ?? message;
+    if (record(body.contact) || record(message.contact)) return true;
+    for (const items of [body.attachments, message.attachments, data?.attachments]) {
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        const attachment = record(item);
+        if (record(attachment?.contact) || stringValue(attachment?.type)?.toLowerCase() === 'contact') {
+          return true;
+        }
+      }
+    }
+    for (const value of [body.text, message.text, data?.text, update.text, update.content]) {
+      const text = String(value ?? '').trim();
+      if (text) return CODE_PATTERN.test(text) || this.readAuthStart(text).kind !== 'none';
+    }
+    return false;
+  }
+
   private verifyMaxContact(
     message: Record<string, unknown>,
     attachments: unknown[],
@@ -610,17 +632,19 @@ export class BotAuthService {
     }
     const pending = this.pendingFor('MAX', chatId);
     if (!pending) return { handled: false };
-    if (this.expiredPending(pending)) {
-      this.markCompleted(pending);
-      await this.sendMaxReplies(chatId, [{ text: PENDING_EXPIRED }]);
-      return { handled: true };
-    }
     if (pending.userId !== userId) return { handled: true };
+    const expired = this.expiredPending(pending);
+    if (expired || pending.stage === 'completed') {
+      // Keep late credentials out of support without consuming the first chat reply.
+      const authInput = this.isMaxAuthReplay(update, message);
+      if (expired) {
+        this.markCompleted(pending);
+        if (authInput) await this.sendMaxReplies(chatId, [{ text: PENDING_EXPIRED }]);
+      }
+      return { handled: authInput };
+    }
     const contactPresent = attachments.some((item) => record(item)?.type === 'contact');
     const presenceCode = String(text ?? '').trim();
-    if (pending.stage === 'completed') {
-      return { handled: contactPresent || CODE_PATTERN.test(presenceCode) };
-    }
     const displayName = displayNameFromSender(sender) ?? pending.displayName;
     if (contactPresent) {
       if (pending.stage !== 'contact') {

@@ -275,6 +275,76 @@ async function main() {
     const afterMaxSuccess = await service.handleMaxUpdate(goodContact);
     assert.equal(afterMaxSuccess.handled, true);
 
+    const maxText = (text: string) => ({
+      ...goodContact,
+      message: { ...goodContact.message, body: { text } },
+    });
+    const chatReply = maxText('Можно уточнить время тренировки?');
+    const lateCode = maxText(' 123456 ');
+    const beforeChat = calls.length;
+    assert.equal((await service.handleMaxUpdate(chatReply)).handled, false);
+
+    // The first reply after the completed record ages out must reach support on this update.
+    const realNow = Date.now;
+    let now = realNow() + 61 * 60_000;
+    Date.now = () => now;
+    try {
+      assert.equal((await service.handleMaxUpdate(chatReply)).handled, false);
+      assert.equal((await service.handleMaxUpdate(lateCode)).handled, true);
+      assert.equal((await service.handleMaxUpdate(goodContact)).handled, true);
+      assert.equal(calls.length, beforeChat);
+
+      // A different sender must not bypass the auth gate or consume the owner's pending state.
+      now += 61 * 60_000;
+      const otherSender = {
+        ...chatReply,
+        message: { ...chatReply.message, sender: { user_id: 999, is_bot: false } },
+      };
+      assert.equal((await service.handleMaxUpdate(otherSender)).handled, true);
+      assert.equal(calls.length, beforeChat);
+      assert.equal((await service.handleMaxUpdate(chatReply)).handled, false);
+      assert.equal(calls.length, beforeChat);
+
+      // An abandoned login also expires. Only an actual auth input warrants an expiry notice.
+      for (const first of [chatReply, lateCode, goodContact]) {
+        await service.handleMaxUpdate(maxText('/start auth_' + attemptId));
+        now += 31 * 60_000;
+        const beforeExpiry: number = calls.length;
+        const authInput = first !== chatReply;
+        assert.equal((await service.handleMaxUpdate(first)).handled, authInput);
+        assert.equal(calls.length, beforeExpiry + (authInput ? 1 : 0));
+        if (authInput) {
+          assert.match(calls.at(-1)?.url ?? '', /^https:\/\/max\.example\.test\/messages/);
+          assert.match(JSON.parse(String(calls.at(-1)?.init?.body)).text, /Вход через бота истёк/);
+        }
+        assert.equal((await service.handleMaxUpdate(chatReply)).handled, false);
+        assert.equal((await service.handleMaxUpdate(goodContact)).handled, true);
+        assert.equal((await service.handleMaxUpdate(lateCode)).handled, true);
+        assert.equal(calls.length, beforeExpiry + (authInput ? 1 : 0));
+      }
+
+      // Node-RED also recognizes legacy contact and text fields outside message.body.
+      const empty = maxText('');
+      const contact = { phone_number: testPhone };
+      const replays = [
+        { ...empty, message: { ...empty.message, body: { contact } } },
+        { ...empty, message: { ...empty.message, attachments: [{ type: 'CONTACT', payload: contact }] } },
+        { ...empty, data: { attachments: [{ contact }] } },
+        { ...empty, message: { ...empty.message, text: '123456' } },
+        { ...empty, content: '/start auth_' + attemptId },
+      ];
+      now += 61 * 60_000;
+      const beforeReplays = calls.length;
+      for (const replay of replays) {
+        assert.equal((await service.handleMaxUpdate(replay)).handled, true);
+      }
+      assert.equal(calls.length, beforeReplays + 1);
+      assert.match(JSON.parse(String(calls.at(-1)?.init?.body)).text, /Вход через бота истёк/);
+      assert.equal((await service.handleMaxUpdate(chatReply)).handled, false);
+    } finally {
+      Date.now = realNow;
+    }
+
     // Unknown non-auth bot_started payload is not swallowed.
     const plainStart = await service.handleMaxUpdate({
       update_type: 'bot_started',
