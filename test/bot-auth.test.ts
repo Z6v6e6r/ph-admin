@@ -332,6 +332,10 @@ async function main() {
         { ...empty, data: { attachments: [{ contact }] } },
         { ...empty, message: { ...empty.message, text: '123456' } },
         { ...empty, content: '/start auth_' + attemptId },
+        // Support stores the raw update, including fields shadowed by the displayed text.
+        { ...chatReply, message: { ...chatReply.message, text: '123456' } },
+        { ...chatReply, content: '/start auth_' + attemptId },
+        { ...chatReply, data: { body: { attachments: [{ type: 'contact', payload: contact }] } } },
       ];
       now += 61 * 60_000;
       const beforeReplays = calls.length;

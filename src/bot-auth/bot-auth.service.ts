@@ -499,20 +499,22 @@ export class BotAuthService {
   // are not proof of identity and must never be used to approve a login.
   private isMaxAuthReplay(update: Record<string, unknown>, message: Record<string, unknown>): boolean {
     const data = record(update.data);
-    const body = record(message.body) ?? record(data?.body) ?? record(update.body) ?? message;
-    if (record(body.contact) || record(message.contact)) return true;
-    for (const items of [body.attachments, message.attachments, data?.attachments]) {
-      if (!Array.isArray(items)) continue;
-      for (const item of items) {
+    // Support stores the raw update, so check even fields shadowed by another body.
+    const sources = [message, record(message.body), data, record(data?.body), update, record(update.body)];
+    for (const source of sources) {
+      if (!source) continue;
+      if (record(source.contact)) return true;
+      for (const value of [source.text, source.content]) {
+        const text = String(value ?? '').trim();
+        if (CODE_PATTERN.test(text) || this.readAuthStart(text).kind !== 'none') return true;
+      }
+      if (!Array.isArray(source.attachments)) continue;
+      for (const item of source.attachments) {
         const attachment = record(item);
         if (record(attachment?.contact) || stringValue(attachment?.type)?.toLowerCase() === 'contact') {
           return true;
         }
       }
-    }
-    for (const value of [body.text, message.text, data?.text, update.text, update.content]) {
-      const text = String(value ?? '').trim();
-      if (text) return CODE_PATTERN.test(text) || this.readAuthStart(text).kind !== 'none';
     }
     return false;
   }
