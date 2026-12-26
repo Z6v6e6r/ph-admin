@@ -65,6 +65,27 @@ async function main() {
         }
       }
     }
+    for (const failure of ['timeout', 'gateway', 'permanent', 'malformed', 'repeated']) {
+      const paths: string[] = [];
+      globalThis.fetch = (async (url: string, init: RequestInit) => {
+        assert.equal(init.method, 'GET');
+        paths.push(url);
+        const studios = url.includes('/studios?');
+        const fail = !studios && (paths.length === 2 || failure === 'repeated');
+        if (fail && failure === 'timeout') throw new DOMException('timeout', 'TimeoutError');
+        const response = new Response(JSON.stringify(studios ? page([{ id: input.studioId }])
+          : fail && failure === 'malformed' ? { ...page([]), last: false } : page([])),
+        { status: fail && failure !== 'malformed' ? failure === 'permanent' ? 403 : 503 : 200 });
+        Object.defineProperty(response, 'url', { value: url });
+        return response;
+      }) as any;
+      const scan = service.scanResidencyTransactions(1, input.studioId, Date.now() + 5000);
+      if (['timeout', 'gateway'].includes(failure)) assert.deepEqual(await scan, []);
+      else await assert.rejects(scan);
+      assert.equal(paths.length, ['malformed', 'permanent'].includes(failure) ? 2 : 3);
+      if (paths.length === 3) assert.equal(paths[1], paths[2]);
+      cases++;
+    }
     let result = await run(); assert.equal(result.calls.length, 3); assert.equal(result.result.subscription.subscriptionId, input.clientSubscriptionId);
     assert.ok(result.result.productEvidenceRef.startsWith('evidence:residency-product:')); cases++;
     result = await run((p, b) => {

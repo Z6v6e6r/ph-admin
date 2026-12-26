@@ -1414,7 +1414,17 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
   /** The existing Viva admin transaction list, including open transactions on every scan. */
   async scanResidencyTransactions(expectedStudios: number, studioId: string, deadline: number) {
-    const read = await this.residencyAdminReader(deadline);
+    const get = await this.residencyAdminReader(deadline, 'sync', true);
+    // Retry just the failed GET once. Never replay a mutation or accept incomplete pages.
+    const read: ResidencyAdminReader = async path => {
+      try { return await get(path); }
+      catch (error) {
+        const code = error instanceof ServiceUnavailableException ? (error.getResponse() as { code?: string }).code : '';
+        if (code !== 'RESIDENCY_SYNC_SCAN_TRANSIENT' || deadline - Date.now() < 1500) throw error;
+        await new Promise(resolve => setTimeout(resolve, 300));
+        return get(path);
+      }
+    };
     const studios = await this.residencyPages(read, '/api/v1/studios', {}, 100, 100,
       row => exactProviderId([row.id]));
     if (studios.size !== expectedStudios || !studios.has(studioId)) residencyFailure('STUDIO_SCOPE');
@@ -1654,7 +1664,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return residencyFailure('PAGINATION_LIMIT');
   }
 
-  private async residencyAdminReader(deadline: number, purpose: 'sync' | 'quote' = 'sync'): Promise<ResidencyAdminReader> {
+  private async residencyAdminReader(deadline: number, purpose: 'sync' | 'quote' = 'sync', scan = false): Promise<ResidencyAdminReader> {
     const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
     this.assertResidencyReadEnabled(purpose);
     const bounded = async <T>(work: () => Promise<T>): Promise<T> => {
@@ -1671,13 +1681,17 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       const base = new URL(resolved.config.baseUrl);
       if (base.origin !== 'https://api.vivacrm.ru' || base.username || base.password) return fail();
     } catch { return fail(); }
-    return async (path: string): Promise<Record<string, unknown>> => {
+    const read = async (path: string): Promise<Record<string, unknown>> => {
       const remaining = deadline - Date.now();
       if (remaining <= 0) return fail();
       const url = new URL(path, 'https://api.vivacrm.ru').toString();
       const response = await fetch(url, { method: 'GET', redirect: 'error',
         headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(Math.min(remaining, 8000)) });
+      if (scan && !response.redirected && response.url === url && [502, 503, 504].includes(response.status)) {
+        await response.body?.cancel().catch(() => undefined);
+        residencyFailure('SCAN_TRANSIENT');
+      }
       if (response.status !== 200 || response.redirected || response.url !== url) return fail();
       const reader = response.body?.getReader();
       if (!reader) return fail();
@@ -1694,6 +1708,18 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         if (!this.isRecord(parsed)) return fail();
         return parsed;
       } finally { reader.releaseLock(); }
+    };
+    if (!scan) return read;
+    return async path => {
+      try { return await read(path); }
+      catch (error) {
+        const cause = (error as { cause?: { code?: string } })?.cause?.code;
+        if ((error instanceof Error && error.name === 'TimeoutError')
+          || ['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(cause ?? '')) {
+          residencyFailure('SCAN_TRANSIENT');
+        }
+        throw error;
+      }
     };
   }
 

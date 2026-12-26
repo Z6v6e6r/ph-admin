@@ -708,3 +708,93 @@ test('monthly custody rechecks owner, identity, live card and revision before ex
   op.checkoutReset.paymentIdSha256 = digest('other');
   assert.equal(await run(), null);
 });
+
+test('paid Residency is ready only after the exact worker confirms the right, with queue recovery on uncertainty', async () => {
+  const prior = process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+  const mode = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+  try {
+    process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = 'true';
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
+    const f = fixture('residency');
+    const subscriptionId = randomUUID();
+    Object.assign(f.transaction, { status: 'PAID', paymentDate: new Date(now - 1000).toISOString(),
+      cardPaymentInfo: { status: 'CONFIRMED' } });
+    f.rights.push({ subscriptionId, status: 'NEW', productId: products.residency, transactionId: tx, cost: amount });
+    let calls = 0, queued = 0;
+    const svc = new CheckoutRecovery({ checkoutEvidence: async () => f } as never, {} as never, {
+      reconcilePublicPayment: async (dto: unknown, activate: boolean) => {
+        calls++;
+        assert.deepEqual(dto, { providerClientId: customer, providerTransactionId: tx, clientSubscriptionId: subscriptionId });
+        assert.equal(activate, calls <= 3);
+        if (!activate) return { active: false };
+        if (calls === 1) throw Error('lost response');
+        return { active: calls > 2 };
+      }
+    } as never);
+    Object.assign(svc, { profile: async () => actor, enqueue: async () => { queued++; } });
+    const check = () => svc.status('Bearer ' + 'x'.repeat(32), f.input);
+    assert.equal((await check())?.state, 'paid-review');
+    assert.equal((await check())?.state, 'paid-review');
+    assert.equal((await check())?.state, 'paid');
+    assert.equal(queued, 2);
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'monitor';
+    assert.equal((await check())?.state, 'paid-review');
+    f.rights.push({ ...f.rights[0] });
+    assert.equal((await check())?.state, 'paid-review');
+    f.transaction.refundSum = 1;
+    assert.equal(await check(), null);
+    assert.equal(calls, 4);
+  } finally {
+    if (prior === undefined) delete process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+    else process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = prior;
+    if (mode === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = mode;
+  }
+});
+
+test('verified bank redirect starts a bounded check even without a browser return', async () => {
+  const prior = process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+  const mode = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+  const f = fixture('residency');
+  f.transaction.paymentDueDate = new Date(Date.now() + 600000).toISOString();
+  Object.assign(f.transaction.cardPaymentInfo, { status: 'NEW', declineReason: null, declineOutcome: null });
+  const id = randomUUID();
+  let checks = 0, binds = 0;
+  const svc = new CheckoutRecovery({ checkoutEvidence: async () => f,
+    readResidencyPaymentCandidate: async (reference: unknown) => {
+      assert.deepEqual(reference, { clientId: customer, transactionId: tx });
+      if (++checks === 1) return null;
+      return { eligible: true, clientSubscriptionId: id };
+    } } as never, {} as never, {
+    reconcilePublicPayment: async (dto: unknown, activate: boolean, immediate: boolean) => {
+      assert.deepEqual(dto, { providerClientId: customer, providerTransactionId: tx, clientSubscriptionId: id });
+      assert.ok(activate && immediate);
+      binds++;
+      return { active: true };
+    }
+  } as never);
+  Object.assign(svc, { profile: async () => actor, enqueue: async () => {} });
+  try {
+    process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = 'true';
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
+    const check = () => svc.status('Bearer ' + 'x'.repeat(32), f.input);
+    assert.equal((await check())?.state, 'active');
+    assert.equal(svc['recentResidency'].size, 0);
+    f.input.resume = true;
+    for (let i = 0; i < 2; i++) assert.equal((await check())?.paymentUrl, url);
+    assert.equal(svc['recentResidency'].size, 1);
+    await svc['checkRecent']();
+    assert.equal(binds, 0);
+    await svc['checkRecent']();
+    await svc['checkRecent']();
+    assert.equal(checks, 2);
+    assert.equal(binds, 1);
+    assert.equal(svc['recentResidency'].size, 0);
+  } finally {
+    await svc.onModuleDestroy();
+    if (prior === undefined) delete process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+    else process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = prior;
+    if (mode === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = mode;
+  }
+});

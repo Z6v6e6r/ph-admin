@@ -136,13 +136,17 @@ async function testPaidDisplay() {
   let reads = 0;
   let clock = NOW;
   class Display extends ResidencyProviderSyncService { protected now() { return new Date(clock); } }
+  let saved: StoredResidencyObservation | null = null;
+  let projected = false;
+  const snapshot = bindingFixture();
   const service = new Display({
+    residencyWorkerProjectionExists: async () => projected,
     authorizeResidencyDisplay: async (auth: string) => {
       if (auth !== 'Bearer fixture') throw new Error('unauthorized');
       return actor;
     }
   } as never, {
-    binding: async () => bindingFixture(), read: async () => null,
+    binding: async () => snapshot, read: async () => saved,
     persist: async () => assert.fail('display must never activate')
   } as never, {
     readResidencySubscriptionEvidence: async (input: Record<string, unknown>) => {
@@ -157,6 +161,15 @@ async function testPaidDisplay() {
   assert.equal(reads, 0);
   const expected = { state: 'ACTIVE', productId: RESIDENCY_PRODUCT_ID, clientSubscriptionId: id,
     activeFrom: '2026-11-10T12:00:00.000Z', activeTo: '2026-12-10T12:00:00.000Z', checkedAt: NOW };
+  assert.deepEqual(await read(), { state: 'UNCONFIRMED' });
+  const facts = normalizeResidencyProviderFacts({ ...source, providerClientId: actor.providerClientId,
+    clientSubscriptionId: id, observedAt: NOW });
+  const { binding } = (service as any).bindPurchase(snapshot, facts);
+  saved = (service as any).buildObservation(actor, { source, facts }, snapshot, binding);
+  snapshot.mapping.revision++;
+  projected = true;
+  assert.deepEqual(await read(), { state: 'UNCONFIRMED' });
+  projected = false;
   assert.deepEqual(await read(), expected);
   await assert.rejects(service.readPaidDisplay('Bearer fixture', 'another-instance'));
   source.transaction.paymentMethod = 'WIDGET';
@@ -173,11 +186,14 @@ async function testPaidDisplay() {
     await assert.rejects(read, ServiceUnavailableException);
   }
   source.transaction = original.transaction;
-  for (const patch of [{ status: 'EXPIRED' }, { status: 'HOLD' }, { status: 'REFUNDED' }, { isFrozen: true },
+  for (const patch of [{ status: 'EXPIRED' }, { status: 'HOLD' }, { status: 'REFUNDED' },
     { holdUntil: NOW }]) {
     source.subscription = { ...original.subscription, ...patch };
     assert.deepEqual(await read(), { state: 'UNCONFIRMED' });
   }
+  source = structuredClone(original);
+  source.subscription.isFrozen = true;
+  await assert.rejects(read, ServiceUnavailableException);
   source = original;
   clock = expected.activeTo;
   source.productObservedAt = source.instanceObservedAt = clock;
@@ -629,6 +645,35 @@ async function testExactPublicPaymentGuard() {
     assert.equal(exact.reads[0].requireUniqueTransaction, true);
     assert.equal(off.reads[0].requireUniqueTransaction, undefined); cases += 1;
 
+    const mode = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+    const gate = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+    try {
+      process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
+      delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+      const fresh = newTournamentPurchase();
+      const firstBooking = await run(fresh);
+      assert.equal(firstBooking.code, null);
+      assert.equal(firstBooking.reads[0].requireUniqueTransaction, true);
+      assert.equal(firstBooking.calls[0][4], false, 'no continuous grant, ordinary admission only');
+      assert.equal(firstBooking.result.context.instance.state, 'ACTIVE');
+      assert.equal(firstBooking.result.context.policy.benefitRules.find((r: any) => r.category === 'GAME').percentage, 30);
+      for (const patch of [{ possibleDoublePayment: true }, { processingStatus: 'PENDING' }]) {
+        const blocked = structuredClone(fresh);
+        Object.assign(blocked.transaction, patch);
+        assert.equal((await run(blocked)).calls.length, 0);
+      }
+      process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE = '/nonexistent/stop-residency';
+      const stopped = await run(fresh);
+      assert.equal(stopped.calls[0][4], false, 'missing file cannot authorize worker funding');
+      const replay = await run(fresh, undefined, [firstBooking.calls[0][1]]);
+      assert.equal(replay.calls[0][4], false);
+    } finally {
+      if (mode === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+      else process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = mode;
+      if (gate === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+      else process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE = gate;
+    }
+
     // Exact replay of the same confirmed tuple is idempotent: same refresh identity, no new
     // purchase intent and the identical context, so a retried read never re-issues the right.
     const replayRun = await run(publicFixture());
@@ -946,6 +991,10 @@ async function testStorefrontPromo() {
     assert.deepEqual(await sync.reconcilePublicPayment(ids, true), { active: true, activated: true });
     assert.deepEqual(await sync.reconcilePublicPayment(ids, true), { active: true, activated: false });
     assert.equal((await sync.readPaidDisplay('Bearer fixture', clientSubscriptionId)).state, 'ACTIVE');
+    source.subscription.frozen = true;
+    await assert.rejects(sync.reconcilePublicPayment(ids, true));
+    await assert.rejects(sync.readPaidDisplay('Bearer fixture', clientSubscriptionId));
+    delete source.subscription.frozen;
     assert.equal((await sync.readActivationProof('Bearer fixture', 'fixture', ids)).state, 'ACTIVE');
     journalRow = undefined;
     await assert.rejects(sync.readActivationProof('Bearer fixture', 'fixture', ids));

@@ -1,6 +1,6 @@
 import { residencyDigest } from './residency-provider-observation';
 import { freeResidencyScope } from './residency-admission-control';
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, ServiceUnavailableException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
 
@@ -33,6 +33,15 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
 
   constructor(private readonly viva: VivaAdminService, private readonly owner: ResidencyProviderSyncService) {}
 
+  private reportFailure(stage: 'discovery' | 'refresh' | 'candidate' | 'binding' | 'free' | 'expired', error: unknown) {
+    // Whitelist internal categories only. Provider exceptions can contain personal data.
+    const code = error instanceof ServiceUnavailableException ? (error.getResponse() as { code?: string }).code : '';
+    const reason = error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT'
+      : typeof code === 'string' && /^RESIDENCY_SYNC_(SCAN_TRANSIENT|PROVIDER_UNAVAILABLE|PAGINATION(_DUPLICATE|_LIMIT)?|STUDIO_SCOPE|TRANSACTION_LIST_DRIFT|DEADLINE|PAYMENT_AMOUNTS|ADMISSION_STOPPED|BINDING_CHANGED|PUBLIC_ACTIVATION_UNVERIFIED|PROVIDER_IDENTITY|PROVIDER_TIMESTAMP|PROVIDER_STATE|OBSERVATION_EXPIRED)$/.test(code)
+        ? code : 'UNVERIFIED';
+    this.logger.warn(JSON.stringify({ type: 'residency_scan_failure', stage, reason }));
+  }
+
   onModuleInit() {
     const mode = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
     if (!mode || mode === 'off') return;
@@ -51,8 +60,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       if (metrics.state === 'CLEAR') this.logger.log(log);
       else this.logger.warn(log);
       if (!this.stopped) {
-        const delay = mode !== 'activate' || metrics.sliceFailed ? 120_000
-          : metrics.state === 'IN_PROGRESS' ? 5_000 : 30_000;
+        const delay = mode !== 'activate' ? 120_000
+          : metrics.state === 'IN_PROGRESS' && !metrics.sliceFailed ? 5_000 : 30_000;
         this.timer = setTimeout(() => void scan(), delay);
         this.timer.unref();
       }
@@ -82,14 +91,15 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         }
         scan = { references, next: 0, additions: 0, verified: new Set(), expired: [], metrics, windows: new Map() };
         this.pendingScan = scan;
-      } catch {
+      } catch (error) {
+        this.reportFailure('discovery', error);
         return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: 1, sliceFailed: true };
       }
     } else if (settings.activate && !this.stopped) {
       // Pick up purchases made during a long scan without restarting it or running a second writer.
       const pending = scan;
       try {
-        const fresh = await this.viva.scanResidencyTransactions(settings.studios, settings.studioId, started + 45_000);
+        const fresh = await this.viva.scanResidencyTransactions(settings.studios, settings.studioId, started + 60_000);
         const known = new Map(pending.references.map(r => [r.transactionId, r.clientId]));
         if (fresh.some(r => known.has(r.transactionId) && known.get(r.transactionId) !== r.clientId)) {
           this.pendingScan = undefined;
@@ -103,7 +113,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         }
         pending.references.splice(pending.next, 0, ...additions);
         pending.additions += additions.length;
-      } catch {
+      } catch (error) {
+        this.reportFailure('refresh', error);
         // Keep the original cursor, report degraded discovery and back off.
         pending.metrics.unverified += 1;
       }
@@ -126,6 +137,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
           sliceFailed: metrics.unverified > previousErrors };
       }
       const reference = references[scan.next++];
+      let stage: 'candidate' | 'binding' | 'expired' = 'candidate';
       try {
         const candidate = await this.viva.readResidencyPaymentCandidate(reference, deadline, includeFree);
         // Gifts are not sales. Errors still invalidate the completed coverage check.
@@ -141,7 +153,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
                 metrics.freeVerified += 1;
                 if (state === 'BOUND') metrics.freeBound += 1;
               }
-            } catch {
+            } catch (error) {
+              this.reportFailure('free', error);
               metrics.freeUnverified += 1;
               metrics.unverified += 1;
               this.logger.warn(JSON.stringify({ type: 'residency_free_issue', state: 'UNVERIFIED' }));
@@ -157,6 +170,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         if (!candidate.clientSubscriptionId) metrics.noIssuedInstance += 1;
         let active = false;
         if (candidate.eligible && candidate.clientSubscriptionId) {
+          stage = 'binding';
           const result = await this.owner.reconcilePublicPayment({
             providerClientId: reference.clientId, providerTransactionId: reference.transactionId,
             clientSubscriptionId: candidate.clientSubscriptionId
@@ -172,6 +186,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
           metrics.paidWithoutRights += 1;
           // Record the real gap even when a separate operator decision may explain it.
           if (!candidate.eligible && candidate.clientSubscriptionId && 'expiredDigest' in candidate && candidate.expiredDigest) {
+            stage = 'expired';
             const row = await this.owner.expiredPaymentEvidence({ providerClientId: reference.clientId,
               providerTransactionId: reference.transactionId, clientSubscriptionId: candidate.clientSubscriptionId },
               candidate, deadline);
@@ -179,7 +194,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
           }
         }
         else metrics.withinGrace += 1;
-      } catch {
+      } catch (error) {
+        this.reportFailure(stage, error);
         metrics.unverified += 1;
       }
     }
