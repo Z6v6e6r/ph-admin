@@ -19,6 +19,7 @@ SEED = Path("/var/lib/phab-cup206-handoff/commercial-seed.json")
 UNIT = "phab-api-cup206.service"
 # Filled offline by stage.py from the verified release and incumbent policy.
 SEED_SHA = None
+EXCEPTION_ROTATION = None
 APPROVED_OVERLAP = None
 APPROVED_RIGHTS = None
 SOURCE = None
@@ -186,12 +187,26 @@ def proof_key(row):
     return row["purchase"] + "/" + row["proof"] + "/" + row["until"]
 
 
+def validate_rotation(pin, current_seed):
+    require(isinstance(pin, dict) and set(pin) == {"previousSeed", "currentSeed", "length", "revision"}
+            and all(isinstance(pin[k], str) and re.fullmatch("[a-f0-9]{64}", pin[k])
+                    for k in ("previousSeed", "currentSeed"))
+            and pin["previousSeed"] != current_seed == pin["currentSeed"]
+            and type(pin["length"]) is int and pin["length"] > 0
+            and isinstance(pin["revision"], str) and re.fullmatch("sha256:[a-f0-9]{64}", pin["revision"]),
+            "EXCEPTION_ROTATION")
+
+
 def decisions(events, now):
     require(isinstance(events, list), "EXCEPTION_HISTORY")
     latest = {}
-    previous = digest(["residency-exceptions-v1", SEED_SHA])
+    pin = EXCEPTION_ROTATION
+    if pin is not None:
+        validate_rotation(pin, SEED_SHA)
+        require(len(events) >= pin["length"], "EXCEPTION_HISTORY_TRUNCATED")
+    previous = digest(["residency-exceptions-v1", pin["previousSeed"] if pin else SEED_SHA])
     last_time = None
-    for event in events:
+    for index, event in enumerate(events, 1):
         require(isinstance(event, dict) and set(event) == {
             "previous", "case", "action", "actorDigest", "basisDigest", "at", "validUntil"
         } and event["previous"] == previous, "EXCEPTION_CHAIN")
@@ -215,6 +230,12 @@ def decisions(events, now):
                 "EXCEPTION_TRANSITION")
         latest[key] = event
         previous = digest(event)
+        if pin and index == pin["length"]:
+            # Replay history from the independently pinned seed. Never inherit grants,
+            # pending reviews or commands referring to the pre-rotation revision.
+            require(previous == pin["revision"], "EXCEPTION_CHECKPOINT")
+            previous = digest(["residency-exceptions-rotation-v1", previous, SEED_SHA])
+            latest.clear()
     active = sorted(key for key, event in latest.items()
                     if event["action"] == "CONFIRM_EARLY_EXPIRY" and now < parse_utc(event["validUntil"]))
     require(len({k.split("/")[0] for k in active}) == len(active), "EXCEPTION_DUPLICATE_PURCHASE")

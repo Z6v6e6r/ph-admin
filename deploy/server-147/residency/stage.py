@@ -2,11 +2,13 @@
 import argparse
 import ast
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import runpy
+import sys
 
 HERE = Path(__file__).resolve().parent
 TEMPLATE = HERE / "renew-commercial.py"
@@ -15,7 +17,7 @@ require = guard["require"]
 sha = lambda data: hashlib.sha256(data).hexdigest()
 
 
-def bind(incumbent, expected, source, digest, auditor):
+def bind(incumbent, expected, source, digest, auditor, rotation=None):
     require(sha(incumbent) == expected, "INCUMBENT_DRIFT")
     require(re.fullmatch("[0-9a-f]{40}", source) and re.fullmatch("[0-9a-f]{64}", digest), "INVALID_PIN")
     # Read only approved literals. Never execute an incumbent script or infer exceptions from transactions.
@@ -24,12 +26,19 @@ def bind(incumbent, expected, source, digest, auditor):
     for statement in ast.parse(incumbent).body:
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
             name = getattr(statement.targets[0], "id", None)
-            if name in keys:
+            if name in keys or name == "EXCEPTION_ROTATION":
                 require(name not in pins, "DUPLICATE_POLICY")
                 pins[name] = ast.literal_eval(statement.value)
+    existing = pins.pop("EXCEPTION_ROTATION", None)
     require(pins.keys() == keys and re.fullmatch("[0-9a-f]{64}", pins["SEED_SHA"])
             and isinstance(pins["APPROVED_OVERLAP"], list) and isinstance(pins["APPROVED_RIGHTS"], list),
             "MISSING_POLICY")
+    if existing is not None:
+        require(rotation is None or existing == rotation, "EXCEPTION_ROTATION_DRIFT")
+        rotation = existing
+    if rotation is not None:
+        guard["validate_rotation"](rotation, pins["SEED_SHA"])
+        pins["EXCEPTION_ROTATION"] = rotation
     pins.update(SOURCE=source, MANIFEST_SHA=digest, AUDITOR_SHA=sha(auditor))
     script = TEMPLATE.read_text()
     for key, value in pins.items():
@@ -40,10 +49,10 @@ def bind(incumbent, expected, source, digest, auditor):
     return script.encode()
 
 
-def stage(root, source, digest, incumbent, expected, output):
+def stage(root, source, digest, incumbent, expected, output, rotation=None):
     guard["verify_release"](root, source, digest, full=True)
     auditor = (HERE / "audit.cjs").read_bytes()
-    script = bind(incumbent, expected, source, digest, auditor)
+    script = bind(incumbent, expected, source, digest, auditor, rotation)
     output.mkdir(mode=0o700)
     for name, data in [(f"renewal-audit-{sha(auditor)}.cjs", auditor), (TEMPLATE.name, script)]:
         path = output / name
@@ -58,6 +67,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "manifest-sha", "incumbent-sha"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--exception-rotation-sha", help="Reviewed checkpoint SHA-256, JSON supplied on stdin")
     args = parser.parse_args()
     require(os.geteuid() == 0, "ROOT_REQUIRED")
     require(re.fullmatch("[0-9a-f]{40}", args.source), "INVALID_SOURCE")
@@ -68,5 +78,10 @@ if __name__ == "__main__":
         require(directory.resolve() == directory and info.st_uid == 0 and not info.st_mode & 0o022,
                 "DIRECTORY_UNTRUSTED")
     previous = guard["read_managed"](base / TEMPLATE.name, 65536)
+    rotation = None
+    if args.exception_rotation_sha is not None:
+        raw = sys.stdin.buffer.read(4097)
+        require(sha(raw) == args.exception_rotation_sha, "EXCEPTION_ROTATION_DRIFT")
+        rotation = guard["decision_input"](io.BytesIO(raw))
     print(json.dumps(stage(root, args.source, args.manifest_sha, previous, args.incumbent_sha,
-                           base / f"staged-{args.source}")))
+                           base / f"staged-{args.source}", rotation)))

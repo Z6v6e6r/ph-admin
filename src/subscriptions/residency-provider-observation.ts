@@ -116,26 +116,48 @@ function residencyRefunded(row: ProviderObject) {
     || row.transactionRefunds?.some((refund: ProviderObject | null) => refund?.status !== 'FAILED'));
 }
 
-/** Viva reports fully funded deposit purchases with no balance left to collect. */
-export function hasResidencyDepositFunding(transaction: ProviderObject): boolean {
-  const amount = PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
-  const { products, paymentLegs, cardPaymentInfo, organization } = transaction;
-  if (transaction.paymentMethod !== 'NO_PAYMENT' || transaction.toPay !== 0 || transaction.deposit !== amount
-    || transaction.sum !== amount || transaction.discount !== 0 || cardPaymentInfo != null
-    || transaction.acquiringRrnCode != null || transaction.acquiringAuthCode != null
-    || !Array.isArray(products) || products.length !== 1 || !Array.isArray(paymentLegs) || paymentLegs.length !== 1
-    || (organization != null && (typeof organization !== 'object' || Array.isArray(organization)))) return false;
-  const [line] = products;
-  const [leg] = paymentLegs;
-  return Boolean(line && typeof line === 'object' && !Array.isArray(line)
-    && line.type === 'SUBSCRIPTION' && line.count === 1 && line.cost === amount && line.discount === 0
-    && leg && typeof leg === 'object' && !Array.isArray(leg) && leg.source === 'DEPOSIT'
+function depositLeg(leg: ProviderObject, amount: number): boolean {
+  return !!leg && typeof leg === 'object' && !Array.isArray(leg) && leg.source === 'DEPOSIT'
     && leg.amountKopecks === amount
     && (leg.type === undefined || leg.type === 'DEPOSIT')
     && (leg.status === undefined || leg.status === 'PAID')
     && (leg.amount === undefined || leg.amount === amount)
-    && [transaction.currency, line.currency, leg.currency, organization?.currency]
-      .every(currency => currency == null || currency === 'RUB'));
+    && (leg.currency == null || leg.currency === 'RUB');
+}
+
+function hasDepositMarker(t: ProviderObject): boolean {
+  return (t.deposit != null && t.deposit !== 0)
+    || (Array.isArray(t.paymentLegs) && t.paymentLegs.some(leg => leg?.source === 'DEPOSIT'));
+}
+
+/** Both full and split settlements must pass the deposit admission and bound-right readback. */
+export function hasResidencyDepositFunding(t: ProviderObject): boolean {
+  const amount = PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
+  const { products, paymentLegs, cardPaymentInfo, organization, deposit, toPay } = t;
+  if (t.sum !== amount || t.discount !== 0 || !Array.isArray(products) || products.length !== 1
+    || !Array.isArray(paymentLegs) || (organization != null && (typeof organization !== 'object'
+      || Array.isArray(organization)))) return false;
+  const [line] = products;
+  if (!line || typeof line !== 'object' || Array.isArray(line) || line.type !== 'SUBSCRIPTION'
+    || line.count !== 1 || line.cost !== amount || line.discount !== 0
+    || [t.currency, line.currency, organization?.currency].some(c => c != null && c !== 'RUB')) return false;
+  if (t.paymentMethod === 'NO_PAYMENT') {
+    return toPay === 0 && deposit === amount && cardPaymentInfo == null
+      && t.acquiringRrnCode == null && t.acquiringAuthCode == null
+      && paymentLegs.length === 1 && depositLeg(paymentLegs[0], amount);
+  }
+  // In Viva toPay is the card remainder, not the discounted price of the subscription.
+  if (t.paymentMethod !== 'SMS' || t.transactionFormat !== 'SUBSCRIPTION'
+    || !Number.isSafeInteger(deposit) || deposit <= 0 || !Number.isSafeInteger(toPay) || toPay <= 0
+    || deposit + toPay !== amount || paymentLegs.length !== 2 || t.possibleDoublePayment !== false
+    || t.promoUsageOverLimit !== false || t.processingStatus != null || !Array.isArray(t.transactionRefunds)
+    || (t.productsCount != null && t.productsCount !== 1)
+    || (t.appliedPromotions != null && (!Array.isArray(t.appliedPromotions) || t.appliedPromotions.length))) return false;
+  const debit = paymentLegs.find(leg => leg?.source === 'DEPOSIT');
+  const online = paymentLegs.find(leg => leg?.source === 'CARD_ONLINE');
+  return depositLeg(debit, deposit) && confirmedCardLeg(online, cardPaymentInfo, toPay)
+    && (cardPaymentInfo.amount == null || cardPaymentInfo.amount === toPay)
+    && [debit, online, cardPaymentInfo].every(row => !residencyCancelled(row) && !residencyRefunded(row));
 }
 
 // An issued complimentary pass is not a payment. Never infer it from a zero balance alone.
@@ -163,10 +185,13 @@ export function hasConfirmedResidencyCard(transaction: Record<string, unknown>, 
     || (deposit != null && deposit !== 0) || !Array.isArray(paymentLegs) || paymentLegs.length !== 1
     || !cardPaymentInfo || typeof cardPaymentInfo !== 'object' || Array.isArray(cardPaymentInfo)
     || (organization != null && (typeof organization !== 'object' || Array.isArray(organization)))) return false;
-  const [leg] = paymentLegs;
-  if (!leg || typeof leg !== 'object' || Array.isArray(leg)) return false;
-  const card = cardPaymentInfo as Record<string, unknown>;
-  const organizationCurrency = (organization as Record<string, unknown> | null | undefined)?.currency;
+  const currency = (organization as Record<string, unknown> | null | undefined)?.currency;
+  return (currency == null || currency === 'RUB') && confirmedCardLeg(paymentLegs[0], cardPaymentInfo, amount);
+}
+
+function confirmedCardLeg(leg: ProviderObject, card: ProviderObject, amount: number): boolean {
+  if (!leg || typeof leg !== 'object' || Array.isArray(leg)
+    || !card || typeof card !== 'object' || Array.isArray(card)) return false;
   return leg.source === 'CARD_ONLINE' && leg.amountKopecks === amount && card.status === 'CONFIRMED'
     && (leg.type === undefined || leg.type === 'CARD')
     && (leg.status === undefined || leg.status === 'PAID')
@@ -174,7 +199,6 @@ export function hasConfirmedResidencyCard(transaction: Record<string, unknown>, 
     && (leg.currency == null || leg.currency === 'RUB')
     && (card.amountKopecks == null || card.amountKopecks === amount)
     && (card.currency == null || card.currency === 'RUB')
-    && (organizationCurrency == null || organizationCurrency === 'RUB')
     && card.declineReason == null && card.declineOutcome == null && card.declineMessage == null;
 }
 
@@ -188,6 +212,7 @@ export function validateResidencyPublicPayment(transaction: ProviderObject, now:
   if (status === 'COMPLETED') residencyFailure('PAYMENT_STATUS_UNSUPPORTED');
   if (status !== 'PAID') return null;
   const depositFunded = hasResidencyDepositFunding(transaction);
+  if (!depositFunded && hasDepositMarker(transaction)) residencyFailure('PAYMENT_AMOUNTS');
   if (!depositFunded && transaction.toPay === 0 && transaction.paymentMethod === 'NO_PAYMENT') return null;
   const [line] = lines;
   if (lines.length !== 1 || line.type !== 'SUBSCRIPTION' || line.count !== 1) residencyFailure('PAYMENT_LINES');
@@ -258,7 +283,7 @@ export function normalizeResidencyProviderFacts(input: {
   const money = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) >= 0;
   if (line.count !== 1 || !money(line.cost) || !money(line.discount) || line.discount > line.cost
     || t.sum !== line.cost || t.discount !== line.discount
-    || (!depositFunded && t.toPay !== line.cost - line.discount)) residencyFailure('PAYMENT_AMOUNTS');
+    || (!depositFunded && (hasDepositMarker(t) || t.toPay !== line.cost - line.discount))) residencyFailure('PAYMENT_AMOUNTS');
   const paymentStatus = exactProviderId([t.status, t.state, t.paymentStatus]);
   const providerStatus = exactProviderId([s.status, s.subscriptionStatus, s.state]);
   if (!['PAID', 'UNPAID', 'REFUND', 'REFUNDED', 'WAITING', 'PARTIALLY_REFUNDED', 'PARTIALLY_PAID'].includes(paymentStatus)

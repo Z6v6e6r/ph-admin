@@ -1001,6 +1001,26 @@ async function main() {
     await publishControl('stop\n');
     assert.equal((await buyerRefresh(buyer, renewal)).context.instance.state, 'ACTIVE');
 
+    const split = fixturePayment(Date.now() - 500);
+    Object.assign(split.transaction, { transactionFormat: 'SUBSCRIPTION', deposit: 50000, toPay: 29000,
+      possibleDoublePayment: false, promoUsageOverLimit: false, transactionRefunds: [],
+      cardPaymentInfo: { status: 'CONFIRMED' },
+      paymentLegs: [{ source: 'DEPOSIT', amountKopecks: 50000 }, { source: 'CARD_ONLINE', amountKopecks: 29000 }] });
+    fixtures.push(split);
+    buyerByBearer.set(depositBuyer, split.ids.providerClientId);
+    await assert.rejects(buyerRefresh(depositBuyer, split), stoppedError);
+    assert.equal(await read(split), null);
+    await setAuto(continuous);
+    assert.equal((await buyerRefresh(depositBuyer, split)).context.instance.state, 'ACTIVE');
+    assert.equal((await read(split))?.facts.purchaseAmountMinor, 79000);
+    assert.deepEqual(await service.reconcilePublicPayment(split.ids, true), { active: true, activated: false });
+    assert.equal((await read(split))?.revision, 1);
+    await publishControl('stop\n');
+    assert.equal((await buyerRefresh(depositBuyer, split)).context.instance.state, 'ACTIVE');
+    split.transaction.refundSum = 1;
+    await assert.rejects(buyerRefresh(depositBuyer, split), httpError('RESIDENCY_SYNC_REFUND_OR_PENDING_REFUND'));
+    assert.equal((await read(split))?.facts.eligible, false);
+
     console.log(JSON.stringify({ result: 'PASS', amountMinor: 79000, currency: 'RUB',
       source: 'synthetic Viva DTO via real VivaAdminService GET reader', buyerBeforeQuotes: 'worker observation',
       stop: { pendingPreserved: true, noNewAdmissionWrites: true, existingQuoteAndReadback: true, durableRefund: true,

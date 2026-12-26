@@ -65,6 +65,41 @@ async function main() {
         }
       }
     }
+    // Two streams at most, stop after the failed pair and await its other request.
+    for (const reject of [true, false]) {
+      let active = 0, max = 0, requests = 0;
+      const studios = [input.studioId, 'studio:two', 'studio:three'].map(id => ({ id }));
+      globalThis.fetch = (async (url: string, init: RequestInit) => {
+        assert.equal(init.method, 'GET');
+        const list = url.includes('/transactions?');
+        if (list) {
+          requests++;
+          max = Math.max(max, ++active);
+          await new Promise(resolve => setTimeout(resolve, 5));
+          active--;
+        }
+        const response = new Response(JSON.stringify(page(list ? [] : studios)),
+          { status: reject && new URL(url).searchParams.get('studioId') === input.studioId ? 403 : 200 });
+        Object.defineProperty(response, 'url', { value: url });
+        return response;
+      }) as any;
+      const discovery = service.scanResidencyTransactions(3, input.studioId, Date.now() + 30000);
+      if (reject) await assert.rejects(discovery);
+      else assert.deepEqual(await discovery, []);
+      assert.deepEqual([active, max, requests], [0, 2, reject ? 2 : 3]);
+      cases++;
+    }
+    globalThis.fetch = (async (url: string) => {
+      const studio = new URL(url).searchParams.get('studioId');
+      if (studio === input.studioId) throw new DOMException('timeout', 'TimeoutError');
+      const response = new Response(JSON.stringify(page([{ id: input.studioId }, { id: 'studio:second' }])),
+        { status: studio ? 403 : 200 });
+      Object.defineProperty(response, 'url', { value: url });
+      return response;
+    }) as any;
+    await assert.rejects(service.scanResidencyTransactions(2, input.studioId, Date.now() + 5000),
+      error => (error as any).getResponse()?.code === 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE');
+    cases++;
     for (const failure of ['timeout', 'gateway', 'permanent', 'malformed', 'repeated']) {
       const paths: string[] = [];
       globalThis.fetch = (async (url: string, init: RequestInit) => {

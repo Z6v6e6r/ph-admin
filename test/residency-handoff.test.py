@@ -62,6 +62,44 @@ class Handoff(unittest.TestCase):
             with self.assertRaisesRegex(guard["GuardError"], "HEARTBEAT"):
                 watch(seed, now)
 
+    def test_pinned_seed_rotation(self):
+        digest, decide = guard["digest"], guard["decisions"]
+        old, current = sha(b"previous"), sha(data)
+        now = guard["parse_utc"](seed["issuedAt"])
+        case = dict(purchase=digest("order"), proof=digest("initial"), until=seed["expiresAt"])
+        review = dict(previous=digest(["residency-exceptions-v1", old]), action="REVIEW",
+                      case=case, actorDigest=digest("operator"), basisDigest=digest("review"),
+                      at=seed["issuedAt"], validUntil=None)
+        confirm = dict(review, previous=digest(review), action="CONFIRM_EARLY_EXPIRY",
+                       basisDigest=digest("confirm"), validUntil=case["until"])
+        history = [review, confirm]
+        pin = dict(previousSeed=old, currentSeed=current, length=2, revision=digest(confirm))
+        bind = module["bind"]
+        staged = bind(previous, sha(previous), source, self.digest, b"audit", pin)
+        self.assertEqual(staged, bind(staged, sha(staged), source, self.digest, b"audit"))
+        with self.assertRaisesRegex(guard["GuardError"], "ROTATION_DRIFT"):
+            bind(staged, sha(staged), source, self.digest, b"audit", dict(pin, length=1))
+        for override in (dict(length=True), dict(currentSeed=old), dict(previousSeed=current), dict(revision="")):
+            with self.assertRaises(guard["GuardError"]):
+                bind(previous, sha(previous), source, self.digest, b"audit", dict(pin, **override))
+        with patch.dict(decide.__globals__, SEED_SHA=current):
+            with self.assertRaisesRegex(guard["GuardError"], "CHAIN"):
+                decide(history, now)
+        with patch.dict(decide.__globals__, SEED_SHA=current, EXCEPTION_ROTATION=pin):
+            head, active = decide(history, now)
+            self.assertNotEqual(head, pin["revision"])
+            self.assertEqual(active, [])
+            for invalid in ([], [review], [dict(review, basisDigest=digest("edited")), confirm],
+                            [review, dict(confirm, basisDigest=digest("other"))],
+                            history + [dict(review, previous=pin["revision"])],
+                            history + [dict(confirm, previous=head)]):
+                with self.assertRaises(guard["GuardError"]):
+                    decide(invalid, now)
+            updated = dict(case, proof=digest("changed"))
+            fresh = dict(review, case=updated, previous=head)
+            final = dict(confirm, case=updated, previous=digest(fresh))
+            self.assertEqual(decide(history + [fresh, final], now)[1], [guard["proof_key"](updated)])
+
     def test_decision_lifecycle_and_exact_set(self):
         decide = guard["decisions"]
         digest = guard["digest"]
