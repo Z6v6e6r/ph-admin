@@ -116,17 +116,17 @@ export class ResidencyProviderSyncService {
       const deadline = Date.now() + 8000;
       const evidence = await this.readEvidence(actor, clientSubscriptionId, studioId, deadline, false, true);
       const { facts, source } = evidence;
-      if (!facts.eligible || facts.purchaseAmountMinor !== (source.promoAmount ?? PAID_RESIDENCY_ORDER_AMOUNT_MINOR)
-        || !facts.activeFrom || !facts.activeTo || source.subscription.isFrozen === true
+      if (!facts.eligible || !facts.activeFrom || !facts.activeTo || source.subscription.isFrozen === true
         || source.subscription.frozen === true) return { state: 'UNCONFIRMED' as const };
 
-      // An exact confirmed card payment can precede the worker. Other funding
-      // requires a matching, already bound right as well as fresh Viva evidence.
-      if (hasConfirmedResidencyCard(source.transaction, source.promoAmount)) {
-        const snapshot = await withinResidencyDeadline(() => this.repository.binding(actor.tenantId, deadline), deadline);
-        this.bindPurchase(snapshot, facts);
+      // Display is strictly read-only. Payment alone is not proof of a usable booking right.
+      if (facts.purchaseAmountMinor === 0) {
+        await this.readLegacyZeroProof(actor, evidence, deadline);
+        if (await withinResidencyDeadline(() => this.identity.residencyWorkerProjectionExists(
+          actor.tenantId, clientSubscriptionId), deadline)) return { state: 'UNCONFIRMED' as const };
       } else {
-        if (!hasResidencyDepositFunding(source.transaction)) return { state: 'UNCONFIRMED' as const };
+        if (!hasConfirmedResidencyCard(source.transaction, source.promoAmount)
+          && !hasResidencyDepositFunding(source.transaction)) return { state: 'UNCONFIRMED' as const };
         const projected = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, clientSubscriptionId);
         if (!await this.readBoundObservation(actor, clientSubscriptionId, projected,
           { providerTransactionId: facts.transactionId }, { evidence, deadline })) {
@@ -310,7 +310,7 @@ export class ResidencyProviderSyncService {
   }
 
 
-  async reconcilePublicPayment(dto: ResidencyWorkerActivationDto, activate: boolean) {
+  async reconcilePublicPayment(dto: ResidencyWorkerActivationDto, activate: boolean, immediate = false) {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     if (![dto.clientSubscriptionId, dto.providerTransactionId, dto.providerClientId].every(value => uuid.test(value))) {
       residencyFailure('ACTIVATION_ID_INVALID');
@@ -323,12 +323,12 @@ export class ResidencyProviderSyncService {
     const existing = await readback();
     if (existing) return { active: true, activated: false };
     if (!activate || !await withinResidencyDeadline(() =>
-      residencyPublicPaymentAdmitted({ ...dto, tenantId: actor.tenantId }, { phase: 'preflight' }), Date.now() + 3000)) {
+      residencyPublicPaymentAdmitted({ ...dto, tenantId: actor.tenantId }, { phase: 'preflight' }, immediate), Date.now() + 3000)) {
       return { active: false, activated: false };
     }
     let acknowledged = false;
     try {
-      await this.refreshOwned(actor, dto.clientSubscriptionId, dto.providerTransactionId, true);
+      await this.refreshOwned(actor, dto.clientSubscriptionId, dto.providerTransactionId, true, immediate);
       acknowledged = true;
     } catch (error) {
       if (error instanceof ServiceUnavailableException
@@ -512,6 +512,11 @@ export class ResidencyProviderSyncService {
     // Unpaid, refunded or foreign evidence keeps its existing denial code on the buyer path.
     // Eligible zero-price evidence is checked separately against the existing right.
     // The full price is mandatory unless the exact paid invoice has a server-verified promo quote.
+    if (exact && facts.eligible && facts.purchaseAmountMinor > 0
+      && (source.subscription.isFrozen === true || source.subscription.frozen === true
+        || source.transaction.possibleDoublePayment === true || source.transaction.processingStatus != null)) {
+      residencyFailure('PUBLIC_PAYMENT_INELIGIBLE');
+    }
     if (exactPublicPayment && facts.eligible && facts.purchaseAmountMinor !== 0) {
       if (facts.purchaseAmountMinor !== (source.promoAmount ?? PAID_RESIDENCY_ORDER_AMOUNT_MINOR)) {
         throw new ConflictException({ code: 'RESIDENCY_EXACT_PAYMENT_AMOUNT_MISMATCH' });
@@ -598,7 +603,7 @@ export class ResidencyProviderSyncService {
     actor: SubscriptionRuntimeIdentity,
     clientSubscriptionId: string,
     providerTransactionId?: string,
-    publicPayment = false
+    publicPayment = false, immediate = false
   ): Promise<ResidencyBookingContextResult & { existingFprBenefit?: NonNullable<ReturnType<typeof existingFprBenefit>> }> {
     const exactPublicPayment = providerTransactionId === undefined && residencyPublicExactPaymentEnabled();
     const { studioId, ttl } = this.readConfig();
@@ -633,7 +638,18 @@ export class ResidencyProviderSyncService {
       const { publication, binding } = this.bindPurchase(snapshot, facts);
       const observation = this.buildObservation(actor, evidence, snapshot, binding);
       let stored: StoredResidencyObservation;
-      const paymentAdmission = publicPayment ? {
+      // A paid buyer may arrive before checkout recovery or the network-wide scan.
+      // Only a missing binding can use this path. All identifiers come from owned Viva evidence.
+      let firstBooking = false;
+      if (exactPublicPayment && facts.eligible && process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE === 'activate'
+        && !await withinResidencyDeadline(() => this.repository.read(actor.tenantId, clientSubscriptionId, deadline), deadline)) {
+        const purchase = { tenantId: actor.tenantId, providerClientId: actor.providerClientId,
+          providerTransactionId: facts.transactionId, clientSubscriptionId };
+        firstBooking = await withinResidencyDeadline(() =>
+          residencyPublicPaymentAdmitted(purchase, { phase: 'preflight' }, true), deadline);
+      }
+      const paymentAdmission = publicPayment || firstBooking ? {
+        ...(immediate || firstBooking ? { immediate: true as const } : {}),
         funding: depositFunded ? 'deposit' as const : source.promoAmount ? 'promo-card' as const
           : hasConfirmedResidencyCard(source.transaction) ? 'card' as const : null
       } : depositFunded ? 'deposit-readback' : false;

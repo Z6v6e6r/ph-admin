@@ -144,7 +144,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
   async persist(
     snapshot: ResidencyBindingSnapshot, observation: StoredResidencyObservation,
     deadline = Date.now() + 5000, paidOrder = false,
-    paymentAdmission: false | { funding: 'card' | 'promo-card' | 'deposit' | null } | 'deposit-readback' | 'legacy-zero-replacement' | 'issued-free' = false
+    paymentAdmission: false | { funding: 'card' | 'promo-card' | 'deposit' | null; immediate?: true } | 'deposit-readback' | 'legacy-zero-replacement' | 'issued-free' = false
   ): Promise<StoredResidencyObservation> {
     const publicPayment = typeof paymentAdmission === 'object' ? paymentAdmission : false;
     const issuedFree = paymentAdmission === 'issued-free';
@@ -224,11 +224,11 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
             return;
           }
         }
-        if (zeroReplacement) {
+        if (zeroReplacement || publicPayment) {
           const projected = await db.collection('subscription_instances').findOne({
             tenantId: identity.tenantId, clientSubscriptionId: identity.clientSubscriptionId
           }, { session, projection: { _id: 1 } });
-          if (existing || projected) residencyFailure('OBSERVATION_CHANGED');
+          if (projected || (existing && (zeroReplacement || (publicPayment && publicPayment.immediate)))) residencyFailure('OBSERVATION_CHANGED');
         }
         const resolution = resolveSubscriptionSalePeriod({ purchasedAt: observation.facts.purchasedAt,
           publications: snapshot.publications });
@@ -286,7 +286,7 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
               tenantId: observation.tenantId, providerClientId: observation.providerClientId,
               providerTransactionId: observation.facts.transactionId, clientSubscriptionId: observation.clientSubscriptionId
             }, { phase: 'persist', activeFrom: observation.facts.activeFrom,
-              policyDigest: observation.binding.policyDigest, depositFunded })
+              policyDigest: observation.binding.policyDigest, depositFunded }, publicPayment.immediate)
             : residencyAdmissionOpen(), deadline)) {
           residencyFailure('ADMISSION_STOPPED');
         }

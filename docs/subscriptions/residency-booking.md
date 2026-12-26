@@ -348,3 +348,26 @@ delayed booking and both observations are retained. The response remains
 `PENDING_CONFIRMATION`. Candidate linkage, quota release, expiry and payment
 require separate authority and evidence. Older attempts without a dispatch
 snapshot retain their existing handling.
+
+## Immediate paid binding and recovery
+
+Roll out CUP before LK1. No new route, collection or provider write is required.
+Checkout returns the existing `paid-review` state until the exact right is verified.
+Checkout recovery and the first authenticated booking can create a missing binding
+under the continuous tenant v2 paid grant with exact payments and scan activation
+enabled. STOP, monitor, scoped recovery and historical exceptions cannot authorize
+this fast path. The cabinet display is read-only and requires matching evidence.
+
+After an authenticated checkout redirect, a process also checks up to 24 recent
+invoices sequentially, waiting five seconds between passes. Each watch ends at
+invoice expiry or after ten minutes at the latest. This is best effort. The
+persistent review queue and the full scan handle restarts and overflow. External
+sales without checkout can be verified at booking or through the full scan.
+
+Monitor time from confirmed payment to verified binding, outstanding paid reviews,
+`RESIDENCY_CHECKOUT_BINDING_PENDING`, `RESIDENCY_RECENT_CHECK_INCOMPLETE` and
+`residency_scan_failure` by stage and reason. Only transient scan GET failures
+receive one retry. Repeated failures keep the scan incomplete. Check a paid
+renewal on both sides of the previous expiry and a lost quote before acceptance.
+For rollback restore the previous LK1 and CUP artifacts in reverse order. Preserve
+the queue and verified rights. Never replay a payment to recover a binding.

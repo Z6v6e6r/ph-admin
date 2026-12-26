@@ -95,7 +95,7 @@ async function historicalPaymentAdmitted(filename: string, purchase: PublicPurch
 /**
  * The unset path retains legacy behavior. A trusted "open" file admits normal
  * writes. A recovery manifest only admits an exact paid public worker purchase.
- * Autoactivation additionally requires the internal worker purchase and its proof.
+ * Autoactivation additionally requires a verified purchase and its proof.
  */
 export async function residencyAdmissionOpen(
   recoveryFingerprint?: string, autoactivation?: { purchase: PublicPurchase; proof: PaidProof }
@@ -125,9 +125,19 @@ export async function residencyAdmissionOpen(
   }
 }
 
-export async function residencyPublicPaymentAdmitted(purchase: PublicPurchase, proof: PaidProof): Promise<boolean> {
+export async function residencyPublicPaymentAdmitted(purchase: PublicPurchase, proof: PaidProof, immediate = false): Promise<boolean> {
   if (process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate') return false;
-  return residencyAdmissionOpen(residencyPaidRecoveryFingerprint(purchase), { purchase, proof });
+  if (!immediate) return residencyAdmissionOpen(residencyPaidRecoveryFingerprint(purchase), { purchase, proof });
+  // An interactive trigger must never consume a canary, historical or recovery-only grant.
+  const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+  if (!filename || process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT !== 'true') return false;
+  const control = await readTrustedControl(filename);
+  if (!control?.rootOnly) return false;
+  try {
+    const grant = JSON.parse(control.contents);
+    return grant?.mode === 'autoactivate-paid' && grant.version === 2 && grant.scope === 'tenant'
+      && isAutoactivationAdmitted(grant, purchase, proof);
+  } catch { return false; }
 }
 
 export function approvedLegacyZeroBindings(): string[] {

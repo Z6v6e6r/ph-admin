@@ -1,3 +1,5 @@
+import { ResidencyProviderSyncService } from './residency-provider-sync.service';
+import { exactProviderId, withinResidencyDeadline } from './residency-provider-observation';
 import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
 import { directIntent, directInvoice, InvoiceJournal, MissingResidencyChecks, unavailable } from './direct-invoice';
 import { monthlyCheckout } from './monthly-checkout';
@@ -80,6 +82,10 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
   private lastSuccess?: Date;
   private discoveryCursor?: number;
   private loadedHistory = false;
+  // The durable checkout review and full Viva scan remain the recovery paths after restart.
+  private readonly recentResidency = new Map<string, { clientId: string; until: number }>();
+  private recentTimer?: NodeJS.Timeout;
+  private stopping = false;
   private readonly invoiceGovernor = new VivaRequestGovernorService();
   private readonly missingChecks = new MissingResidencyChecks();
   private invoiceInflight = 0;
@@ -89,7 +95,8 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
 
   constructor(
     private readonly viva: VivaAdminService,
-    private readonly audit: AuthPersistenceService
+    private readonly audit: AuthPersistenceService,
+    private readonly residency?: ResidencyProviderSyncService
   ) {}
   onModuleInit() {
     if (!enabled()) return;
@@ -99,6 +106,9 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     this.timer.unref();
   }
   async onModuleDestroy() {
+    this.stopping = true;
+    clearTimeout(this.recentTimer);
+    this.recentResidency.clear();
     clearTimeout(this.startup);
     clearInterval(this.timer);
     await this.mongo?.close();
@@ -171,6 +181,72 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  // Track only authenticated payment redirects, with one sequential poller per process.
+  private watchResidency(clientId: string, transactionId: string, expiresAt: string) {
+    if (this.stopping || !this.residency || process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate'
+      || this.recentResidency.has(transactionId) || this.recentResidency.size >= 24) return;
+    const until = Math.min(Date.parse(expiresAt), Date.now() + 10 * 60_000);
+    if (!(until > Date.now())) return;
+    this.recentResidency.set(transactionId, { clientId, until });
+    if (!this.recentTimer) this.scheduleRecent();
+  }
+
+  private scheduleRecent() {
+    this.recentTimer = setTimeout(async () => {
+      try { await this.checkRecent(); }
+      catch { this.logger.warn('RESIDENCY_RECENT_CHECK_INCOMPLETE'); }
+      finally {
+        this.recentTimer = undefined;
+        if (!this.stopping && this.recentResidency.size) this.scheduleRecent();
+      }
+    }, 5000);
+    this.recentTimer.unref();
+  }
+
+  private async checkRecent() {
+    for (const [transactionId, entry] of [...this.recentResidency]) {
+      if (this.stopping || !enabled() || process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate') {
+        this.recentResidency.clear();
+        return;
+      }
+      if (Date.now() >= entry.until) { this.recentResidency.delete(transactionId); continue; }
+      try {
+        const candidate = await this.viva.readResidencyPaymentCandidate(
+          { transactionId, clientId: entry.clientId }, Date.now() + 8000);
+        if (!candidate || candidate.freeIssue || !candidate.eligible || !candidate.clientSubscriptionId || candidate.reversed
+          || this.stopping || this.recentResidency.get(transactionId) !== entry) continue;
+        const result = await this.residency!.reconcilePublicPayment({
+          providerClientId: entry.clientId, providerTransactionId: transactionId,
+          clientSubscriptionId: candidate.clientSubscriptionId
+        }, true, true);
+        if (result.active) this.recentResidency.delete(transactionId);
+      } catch {
+        this.logger.warn('RESIDENCY_RECENT_CHECK_INCOMPLETE');
+      }
+    }
+  }
+
+  // The invoice is verified first. The same owner as the background worker then
+  // re-reads the exact payment, checks admission and confirms the durable binding.
+  private async confirmResidency(clientId: string, transactionId: string,
+    rights: Array<Record<string, unknown>>, deadline: number) {
+    const activate = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE === 'activate';
+    const owner = this.residency;
+    try {
+      if (!owner || rights.length !== 1) return false;
+      const right = rights[0];
+      const clientSubscriptionId = exactProviderId([right.subscriptionId, right.clientSubscriptionId, right.id, right.uuid]);
+      const result = await withinResidencyDeadline(() => owner.reconcilePublicPayment({
+        providerClientId: clientId, providerTransactionId: transactionId, clientSubscriptionId
+      }, activate, true), deadline);
+      if (result.active) return true;
+    } catch {
+      // A lost response or a deadline cannot certify activation. Recheck via the existing queue.
+    }
+    this.logger.warn('RESIDENCY_CHECKOUT_BINDING_PENDING');
+    return false;
+  }
+
   async status(auth: string, b: Lookup) {
     if (!enabled()) throw new ServiceUnavailableException();
     if (typeof auth !== 'string' || !/^Bearer [A-Za-z0-9._~-]{20,8000}$/.test(auth))
@@ -237,10 +313,20 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
           .findOne({ _id: sale._id, $expr: { $eq: ['$$ROOT', { $literal: sale }] } }, readOptions))
       )
         return null;
+      const beforeBindingCheck = new Date();
+      if (b.offer === 'residency' && result.state === 'paid'
+        && !await this.confirmResidency(actor.id, id, evidence.rights, deadline - 1000)) {
+        result.state = 'paid-review';
+      }
       // Only an authenticated, verified invoice may enter background follow-up.
       if (['review', 'paid-review', 'pending', 'active'].includes(result.state))
-        await this.enqueue(id, b.offer);
+        await this.enqueue(id, b.offer, false, result.state === 'paid-review' ? beforeBindingCheck : undefined);
       if (Date.now() > deadline) return null;
+      if (b.offer === 'residency') {
+        if (result.state === 'active' && result.paymentUrl && result.expiresAt) {
+          this.watchResidency(actor.id, id, result.expiresAt);
+        } else if (result.state === 'paid' || result.state === 'closed') this.recentResidency.delete(id);
+      }
       return {
         version: 1,
         offer: b.offer,
@@ -255,7 +341,7 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async enqueue(id: string, offer: Offer, retryLegacy = false) {
+  private async enqueue(id: string, offer: Offer, retryLegacy = false, recheckBefore?: Date) {
     if (!uuid(id)) return;
     const now = new Date();
     await this.queue().updateOne(
@@ -263,6 +349,14 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
       { $setOnInsert: { offer, started: now, state: 'pending', open: true, at: now, next: now } },
       { upsert: true, writeConcern: { w: 'majority' }, maxTimeMS: 3000 }
     );
+    if (offer === 'residency' && recheckBefore) {
+      // Only reopen an older receipt. A concurrent successful verifier wins.
+      await this.queue().updateOne(
+        { _id: id, offer, open: false, state: 'paid', at: { $lt: recheckBefore } },
+        { $set: { state: 'paid-review', open: true, at: now, next: now } },
+        { writeConcern: { w: 'majority' }, maxTimeMS: 3000 }
+      );
+    }
     if (retryLegacy) {
       // A previous scan may have seen only the provider expiry. Preserve the audit history and any paid outcome.
       await this.queue().updateOne(
@@ -305,6 +399,10 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
             ))
         )
           state = 'paid-review';
+      }
+      if (state === 'paid' && row.offer === 'residency') {
+        const actor = identify(info.transaction);
+        if (!actor || !await this.confirmResidency(actor.id, row._id, info.rights, deadline)) state = 'paid-review';
       }
       if (state === 'closed') {
         const sales = await this.db()

@@ -471,6 +471,7 @@ async function main() {
     const continuous = { version: 2, scope: 'tenant', expiresAt: null,
       issuedAt: timestamp(-172_800_000), paidFrom: timestamp(-172_801_000) };
     await setAuto(continuous);
+    assert.equal(await residencyPublicPaymentAdmitted(exactPurchase, { phase: 'preflight' }, true), true);
     assert.equal(await preflight(), true, 'explicit tenant authorization survives the old 24h maximum');
     assert.equal(await residencyAdmissionOpen(), false, 'ordinary callers still have no grant');
     const proof = { phase: 'persist' as const, activeFrom: timestamp(-1000), policyDigest: manifest.policyDigest };
@@ -513,6 +514,8 @@ async function main() {
     assert.equal(waitingForViva.activated, 0);
     assert.equal(waitingForViva.noIssuedInstance, 1);
     notYetIssued.delete(canary.ids.clientSubscriptionId);
+    assert.equal(await residencyPublicPaymentAdmitted(exactPurchase, { phase: 'preflight' }, true), false);
+    assert.deepEqual(await service.reconcilePublicPayment(canary.ids, true, true), { active: false, activated: false });
     await assert.rejects(buyerRefresh(buyer, canary), stoppedError);
     await assert.rejects(controller.activateResidencyBackground(syntheticKey, canary.ids), stoppedError);
     await assert.rejects(controller.activatePaidResidencyOrder(buyer, syntheticKey, canary.ids), stoppedError);
@@ -977,6 +980,26 @@ async function main() {
     assert.deepEqual(await newOrder(), { active: true, activated: false });
     await publishControl('stop\n');
     assert.deepEqual(await newOrder(), { active: true, activated: false });
+
+    // The customer's first quote and checkout return race on the same renewal.
+    const renewal = fixturePayment(Date.now() - 500, newPayment.ids.providerClientId);
+    Object.assign(renewal.subscription, { status: 'NEW', activationDate: null, expirationDate: null });
+    fixtures.push(renewal);
+    buyerByBearer.set(buyer, renewal.ids.providerClientId);
+    await assert.rejects(buyerRefresh(buyer, renewal), stoppedError);
+    const beforeRenewal = await revisions();
+    await setAuto(continuous);
+    const [context, receipt] = await Promise.all([
+      buyerRefresh(buyer, renewal), service.reconcilePublicPayment(renewal.ids, true, true)
+    ]);
+    assert.equal(receipt.active, true);
+    assert.equal(context.context.instance.state, 'ACTIVE');
+    assert.equal(context.context.clientSubscriptionId, renewal.ids.clientSubscriptionId);
+    assert.equal((await read(renewal))?.revision, 1);
+    assert.equal((await read(newPayment))?.revision, 1);
+    assert.deepEqual(await revisions(), { mapping: beforeRenewal.mapping + 1, count: beforeRenewal.count + 1 });
+    await publishControl('stop\n');
+    assert.equal((await buyerRefresh(buyer, renewal)).context.instance.state, 'ACTIVE');
 
     console.log(JSON.stringify({ result: 'PASS', amountMinor: 79000, currency: 'RUB',
       source: 'synthetic Viva DTO via real VivaAdminService GET reader', buyerBeforeQuotes: 'worker observation',
