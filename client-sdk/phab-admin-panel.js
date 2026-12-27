@@ -8393,6 +8393,8 @@
   function createTournamentOrganizerCustody(options) {
     var current = null, pending = null, pendingTarget = null, preview = null, busy = false, closed = false, message = '';
     var storageKey = 'phab-tournament-organizer-v1';
+    var canAssign = options.mode === 'manage';
+    var canRead = canAssign || options.mode === 'revoke';
     var uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
     function isUuid(value) { return typeof value === 'string' && uuid.test(value); }
     function active() { return !closed && typeof options.isCurrent === 'function' && options.isCurrent(); }
@@ -8456,11 +8458,19 @@
     return {
       load: function () { return run(async function () {
         var item = all().find(function (x) { return x.key === options.key; }); pending = item ? item.command : null; pendingTarget = item ? { tenantId: item.tenantId, tournamentId: item.tournamentId } : null;
-        if (pending) { var result = await options.api.status(pending.operationId); if (active()) accept(result, pending); }
-        else { var value = await options.api.read(); if (active()) { current = validState(value); message = 'Организатор назначается по UUID профиля PadlHub.'; } }
+        if (pending) { changed(); var result = await options.api.status(pending.operationId); if (active()) accept(result, pending); }
+        else if (canRead) {
+          var value = await options.api.read();
+          if (active()) {
+            current = validState(value);
+            message = canAssign ? 'Организатор назначается по UUID профиля PadlHub.' : 'Можно только отозвать назначение.';
+          }
+        } else if (options.mode === 'unavailable') {
+          message = 'Не удалось проверить доступность назначения. Откройте редактор повторно.';
+        }
       }); },
       preview: function (selectedUserId) { return run(async function () {
-        if (!current || pending || !isUuid(selectedUserId)) throw new Error('input');
+        if (!canAssign || !current || pending || !isUuid(selectedUserId)) throw new Error('input');
         preview = null;
         var original = { contractVersion: 1, operationId: options.uuid(), action: 'ASSIGN', selectedUserId: selectedUserId, expectedRevision: current.revision };
         var value = await options.api.preview(original);
@@ -8471,12 +8481,12 @@
       }); },
       edit: function () { if (!active()) return; preview = null; changed(); },
       assign: function () { return run(async function () {
-        if (!preview || pending || !current) throw new Error('input');
+        if (!canAssign || !preview || pending || !current) throw new Error('input');
         var original = preview.command; save(original); preview = null; changed();
         var result = await options.api.command(original); if (active()) accept(result, original);
       }); },
       revoke: function () { return run(async function () {
-        if (!current || !current.selectedUserId || pending) throw new Error('input');
+        if (!canRead || !current || !current.selectedUserId || pending) throw new Error('input');
         var original = { contractVersion: 1, operationId: options.uuid(), action: 'REVOKE', selectedUserId: null, expectedRevision: current.revision };
         save(original); preview = null; changed(); var result = await options.api.command(original); if (active()) accept(result, original);
       }); },
@@ -8500,12 +8510,20 @@
     function button(text) { var b = document.createElement('button'); b.type = 'button'; b.className = 'phab-admin-btn'; b.textContent = text; actions.appendChild(b); return b; }
     var check = button('Проверить профиль'), assign = button('Назначить'), revoke = button('Отозвать'), restore = button('Проверить статус');
     var model = createTournamentOrganizerCustody(Object.assign({}, options, { changed: function (s) {
+      var canAssign = options.mode === 'manage';
+      var canRead = canAssign || options.mode === 'revoke';
+      root.hidden = !canRead && !s.pending && !s.message;
+      root.style.display = root.hidden ? 'none' : '';
+      label.hidden = check.hidden = assign.hidden = !canAssign;
+      revoke.hidden = !canRead;
+      restore.hidden = !s.pending;
       current.textContent = s.current ? s.current.selectedUserId ? 'Назначен профиль: ' + s.current.selectedUserId : 'Организатор не назначен.' : 'Назначение недоступно.';
       card.textContent = s.preview ? s.preview.displayName + ' · ' + s.preview.command.selectedUserId : '';
       if (!s.current) input.value = '';
       status.textContent = s.message;
-      input.disabled = s.busy || !!s.pending || !s.current; check.disabled = s.busy || !!s.pending || !s.current;
-      assign.disabled = s.busy || !!s.pending || !s.preview; revoke.disabled = s.busy || !!s.pending || !s.current || !s.current.selectedUserId;
+      input.disabled = check.disabled = !canAssign || s.busy || !!s.pending || !s.current;
+      assign.disabled = !canAssign || s.busy || !!s.pending || !s.preview;
+      revoke.disabled = !canRead || s.busy || !!s.pending || !s.current || !s.current.selectedUserId;
       restore.disabled = s.busy || !s.pending;
     } }));
     input.addEventListener('input', function () { model.edit(); });
@@ -29522,6 +29540,7 @@
             };
           });
           state.tournamentOrganizerPanel = createTournamentOrganizerEditor({ api: organizerApi, isCurrent: isCurrentOrganizerEditor,
+            mode: customTournament.organizerEditorMode,
             key: JSON.stringify([cfg.apiBaseUrl, cfg.userId, organizerId]), storage: window.sessionStorage,
             uuid: function () { return window.crypto.randomUUID(); } });
           form.appendChild(state.tournamentOrganizerPanel.root);
