@@ -114,7 +114,7 @@ async function main(): Promise<void> {
   );
   assert.deepEqual(
     participants.map((participant) => participant.levelLabel),
-    ['2.75', '2.5', '2.25', '2.904', '3.509']
+    [undefined, undefined, undefined, undefined, undefined]
   );
 
   const nestedRecords = service.unwrapRecords({
@@ -164,7 +164,7 @@ async function main(): Promise<void> {
   assert.equal(adminParticipants[0]?.id, 'admin-client-1');
   assert.equal(adminParticipants[0]?.name, 'Евгения Чабыкина');
   assert.equal(adminParticipants[0]?.phone, '79144722120');
-  assert.equal(adminParticipants[0]?.levelLabel, '2.75');
+  assert.equal(adminParticipants[0]?.levelLabel, undefined);
   assert.equal(adminParticipants[0]?.paymentStatus, 'PAID');
 
   const liveShapeTournament = service.toTournament(

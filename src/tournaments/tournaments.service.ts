@@ -1158,12 +1158,12 @@ export class TournamentsService {
     if (!exerciseId || this.resolveRosterExerciseId(hydrated) !== exerciseId) return hydrated;
     try {
       const roster = await this.loadVivaMechanicsRoster(tournament, exerciseId, false);
-      return { ...hydrated, mechanicsParticipants: this.toMechanicsRosterView(tournament, roster, '').participants };
+      return { ...hydrated, mechanicsParticipants: (await this.toMechanicsRosterView(tournament, roster, '')).participants };
     } catch {
       const last = await this.tournamentsPersistence.readVivaMechanicsRoster(tournament.id, exerciseId).catch(() => null);
       return {
         ...hydrated, mechanicsRosterStale: true,
-        ...(last && this.rosterIncludesSettlements(tournament, last) ? { mechanicsParticipants: this.toMechanicsRosterView(tournament, last, '').participants } : {})
+        ...(last && this.rosterIncludesSettlements(tournament, last) ? { mechanicsParticipants: (await this.toMechanicsRosterView(tournament, last, '')).participants } : {})
       };
     }
   }
@@ -1210,7 +1210,7 @@ export class TournamentsService {
       const saved = await this.tournamentsPersistence.readVivaMechanicsRoster(tournament.id, exerciseId);
       const retryAfterMs = saved ? cooldownMs - (Date.now() - Date.parse(saved.fetchedAt)) : 0;
       if (saved && retryAfterMs > 0 && this.rosterIncludesSettlements(tournament, saved)) {
-        return { ...this.toMechanicsRosterView(tournament, saved, profileId), refreshed: false, retryAfterMs };
+        return { ...await this.toMechanicsRosterView(tournament, saved, profileId), refreshed: false, retryAfterMs };
       }
     }
     const roster = await this.loadVivaMechanicsRoster(tournament, exerciseId, input.refresh);
@@ -1219,7 +1219,7 @@ export class TournamentsService {
     )) {
       throw new ConflictException({ code: 'TOURNAMENT_ROSTER_BINDING_CHANGED' });
     }
-    const result = this.toMechanicsRosterView(tournament, roster, profileId);
+    const result = await this.toMechanicsRosterView(tournament, roster, profileId);
     return input.refresh ? { ...result, refreshed: true, retryAfterMs: cooldownMs } : result;
   }
 
@@ -1305,16 +1305,25 @@ export class TournamentsService {
     };
   }
 
-  private toMechanicsRosterView(
+  private async toMechanicsRosterView(
     tournament: CustomTournament, roster: VivaTournamentMechanicsRoster, profileId: string
-  ): TournamentMechanicsRosterView {
+  ): Promise<TournamentMechanicsRosterView> {
     const holds = this.getPendingJoinPayments(tournament).filter(payment =>
       this.isCapacityHoldingPendingJoinPayment(payment));
-    const source = this.withRosterPaymentState(tournament, roster, holds);
+    const source = this.withoutSnapshotLevels(this.withRosterPaymentState(tournament, roster, holds));
+    // Refresh only the display label, never the saved booking snapshot or its payment state.
+    // Older roster caches may still carry a level extracted from Viva.
+    const ids = source.participants.map(participant => participant.id).filter(id => uuid(id));
+    const levels = await this.playerRatingsService?.resolveRosterLevels(ids).catch(() => {
+      this.logger.warn('CUP roster levels unavailable');
+      return undefined;
+    });
     const operations = this.toRecord(tournament.details?.booking)?.pendingJoinPayments;
     return {
       ...source,
       participants: source.participants.map(({ vivaBookingId, ...participant }) => {
+        const levelLabel = levels?.get(participant.id);
+        const display = levelLabel ? { ...participant, levelLabel } : participant;
         const ownedByCheckout = Array.isArray(operations) && operations.some(value => {
           const operation = this.toRecord(value);
           return operation?.providerBookingId === vivaBookingId || operation?.copayBookingId === vivaBookingId
@@ -1326,8 +1335,8 @@ export class TournamentsService {
           && !payment.providerBookingId && !payment.copayBookingId);
         return participant.id === profileId.toLowerCase()
           && !participant.confirmationPending && !ownedByCheckout && !awaitingBookingLink
-          ? { ...participant, vivaBookingId }
-          : participant;
+          ? { ...display, vivaBookingId }
+          : display;
       })
     };
   }
@@ -1652,7 +1661,7 @@ export class TournamentsService {
     if (result.refreshed) {
       this.invalidatePublicDirectoryCache();
     }
-    return result;
+    return { ...result, tournaments: result.tournaments.map(tournament => this.withoutSnapshotLevels(tournament)) };
   }
 
   async refreshVivaTournamentSnapshotAdminDay(
@@ -3924,7 +3933,7 @@ export class TournamentsService {
       refreshOnRead: !readModelOnly
     });
     if (snapshotTournaments) {
-      return snapshotTournaments;
+      return snapshotTournaments.map(tournament => this.withoutSnapshotLevels(tournament));
     }
     if (readModelOnly) {
       return [];
@@ -3932,7 +3941,7 @@ export class TournamentsService {
 
     const vivaTournaments = await this.vivaTournamentsService.listTournaments(options);
     if (vivaTournaments) {
-      return vivaTournaments;
+      return vivaTournaments.map(tournament => this.withoutSnapshotLevels(tournament));
     }
 
     return this.lkPadelHubClient.listTournaments();
@@ -4259,7 +4268,7 @@ export class TournamentsService {
     if (typeof this.vivaTournamentsService.findTournamentById === 'function') {
       const vivaTournament = await this.vivaTournamentsService.findTournamentById(id);
       if (vivaTournament) {
-        return vivaTournament;
+        return this.withoutSnapshotLevels(vivaTournament);
       }
     }
 
@@ -4619,7 +4628,9 @@ export class TournamentsService {
       delete booking.pendingJoinPayments;
       result.booking = booking;
     }
-    const snapshot = this.toRecord(details.sourceTournamentSnapshot);
+    const rawSnapshot = this.toRecord(details.sourceTournamentSnapshot);
+    const snapshot = rawSnapshot && this.withoutSnapshotLevels(rawSnapshot);
+    if (snapshot) result.sourceTournamentSnapshot = snapshot;
     if (Array.isArray(snapshot?.participants)) {
       result.sourceTournamentSnapshot = { ...snapshot, participants: snapshot.participants.map((row) => {
         const participant = this.toRecord(row);
@@ -4893,14 +4904,6 @@ export class TournamentsService {
           )
           ?? phone
           ?? `Участник ${index + 1}`;
-        const levelLabel = this.pickString(
-          record.levelLabel
-          ?? record.level
-          ?? client.levelLabel
-          ?? client.level
-          ?? client.ratingLabel
-          ?? client.rating
-        );
         const avatarUrl = this.pickNullableString(
           record.avatarUrl
           ?? record.avatar_url
@@ -4912,7 +4915,6 @@ export class TournamentsService {
         const participant: TournamentParticipant = {
           name,
           phone,
-          levelLabel: levelLabel ?? undefined,
           avatarUrl: avatarUrl ?? undefined,
           status: 'REGISTERED',
           paymentStatus: this.resolveVivaAdminPaymentStatus(record, client)
@@ -5995,6 +5997,26 @@ export class TournamentsService {
     return 'short_americano';
   }
 
+  // A snapshot source identifies the event, not the origin of its player levels.
+  // Strip legacy Viva aliases on read, including snapshots embedded in LK tournaments.
+  private withoutSnapshotLevels<T extends { participants?: unknown; waitlist?: unknown }>(source: T): T {
+    const clean = (rows: unknown[]) => rows.map(row => {
+      const participant = this.toRecord(row);
+      if (!participant) return row;
+      const {
+        levelLabel, level, ratingLabel, rating, levelScore, levelNumeric, ratingNumeric, ratingValue,
+        level_label, rating_label, level_score, level_numeric, rating_numeric, rating_value, gameRating, game_rating,
+        ...identity
+      } = participant;
+      return identity;
+    });
+    return {
+      ...source,
+      ...(Array.isArray(source.participants) ? { participants: clean(source.participants) } : {}),
+      ...(Array.isArray(source.waitlist) ? { waitlist: clean(source.waitlist) } : {})
+    };
+  }
+
   private getSourceTournamentSnapshot(tournament: CustomTournament): Record<string, unknown> {
     if (!tournament.details || typeof tournament.details !== 'object') {
       return {};
@@ -6002,7 +6024,7 @@ export class TournamentsService {
 
     const snapshot = tournament.details.sourceTournamentSnapshot;
     return snapshot && typeof snapshot === 'object'
-      ? (snapshot as Record<string, unknown>)
+      ? this.withoutSnapshotLevels(snapshot as Record<string, unknown>)
       : {};
   }
 
@@ -8961,17 +8983,18 @@ export class TournamentsService {
   private async enrichTournamentCanonicalLevels(
     tournament: CustomTournament
   ): Promise<CustomTournament> {
+    const clean = this.withoutSnapshotLevels(tournament);
     if (!this.playerRatingsService) {
-      return tournament;
+      return clean;
     }
     const [participants, waitlist] = await Promise.all([
       Promise.all(
-        tournament.participants.map((participant) =>
+        clean.participants.map((participant) =>
           this.enrichTournamentParticipantWithCanonicalLevel(participant)
         )
       ),
       Promise.all(
-        tournament.waitlist.map((participant) =>
+        clean.waitlist.map((participant) =>
           this.enrichTournamentParticipantWithCanonicalLevel(participant)
         )
       )
@@ -9047,8 +9070,7 @@ export class TournamentsService {
     const needsVivaLookup =
       this.isGenericTournamentParticipantName(participant.name)
       || this.isPhoneLikeValue(participant.name)
-      || !participant.avatarUrl
-      || !participant.levelLabel;
+      || !participant.avatarUrl;
 
     if (!vivaAdminService || !needsVivaLookup) {
       return {

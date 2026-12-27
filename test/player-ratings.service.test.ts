@@ -84,6 +84,20 @@ async function main(): Promise<void> {
   });
   assert.equal(missingCanonicalLevel, null, 'missing CUP rating remains missing');
 
+  let rosterReads = 0;
+  repository.rosterLevels = async (ids: string[]) => {
+    rosterReads++;
+    assert.deepEqual(ids, ['client-1', 'invalid', 'ambiguous', 'missing', 'external']);
+    return [state, { ...state, clientId: 'invalid', rating: 'A' },
+      { ...state, clientId: 'ambiguous' }, { ...state, clientId: 'ambiguous' },
+      { ...state, clientId: 'other' }, { ...state, clientId: 'external', ownership: 'VIVA' }];
+  };
+  assert.deepEqual(await service.resolveRosterLevels([]), new Map());
+  assert.deepEqual(await service.resolveRosterLevels(
+    ['client-1', 'client-1', 'invalid', 'ambiguous', 'missing', 'external']
+  ), new Map([['client-1', '3.2']]));
+  assert.equal(rosterReads, 1);
+
   const changed = await service.change('player:1', {
     ratingNumeric: 3.45,
     reason: 'Уточнение после контрольной игры',

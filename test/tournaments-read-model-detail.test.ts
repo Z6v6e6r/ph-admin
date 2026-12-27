@@ -30,6 +30,7 @@ function createSourceTournament(): Tournament {
       {
         id: 'source-player-2',
         name: 'Snapshot-only Player',
+        ratingLabel: '6.911', rating: '6.911', level: '6.911',
         phone: '79990003333',
         levelLabel: 'D+',
         status: 'REGISTERED'
@@ -239,6 +240,10 @@ async function main(): Promise<void> {
   assert.equal(customDetail.participants?.[0]?.ratingLabel, 'C');
   assert.equal(customDetail.participants?.[1]?.id, 'source-player-2');
   assert.equal(customDetail.participants?.[1]?.name, 'Snapshot-only Player');
+  assert.equal(customDetail.participants?.[1]?.levelLabel, undefined);
+  assert.equal(customDetail.participants?.[1]?.rating, undefined);
+  assert.doesNotMatch(JSON.stringify(customDetail.details?.sourceTournamentSnapshot), /6\.911/);
+  assert.equal(source.participants?.[1]?.rating, '6.911', 'keep the stored snapshot intact');
   assert.equal(customDetail.participants?.[2]?.id, 'custom-only-player-1');
   assert.equal(
     customDetail.participants?.some((participant) => participant.id === 'embedded-removed-player'),
@@ -499,8 +504,8 @@ async function main(): Promise<void> {
         source: 'LK_PADELHUB',
         name: 'LK source tournament',
         status: TournamentStatus.REGISTRATION,
-        participants: [],
-        participantsCount: 0
+        participants: [{ name: 'Old import', levelLabel: '6.98765' }],
+        participantsCount: 1
       }
     }
   };
@@ -554,6 +559,7 @@ async function main(): Promise<void> {
   withCanonicalTournamentActor(nonVivaService);
   const nonVivaSourceDetail = await nonVivaService.findById('lk-source-id');
   assert.equal(nonVivaSourceDetail.source, 'LK_PADELHUB');
+  assert.doesNotMatch(JSON.stringify(nonVivaSourceDetail), /6\.98765/);
   assert.equal(nonVivaSourceDetail.linkedCustomTournamentId, nonVivaCustom.id);
 
   try {

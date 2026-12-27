@@ -1,5 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { Request, Response } from 'express';
+import { TournamentsPublicSessionService } from '../src/tournaments/tournaments-public-session.service';
 import { TournamentsPublicController } from '../src/tournaments/tournaments-public.controller';
 import {
   TournamentJoinFlowResponse,
@@ -224,6 +225,49 @@ async function main(): Promise<void> {
     } as never,
     {} as never
   );
+
+  {
+    const script = controller['renderPublicTournamentActionScript']('https://example.test/join');
+    assert.doesNotMatch(script, /pickLevel|pickNamedLevel|x-user-level|levelLabel|ratingLabel/);
+    assert.match(script, /x-user-phone/);
+    const session = new TournamentsPublicSessionService();
+    let canonical: string | undefined = '3.14159';
+    let observed: { onboardingCompleted: boolean; levelLabel?: string } | undefined;
+    let fallback: string | undefined;
+    const join = new TournamentsPublicController({
+      resolveTrustedLkRegistrationClient: async () => ({ clientId: 'synthetic', levelLabel: canonical }),
+      resolveCanonicalLkRegistrationClientByVerifiedPhone: async () => ({ clientId: 'synthetic', levelLabel: canonical }),
+      getPublicJoinFlow: async (_slug: string, client: typeof observed) => {
+        observed = client;
+        return createFlow(tournament, 'READY_TO_JOIN');
+      },
+      confirmPublicJoinAfterPayment: async (_slug: string, input: { fallbackLevelLabel?: string }) => {
+        fallback = input.fallbackLevelLabel;
+        return { ok: true };
+      }
+    } as never, session);
+    const response = { append: () => undefined, json: () => undefined } as unknown as Response;
+    const request = { headers: { authorization: 'Bearer synthetic', 'x-user-level-label': '6.9', 'x-user-level': 'A' } } as unknown as Request;
+    const user = { id: 'synthetic' } as never;
+    await join.renderJoinPage(tournament.slug, request, response, user, 'json');
+    assert.equal(observed?.onboardingCompleted, true);
+    assert.equal(observed?.levelLabel, canonical);
+    await join.renderJoinPage(tournament.slug, request, response, user, 'json', undefined, 'true');
+    assert.equal(fallback, canonical);
+    canonical = undefined;
+    const legacy = { clientId: 'synthetic', levelLabel: '6.9', phone: '12025550101', phoneVerified: true,
+      iat: 1, exp: Math.floor(Date.now() / 1000) + 60 };
+    let cookie = '';
+    session['writeSessionCookie']({ append: (_: string, value: string) => {
+      cookie = value.split(';')[0];
+    } } as unknown as Response, request, legacy);
+    const oldRequest = { headers: { cookie } } as unknown as Request;
+    const oldSession = session.ensureAuthorizedClient(oldRequest, response);
+    assert.equal(oldSession.phoneVerified, true);
+    assert.equal(oldSession.levelLabel, undefined);
+    await join.renderJoinPage(tournament.slug, oldRequest, response, undefined, 'json', undefined, 'true');
+    assert.equal(fallback, undefined);
+  }
 
   {
     const capture = createResponseCapture();
