@@ -1711,33 +1711,49 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       if (remaining <= 0) return fail();
       const url = new URL(path, 'https://api.vivacrm.ru').toString();
       const limit = scan && path.startsWith('/api/v1/transactions?') ? 16_000 : 8_000;
-      const signal = AbortSignal.timeout(Math.min(remaining, limit));
-      const response = await fetch(url, { method: 'GET', redirect: 'error',
-        headers: { Accept: 'application/json', Authorization: `Bearer ${token}` }, signal });
-      if (scan && !response.redirected && response.url === url && [502, 503, 504].includes(response.status)) {
-        await response.body?.cancel().catch(() => undefined);
-        residencyFailure('SCAN_TRANSIENT');
-      }
-      if (response.status !== 200 || response.redirected || response.url !== url) return fail();
-      const reader = response.body?.getReader();
-      if (!reader) return fail();
-      const chunks: Uint8Array[] = []; let bytes = 0;
-      try {
-        while (true) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          bytes += chunk.value.byteLength;
-          if (bytes > 1048576) { await reader.cancel(); return fail(); }
-          chunks.push(chunk.value);
+      // Some transports may not settle body reads/cancellation on abort. Keep a
+      // separate deadline for the caller, including a stalled response after headers.
+      const controller = new AbortController();
+      const signal = controller.signal;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const error = new DOMException('Residency read deadline', 'TimeoutError');
+          reject(error);
+          controller.abort(error);
+        }, Math.min(remaining, limit));
+      });
+      const receive = async () => {
+        const response = await fetch(url, { method: 'GET', redirect: 'error',
+          headers: { Accept: 'application/json', Authorization: `Bearer ${token}` }, signal });
+        if (scan && !response.redirected && response.url === url && [502, 503, 504].includes(response.status)) {
+          await response.body?.cancel().catch(() => undefined);
+          residencyFailure('SCAN_TRANSIENT');
         }
-        const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        if (!this.isRecord(parsed)) return fail();
-        return parsed;
-      } catch (error) {
-        // A body interrupted after headers may report AbortError instead of TimeoutError.
-        if (scan && signal.aborted && error instanceof Error && error.name === 'AbortError') throw signal.reason;
-        throw error;
-      } finally { reader.releaseLock(); }
+        if (response.status !== 200 || response.redirected || response.url !== url) return fail();
+        const reader = response.body?.getReader();
+        if (!reader) return fail();
+        const chunks: Uint8Array[] = []; let bytes = 0;
+        try {
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            bytes += chunk.value.byteLength;
+            if (bytes > 1048576) return fail();
+            chunks.push(chunk.value);
+          }
+          const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (!this.isRecord(parsed)) return fail();
+          return parsed;
+        } catch (error) {
+          // A body interrupted after headers may report AbortError instead of TimeoutError.
+          if (scan && signal.aborted && error instanceof Error && error.name === 'AbortError') throw signal.reason;
+          throw error;
+        } finally { reader.releaseLock(); }
+      };
+      try { return await Promise.race([receive(), timeout]); }
+      catch (error) { controller.abort(); throw error; }
+      finally { if (timer) clearTimeout(timer); }
     };
     if (!scan) return read;
     return async path => {

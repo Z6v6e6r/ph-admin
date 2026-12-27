@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { matchesFreeMigration, legacyZeroBindingDigest } from '../src/subscriptions/residency-admission-control';
 import { randomUUID } from 'node:crypto';
 import { directInvoice, InvoiceJournal, residencyPromoAmount } from '../src/subscriptions/direct-invoice';
 import * as assert from 'node:assert/strict';
@@ -17,6 +18,81 @@ import { ServiceUnavailableException } from '@nestjs/common';
 import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
 import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-public-payment.worker';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
+
+function checkMigration() {
+  const binding = { policyVersion: 3, publicationId: 'v3', policyDigest: residencyDigest('v3'),
+    subscriptionTypeId: 'type', mappingId: 'mapping' };
+  const old = { ...binding, policyVersion: 2, publicationId: 'v2', policyDigest: residencyDigest('v2') };
+  const facts = { ...normalize(), activeFrom: new Date(Date.now() - 60000).toISOString(),
+    activeTo: new Date(Date.now() + 60000).toISOString(), purchaseAmountMinor: 0 };
+  const cases = Array.from({ length: 9 }, (_, i) => ({ ...actor, binding,
+    facts: { ...facts, transactionId: 'tx-' + i, clientSubscriptionId: 'gift-' + i } }));
+  const keys = (b: typeof binding) => cases.map(x => legacyZeroBindingDigest(x, x.facts, b));
+  const previous = keys(old), current = keys(binding);
+  const scope = { writable: false, from: Date.now() - 5000, purchases: previous.slice(0, 7) };
+  const receipt = { version: 1, publicationId: old.publicationId, policyDigest: old.policyDigest,
+    issued: current.slice(0, 7), legacy: current.slice(7) };
+  const check = (x: typeof cases[number], file = receipt) =>
+    matchesFreeMigration(JSON.stringify(file), x, scope, previous.slice(7));
+  for (const x of cases) assert.ok(check(x));
+  const x = cases[0];
+  for (const other of [{ ...x, tenantId: 'foreign' }, { ...x, providerClientId: 'foreign' },
+    { ...x, binding: { ...binding, publicationId: 'other' } },
+    ...[{ transactionId: 'changed' }, { activeTo: new Date().toISOString() }, { providerStatus: 'REFUNDED' },
+      { purchaseAmountMinor: 79000 }, { eligible: false }].map(change => ({ ...x, facts: { ...x.facts, ...change } }))]) {
+    assert.equal(check(other), false);
+  }
+  assert.equal(check(x, { ...receipt, publicationId: 'different' }), false);
+  assert.equal(check(x, { ...receipt, legacy: [current[0], current[8]] }), false);
+  assert.equal(check(x, { ...receipt, issued: [current[7], ...current.slice(1, 7)], legacy: [current[0], current[8]] }), false);
+  scope.purchases = [];
+  assert.equal(check(x), false);
+}
+
+async function checkScheduler() {
+  const timers = new Map<number, () => void>();
+  const original = { setTimeout, clearTimeout, env: process.env };
+  const events: string[] = [];
+  let runs = 0;
+  let finish!: () => void;
+  const worker = new ResidencyPublicPaymentWorker({} as never, {} as never);
+  try {
+    process.env = { ...original.env, SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE: 'activate',
+      SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXPECTED_STUDIOS: '1', SUBSCRIPTIONS_RESIDENCY_SYNC_STUDIO_ID: 'fixture',
+      SUBSCRIPTIONS_RESIDENCY_PUBLIC_ALERT_GRACE_MINUTES: '1' };
+    const log = (raw: string) => events.push(JSON.parse(raw).state ?? JSON.parse(raw).reason ?? JSON.parse(raw).type);
+    Object.assign(worker, { logger: { error: log, warn: log, log }, async runCycle() {
+      if (++runs === 1) throw Error('unexpected');
+      await new Promise<void>(resolve => { finish = resolve; });
+      return { state: 'IN_PROGRESS', sliceFailed: false };
+    } });
+    globalThis.setTimeout = ((fn: () => void, delay: number) => {
+      assert.ok(!timers.has(delay)); timers.set(delay, fn); return { delay, unref() {} };
+    }) as unknown as typeof setTimeout;
+    globalThis.clearTimeout = ((t: { delay: number }) => timers.delete(t.delay)) as unknown as typeof clearTimeout;
+    const fire = async (ms: number) => {
+      const f = timers.get(ms); assert.ok(f); timers.delete(ms); f();
+      await new Promise<void>(r => setImmediate(r));
+    };
+    worker.onModuleInit();
+    await fire(0);
+    assert.deepEqual(events, ['UNEXPECTED', 'INCOMPLETE_SCAN']);
+    await fire(30000);
+    await fire(185000);
+    assert.equal(runs, 2);
+    assert.equal(timers.size, 0);
+    assert.deepEqual(events.slice(-2), ['residency_scan_stalled', 'INCOMPLETE_SCAN']);
+    finish();
+    await new Promise<void>(r => setImmediate(r));
+    assert.deepEqual([...timers.keys()], [5000]);
+    worker.onModuleDestroy();
+    assert.equal(timers.size, 0);
+  } finally {
+    globalThis.setTimeout = original.setTimeout;
+    globalThis.clearTimeout = original.clearTimeout;
+    process.env = original.env;
+  }
+}
 
 async function checkPriorityScan() {
   const originalNow = Date.now;
@@ -1273,6 +1349,8 @@ async function main() {
     repository.persist = async (_: any, o: any) => ({ ...o, facts: { ...o.facts, eligible: false } });
     await assert.rejects(service.refresh('Bearer test', 'test', { clientSubscriptionId: 'subscription:residency-test' })); cases += 1;
   } finally { env.forEach((k, i) => saved[i] === undefined ? delete process.env[k] : process.env[k] = saved[i]); }
+  await checkScheduler();
+  checkMigration();
   await checkPriorityScan();
   console.log(`residency provider normalization + JIT service: ${cases} cases and priority scan PASS`);
 }
