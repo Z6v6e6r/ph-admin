@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
-import { mkdtempSync,realpathSync,readFileSync,rmSync } from 'node:fs';
+import { chmodSync,renameSync,statSync,writeFileSync,mkdtempSync,realpathSync,readFileSync,rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MongoSchedulingStore,MemorySchedulingStore } from '../src/scheduling/scheduling.store';
@@ -28,6 +28,7 @@ const store=Object.assign(new MongoSchedulingStore(),{
 });
 const provider=(result:unknown,status=200)=>Response.json({result},{status});
 const vivaKey='b'.repeat(64), appId=randomUUID();
+let removed:any,checks:string[]=[];
 let exercise:VivaSlot|null|undefined;
 let record:any, others:any[]=[], breaks:any[]=[], fail='',wrong=false,stale=false,unavailable=false;
 const booking=(time:string)=>({uid:'foreign-booking',updatedAt:stamp(),status:'NOT_PAID',placeholder:false,
@@ -39,6 +40,16 @@ const transport:typeof fetch=async (target,init)=>{
   assert.equal(init?.redirect,'error');
   if (init?.method==='GET') {
     if (op==='courts') return provider(courts.map((uid,i)=>({uid,number:i+1,name:i===5?'Сингл корт №1':'Корт №'+(i+1),active:!wrong||i!==2})));
+    if (removed) {
+      const field=op==='bookings'?'list':u.searchParams.has('uid')?'uid':'externalId';
+      checks.push(field);
+      if (field==='list' && fail==='more') return provider({items:[],hasNext:true});
+      if (field==='list' && fail==='listed') return provider({items:[removed],hasNext:false});
+      if (field==='list' && fail==='duplicate') return provider({items:[booking('12:00'),booking('12:00')],hasNext:false});
+      if (field===fail || (fail==='lag' && checks.length===1)) return provider(removed);
+      if (field==='uid' && fail==='null') return provider(null);
+      if (field==='uid' && fail==='offline') throw Error('private');
+    }
     if (op==='bookings') return provider({items:[...others,...(record?[record]:[])],hasNext:false});
     assert.equal(op,'load');
     const other=others.find(r=>u.searchParams.get('uid')===r.uid);
@@ -57,7 +68,32 @@ const transport:typeof fetch=async (target,init)=>{
     if (fail==='lost-create') throw Error('private');
   } else {
     assert.equal(p.uid,'own');
-    if (op==='cancel') {const old=record;record=undefined;return provider(old);}
+    if (op==='cancel') {
+      const old=record;
+      record=undefined;
+      if (!fail) return provider(old);
+      removed=old;
+      if (fail.startsWith('restart-')) {
+        stale=true;
+        if (fail==='restart-lost') throw Error('private');
+        if (fail==='restart-cancelled') return provider({...old,status:'CANCELLED',slots:[]});
+        if (fail==='restart-partial') return provider({externalId:old.externalId});
+        if (fail==='restart-ack') return provider(old);
+        if (fail==='restart-404') return provider({},404);
+      }
+      if (fail==='lost-cancel') throw Error('private');
+      if (fail==='cancelled') return provider({...old,status:'CANCELLED',slots:[]});
+      if (fail==='partial') return provider({uid:old.uid});
+      if (fail==='denied') return provider({},403);
+      if (fail==='mismatch') return provider({...old,uid:'other'});
+      if (fail==='paid') return provider({...old,payedSum:10});
+      if (fail==='customer') return provider({...old,customer:null});
+      if (fail==='missing-source') exercise=undefined;
+      if (fail==='restored') exercise={courtId,startMinute:720,durationMinutes:60,kind:'rental'};
+      if (fail==='revoked') authorized=false;
+      if (fail==='overlap') others=[booking('12:00')];
+      return provider({});
+    }
     assert.equal(op,'update');
     record={...record,slots:p.slots,updatedAt:stamp()};
   }
@@ -179,6 +215,81 @@ async function run(){
   competing=true;assert.equal(await worker.syncNext(date),'CONFLICT');competing=false;
   assert.equal(writes.length,6);
   worker.close();
+  for (const fault of ['empty','cancelled','partial','lost-cancel','lag','externalId','uid','listed',
+    'more','duplicate','null','offline','missing-source','restored','overlap','revoked','denied','mismatch','paid','customer']) {
+    record=removed=undefined;exercise=game(720);fail='';checks=[];
+    const name='remove-'+fault;
+    worker=create(name);
+    assert.equal(await worker.syncNext(date),'SYNCED',fault);
+    const count:number=writes.length;
+    exercise=null;fail=fault;
+    const automatic=['empty','cancelled','partial','lost-cancel','lag'].includes(fault);
+    const rejected=['denied','mismatch','paid','customer'].includes(fault);
+    assert.equal(await worker.syncNext(date),automatic?'SYNCED':'UNKNOWN',fault);
+    worker.close();
+    if (automatic) {
+      assert(checks.filter(c=>c==='uid').length>=2 && checks.filter(c=>c==='externalId').length>=2);
+      assert(checks.filter(c=>c==='list').length>=3);
+    }
+    if (rejected) assert.deepEqual(checks,[]);
+    others=[];exercise=null;authorized=true;fail='';
+    worker=open(name);
+    assert.equal(await worker.syncNext(date,true),automatic?'CURRENT':rejected?'UNKNOWN':'SYNCED',fault);
+    assert.equal(await worker.syncNext(date),rejected?'UNKNOWN':'CURRENT',fault);
+    worker.close();
+    assert.deepEqual(writes.slice(count),['LUNDA cancel']);
+    const db=new (require('node:sqlite').DatabaseSync)(settings(name).file,{readOnly:true});
+    const rows=db.prepare('SELECT phase,data FROM transitions ORDER BY seq').all();
+    assert.deepEqual(rows.map((r:any)=>r.phase),['SENT','ACK','SYNCED','SENT',...(rejected?[]:['SYNCED'])]);
+    if (!rejected) {
+      assert.equal(JSON.parse(rows[4].data).removalResolution.providerAcknowledgement,false);
+      assert(!readFileSync(settings(name).file+'.remove-check','utf8').includes('sensitive'));
+    }
+    db.close();
+  }
+  removed=undefined;
+  // Simulate process loss before the terminal row. Even complete receipts
+  // must wait for fresh evidence. An absent or stale marker grants nothing.
+  for (const receipt of ['empty','lost','cancelled','partial','404','ack']) {
+    const name='restart-'+receipt;
+    record=removed=undefined;exercise=game(720);fail='';
+    worker=create(name);
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    const before:number=writes.length;
+    const path=settings(name).file+'.remove-check';
+    if (receipt==='empty') writeFileSync(path,'stale',{mode:0o600});
+    fail=name;exercise=null;
+    assert.equal(await worker.syncNext(date),'UNKNOWN');
+    worker.close();stale=false;fail='';
+    if (receipt!=='ack') {
+      assert.equal(statSync(path).mode & 0o777,0o600);
+      const content=readFileSync(path,'utf8');
+      if (receipt==='empty') {
+        renameSync(path,path+'.saved');
+        const blocked=async()=>{
+          worker=open(name);
+          assert.equal(await worker.syncNext(date,true),'UNKNOWN');
+          worker.close();
+        };
+        await blocked();
+        writeFileSync(path,readFileSync(settings('remove-empty').file+'.remove-check'),{mode:0o600});
+        await blocked();
+        writeFileSync(path,JSON.stringify({...JSON.parse(content),reason:'REJECTED'}));
+        await blocked();
+        writeFileSync(path,content);chmodSync(path,0o644);
+        await blocked();
+        renameSync(path+'.saved',path);
+      }
+    }
+    worker=open(name);
+    assert.equal(await worker.syncNext(date,true),'SYNCED',name);
+    worker.close();worker=open(name);
+    assert.equal(worker.pendingDate(),undefined);
+    assert.equal(await worker.syncNext(date),'CURRENT');
+    assert.deepEqual(writes.slice(before),['LUNDA cancel']);
+    worker.close();
+  }
+  removed=undefined;
   for(fail of ['lost','bad-id','ack','lost-create','price']){
     const fault=fail, before:number=writes.length;
     breaks=[];exercise=undefined;record=booking('14:00');

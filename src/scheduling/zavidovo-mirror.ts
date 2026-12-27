@@ -107,12 +107,43 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return {started,inputs,snapshot,occupied,lunda:bookings.flatMap(b=>b.slots)};
   }
 
+  // No day lock or write capability is needed for independent observations.
+  // Allow one bounded retry for transient reads. Never issue another cancel.
+  async function settleRemoval(seq:number,link:Link,ack:boolean):Promise<State> {
+    const previous=link.previous!;
+    const date=previous.date;
+    const reason=ack?'ACK':journal.readbackReason(seq,link);
+    for (let pass=0;pass<2;pass++) {
+      if (pass) await new Promise(resolve=>setTimeout(resolve,350));
+      try {
+        const started=Date.now();
+        if (!await club.verify(link)) continue;
+        const frame=await read(date);
+        if (!frame.inputs.some(i=>i.source==='VIVA' && i.key===link.key && !i.slot) ||
+            [...frame.snapshot.slots,...frame.snapshot.closures!,...frame.lunda,...frame.occupied]
+              .some(s=>overlaps(s,previous))) return 'UNKNOWN';
+        if (!await club.verify(link)) continue;
+        fresh(started);
+        fresh(Date.parse(frame.snapshot.checkedAt));
+      } catch {continue;}
+      check(!closed && deps.authorize(Object.freeze({target:'LUNDA',action:'REMOVE',
+        previous:Object.freeze({...previous})}))===true);
+      if (ack) journal.append(seq,'SYNCED',link);
+      else journal.completeReadback(seq,link);
+      console.info('MIRROR_REMOVE '+JSON.stringify({event:'verified',date,reason}));
+      return 'SYNCED';
+    }
+    return 'UNKNOWN';
+  }
+
   async function step(date:string,recoverOnly:boolean):Promise<State> {
     let {seq,links,pending}=journal.snapshot();
     if (pending) {
       if ((pending.link.slot ?? pending.link.previous)?.date!==date) return 'UNKNOWN';
-      // A move already has a verified owner. Creation without a receipt and
-      // physical deletion without a cancel acknowledgement need operator review.
+      if (pending.link.source==='VIVA' && pending.link.previous && !pending.link.slot)
+        return settleRemoval(seq,pending.link,pending.phase==='ACK');
+      // A move already has a verified owner. Creation without a receipt
+      // and Viva break deletion without acknowledgement need operator review.
       if (pending.phase==='SENT') {
         if (!pending.link.previous || !pending.link.slot || !pending.link.remote ||
             !await verify(pending.link)) return 'UNKNOWN';
@@ -184,7 +215,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
             o.startMinute===desired.startMinute && o.durationMinutes>=desired.durationMinutes)))) return 'CONFLICT';
       const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
         revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
-      let position=seq;
+      let position=seq,readbackOnly=false;
       const lockStart=Date.now();
       const blocked=await store.withDayLocks<State|undefined>(['Zavidovo:'+date],async()=>{
         const latest=await store.listByDay('Zavidovo',date);
@@ -212,6 +243,16 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           if (prepareBreak(change(link),Date.now(),evidence).state!=='PREVIEW') return 'REVIEW';
           link.remote=await governor.run({key:link.attempt,bucket:'viva:zavidovo:write-break',priority:'command',timeoutMs:4000,
             execute:signal=>admin.commitScheduleBreak(change(link),evidence,link.attempt,signal,sent)});
+        } else if (previous && !desired) {
+          const reason=await club.remove(link,sent);
+          console.info('MIRROR_REMOVE '+JSON.stringify({event:'receipt',date,reason}));
+          if (position===seq) return 'REVIEW';
+          if (reason==='REJECTED' || reason==='MISMATCH' || reason==='REVIEW') return 'UNKNOWN';
+          if (reason!=='ACK') {
+            journal.allowReadback(position,link,reason);
+            readbackOnly=true;
+            return undefined;
+          }
         } else {
           const result=await club.apply(link,sent);
           if (result.state!=='SYNCED' || !result.uid || !result.placeholderProof || (old && result.uid!==old.remote))
@@ -224,6 +265,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         return undefined;
       });
       if (blocked) return blocked;
+      if (source==='VIVA' && previous && !desired) return settleRemoval(position,link,!readbackOnly);
       if (!await verify(link)) return 'UNKNOWN';
       journal.append(position,'SYNCED',link);
       return 'SYNCED';
