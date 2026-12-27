@@ -1,5 +1,5 @@
 import { createHmac, randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { writerStopped, type WriterGuard } from './zavidovo-gap-guard';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname } from 'node:path';
@@ -25,7 +25,7 @@ type Dependencies={
   store:Required<Pick<SchedulingStore,'governLunda'|'listByDay'|'withDayLocks'>>;
   transport:typeof fetch;
   // Trusted, synchronous server policy must pin the whole permit and the sole writer.
-  authorize:(permit:GapPermit)=>boolean;
+  authorize:(permit:GapPermit,step:2|3|4|5)=>boolean;
 };
 type Phase='PREFLIGHT'|'BLOCK'|'VERIFY';
 type State='READY'|'REVIEW'|'UNKNOWN'|'CURRENT'|'SYNCED';
@@ -71,7 +71,7 @@ async function execute(settings:Settings,deps:Dependencies,input:GapPermit,phase
         createOnce=undefined;
         check(sent && externalId && phase==='BLOCK' && init.method==='POST' &&
           target===base+'bookings/create' && typeof init.body==='string' && Date.now()<expiresAt);
-        permitted();
+        permitted(5);
         check(Date.now()>=lockStart && Date.now()-lockStart<9000);
         const begin=date+'T'+desired.startMinute/60+':00:00';
         check(isDeepStrictEqual(JSON.parse(init.body),{parameters:{externalId,placeholder:true,
@@ -82,12 +82,12 @@ async function execute(settings:Settings,deps:Dependencies,input:GapPermit,phase
     const club=LundaClub.zavidovoMirror(settings.apiKey,settings.courts,store.governLunda.bind(store),guarded);
     check(club.binding===permit.binding);
     const start=Date.now();
-    function permitted() {
-      check(authorize(permit)===true);
+    function permitted(step:2|3|4|5) {
+      check(authorize(permit,step)===true);
       const now=Date.now();
       check(now>=start && now<expiresAt && expiresAt-start<=300000 && eligible(desired,now));
     }
-    permitted();
+    permitted(2);
     const log=journal=openMirrorJournal(settings.file,club.binding,phase==='BLOCK'?'rw':'ro');
     const {pending,links,seq}=log.snapshot();
     if (pending) return 'UNKNOWN';
@@ -134,7 +134,7 @@ async function execute(settings:Settings,deps:Dependencies,input:GapPermit,phase
     }
 
     await read(old);
-    permitted();
+    permitted(3);
     check(log.snapshot().seq===seq);
     if (old) return 'CURRENT';
     if (phase==='PREFLIGHT') return 'READY';
@@ -144,7 +144,7 @@ async function execute(settings:Settings,deps:Dependencies,input:GapPermit,phase
     await store.withDayLocks(['Zavidovo:'+date],async()=>{
       await read();
       const result=await club.apply(link,()=>{
-        permitted();
+        permitted(4);
         check(!sent && Date.now()>=lockStart && Date.now()-lockStart<7500);
         log.append(seq,'SENT',link);
         sent=true;
@@ -189,18 +189,10 @@ function approval(phase:Phase,apiKey:string) {
     const grant=JSON.parse(readFileSync(fd,'utf8'));
     check(grant.mode==='ZAVIDOVO_SINGLE_GAP' && grant.phase===phase &&
       grant.runtimeBinding===runtimeBinding(apiKey) && ['mongo','env'].includes(grant.vivaSource) &&
-      Object.keys(grant).sort().join(',')==='mode,permit,phase,runtimeBinding,vivaSource');
-    return {permit:grant.permit as GapPermit,vivaSource:grant.vivaSource as string};
+      Object.keys(grant).sort().join(',')==='guard,mode,permit,phase,runtimeBinding,vivaSource' &&
+      Object.keys(grant.guard).sort().join(',')==='device,inode,parent');
+    return {permit:grant.permit as GapPermit,vivaSource:grant.vivaSource as string,guard:grant.guard as WriterGuard};
   } finally {closeSync(fd);}
-}
-
-function stopped() {
-  const fields=execFileSync('/usr/bin/systemctl',['show','phab-zavidovo-mirror.service','--all',
-    '--property=LoadState,ActiveState,MainPID,ControlPID,Job'],{
-      encoding:'utf8',timeout:1500,env:{LANG:'C',PATH:'/usr/bin:/bin'},stdio:['ignore','pipe','ignore']
-    }).trim().split('\n');
-  return ['LoadState=loaded','MainPID=0','ControlPID=0','Job='].every(key=>fields.includes(key)) &&
-    (fields.includes('ActiveState=failed') || fields.includes('ActiveState=inactive'));
 }
 
 async function main():Promise<State> {
@@ -212,8 +204,9 @@ async function main():Promise<State> {
       !['SCHEDULING_LUNDA_JSON','SCHEDULING_LUNDA_KEY_ZAVIDOVO','SCHEDULING_VIVA_ZAVIDOVO'].includes(k)));
   const apiKey=process.env.SCHEDULING_LUNDA_KEY_ZAVIDOVO;
   const config=JSON.parse(process.env.SCHEDULING_LUNDA_JSON ?? '').Zavidovo;
-  check(config.mode==='observe' && apiKey && stopped());
+  check(config.mode==='observe' && apiKey);
   const grant=approval(phase,apiKey);
+  if (!writerStopped(grant.guard,1)) return 'REVIEW';
   const courts=Array.from({length:6},(_,i)=>config.courts['court-'+(i+1)]);
   const settings:Settings={mode:'ZAVIDOVO_SINGLE_GAP',file,apiKey,courts};
   Logger.overrideLogger(false);
@@ -237,8 +230,8 @@ async function main():Promise<State> {
     check(settingsSource.source===grant.vivaSource && settingsSource.baseUrl==='https://api.vivacrm.ru');
     const viva=new ZavidovoSchedule(admin,new VivaRequestGovernorService());
     return await execute(settings,{store,viva,transport:network,
-      authorize:permit=>stopped() &&
-        isDeepStrictEqual(approval(phase,apiKey),{permit,vivaSource:grant.vivaSource})},grant.permit,phase);
+      authorize:(permit,step)=>isDeepStrictEqual(permit,grant.permit) && writerStopped(grant.guard,step) &&
+        isDeepStrictEqual(approval(phase,apiKey),grant)},grant.permit,phase);
   } finally {
     await Promise.allSettled([admin.onModuleDestroy(),store.close()]);
     global.fetch=network;
