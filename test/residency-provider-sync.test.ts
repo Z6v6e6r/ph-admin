@@ -179,6 +179,35 @@ async function testPaidDisplay() {
   const expected = { state: 'ACTIVE', productId: RESIDENCY_PRODUCT_ID, clientSubscriptionId: id,
     activeFrom: '2026-11-10T12:00:00.000Z', activeTo: '2026-12-10T12:00:00.000Z', checkedAt: NOW };
   assert.deepEqual(await read(), { state: 'UNCONFIRMED' });
+  const mode = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+  const checkout = process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+  let attempts = 0;
+  try {
+    process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = 'true';
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
+    const schedule = async (owner: string, transaction: string) => {
+      attempts++;
+      assert.equal(owner, actor.providerClientId);
+      assert.equal(transaction, source.transaction.id);
+    };
+    const recheck = () => service.recheckPaidDisplay('Bearer fixture', id, schedule);
+    await assert.rejects(service.recheckPaidDisplay(undefined, id, schedule));
+    assert.deepEqual(await read(), { state: 'UNCONFIRMED' });
+    assert.equal(attempts, 0);
+    assert.deepEqual(await recheck(), { state: 'UNCONFIRMED' }); // no durable readback
+    assert.equal(attempts, 1);
+    source.transaction.refundSum = 1;
+    assert.deepEqual(await recheck(), { state: 'UNCONFIRMED' });
+    delete source.transaction.refundSum;
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'monitor';
+    assert.deepEqual(await recheck(), { state: 'UNCONFIRMED' });
+    assert.equal(attempts, 1);
+  } finally {
+    if (mode === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = mode;
+    if (checkout === undefined) delete process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+    else process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = checkout;
+  }
   const facts = normalizeResidencyProviderFacts({ ...source, providerClientId: actor.providerClientId,
     clientSubscriptionId: id, observedAt: NOW });
   const { binding } = (service as any).bindPurchase(snapshot, facts);
@@ -984,6 +1013,12 @@ async function testStorefrontPromo() {
     delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
     process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'monitor';
     assert.equal((await candidate()).eligible, true);
+    const watched = () => viva.readWatchedResidencyPayment(transactionId, (id: string) => id === clientId, Date.now() + 4000);
+    await assert.rejects(viva.readWatchedResidencyPayment(transactionId, () => false, Date.now() + 4000));
+    assert.equal((await watched()).candidate?.clientSubscriptionId, clientSubscriptionId);
+    tx.transactionUuid = clientId;
+    await assert.rejects(watched());
+    delete tx.transactionUuid;
     assert.equal((await sync.reconcilePublicPayment(ids, true)).active, false);
     assert.equal(writes, 0);
     process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';

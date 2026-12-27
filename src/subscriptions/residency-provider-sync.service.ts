@@ -106,6 +106,16 @@ export class ResidencyProviderSyncService {
 
   /** Presentation only. Never return an authority usable for checkout. */
   async readPaidDisplay(authorization: string | undefined, clientSubscriptionId: string) {
+    return this.paidDisplay(authorization, clientSubscriptionId);
+  }
+
+  async recheckPaidDisplay(authorization: string | undefined, clientSubscriptionId: string,
+    schedule: (clientId: string, transactionId: string) => Promise<void>) {
+    return this.paidDisplay(authorization, clientSubscriptionId, schedule);
+  }
+
+  private async paidDisplay(authorization: string | undefined, clientSubscriptionId: string,
+    schedule?: (clientId: string, transactionId: string) => Promise<void>) {
     if (this.displayReads >= 8) throw new ServiceUnavailableException();
     this.displayReads++;
     let authorized = false;
@@ -119,7 +129,7 @@ export class ResidencyProviderSyncService {
       if (!facts.eligible || !facts.activeFrom || !facts.activeTo || source.subscription.isFrozen === true
         || source.subscription.frozen === true) return { state: 'UNCONFIRMED' as const };
 
-      // Display is strictly read-only. Payment alone is not proof of a usable booking right.
+      // The display route stays read-only. Recovery can only reconcile a verified paid purchase.
       if (facts.purchaseAmountMinor === 0) {
         await this.readLegacyZeroProof(actor, evidence, deadline);
         if (await withinResidencyDeadline(() => this.identity.residencyWorkerProjectionExists(
@@ -130,6 +140,13 @@ export class ResidencyProviderSyncService {
         const projected = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, clientSubscriptionId);
         if (!await this.readBoundObservation(actor, clientSubscriptionId, projected,
           { providerTransactionId: facts.transactionId }, { evidence, deadline })) {
+          if (schedule && process.env.SUBSCRIPTION_CHECKOUT_RECOVERY === 'true'
+            && process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE === 'activate' && Date.now() < deadline
+            && !await withinResidencyDeadline(() => this.repository.read(actor.tenantId, clientSubscriptionId, deadline), deadline)) {
+            // Queue acknowledgement is never a right. Only the next verified display read may show ACTIVE.
+            await withinResidencyDeadline(() => schedule(actor.providerClientId, facts.transactionId), deadline)
+              .catch(() => undefined);
+          }
           return { state: 'UNCONFIRMED' as const };
         }
       }
