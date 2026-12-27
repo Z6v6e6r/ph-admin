@@ -1,4 +1,4 @@
-import { residencyDigest, withinResidencyDeadline } from './residency-provider-observation';
+import { residencyDigest } from './residency-provider-observation';
 import { freeResidencyScope } from './residency-admission-control';
 import { Injectable, Logger, ServiceUnavailableException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
@@ -7,10 +7,21 @@ import { ResidencyProviderSyncService } from './residency-provider-sync.service'
 const SCAN_BUDGET_MS = 180_000;
 const ACTIVE_SLICE_MS = 90_000;
 const MAX_ADDITIONS_PER_SCAN = 16;
+type ScanStage = 'discovery' | 'refresh' | 'scope' | 'candidate' | 'binding' | 'free' | 'expired';
+type ScanSettings = { studios: number; studioId: string; graceMinutes: number; activate: boolean };
+class ScanInterrupted extends Error {}
 
 const emptyMetrics = () => ({ state: 'CLEAR', confirmedPayments: 0, activeRights: 0, activated: 0,
   freeEnabled: false, freeCandidates: 0, freeVerified: 0, freeBound: 0, freeExcluded: 0, freeUnverified: 0,
   paidWithoutRights: 0, withinGrace: 0, noIssuedInstance: 0, unverified: 0, competingClients: 0, remainingPayments: 0 });
+
+type ScanResult = ReturnType<typeof emptyMetrics> & {
+  sliceFailed: boolean;
+  expiredCandidates?: number;
+  expiredSet?: string;
+  stage?: ScanStage;
+  reason?: string;
+};
 
 type PaymentScan = {
   references: Awaited<ReturnType<VivaAdminService['scanResidencyTransactions']>>;
@@ -29,13 +40,17 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   private readonly logger = new Logger(ResidencyPublicPaymentWorker.name);
   private timer?: ReturnType<typeof setTimeout>;
   private stopped = false;
-  private stage = 'idle';
+  private running = false;
+  private stalled = false;
+  private stage: ScanStage = 'discovery';
+  private reading?: AbortController;
+  private outstandingReads = 0;
   private pendingScan?: PaymentScan;
   private previousTransactions = new Set<string>();
 
   constructor(private readonly viva: VivaAdminService, private readonly owner: ResidencyProviderSyncService) {}
 
-  private reportFailure(stage: 'discovery' | 'refresh' | 'candidate' | 'binding' | 'free' | 'expired', error: unknown) {
+  private reportFailure(stage: ScanStage, error: unknown) {
     // Whitelist internal categories only. Provider exceptions can contain personal data.
     const code = error instanceof ServiceUnavailableException ? (error.getResponse() as { code?: string }).code : '';
     const reason = error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT'
@@ -45,6 +60,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   }
 
   onModuleInit() {
+    if (this.timer || this.stopped) return;
     const mode = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
     if (!mode || mode === 'off') return;
     const studios = Number(process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXPECTED_STUDIOS);
@@ -57,34 +73,18 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       return;
     }
     const scan = async () => {
-      if (this.stopped) return;
       let delay = mode === 'activate' ? 30_000 : 120_000;
-      const started = Date.now();
-      // Never abandon a potential commit or start a competing writer on timeout.
-      const incomplete = () => this.logger.error(JSON.stringify({
-        type: 'residency_public_viva', mode, ...emptyMetrics(), state: 'INCOMPLETE_SCAN',
-        unverified: 1, sliceFailed: true
-      }));
-      const watchdog = setTimeout(() => {
-        this.logger.error(JSON.stringify({
-          type: 'residency_scan_stalled', stage: this.stage, elapsedMs: Date.now() - started
-        }));
-        incomplete();
-      }, SCAN_BUDGET_MS + 5000);
-      watchdog.unref();
       try {
         const metrics = await this.runCycle({ studios, studioId, graceMinutes, activate: mode === 'activate' });
+        if (this.stopped) return;
         const log = JSON.stringify({ type: 'residency_public_viva', mode, ...metrics });
         if (metrics.state === 'CLEAR') this.logger.log(log);
         else this.logger.warn(log);
-        if (mode === 'activate' && metrics.state === 'IN_PROGRESS' && !metrics.sliceFailed) delay = 5000;
+        if (mode === 'activate' && metrics.state === 'IN_PROGRESS' && !metrics.sliceFailed) delay = 5_000;
       } catch {
-        this.pendingScan = undefined;
-        this.logger.error(JSON.stringify({ type: 'residency_scan_failure', stage: this.stage, reason: 'UNEXPECTED' }));
-        incomplete();
+        this.logger.error(JSON.stringify({ type: 'residency_public_viva', mode, state: 'INCOMPLETE_SCAN',
+          stage: this.stage, unverified: 1, reason: 'UNEXPECTED_FAILURE' }));
       } finally {
-        clearTimeout(watchdog);
-        this.stage = 'idle';
         if (!this.stopped) {
           this.timer = setTimeout(() => void scan(), delay);
           this.timer.unref();
@@ -98,19 +98,68 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   onModuleDestroy() {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
+    this.reading?.abort();
   }
 
-  async runCycle(settings: { studios: number; studioId: string; graceMinutes: number; activate: boolean }) {
+  // Only side-effect-free reads may lose this race. Detached results never enter the scan.
+  private async readOnly<T>(stage: 'discovery' | 'refresh' | 'candidate' | 'scope' | 'expired',
+    deadline: number, read: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    this.stage = stage;
+    // Bound even a broken transport that ignores abort. Permit one replacement read.
+    if (this.stopped || this.stalled || this.outstandingReads >= 2) throw new ScanInterrupted();
+    const controller = new AbortController();
+    this.reading = controller;
+    const timeout = setTimeout(() => controller.abort(), Math.max(1, deadline - Date.now()));
+    const cancelled = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener('abort', () => reject(new ScanInterrupted()), { once: true });
+    });
+    this.outstandingReads++;
+    try {
+      const task = Promise.resolve().then(() => read(controller.signal)).finally(() => this.outstandingReads--);
+      return await Promise.race([task, cancelled]);
+    } finally {
+      clearTimeout(timeout);
+      this.reading = undefined;
+    }
+  }
+
+  async runCycle(settings: ScanSettings): Promise<ScanResult> {
+    if (this.running || this.stopped) throw new ScanInterrupted();
+    this.running = true;
+    this.stalled = false;
     const started = Date.now();
+    const watchdog = setTimeout(() => {
+      this.stalled = true;
+      this.reading?.abort();
+      // Never release the writer slot on a timeout. An in-flight commit may still succeed.
+      this.logger.error(JSON.stringify({ type: 'residency_public_viva', mode: settings.activate ? 'activate' : 'monitor',
+        state: 'INCOMPLETE_SCAN', unverified: 1, stage: this.stage, reason: 'SCAN_STALLED',
+        elapsedMs: Date.now() - started, position: this.pendingScan?.next ?? 0 }));
+    }, SCAN_BUDGET_MS);
+    try {
+      const metrics = await this.scanSlice(settings, started);
+      if (this.stalled || this.stopped) throw new ScanInterrupted();
+      return metrics;
+    } catch (error) {
+      this.pendingScan = undefined;
+      if (!(error instanceof ScanInterrupted)) throw error;
+      return { ...emptyMetrics(), state: 'INCOMPLETE_SCAN', unverified: 1, sliceFailed: true,
+        stage: this.stage, reason: this.stalled ? 'SCAN_STALLED' : 'READ_INTERRUPTED' };
+    } finally {
+      clearTimeout(watchdog);
+      this.running = false;
+    }
+  }
+
+  private async scanSlice(settings: ScanSettings, started: number) {
     const deadline = started + SCAN_BUDGET_MS;
     let scan = this.pendingScan;
     const previousErrors = scan?.metrics.unverified ?? 0;
     if (!scan) {
       const metrics = emptyMetrics();
       try {
-        this.stage = 'discovery';
-        const references = await withinResidencyDeadline(() =>
-          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, deadline), deadline);
+        const references = await this.readOnly('discovery', deadline, signal =>
+          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, deadline, signal));
         // A previous sighting changes order only. Every transaction still gets fresh provider evidence.
         if (settings.activate) {
           references.sort((a, b) => Number(this.previousTransactions.has(a.transactionId))
@@ -119,6 +168,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         scan = { references, next: 0, additions: 0, verified: new Set(), expired: [], metrics, windows: new Map() };
         this.pendingScan = scan;
       } catch (error) {
+        if (error instanceof ScanInterrupted) throw error;
         this.reportFailure('discovery', error);
         return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: 1, sliceFailed: true };
       }
@@ -126,10 +176,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       // Pick up purchases made during a long scan without restarting it or running a second writer.
       const pending = scan;
       try {
-        this.stage = 'refresh';
-        const refreshDeadline = started + 60_000;
-        const fresh = await withinResidencyDeadline(() =>
-          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, refreshDeadline), refreshDeadline);
+        const fresh = await this.readOnly('refresh', started + 60_000, signal =>
+          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, started + 60_000, signal));
         const known = new Map(pending.references.map(r => [r.transactionId, r.clientId]));
         if (fresh.some(r => known.has(r.transactionId) && known.get(r.transactionId) !== r.clientId)) {
           this.pendingScan = undefined;
@@ -147,6 +195,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         // identity, coverage and overflow errors remain in the cumulative count.
         pending.refreshPending = false;
       } catch (error) {
+        if (error instanceof ScanInterrupted) throw error;
         this.reportFailure('refresh', error);
         if (error instanceof ServiceUnavailableException
           && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_SCAN_TRANSIENT') {
@@ -157,11 +206,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       }
     }
     const { references, metrics, windows } = scan;
-    const readScope = () => {
-      this.stage = 'scope';
-      return withinResidencyDeadline(() => freeResidencyScope(process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? ''),
-        Date.now() + 3000);
-    };
+    const readScope = () => this.readOnly('scope', Math.min(deadline, Date.now() + 5000),
+      () => freeResidencyScope(process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? ''));
     const scope = settings.activate ? await readScope() : null;
     const includeFree = scope?.writable === true;
     const scopeDigest = residencyDigest(scope);
@@ -181,10 +227,10 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       const reference = references[scan.next++];
       let stage: 'candidate' | 'binding' | 'expired' = 'candidate';
       try {
-        this.stage = 'candidate';
-        const readDeadline = Math.min(deadline, Date.now() + 12_000);
-        const candidate = await withinResidencyDeadline(() =>
-          this.viva.readResidencyPaymentCandidate(reference, readDeadline, includeFree), readDeadline);
+        const readUntil = Math.min(deadline, Date.now() + 30_000);
+        const candidate = await this.readOnly('candidate', readUntil, signal =>
+          this.viva.readResidencyPaymentCandidate(reference, readUntil, includeFree, signal));
+        if (this.stalled || this.stopped) throw new ScanInterrupted();
         // Gifts are not sales. Errors still invalidate the completed coverage check.
         if (candidate?.freeIssue) {
           if (includeFree && !this.stopped) {
@@ -216,7 +262,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         if (!candidate.clientSubscriptionId) metrics.noIssuedInstance += 1;
         let active = false;
         if (candidate.eligible && candidate.clientSubscriptionId) {
-          this.stage = stage = 'binding';
+          stage = 'binding';
+          this.stage = stage;
           const result = await this.owner.reconcilePublicPayment({
             providerClientId: reference.clientId, providerTransactionId: reference.transactionId,
             clientSubscriptionId: candidate.clientSubscriptionId
@@ -232,15 +279,16 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
           metrics.paidWithoutRights += 1;
           // Record the real gap even when a separate operator decision may explain it.
           if (!candidate.eligible && candidate.clientSubscriptionId && 'expiredDigest' in candidate && candidate.expiredDigest) {
-            this.stage = stage = 'expired';
-            const row = await withinResidencyDeadline(() => this.owner.expiredPaymentEvidence({ providerClientId: reference.clientId,
-              providerTransactionId: reference.transactionId, clientSubscriptionId: candidate.clientSubscriptionId! },
-              candidate, deadline), Math.min(deadline, Date.now() + 10_000));
+            stage = 'expired';
+            const row = await this.readOnly('expired', deadline, () => this.owner.expiredPaymentEvidence({ providerClientId: reference.clientId,
+              providerTransactionId: reference.transactionId, clientSubscriptionId: candidate.clientSubscriptionId },
+              candidate, deadline));
             scan.expired.push(row.purchase + '/' + row.proof + '/' + row.until);
           }
         }
         else metrics.withinGrace += 1;
       } catch (error) {
+        if (error instanceof ScanInterrupted) throw error;
         this.reportFailure(stage, error);
         metrics.unverified += 1;
       }

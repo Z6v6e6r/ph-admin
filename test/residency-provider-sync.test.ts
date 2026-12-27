@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { matchesFreeMigration, legacyZeroBindingDigest } from '../src/subscriptions/residency-admission-control';
+import { checkScanRecovery } from './residency-scan-recovery';
 import { randomUUID } from 'node:crypto';
 import { directInvoice, InvoiceJournal, residencyPromoAmount } from '../src/subscriptions/direct-invoice';
 import * as assert from 'node:assert/strict';
@@ -47,51 +48,6 @@ function checkMigration() {
   assert.equal(check(x, { ...receipt, issued: [current[7], ...current.slice(1, 7)], legacy: [current[0], current[8]] }), false);
   scope.purchases = [];
   assert.equal(check(x), false);
-}
-
-async function checkScheduler() {
-  const timers = new Map<number, () => void>();
-  const original = { setTimeout, clearTimeout, env: process.env };
-  const events: string[] = [];
-  let runs = 0;
-  let finish!: () => void;
-  const worker = new ResidencyPublicPaymentWorker({} as never, {} as never);
-  try {
-    process.env = { ...original.env, SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE: 'activate',
-      SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXPECTED_STUDIOS: '1', SUBSCRIPTIONS_RESIDENCY_SYNC_STUDIO_ID: 'fixture',
-      SUBSCRIPTIONS_RESIDENCY_PUBLIC_ALERT_GRACE_MINUTES: '1' };
-    const log = (raw: string) => events.push(JSON.parse(raw).state ?? JSON.parse(raw).reason ?? JSON.parse(raw).type);
-    Object.assign(worker, { logger: { error: log, warn: log, log }, async runCycle() {
-      if (++runs === 1) throw Error('unexpected');
-      await new Promise<void>(resolve => { finish = resolve; });
-      return { state: 'IN_PROGRESS', sliceFailed: false };
-    } });
-    globalThis.setTimeout = ((fn: () => void, delay: number) => {
-      assert.ok(!timers.has(delay)); timers.set(delay, fn); return { delay, unref() {} };
-    }) as unknown as typeof setTimeout;
-    globalThis.clearTimeout = ((t: { delay: number }) => timers.delete(t.delay)) as unknown as typeof clearTimeout;
-    const fire = async (ms: number) => {
-      const f = timers.get(ms); assert.ok(f); timers.delete(ms); f();
-      await new Promise<void>(r => setImmediate(r));
-    };
-    worker.onModuleInit();
-    await fire(0);
-    assert.deepEqual(events, ['UNEXPECTED', 'INCOMPLETE_SCAN']);
-    await fire(30000);
-    await fire(185000);
-    assert.equal(runs, 2);
-    assert.equal(timers.size, 0);
-    assert.deepEqual(events.slice(-2), ['residency_scan_stalled', 'INCOMPLETE_SCAN']);
-    finish();
-    await new Promise<void>(r => setImmediate(r));
-    assert.deepEqual([...timers.keys()], [5000]);
-    worker.onModuleDestroy();
-    assert.equal(timers.size, 0);
-  } finally {
-    globalThis.setTimeout = original.setTimeout;
-    globalThis.clearTimeout = original.clearTimeout;
-    process.env = original.env;
-  }
 }
 
 async function checkPriorityScan() {
@@ -1349,9 +1305,10 @@ async function main() {
     repository.persist = async (_: any, o: any) => ({ ...o, facts: { ...o.facts, eligible: false } });
     await assert.rejects(service.refresh('Bearer test', 'test', { clientSubscriptionId: 'subscription:residency-test' })); cases += 1;
   } finally { env.forEach((k, i) => saved[i] === undefined ? delete process.env[k] : process.env[k] = saved[i]); }
-  await checkScheduler();
   checkMigration();
   await checkPriorityScan();
+  await checkScanRecovery();
+  console.log('residency scan recovery PASS');
   console.log(`residency provider normalization + JIT service: ${cases} cases and priority scan PASS`);
 }
 if (require.main === module) main().catch(e => { console.error(e); process.exitCode = 1; });

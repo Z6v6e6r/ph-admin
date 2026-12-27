@@ -20,4 +20,4 @@ The optional root-owned 0600 sibling control `.issued-free-v3` is a read-only re
 
 The original v2 approval in the corresponding group must still match. This receipt never permits insertion, replacement or a changed term. To revoke the compatibility path, remove the receipt from the active path under the release and subscription locks, preserving a private backup. Verify denied reads and unchanged observations. Compare gift coverage and paid counts independently after every policy change.
 
-A scan deadline only abandons reads. At 185 seconds a stalled slice reports its stage and an incomplete scan. A potentially committing write must settle before another scan starts. Check the stage, provider and majority readback before intervention.
+A scan deadline only abandons reads. At 180 seconds a stalled slice reports its stage and an incomplete scan. A potentially committing write must settle before another scan starts. Check the stage, provider and majority readback before intervention.

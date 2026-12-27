@@ -1406,15 +1406,15 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** The existing Viva admin transaction list, including open transactions on every scan. */
-  async scanResidencyTransactions(expectedStudios: number, studioId: string, deadline: number) {
-    const get = await this.residencyAdminReader(deadline, 'sync', true);
+  async scanResidencyTransactions(expectedStudios: number, studioId: string, deadline: number, signal?: AbortSignal) {
+    const get = await this.residencyAdminReader(deadline, 'sync', true, signal);
     const transient = (error: unknown) => error instanceof ServiceUnavailableException
       && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_SCAN_TRANSIENT';
     // Retry just the failed GET once. Never replay a mutation or accept incomplete pages.
     const read: ResidencyAdminReader = async path => {
       try { return await get(path); }
       catch (error) {
-        if (!transient(error) || deadline - Date.now() < 1500) throw error;
+        if (signal?.aborted || !transient(error) || deadline - Date.now() < 1500) throw error;
         await new Promise(resolve => setTimeout(resolve, 300));
         return get(path);
       }
@@ -1460,8 +1460,9 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       .map(([transactionId, { clientId }]) => ({ transactionId, clientId }));
   }
 
-  async readResidencyPaymentCandidate(input: { clientId: string; transactionId: string }, deadline: number, includeFree = false) {
-    const read = await this.residencyAdminReader(Math.min(deadline, Date.now() + 8000));
+  async readResidencyPaymentCandidate(input: { clientId: string; transactionId: string }, deadline: number,
+    includeFree = false, signal?: AbortSignal) {
+    const read = await this.residencyAdminReader(Math.min(deadline, Date.now() + 8000), 'sync', false, signal);
     const transaction = await read(`/api/v1/transactions/${encodeURIComponent(input.transactionId)}`);
     const tx = providerObject(transaction);
     exactProviderId([tx.id, tx.uuid, tx.transactionId], input.transactionId);
@@ -1689,7 +1690,9 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return residencyFailure('PAGINATION_LIMIT');
   }
 
-  private async residencyAdminReader(deadline: number, purpose: 'sync' | 'quote' = 'sync', scan = false): Promise<ResidencyAdminReader> {
+  private async residencyAdminReader(deadline: number, purpose: 'sync' | 'quote' = 'sync', scan = false,
+    cancellation?: AbortSignal): Promise<ResidencyAdminReader> {
+    cancellation?.throwIfAborted();
     const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
     this.assertResidencyReadEnabled(purpose);
     const bounded = async <T>(work: () => Promise<T>): Promise<T> => {
@@ -1701,12 +1704,14 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       })]); } finally { if (timer) clearTimeout(timer); }
     };
     const token = await bounded(() => this.requireAccessToken());
+    cancellation?.throwIfAborted();
     const resolved = await bounded(() => this.getResolvedSettings());
     try {
       const base = new URL(resolved.config.baseUrl);
       if (base.origin !== 'https://api.vivacrm.ru' || base.username || base.password) return fail();
     } catch { return fail(); }
     const read = async (path: string): Promise<Record<string, unknown>> => {
+      cancellation?.throwIfAborted();
       const remaining = deadline - Date.now();
       if (remaining <= 0) return fail();
       const url = new URL(path, 'https://api.vivacrm.ru').toString();
@@ -1714,7 +1719,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       // Some transports may not settle body reads/cancellation on abort. Keep a
       // separate deadline for the caller, including a stalled response after headers.
       const controller = new AbortController();
-      const signal = controller.signal;
+      const signal = cancellation ? AbortSignal.any([cancellation, controller.signal]) : controller.signal;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
