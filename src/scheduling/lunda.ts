@@ -1,5 +1,6 @@
 import { matchesUnpaidObservation } from '../integrations/lunda-observation';
 import { ChangePage, cursorValue, ObservedBooking } from './simulation/observed';
+import { isDeepStrictEqual } from 'node:util';
 import { createHmac, randomUUID } from 'node:crypto';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { ScheduleOccurrence } from './scheduling.types';
@@ -314,7 +315,7 @@ export class LundaClub {
 
   // The list and the detail have distinct clocks. Accept only the observed
   // millisecond skew on a fully matched slot. This does not confer ownership.
-  private matchesListLag(row: any, item: Reservation, raw: any) {
+  private async matchesListLag(row: any, item: Reservation, raw: any) {
     if (this.station !== 'Zavidovo' || !raw || item.uid !== row.uid) return false;
     const known = (uid: string) => [...this.courts.values()].includes(uid);
     if (!item.placeholderProof) return matchesUnpaidObservation(row, raw, known);
@@ -324,10 +325,17 @@ export class LundaClub {
     cursorValue(row.updatedAt);
     cursorValue(item.updatedAt);
     const lag = Date.parse(row.updatedAt) - Date.parse(item.updatedAt);
-    return lag >= 1 && lag <= 5 && row.placeholder === true && row.status === 'NOT_PAID' &&
-      row.externalId === item.externalId && row.payedSum === 0 &&
-      typeof row.begin === 'string' && typeof row.end === 'string' &&
-      sameInterval(row, item.slots) && known(item.slots[0].courtUid);
+    if (lag < 1 || lag > 50 || row.placeholder !== true || row.status !== 'NOT_PAID' ||
+        row.externalId !== item.externalId || row.payedSum !== 0 ||
+        typeof row.begin !== 'string' || typeof row.end !== 'string' ||
+        !sameInterval(row, item.slots) || !known(item.slots[0].courtUid)) return false;
+    if (lag <= 5) return true;
+    // Some empty placeholders have a later list timestamp even after a fresh
+    // load. A wider skew requires two identical complete, zero-price reads.
+    // The isolated observer permits uid only. The writer cross-checks both IDs.
+    if (row.totalPrice !== 0 || !identifier(item.externalId)) return false;
+    const second = await this.loadRaw(this.pinnedMirror ? 'externalId='+item.externalId : 'uid='+item.uid);
+    return isDeepStrictEqual(second,raw);
   }
 
   private isTechnical(item: Reservation, proof?: string) {
@@ -408,7 +416,7 @@ export class LundaClub {
             (row.payedSum !== undefined && item.payedSum !== row.payedSum) ||
             (row.externalId !== undefined && (row.externalId ?? undefined) !== item.externalId) ||
             (row.updatedAt !== undefined && item.updatedAt !== undefined && item.updatedAt !== row.updatedAt &&
-              !this.matchesListLag(row, item, raw)) ||
+              !await this.matchesListLag(row, item, raw)) ||
             (item.placeholderProof && (row.externalId !== item.externalId || row.placeholder !== true ||
               row.payedSum !== 0 || !row.updatedAt || !item.updatedAt || !row.begin || !row.end ||
               !sameInterval(row, item.slots))) ||
@@ -454,7 +462,7 @@ export class LundaClub {
     if (this.singleCourtPilot || this.pinnedMirror || (row.updatedAt !== undefined && current.updatedAt !== undefined)) {
       const version = cursorValue(current.updatedAt);
       const listed = cursorValue(row.updatedAt);
-      ensure(version >= listed || this.matchesListLag(row, current, raw));
+      ensure(version >= listed || await this.matchesListLag(row, current, raw));
       if (version < listed) current.listedAt = row.updatedAt;
       if (version === listed) {
         ensure(current.status === row.status &&

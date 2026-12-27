@@ -8,7 +8,7 @@ import { Logger } from '@nestjs/common';
 import { VivaAdminService,ZAVIDOVO_STUDIO_ID as studioId } from '../src/integrations/viva/viva-admin.service';
 import { closureSlots,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
 import { LundaClub } from '../src/scheduling/lunda';
-import { openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror,runZavidovoMirrorFeed } from '../src/scheduling/zavidovo-mirror';
+import { mirrorDays,openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror,runZavidovoMirrorFeed } from '../src/scheduling/zavidovo-mirror';
 
 const original=global.fetch,realNow=Date.now,dir=mkdtempSync(join(realpathSync(tmpdir()),'mirror-'));
 let clock=Date.parse('2030-12-22T09:00:00Z');
@@ -274,6 +274,21 @@ async function run(){
   assert.equal(writes[busyWrites],'LUNDA create');
   assert.equal(record.slots[0].begin,date+'T12:00:00');
   assert.equal(await busy.syncNext(date),'CURRENT');
+  const savedClock=clock;
+  clock=Date.parse(date+'T12:00:00+03:00');
+  const currentCount=writes.length;
+  assert.equal(await busy.syncNext(date),'CURRENT');
+  exercise=null;
+  assert.equal(await busy.syncNext(date),'REVIEW');
+  exercise={courtId:'court-1',startMinute:720,durationMinutes:60,kind:'busy'};
+  const gap=create('started-without-link');
+  assert.equal(await gap.syncNext(date),'ACTIVE_GAP');
+  assert.equal(writes.length,currentCount);
+  others=[booking('14:00')];
+  assert.equal(await gap.syncNext(date),'SYNCED');
+  assert.deepEqual(writes.slice(currentCount),['VIVA POST']);
+  others=[];breaks=[];gap.close();
+  clock=savedClock;
   busy.close();
   {
     // Real changeDates: a Lunda-origin link matches by key; a VIVA-origin placeholder
@@ -296,10 +311,45 @@ async function run(){
     assert(link && typeof link.key==='string');
     assert.deepEqual(lundaChange.changeDates([{key:link.key,cancelled:true,slots:[]}]),[date]);
     lundaChange.close();
+    record={...record,status:'CANCELLED',updatedAt:stamp()};
+    const neighbor=openZavidovoMirror(settings('change-dates-lunda'),{store,admin,transport,
+      viva:{async simulationDay(){return {observations:[],snapshot:{slots:[],closures:[],
+        checkedAt:stamp(),unverifiedCourts:[],offers:[]}};}},authorize:()=>false});
+    assert.equal(await neighbor.syncNext('2030-12-25'),'CURRENT');
+    neighbor.close();
+
+    const saved=clock;
+    clock=Date.parse('2030-12-22T23:59:00+03:00');
+    const beforeRoll=mirrorDays(clock);
+    clock+=120000;
+    const edge='2031-01-05';
+    assert(!beforeRoll.includes(edge));
+    const newDayViva={async simulationDay(d:string){
+      assert.equal(d,edge);
+      return {observations:[],snapshot:{slots:[],closures:[],checkedAt:stamp(),unverifiedCourts:[],
+        offers:[{courtId,startMinute:840,durationMinutes:60}]}};
+    }};
+    record=booking('14:00');record.slots[0].begin=edge+'T14:00:00';
+    breaks=[];
+    const edgeStore=Object.assign(new MongoSchedulingStore(),{governLunda:store.governLunda,
+      listByDay:store.listByDay,async withDayLocks<T>(keys:string[],fn:()=>Promise<T>){
+        assert.deepEqual(keys,['Zavidovo:'+edge]);return fn();
+      }});
+    prepareZavidovoMirror(settings('new-day'));
+    const edgeWorker=openZavidovoMirror(settings('new-day'),{store:edgeStore,admin,transport,viva:newDayViva,
+      authorize:op=>!!op.desired && mirrorDays(Date.now()).includes(op.desired.date)});
+    const beforeEdge=writes.length;
+    assert.equal(await edgeWorker.syncNext('2031-01-06'),'UNAVAILABLE');
+    assert.equal(await edgeWorker.syncNext(edge,true),'CURRENT');
+    assert.equal(writes.length,beforeEdge);
+    assert.equal(await edgeWorker.syncNext(edge),'SYNCED');
+    assert.equal(writes.length,beforeEdge+1);
+    edgeWorker.close();clock=saved;
   }
   await feedOrchestratorTest();
   await feedPaginationTest();
   await feedRolloverTest();
+  await rollingRecoveryTest();
   await feedErrorTest();
   await feedRepeatBoundaryTest();
   await mirrorChangesBoundaryTest();
@@ -391,6 +441,37 @@ async function feedRolloverTest() {
   } finally {Date.now=prevNow;}
 }
 
+async function rollingRecoveryTest() {
+  const saved=clock;
+  const calls:string[]=[];
+  let pending=true;
+  const worker:any={
+    pendingDate:()=>pending ? date : undefined,
+    async changes() {
+      return {more:false,next:'p1',bookings:[]};
+    },
+    changeDates(){return ['2031-01-05'];},
+    async syncNext(d:string,only:boolean) {
+      calls.push(d+(only?' recover':''));
+      if(only){pending=false;return 'SYNCED';}
+      return d==='2030-12-22'?'ACTIVE_GAP':'CURRENT';
+    },
+  };
+  clock=Date.parse('2030-12-22T23:59:55+03:00');
+  const days=mirrorDays(clock);
+  assert.throws(()=>runZavidovoMirrorFeed(worker,[date],()=>{}, {rolling14:true}));
+  const stop=runZavidovoMirrorFeed(worker,days,()=>{}, {rolling14:true,pollMs:100});
+  try {
+    for(let i=0;i<200 && calls.length<2;i++) await new Promise(resolve=>setTimeout(resolve,5));
+    assert.deepEqual(calls.slice(0,2),[date+' recover','2030-12-22']);
+    clock+=6000;
+    for(let i=0;i<500 && !calls.includes('2031-01-05');i++) await new Promise(resolve=>setTimeout(resolve,5));
+    assert(calls.includes('2030-12-23') && calls.includes('2031-01-05'));
+    assert.equal(calls.filter(d=>d==='2030-12-22').length,1);
+    assert(!calls.includes('2031-01-06'));
+  } finally {await stop();clock=saved;}
+}
+
 async function feedErrorTest() {
   const willStop:boolean[]=[];
   const worker:any={
@@ -427,6 +508,28 @@ async function mirrorChangesBoundaryTest() {
   const repeat=await club.changes(at);
   assert.equal(repeat.next,at);
   assert.equal(repeat.bookings.length,1);
+
+  const technical={...detail,placeholder:true,externalId:'mirror-copy',customer:null};
+  const later='2030-12-24T06:00:00.008Z';
+  let changed=false, external=0;
+  const crossCheck=LundaClub.zavidovoMirror('fixture-mirror',courts,async()=>{},async target=>{
+    const url=new URL(String(target));
+    if(url.pathname==='/v1/courts')return provider(named);
+    if(url.pathname==='/v1/bookings/changes')return provider({items:[{
+      ...row,externalId:technical.externalId,totalPrice:0,placeholder:true,updatedAt:later
+    }],hasNext:false,nextCursor:later});
+    assert.equal(url.pathname,'/v1/bookings/load');
+    if(url.searchParams.get('uid')===technical.uid)return provider(technical);
+    assert.equal(url.searchParams.get('externalId'),technical.externalId);
+    external++;
+    return provider(changed?{...technical,uid:'swapped'}:technical);
+  });
+  const result=await crossCheck.changes();
+  assert.equal(result.bookings[0].listedAt,later);
+  assert.equal(result.bookings[0].slots[0].technical,true);
+  changed=true;
+  await assert.rejects(crossCheck.changes(later));
+  assert.equal(external,2);
 }
 
 async function feedRepeatBoundaryTest() {
