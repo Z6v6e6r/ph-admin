@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync, closeSync, fsyncSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import { dirname, isAbsolute } from 'node:path';
 import { cursorValue } from './simulation/observed';
 import type { MirrorSlot } from './viva-break-command';
@@ -35,11 +36,13 @@ function parent(file:string) {
     stat.uid===process.getuid?.() && !(stat.mode&0o077));
   return dir;
 }
-function connect(file:string):Database {
+function connect(file:string,access?:'ro'|'rw'):Database {
   parent(file);
   const stat=lstatSync(file);
   check(stat.isFile() && stat.nlink===1 && stat.uid===process.getuid?.() && (stat.mode&0o777)===0o600);
-  const db:Database=new (require('node:sqlite').DatabaseSync)(file);
+  // Explicit URI modes forbid creation even if the file disappears after lstat.
+  const path=access ? pathToFileURL(file).href+'?mode='+access : file;
+  const db:Database=new (require('node:sqlite').DatabaseSync)(path);
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;');
     return db;
@@ -71,8 +74,9 @@ export function prepareMirrorJournal(file:string,binding:string) {
   try {fsyncSync(fd);} finally {closeSync(fd);}
 }
 
-export function openMirrorJournal(file:string,binding:string) {
-  const db=connect(file), original=lstatSync(file,{bigint:true});
+export function openMirrorJournal(file:string,binding:string,access?:'ro'|'rw') {
+  check(access===undefined || access==='ro' || access==='rw');
+  const db=connect(file,access), original=lstatSync(file,{bigint:true});
   const guard=()=>{
     const stat=lstatSync(file,{bigint:true});
     check(stat.ino===original.ino && stat.dev===original.dev && stat.nlink===1n &&
@@ -87,7 +91,7 @@ export function openMirrorJournal(file:string,binding:string) {
   const last=()=>db.prepare('SELECT * FROM transitions ORDER BY seq DESC LIMIT 1').get();
   const transaction=<T>(fn:()=>T)=>{
     guard();
-    db.exec('BEGIN IMMEDIATE');
+    db.exec(access==='ro'?'BEGIN':'BEGIN IMMEDIATE');
     try {const value=fn();db.exec('COMMIT');return value;}
     catch (e) {db.exec('ROLLBACK');throw e;}
   };
@@ -118,7 +122,7 @@ export function openMirrorJournal(file:string,binding:string) {
   };
   return {
     allowReadback:(seq:number,link:Link,reason:string)=>transaction(()=>{
-      check(reasons.includes(reason));
+      check(access!=='ro' && reasons.includes(reason));
       const hash=removal(seq,link),tmp=marker+'.'+randomUUID();
       writeFileSync(tmp,JSON.stringify({hash,reason}),{mode:0o600,flag:'wx',flush:true});
       renameSync(tmp,marker);
