@@ -66,5 +66,6 @@ test('no separate write survives a station transaction, lost commit acknowledgem
   assert.equal(retry.replayed, true);
   assert.deepEqual(retry.message, message);
   await assert.rejects(send({...message,meta:{stationCommand:'changed'}}), {status:409});
+  await assert.rejects(send({...message, connector: SupportConnectorRoute.LK_ACADEMY_WEB_MESSENGER}), {status:409});
   assert.equal(ended, sessions);
 });

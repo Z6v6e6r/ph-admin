@@ -1,5 +1,5 @@
 import { StationEventDto } from './dto/station-event.dto';
-import { ownsStationDialog, stationDialogId, stationPrefix } from './lk2-station';
+import { academyStationName, hasStationConnector, ownsStationDialog, stationConnector, stationDialogId, stationPrefix } from './lk2-station';
 import {
   SupportDialogResolutionChange,
   supportClientReplyBinding,
@@ -603,8 +603,9 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     const load = () => this.persistence.loadHistoryDialog(id, deadline);
     const dialog = await load();
     if (!dialog || !ownsStationDialog(viewer, dialog)) throw new NotFoundException();
+    const connector = stationConnector(dialog.stationId);
     const messages = await this.persistence.findHistoryMessages(dialog, {
-      connectors: [SupportConnectorRoute.LK_WEB_MESSENGER], limit,
+      connectors: [connector], limit,
       before: new Date(before).toISOString(), includeService: false
     }, deadline);
     const latest = await load();
@@ -612,7 +613,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       throw new ServiceUnavailableException({ code: 'SUPPORT_HISTORY_CONTEXT_CHANGED' });
     }
     return { messages: messages.filter(message => message.dialogId === id && message.clientId === dialog.clientId &&
-        message.connector === SupportConnectorRoute.LK_WEB_MESSENGER &&
+        message.connector === connector &&
         message.direction !== SupportMessageDirection.SYSTEM && this.toTimestamp(message.createdAt) < before)
       .sort((a, b) => this.toTimestamp(a.createdAt) - this.toTimestamp(b.createdAt)).slice(-limit)
       .map(({ id, dialogId, direction, senderRole, senderName, text, createdAt, externalMessageId, attachments, meta }) => {
@@ -626,15 +627,17 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 
   async stationEvent(viewer: string, dto: StationEventDto) {
     if (!this.persistence.isEnabled()) throw new ServiceUnavailableException();
-    if (dto.stationId !== this.normalizeStationId(dto.stationId)) {
+    if (dto.stationId !== this.normalizeStationId(dto.stationId) ||
+        (academyStationName(dto.stationId.toLowerCase()) && !academyStationName(dto.stationId))) {
       throw new BadRequestException('Canonical station key required');
     }
     if (!dto.text.trim() || dto.attachments?.some(a => !a || a.type !== 'IMAGE' ||
         !/^data:image\/webp;base64,[a-zA-Z0-9+/]+=*$/.test(a.url))) throw new BadRequestException();
     const { dialog } = await this.ingestEventInternal({
-      connector: SupportConnectorRoute.LK_WEB_MESSENGER, dialogScope: SupportDialogScope.STATION,
+      connector: stationConnector(dto.stationId), dialogScope: SupportDialogScope.STATION,
       direction: SupportMessageDirection.INBOUND, kind: SupportMessageKind.TEXT, authorType: 'CLIENT',
-      phone: dto.phone, stationId: dto.stationId, stationName: dto.stationName, text: dto.text,
+      phone: dto.phone, stationId: dto.stationId,
+      stationName: academyStationName(dto.stationId) ?? dto.stationName, text: dto.text,
       externalMessageId: dto.externalMessageId, attachments: dto.attachments,
       meta: { stationSourceHashes: (dto.attachments ?? []).map(a => createHash('sha256')
         .update(Buffer.from(a.url.split(',')[1], 'base64')).digest('hex')),
@@ -666,7 +669,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     if (scoped) {
       const station = this.normalizeStationId(normalizedDto.stationId);
       if (!station || station === SUPPORT_UNASSIGNED_STATION_ID ||
-          normalizedDto.connector !== SupportConnectorRoute.LK_WEB_MESSENGER ||
+          normalizedDto.connector !== (stationViewer ? stationConnector(station) : SupportConnectorRoute.LK_WEB_MESSENGER) ||
           (normalizedDto.selectedStationId && station !== normalizedDto.selectedStationId)) {
         throw new BadRequestException('Explicit station required');
       }
@@ -690,7 +693,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       const owner = stationViewer ? stationDialogId(stationViewer, normalizedDto.selectedStationId!) :
         JSON.stringify([normalizedDto.connector, normalizedDto.externalUserId, normalizedDto.externalChatId]);
       const prior = inboundId ? await this.persistence.stationMediaReceipt(inboundId, owner,
-        String(dto.meta?.stationCommand)) : null;
+        String(dto.meta?.stationCommand), normalizedDto.connector) : null;
       normalizedDto.attachments = prior?.attachments ?? await this.media.prepare(dto.attachments,
         owner, this.isMaxConnector(normalizedDto.connector), undefined, inboundId);
     }
@@ -874,7 +877,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
         this.syncDialogMarkers(next);
         return next;
       });
-      if (!ownsStationDialog(stationViewer, result.dialog)) throw new ServiceUnavailableException();
+      if (!ownsStationDialog(stationViewer, result.dialog) || result.message.connector !== normalizedDto.connector ||
+          result.dialog.id !== dialog.id) throw new ServiceUnavailableException();
       this.cacheStationReceipt(result.dialog, result.message);
       return { client, dialog: result.dialog, message: result.message, canReplyToClient: this.canReplyToDialog(result.dialog) };
     }
@@ -1429,6 +1433,10 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       : this.resolveAllowedReplyConnector(dialog, user);
     this.ensureReplyRecipient(this.clients.get(dialog.clientId), connector);
     const stationReply = dialog.dialogScope === SupportDialogScope.STATION;
+    if (stationReply && dialog.id.startsWith('lk2-') &&
+        (!hasStationConnector(dialog) || connector !== stationConnector(dialog.stationId))) {
+      throw new ConflictException({ code: 'SUPPORT_REPLY_CONTEXT_CONFLICT' });
+    }
     if (stationReply && (dto.attachments?.length ?? 0) > 4) {
       throw new BadRequestException({ code: 'SUPPORT_MEDIA_TOO_MANY', message: 'Можно прикрепить до четырёх фото.' });
     }
@@ -1446,7 +1454,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       text, connector, dto.quickReplyRuleId, (dto.attachments ?? []).map(a => [a.type, a.url, a.name, a.mimeType, a.size])
     ])).digest('hex') : undefined;
     const prior = replyId && stationCommand && dto.attachments?.length
-      ? await this.persistence.stationMediaReceipt(replyId, dialog.id, stationCommand) : null;
+      ? await this.persistence.stationMediaReceipt(replyId, dialog.id, stationCommand, connector) : null;
     const attachments = dto.attachments?.length
       ? prior?.attachments ?? await this.media.prepare(dto.attachments, JSON.stringify([dialog.clientId, dialog.id]),
         false, undefined, replyId) : [];
@@ -1482,7 +1490,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       createdAt,
       senderId: user.id,
       senderRole,
-      senderName: this.buildStaffSenderName(user, senderRole),
+      senderName: stationReply ? (user.title?.trim() || this.buildStaffLabel(senderRole))
+        : this.buildStaffSenderName(user, senderRole),
       meta: this.buildStaffMessageMeta(user)
     };
 
@@ -1509,7 +1518,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
         this.syncDialogMarkers(next);
         return next;
       }, () => metric);
-      if (result.dialog.dialogScope !== SupportDialogScope.STATION ||
+      if (result.dialog.dialogScope !== SupportDialogScope.STATION || result.message.connector !== connector ||
+          result.dialog.id !== dialog.id || (dialog.id.startsWith('lk2-') && !hasStationConnector(result.dialog)) ||
           result.dialog.stationId !== dialog.stationId || result.dialog.clientId !== dialog.clientId) {
         throw new ConflictException({ code: 'SUPPORT_REPLY_CONTEXT_CONFLICT' });
       }

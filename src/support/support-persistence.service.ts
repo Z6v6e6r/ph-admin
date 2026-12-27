@@ -542,13 +542,13 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy 
   }
 
   // Check before media preparation. The transaction still checks the receipt after the upload.
-  async stationMediaReceipt(id: string, dialogId: string, command: string): Promise<SupportMessage | null> {
+  async stationMediaReceipt(id: string, dialogId: string, command: string, connector: SupportConnectorRoute): Promise<SupportMessage | null> {
     this.historyBackends();
-    const target = this.resolveTargetBackendForConnector(SupportConnectorRoute.LK_WEB_MESSENGER);
+    const target = this.resolveTargetBackendForConnector(connector);
     if (!target?.client) throw new ServiceUnavailableException();
     const prior = await this.collection<SupportMessage>(target, 'messages')
       .findOne({ id }, { projection: { _id: 0 }, timeoutMS: 3000 });
-    if (prior && (prior.dialogId !== dialogId || prior.meta?.stationCommand !== command)) {
+    if (prior && (prior.connector !== connector || prior.dialogId !== dialogId || prior.meta?.stationCommand !== command)) {
       throw new ConflictException({ code: 'IDEMPOTENCY_KEY_REUSED' });
     }
     return prior;
@@ -572,7 +572,7 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy 
         const prior = await messages.findOne({ id: message.id }, options);
         const stored = await dialogs.findOne({ id: message.dialogId }, options);
         if (prior) {
-          if (prior.dialogId !== message.dialogId || prior.clientId !== client.id ||
+          if (prior.connector !== message.connector || prior.dialogId !== message.dialogId || prior.clientId !== client.id ||
               prior.meta?.stationCommand !== message.meta?.stationCommand) {
             throw new ConflictException({ code: 'IDEMPOTENCY_KEY_REUSED' });
           }
