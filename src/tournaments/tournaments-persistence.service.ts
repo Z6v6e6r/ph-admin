@@ -230,12 +230,13 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
   }
 
   /** Complete bounded raw mapping/rule read; no normalization may hide a corrupt row. */
-  async readOwnerPreparationCustomRecords(): Promise<Record<string, unknown>[]> {
+  async readOwnerPreparationCustomRecords(includeStation = false): Promise<Record<string, unknown>[]> {
     const collection = await this.collection(false);
     const rows = await collection.find({}, {
       readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 2000,
       projection: {
         _id: 1, id: 1, sourceTournamentId: 1, exerciseId: 1, archived: 1,
+        ...(includeStation ? { studioId: 1 } : {}),
         name: 1, status: 1, startsAt: 1, endsAt: 1, updatedAt: 1,
         isPublic: 1, accessLevels: 1, gender: 1, maxPlayers: 1,
         tournamentType: 1, exerciseTypeId: 1,
@@ -2208,6 +2209,14 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
       this.indexesEnsured = true;
     }
     return collection;
+  }
+
+  // The display-only record never participates in chat ownership or booking operations.
+  async organizerDisplayCollection() {
+    await this.collection(false);
+    return this.requireDb().collection<import('./viva-organizer-display').DisplayDocument>(
+      'viva_organizer_display_v1', { readConcern: { level: 'majority' }, readPreference: 'primary' }
+    );
   }
 
   private requireDb(): Db {

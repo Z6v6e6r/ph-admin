@@ -249,7 +249,7 @@ export class VivaTournamentSnapshotService implements OnModuleInit, OnModuleDest
   }
 
   /** Persisted observation only. No memory fallback, source refresh, audit or index creation. */
-  async readOwnerPreparationSnapshot(): Promise<{
+  async readOwnerPreparationSnapshot(includeStation = false): Promise<{
     document: Record<string, unknown>;
     freshnessIntervalMs: number;
   } | null> {
@@ -266,7 +266,8 @@ export class VivaTournamentSnapshotService implements OnModuleInit, OnModuleDest
         'tournaments.rawStatus': 1, 'tournaments.maxPlayers': 1,
         'tournaments.participantsCount': 1, 'tournaments.accessLevels': 1,
         'tournaments.gender': 1, 'tournaments.exerciseTypeId': 1,
-        'tournaments.tournamentType': 1
+        'tournaments.tournamentType': 1,
+        ...(includeStation ? { 'tournaments.studioId': 1 } : {})
       }
     }).limit(2).toArray();
     if (rows.length !== 1) return null;

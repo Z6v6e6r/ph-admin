@@ -1,3 +1,4 @@
+import { VivaOrganizerDisplay, VivaOrganizerDisplayController } from './viva-organizer-display';
 import { TournamentCheckoutService } from './tournament-checkout.service';
 import { TournamentChatNotificationProof } from './tournament-chat-notification.proof';
 import { TournamentChatNotificationService } from './tournament-chat-notification.service';
@@ -38,8 +39,9 @@ import { SubscriptionsModule } from '../subscriptions/subscriptions.module';
 
 @Module({
   imports: [LkPadelHubModule, GamesModule, CommunitiesModule, LkIdentityModule, PlayerRatingsModule, SubscriptionsModule],
-  controllers: [TournamentChatNotificationController, TournamentChatController, TournamentOrganizerController, TournamentsLocalOwnerController, TournamentsController, TournamentsPublicController, TournamentsOwnerPreparationController],
+  controllers: [VivaOrganizerDisplayController, TournamentChatNotificationController, TournamentChatController, TournamentOrganizerController, TournamentsLocalOwnerController, TournamentsController, TournamentsPublicController, TournamentsOwnerPreparationController],
   providers: [
+    VivaOrganizerDisplay,
     TournamentChatNotificationProof, TournamentChatNotificationService,
     TournamentChatActorProof, TournamentChatPersistence, TournamentChatService, TournamentChatRecovery,
     TournamentOrganizerService, TournamentOrganizerLookupClient,
