@@ -1,0 +1,27 @@
+[Unit]
+Description=Rotate verified inactive PadlHub releases
+After=local-fs.target
+ConditionPathExists=/etc/phab-release-rotation/keep
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/phab-release-rotation --%i
+UMask=0077
+Nice=18
+IOSchedulingClass=idle
+CPUQuota=70%
+MemoryMax=512M
+TimeoutStartSec=25min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/phab-release-rotation /opt/ph-admin-releases /var/www/html/lk-frontend-releases /root/.node-red
+ReadOnlyPaths=/root/.node-red/.padlhub-reviewed-flow-backups
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+StandardOutput=journal
+StandardError=journal

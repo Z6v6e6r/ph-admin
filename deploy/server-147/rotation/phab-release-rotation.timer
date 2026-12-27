@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily rotation of inactive PadlHub releases
+
+[Timer]
+OnCalendar=*-*-* 04:20:00 Europe/Moscow
+AccuracySec=1min
+Persistent=false
+Unit=phab-release-rotation@apply.service
+
+[Install]
+WantedBy=timers.target
