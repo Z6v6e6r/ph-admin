@@ -1,5 +1,6 @@
 import { matchesUnpaidObservation } from '../integrations/lunda-observation';
 import { ChangePage, cursorValue, ObservedBooking } from './simulation/observed';
+import { isDeepStrictEqual } from 'node:util';
 import { createHmac, randomUUID } from 'node:crypto';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { ScheduleOccurrence } from './scheduling.types';
@@ -167,8 +168,37 @@ export class LundaClub {
       binding:club.observationBinding,
       read:(date:string)=>club.observedDay(date),
       changes:(cursor?:string)=>club.changes(cursor),
+      async remove(link:Link, sent:()=>void) {
+        ensure(link.source==='VIVA' && link.previous && !link.slot && identifier(link.origin) &&
+          identifier(link.remote) && link.proof && !club.authorizeSend);
+        await club.verifyCourts(true);
+        const before=await club.load('externalId='+link.origin);
+        const previous=target(link.previous);
+        if (!before || before.uid!==link.remote || before.externalId!==link.origin ||
+            !club.isTechnical(before,link.proof) || !matches(before,previous)) return 'REVIEW' as const;
+        let dispatched=false;
+        club.authorizeSend=()=>{sent();dispatched=true;};
+        club.details.clear();
+        try {
+          const reply=await club.request('bookings/cancel',{uid:link.remote});
+          if (reply==null || (typeof reply==='object' && !Array.isArray(reply) && !Object.keys(reply).length))
+            return 'EMPTY' as const;
+          if (!club.compatibleRemoval(reply,link,previous)) return 'MISMATCH' as const;
+          if (reply.status==='CANCELLED') return 'CANCELLED' as const;
+          try {
+            const item=club.decode(reply);
+            if (club.isTechnical(item,link.proof) && matches(item,previous)) return 'ACK' as const;
+          } catch { /* An incomplete receipt still needs independent reads. */ }
+          return 'PARTIAL' as const;
+        } catch (error) {
+          if (!dispatched) throw error;
+          if (error instanceof LundaError && error.status>=400 && error.status<500 && error.status!==404)
+            return 'REJECTED' as const;
+          return 'NO_RECEIPT' as const;
+        } finally {club.authorizeSend=undefined;}
+      },
       async apply(link:Link, sent:()=>void) {
-        ensure(link.source==='VIVA' && (!link.previous || identifier(link.remote)));
+        ensure(link.source==='VIVA' && link.slot && (!link.previous || identifier(link.remote)));
         const job:LundaJob={binding:club.binding,attempts:0,due:Date.now(),
           previous:link.previous && target(link.previous),target:link.slot && target(link.slot),
           placeholderProof:link.proof};
@@ -184,10 +214,10 @@ export class LundaClub {
         await club.verifyCourts(true);
         const byExternal=await club.load('externalId='+link.origin);
         const byUid=await club.load('uid='+link.remote);
-        if (!link.slot && !byExternal && !byUid && link.previous && link.proof)
-          return club.absentFromDay(target(link.previous),link.remote,link.origin);
+        if (!link.slot) return !!(!byExternal && !byUid && link.previous && link.proof) &&
+          club.absentFromDay(target(link.previous!),link.remote,link.origin);
         return [byExternal,byUid].every(r=>r && r.uid===link.remote && r.externalId===link.origin &&
-          club.isTechnical(r,link.proof) && (link.slot ? !r.cancelled && matches(r,target(link.slot)) : r.cancelled));
+          club.isTechnical(r,link.proof) && !!link.slot && !r.cancelled && matches(r,target(link.slot)));
       }
     });
   }
@@ -249,6 +279,8 @@ export class LundaClub {
         body: parameters ? JSON.stringify({ parameters }) : undefined,
         signal: AbortSignal.timeout(3500), redirect: 'error'
       });
+      if (this.pinnedMirror && path==='bookings/cancel')
+        console.info('MIRROR_REMOVE '+JSON.stringify({event:'response',status:response.status}));
       if (!response.ok || response.status !== 200) {
         if (response.status === 429) {
           const value = response.headers.get('retry-after') || '60';
@@ -260,6 +292,7 @@ export class LundaClub {
         throw new LundaError(response.status);
       }
       const payload = await boundedJson(response, path === 'courts' ? 1048576 : 262144);
+      if (this.pinnedMirror && path==='bookings/cancel' && payload?.errorType) throw new LundaError(400);
       ensure(payload && !payload.errorType);
       this.failures = 0;
       return 'result' in payload ? payload.result : payload;
@@ -300,21 +333,26 @@ export class LundaClub {
         raw.forSplitGame === false && raw.cancellation == null && raw.payedSum === 0 &&
         (raw.slotsPriceAdjustment === undefined || raw.slotsPriceAdjustment === 0) &&
         [raw.payments, raw.extraServices].every(v => Array.isArray(v) && !v.length) &&
-        ((this.pinnedMirror && customer===null) ||
-         (customer && typeof customer === 'object' && !Array.isArray(customer) &&
-          Object.keys(customer).sort().join(',') === 'name,phone' &&
-          [customer.name, customer.phone].every(v => typeof v === 'string' && v.trim() && v.length <= 256)))) {
-      item.placeholderProof = createHmac('sha256', this.key).update(JSON.stringify([
-        'zavidovo-placeholder-v1', this.binding, item.uid, item.externalId, customer?.name, customer?.phone
-      ])).digest('hex');
+        (item.placeholderProof=this.customerProof(item.uid,item.externalId,customer))) {
       item.displayClosure = true;
     }
     return item;
   }
 
+  private customerProof(uid:string,externalId:string,customer:any) {
+    if ((this.pinnedMirror && customer===null) ||
+        (customer && typeof customer === 'object' && !Array.isArray(customer) &&
+         Object.keys(customer).sort().join(',') === 'name,phone' &&
+         [customer.name, customer.phone].every(v => typeof v === 'string' && v.trim() && v.length <= 256)))
+      return createHmac('sha256', this.key).update(JSON.stringify([
+        'zavidovo-placeholder-v1', this.binding, uid, externalId, customer?.name, customer?.phone
+      ])).digest('hex');
+    return undefined;
+  }
+
   // The list and the detail have distinct clocks. Accept only the observed
   // millisecond skew on a fully matched slot. This does not confer ownership.
-  private matchesListLag(row: any, item: Reservation, raw: any) {
+  private async matchesListLag(row: any, item: Reservation, raw: any) {
     if (this.station !== 'Zavidovo' || !raw || item.uid !== row.uid) return false;
     const known = (uid: string) => [...this.courts.values()].includes(uid);
     if (!item.placeholderProof) return matchesUnpaidObservation(row, raw, known);
@@ -324,10 +362,38 @@ export class LundaClub {
     cursorValue(row.updatedAt);
     cursorValue(item.updatedAt);
     const lag = Date.parse(row.updatedAt) - Date.parse(item.updatedAt);
-    return lag >= 1 && lag <= 5 && row.placeholder === true && row.status === 'NOT_PAID' &&
-      row.externalId === item.externalId && row.payedSum === 0 &&
-      typeof row.begin === 'string' && typeof row.end === 'string' &&
-      sameInterval(row, item.slots) && known(item.slots[0].courtUid);
+    if (lag < 1 || lag > 50 || row.placeholder !== true || row.status !== 'NOT_PAID' ||
+        row.externalId !== item.externalId || row.payedSum !== 0 ||
+        typeof row.begin !== 'string' || typeof row.end !== 'string' ||
+        !sameInterval(row, item.slots) || !known(item.slots[0].courtUid)) return false;
+    if (lag <= 5) return true;
+    // Some empty placeholders have a later list timestamp even after a fresh
+    // load. A wider skew requires two identical complete, zero-price reads.
+    // The isolated observer permits uid only. The writer cross-checks both IDs.
+    if (row.totalPrice !== 0 || !identifier(item.externalId)) return false;
+    const second = await this.loadRaw(this.pinnedMirror ? 'externalId='+item.externalId : 'uid='+item.uid);
+    return isDeepStrictEqual(second,raw);
+  }
+
+  // A sparse cancel reply can signal deletion, never establish it. Any
+  // contradictory identity, slot, customer or financial field requires review.
+  private compatibleRemoval(raw:any, link:Link, previous:Slot) {
+    if (!raw || typeof raw!=='object' || Array.isArray(raw) || !link.proof ||
+        (raw.uid!==undefined && raw.uid!==link.remote) ||
+        (raw.externalId!==undefined && raw.externalId!==link.origin) ||
+        (raw.status!==undefined && !['NOT_PAID','CANCELLED'].includes(raw.status)) ||
+        (raw.placeholder!==undefined && raw.placeholder!==true) ||
+        (raw.forSplitGame!==undefined && raw.forSplitGame!==false) ||
+        [raw.totalPrice,raw.payedSum,raw.slotsPriceAdjustment].some(n=>n!==undefined && n!==0) ||
+        [raw.payments,raw.extraServices].some(v=>v!==undefined && (!Array.isArray(v) || v.length))) return false;
+    if (raw.slots!==undefined) {
+      if (!Array.isArray(raw.slots) || raw.slots.length>1) return false;
+      if (raw.slots.length) {
+        try { if (!isDeepStrictEqual(slot(raw.slots[0]),previous)) return false; }
+        catch {return false;}
+      }
+    }
+    return raw.customer===undefined || this.customerProof(link.remote!,link.origin,raw.customer)===link.proof;
   }
 
   private isTechnical(item: Reservation, proof?: string) {
@@ -408,7 +474,7 @@ export class LundaClub {
             (row.payedSum !== undefined && item.payedSum !== row.payedSum) ||
             (row.externalId !== undefined && (row.externalId ?? undefined) !== item.externalId) ||
             (row.updatedAt !== undefined && item.updatedAt !== undefined && item.updatedAt !== row.updatedAt &&
-              !this.matchesListLag(row, item, raw)) ||
+              !await this.matchesListLag(row, item, raw)) ||
             (item.placeholderProof && (row.externalId !== item.externalId || row.placeholder !== true ||
               row.payedSum !== 0 || !row.updatedAt || !item.updatedAt || !row.begin || !row.end ||
               !sameInterval(row, item.slots))) ||
@@ -454,7 +520,7 @@ export class LundaClub {
     if (this.singleCourtPilot || this.pinnedMirror || (row.updatedAt !== undefined && current.updatedAt !== undefined)) {
       const version = cursorValue(current.updatedAt);
       const listed = cursorValue(row.updatedAt);
-      ensure(version >= listed || this.matchesListLag(row, current, raw));
+      ensure(version >= listed || await this.matchesListLag(row, current, raw));
       if (version < listed) current.listedAt = row.updatedAt;
       if (version === listed) {
         ensure(current.status === row.status &&

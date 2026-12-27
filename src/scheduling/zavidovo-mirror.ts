@@ -21,7 +21,7 @@ type Dependencies={
     previous?:Readonly<MirrorSlot>;desired?:Readonly<MirrorSlot>}>)=>boolean;
 };
 type Observation=Pick<Link,'source'|'key'|'slot'|'version'|'listed'>;
-type State='CURRENT'|'SYNCED'|'CONFLICT'|'REVIEW'|'UNKNOWN'|'UNAVAILABLE'|'BUSY';
+type State='ACTIVE_GAP'|'CURRENT'|'SYNCED'|'CONFLICT'|'REVIEW'|'UNKNOWN'|'UNAVAILABLE'|'BUSY';
 const same=(a:Interval,b:Interval)=>a.courtId===b.courtId && a.startMinute===b.startMinute && a.durationMinutes===b.durationMinutes;
 const mapped=(s:Interval)=>/^court-[1-6]$/.test(s.courtId);
 const slot=(s:Interval,date:string):MirrorSlot=>({date,courtId:s.courtId,startMinute:s.startMinute,durationMinutes:s.durationMinutes});
@@ -107,12 +107,43 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return {started,inputs,snapshot,occupied,lunda:bookings.flatMap(b=>b.slots)};
   }
 
-  async function step(date:string):Promise<State> {
+  // No day lock or write capability is needed for independent observations.
+  // Allow one bounded retry for transient reads. Never issue another cancel.
+  async function settleRemoval(seq:number,link:Link,ack:boolean):Promise<State> {
+    const previous=link.previous!;
+    const date=previous.date;
+    const reason=ack?'ACK':journal.readbackReason(seq,link);
+    for (let pass=0;pass<2;pass++) {
+      if (pass) await new Promise(resolve=>setTimeout(resolve,350));
+      try {
+        const started=Date.now();
+        if (!await club.verify(link)) continue;
+        const frame=await read(date);
+        if (!frame.inputs.some(i=>i.source==='VIVA' && i.key===link.key && !i.slot) ||
+            [...frame.snapshot.slots,...frame.snapshot.closures!,...frame.lunda,...frame.occupied]
+              .some(s=>overlaps(s,previous))) return 'UNKNOWN';
+        if (!await club.verify(link)) continue;
+        fresh(started);
+        fresh(Date.parse(frame.snapshot.checkedAt));
+      } catch {continue;}
+      check(!closed && deps.authorize(Object.freeze({target:'LUNDA',action:'REMOVE',
+        previous:Object.freeze({...previous})}))===true);
+      if (ack) journal.append(seq,'SYNCED',link);
+      else journal.completeReadback(seq,link);
+      console.info('MIRROR_REMOVE '+JSON.stringify({event:'verified',date,reason}));
+      return 'SYNCED';
+    }
+    return 'UNKNOWN';
+  }
+
+  async function step(date:string,recoverOnly:boolean):Promise<State> {
     let {seq,links,pending}=journal.snapshot();
     if (pending) {
       if ((pending.link.slot ?? pending.link.previous)?.date!==date) return 'UNKNOWN';
-      // A move already has a verified owner. Creation without a receipt and
-      // physical deletion without a cancel acknowledgement need operator review.
+      if (pending.link.source==='VIVA' && pending.link.previous && !pending.link.slot)
+        return settleRemoval(seq,pending.link,pending.phase==='ACK');
+      // A move already has a verified owner. Creation without a receipt
+      // and Viva break deletion without acknowledgement need operator review.
       if (pending.phase==='SENT') {
         if (!pending.link.previous || !pending.link.slot || !pending.link.remote ||
             !await verify(pending.link)) return 'UNKNOWN';
@@ -121,6 +152,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       journal.append(seq,'SYNCED',pending.link);
       return 'SYNCED';
     }
+    if (recoverOnly) return 'CURRENT';
     const frame=await read(date);
     const {inputs,snapshot,lunda,occupied,started}=frame;
     const targets={VIVA:lunda,LUNDA:[...snapshot.slots,...snapshot.closures!]};
@@ -136,6 +168,8 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       const old=links.find(l=>find(input,l));
       if (!desired && !old?.slot) continue;
       const previous=old?.slot;
+      // A cancellation from Lunda's padded query belongs only to its linked day.
+      if (!desired && source==='LUNDA' && previous && previous.date!==date) continue;
       if (old && (!previous || previous.date!==date)) return 'REVIEW';
       const unchanged=!!(desired && previous && same(desired,previous));
       if (old && source==='LUNDA') {
@@ -144,7 +178,14 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         if (detail<prior || listed<high || (!unchanged && (detail===prior || listed===high))) return 'REVIEW';
       }
       if ((!desired || elapsed(desired)) && (!previous || elapsed(previous))) continue;
-      if ((previous && !eligible(previous,Date.now())) || (desired && !eligible(desired,Date.now()))) {
+      // A running booking is never writeable. Still verify an existing copy
+      // below, and expose an uncovered running slot without blocking future ones.
+      const inProgress=desired && Date.parse(date+'T00:00:00+03:00')+desired.startMinute*60000<=Date.now();
+      if (inProgress && !previous) {
+        if (issue==='CURRENT') issue='ACTIVE_GAP';
+        continue;
+      }
+      if (!(inProgress && unchanged) && ((previous && !eligible(previous,Date.now())) || (desired && !eligible(desired,Date.now())))) {
         issue='REVIEW';continue;
       }
       const conflicts=(s:Interval)=>occupied.some(o=>overlaps(o,s));
@@ -174,7 +215,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
             o.startMinute===desired.startMinute && o.durationMinutes>=desired.durationMinutes)))) return 'CONFLICT';
       const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
         revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
-      let position=seq;
+      let position=seq,readbackOnly=false;
       const lockStart=Date.now();
       const blocked=await store.withDayLocks<State|undefined>(['Zavidovo:'+date],async()=>{
         const latest=await store.listByDay('Zavidovo',date);
@@ -202,6 +243,16 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           if (prepareBreak(change(link),Date.now(),evidence).state!=='PREVIEW') return 'REVIEW';
           link.remote=await governor.run({key:link.attempt,bucket:'viva:zavidovo:write-break',priority:'command',timeoutMs:4000,
             execute:signal=>admin.commitScheduleBreak(change(link),evidence,link.attempt,signal,sent)});
+        } else if (previous && !desired) {
+          const reason=await club.remove(link,sent);
+          console.info('MIRROR_REMOVE '+JSON.stringify({event:'receipt',date,reason}));
+          if (position===seq) return 'REVIEW';
+          if (reason==='REJECTED' || reason==='MISMATCH' || reason==='REVIEW') return 'UNKNOWN';
+          if (reason!=='ACK') {
+            journal.allowReadback(position,link,reason);
+            readbackOnly=true;
+            return undefined;
+          }
         } else {
           const result=await club.apply(link,sent);
           if (result.state!=='SYNCED' || !result.uid || !result.placeholderProof || (old && result.uid!==old.remote))
@@ -214,6 +265,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         return undefined;
       });
       if (blocked) return blocked;
+      if (source==='VIVA' && previous && !desired) return settleRemoval(position,link,!readbackOnly);
       if (!await verify(link)) return 'UNKNOWN';
       journal.append(position,'SYNCED',link);
       return 'SYNCED';
@@ -222,11 +274,15 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return issue;
   }
   return Object.freeze({
-    async syncNext(date:string):Promise<State> {
+    pendingDate() {
+      const link=journal.snapshot().pending?.link;
+      return link && (link.slot ?? link.previous)!.date;
+    },
+    async syncNext(date:string,recoverOnly=false):Promise<State> {
       if (closed) return 'UNAVAILABLE';
       if (running) return 'BUSY';
       running=true;
-      try {return await step(date);}
+      try {return await step(date,recoverOnly);}
       catch {
         try {return journal.snapshot().pending?'UNKNOWN':'UNAVAILABLE';}
         catch {return 'UNKNOWN';}
@@ -277,7 +333,7 @@ export function runZavidovoMirror(worker:ReturnType<typeof openZavidovoMirror>, 
       if (stopped || ['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)) return;
       failures=state==='UNAVAILABLE' ? failures+1 : 0;
       if (failures>=3) return;
-      if (!failures && state==='CURRENT') index=(index+1)%days.length;
+      if (!failures && (state==='CURRENT' || state==='ACTIVE_GAP')) index=(index+1)%days.length;
     }
     timer=setTimeout(run,15000*(2**failures));
   };
@@ -290,7 +346,12 @@ export function runZavidovoMirror(worker:ReturnType<typeof openZavidovoMirror>, 
   };
 }
 
+export function mirrorDays(now:number) {
+  return Array.from({length:14},(_,i)=>operationalDay(now,i));
+}
+
 export type MirrorFeedOptions = {
+  rolling14?:boolean;
   pollMs?:number;
   cursor?:string;
   onCursor?:(cursor:string)=>void;
@@ -306,6 +367,9 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   const now=Date.now();
   check(days.length>0 && days.length<=14 && days.every(day=>/^\d{4}-\d\d-\d\d$/.test(day) &&
     new Date(day).toISOString().startsWith(day) && day>=operationalDay(now) && day<=operationalDay(now,13)));
+  // A fixed approval must never silently become a rolling window.
+  const rolling=options.rolling14===true;
+  if(rolling) check(days.length===14 && mirrorDays(now).every((day,i)=>days[i]===day));
   const pollMs=Math.max(100,Math.floor(options.pollMs??5000));
   const allowed=new Set(days);
   const pending:string[]=[];
@@ -315,10 +379,27 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   const stop=()=>{if(stopped)return;stopped=true;if(timer)clearTimeout(timer);};
   const add=(dates:readonly string[])=>{for(const date of dates) if(allowed.has(date)&&
     date>=operationalDay(Date.now())&&!pending.includes(date)) pending.push(date);};
+  // Midnight can occur inside an awaited feed page or a pending-day sync.
+  // Never splice an expired day out of a rolling window without replacing it.
+  const refreshWindow=(at:number)=>{
+    if(!rolling || days[0]===operationalDay(at)) return;
+    days.splice(0,days.length,...mirrorDays(at));
+    allowed.clear();
+    for(const day of days) allowed.add(day);
+    index=0;
+  };
   const tick=async()=>{
     if(stopped)return;
     const started=Date.now();
     try {
+      refreshWindow(started);
+      const recovery=worker.pendingDate?.();
+      if(recovery) {
+        if(!allowed.has(recovery)) {report(recovery,'UNKNOWN');stop();return;}
+        const state=await worker.syncNext(recovery,true);
+        report(recovery,state);
+        if(stopped || (state!=='SYNCED' && state!=='CURRENT')) {stop();return;}
+      }
       for(;;) {
         if(stopped)return;
         let page;
@@ -332,6 +413,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           return;
         }
         feedFailures=0;
+        refreshWindow(Date.now());
         const signature=JSON.stringify([page.next,page.more,page.bookings.map(b=>[
           b.key,b.updatedAt??null,b.listedAt??null,b.cancelled,b.outsideCourt??false,b.slots])]);
         if(signature!==pageSignature){pageSignature=signature;add(worker.changeDates(page.bookings));}
@@ -339,8 +421,9 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         if(!page.more) break;
       }
       while(!stopped&&pending.length) {
-        const date=pending[0];
-        if(date<operationalDay(Date.now())){pending.shift();continue;}
+        const date=pending[0], at=Date.now();
+        refreshWindow(at);
+        if(!allowed.has(date)||date<operationalDay(at)){pending.shift();continue;}
         const state=await worker.syncNext(date);
         report(date,state);
         if(stopped)return;
@@ -352,11 +435,13 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           return;
         }
         failures=0;
-        if(state==='CURRENT') pending.shift();
+        if(state==='CURRENT' || state==='ACTIVE_GAP') pending.shift();
       }
       if(stopped)return;
       if(!pending.length) {
-        while(days[index]<operationalDay(Date.now())) {
+        const at=Date.now();
+        refreshWindow(at);
+        while(!rolling && days[index]<operationalDay(at)) {
           days.splice(index,1);
           if(!days.length){stop();return;}
           index%=days.length;
@@ -373,7 +458,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           return;
         }
         failures=0;
-        if(state==='CURRENT') index=(index+1)%days.length;
+        if(state==='CURRENT' || state==='ACTIVE_GAP') index=(index+1)%days.length;
       }
       timer=setTimeout(run,Math.max(0,pollMs-(Date.now()-started)));
     } catch(error) {

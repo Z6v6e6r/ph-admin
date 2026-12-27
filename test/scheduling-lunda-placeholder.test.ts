@@ -28,10 +28,11 @@ async function run(){
   let record:any, lag=4, fault='';
   let changedAck:Record<string,unknown>|undefined;
   const writes:string[]=[];
+  let listPrice:number|undefined, details=0;
   const shape=(externalId:string,slot:Slot=source)=>({externalId,uid,customer,placeholder:true,
     status:'NOT_PAID',totalPrice:0,payedSum:0,payments:[],forSplitGame:false,extraServices:[],
     slotsPriceAdjustment:0,slots:[slot],updatedAt:new Date(clock).toISOString()});
-  const summary=(item:any)=>({uid:item.uid,externalId:item.externalId,status:item.status,
+  const summary=(item:any)=>({uid:item.uid,totalPrice:listPrice,externalId:item.externalId,status:item.status,
     placeholder:item.placeholder,payedSum:item.payedSum,begin:item.slots[0].begin,
     end:item.slots[0].begin===target.begin?date+'T23:00:00':date+'T13:30:00',
     updatedAt:new Date(Date.parse(item.updatedAt)+lag).toISOString()});
@@ -47,6 +48,8 @@ async function run(){
         return json({items,hasNext:fault==='partial'});
       }
       assert.equal(op,'load');
+      details++;
+      if(fault==='detail-drift' && details===2)return json({...record,totalPrice:1});
       if(fault==='uid-present'&&url.searchParams.get('uid')===uid)return json(shape('external'));
       if(!record)return json({},404);
       assert(url.searchParams.get('uid')===uid||url.searchParams.get('externalId')===record.externalId);
@@ -144,6 +147,20 @@ async function run(){
   assert.equal((await club.reconcile(anonymous,async()=>assert.fail('unbound'))).state,'REVIEW');
   lag=6;
   await assert.rejects(read.observedDay(date));
+  lag=8;listPrice=0;details=0;
+  const wide=await read.observedDay(date);
+  assert.equal(details,2);
+  assert.equal(wide[0].listedAt,summary(record).updatedAt);
+  assert.equal(wide[0].updatedAt,record.updatedAt);
+  assert.equal(wide[0].slots[0].technical,true);
+  fault='detail-drift';details=0;
+  await assert.rejects(read.observedDay(date));
+  fault='';listPrice=1;
+  await assert.rejects(read.observedDay(date));
+  listPrice=0;lag=51;
+  await assert.rejects(read.observedDay(date));
+  listPrice=undefined;
+  assert.deepEqual(writes,['create']);
   lag=4;
   await restored.update(created.id,{expectedVersion:1,startMinute:1290},user,'move');
   await restored.processLunda();

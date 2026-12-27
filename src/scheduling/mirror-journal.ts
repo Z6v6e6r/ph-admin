@@ -1,4 +1,5 @@
-import { closeSync, fsyncSync, lstatSync, openSync, realpathSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, renameSync, writeFileSync, closeSync, fsyncSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { dirname, isAbsolute } from 'node:path';
 import { cursorValue } from './simulation/observed';
@@ -90,7 +91,47 @@ export function openMirrorJournal(file:string,binding:string) {
     try {const value=fn();db.exec('COMMIT');return value;}
     catch (e) {db.exec('ROLLBACK');throw e;}
   };
+  // The v1 journal is append-only. A sidecar records eligibility for read-only
+  // recovery, never a receipt. A stale copy cannot authorize a different SENT.
+  const marker=file+'.remove-check';
+  const removal=(seq:number,link:Link)=>{
+    const row=last();
+    check(row && row.seq===seq && row.phase==='SENT' && link.source==='VIVA' &&
+      link.previous && !link.slot && isDeepStrictEqual(decode(row),JSON.parse(JSON.stringify(link))));
+    const prior=db.prepare(`SELECT * FROM transitions WHERE source=? AND identity=?
+      AND phase='SYNCED' ORDER BY seq DESC LIMIT 1`).get(link.source,link.key);
+    check(prior);
+    const saved=decode(prior);
+    check(saved.revision+1===link.revision && saved.remote===link.remote && saved.origin===link.origin &&
+      saved.proof===link.proof && isDeepStrictEqual(saved.slot,link.previous));
+    return createHash('sha256').update(JSON.stringify([binding,row.seq,row.data])).digest('hex');
+  };
+  const reasons=['EMPTY','CANCELLED','PARTIAL','NO_RECEIPT'];
+  const readReason=(seq:number,link:Link)=>{
+    const hash=removal(seq,link);
+    const stat=lstatSync(marker);
+    check(stat.isFile() && stat.nlink===1 && stat.uid===process.getuid?.() &&
+      (stat.mode&0o777)===0o600 && stat.size<128);
+    const data=JSON.parse(readFileSync(marker,'utf8'));
+    check(data.hash===hash && reasons.includes(data.reason));
+    return data.reason as string;
+  };
   return {
+    allowReadback:(seq:number,link:Link,reason:string)=>transaction(()=>{
+      check(reasons.includes(reason));
+      const hash=removal(seq,link),tmp=marker+'.'+randomUUID();
+      writeFileSync(tmp,JSON.stringify({hash,reason}),{mode:0o600,flag:'wx',flush:true});
+      renameSync(tmp,marker);
+      const fd=openSync(parent(file),'r');
+      try {fsyncSync(fd);} finally {closeSync(fd);}
+    }),
+    readbackReason:(seq:number,link:Link)=>transaction(()=>readReason(seq,link)),
+    completeReadback:(seq:number,link:Link)=>transaction(()=>{
+      const reason=readReason(seq,link);
+      const removalResolution={kind:'AUTOMATIC_REMOVAL_READBACK',providerAcknowledgement:false,reason};
+      db.prepare('INSERT INTO transitions(at,attempt,source,identity,phase,data) VALUES(?,?,?,?,?,?)')
+        .run(Date.now(),link.attempt,link.source,link.key,'SYNCED',JSON.stringify({...link,removalResolution}));
+    }),
     close:()=>db.close(),
     snapshot:()=>transaction(()=>{
       const tail=last();
