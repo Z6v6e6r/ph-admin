@@ -1,4 +1,4 @@
-import { residencyDigest } from './residency-provider-observation';
+import { residencyDigest, withinResidencyDeadline } from './residency-provider-observation';
 import { freeResidencyScope } from './residency-admission-control';
 import { Injectable, Logger, ServiceUnavailableException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
@@ -29,6 +29,9 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   private readonly logger = new Logger(ResidencyPublicPaymentWorker.name);
   private timer?: ReturnType<typeof setTimeout>;
   private stopped = false;
+  private running = false;
+  private watchdog?: ReturnType<typeof setTimeout>;
+  private stage: 'start' | 'discovery' | 'refresh' | 'scope' | 'candidate' | 'free' | 'binding' | 'expired' = 'start';
   private pendingScan?: PaymentScan;
   private previousTransactions = new Set<string>();
 
@@ -55,25 +58,74 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       this.logger.error(JSON.stringify({ type: 'residency_public_viva', state: 'CONFIG_INVALID' }));
       return;
     }
+    if (this.timer || this.running || this.stopped) return;
+    const schedule = (delay: number) => {
+      if (this.stopped) return;
+      this.timer = setTimeout(() => void scan(), delay);
+      this.timer.unref();
+    };
     const scan = async () => {
-      const metrics = await this.runCycle({ studios, studioId, graceMinutes, activate: mode === 'activate' });
-      const log = JSON.stringify({ type: 'residency_public_viva', mode, ...metrics });
-      if (metrics.state === 'CLEAR') this.logger.log(log);
-      else this.logger.warn(log);
-      if (!this.stopped) {
-        const delay = mode !== 'activate' ? 120_000
-          : metrics.state === 'IN_PROGRESS' && !metrics.sliceFailed ? 5_000 : 30_000;
-        this.timer = setTimeout(() => void scan(), delay);
-        this.timer.unref();
+      this.timer = undefined;
+      if (this.stopped || this.running) return;
+      this.running = true;
+      this.stage = 'start';
+      const started = Date.now();
+      let delay = mode === 'activate' ? 30_000 : 120_000;
+      let stalled = false;
+      // Never abandon a possible write and launch a second owner. The independent
+      // alarm stays separate from the completed-scan records consumed by CUP206.
+      this.watchdog = setTimeout(() => {
+        stalled = true;
+        this.logger.error(JSON.stringify({ type: 'residency_scan_watchdog', state: 'STALLED',
+          stage: this.stage, elapsedMs: Date.now() - started }));
+      }, SCAN_BUDGET_MS);
+      this.watchdog.unref();
+      try {
+        const metrics = await this.runCycle({ studios, studioId, graceMinutes, activate: mode === 'activate' });
+        if (this.stopped) return;
+        if (stalled || Date.now() - started >= SCAN_BUDGET_MS) {
+          this.pendingScan = undefined;
+          this.logger.warn(JSON.stringify({ type: 'residency_scan_watchdog', state: 'LATE_COMPLETION',
+            stage: this.stage, elapsedMs: Date.now() - started }));
+          return;
+        }
+        const log = JSON.stringify({ type: 'residency_public_viva', mode, ...metrics });
+        if (metrics.state === 'CLEAR') this.logger.log(log);
+        else this.logger.warn(log);
+        if (mode === 'activate' && metrics.state === 'IN_PROGRESS' && !metrics.sliceFailed) delay = 5_000;
+      } catch {
+        // A partial cursor may already have advanced. Start a fresh discovery.
+        this.pendingScan = undefined;
+        if (!this.stopped) this.logger.error(JSON.stringify({ type: 'residency_scan_watchdog',
+          state: 'FAILED', stage: this.stage, elapsedMs: Date.now() - started }));
+      } finally {
+        clearTimeout(this.watchdog);
+        this.watchdog = undefined;
+        this.running = false;
+        schedule(delay);
       }
     };
-    this.timer = setTimeout(() => void scan(), 0);
-    this.timer.unref();
+    schedule(0);
   }
 
   onModuleDestroy() {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
+    if (this.watchdog) clearTimeout(this.watchdog);
+  }
+
+  // Only for reads with no durable effects. Late results cannot mutate the cursor.
+  private async read<T>(stage: 'discovery' | 'refresh' | 'scope' | 'candidate' | 'binding' | 'expired',
+    deadline: number, work: () => Promise<T>): Promise<T> {
+    this.stage = stage;
+    try {
+      return await withinResidencyDeadline(work, deadline);
+    } catch (error) {
+      if (Date.now() >= deadline) {
+        this.logger.warn(JSON.stringify({ type: 'residency_scan_watchdog', state: 'READ_TIMEOUT', stage }));
+      }
+      throw error;
+    }
   }
 
   async runCycle(settings: { studios: number; studioId: string; graceMinutes: number; activate: boolean }) {
@@ -84,7 +136,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     if (!scan) {
       const metrics = emptyMetrics();
       try {
-        const references = await this.viva.scanResidencyTransactions(settings.studios, settings.studioId, deadline);
+        const references = await this.read('discovery', deadline, () =>
+          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, deadline));
         // A previous sighting changes order only. Every transaction still gets fresh provider evidence.
         if (settings.activate) {
           references.sort((a, b) => Number(this.previousTransactions.has(a.transactionId))
@@ -100,7 +153,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       // Pick up purchases made during a long scan without restarting it or running a second writer.
       const pending = scan;
       try {
-        const fresh = await this.viva.scanResidencyTransactions(settings.studios, settings.studioId, started + 60_000);
+        const fresh = await this.read('refresh', started + 60_000, () =>
+          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, started + 60_000));
         const known = new Map(pending.references.map(r => [r.transactionId, r.clientId]));
         if (fresh.some(r => known.has(r.transactionId) && known.get(r.transactionId) !== r.clientId)) {
           this.pendingScan = undefined;
@@ -128,7 +182,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       }
     }
     const { references, metrics, windows } = scan;
-    const readScope = () => freeResidencyScope(process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? '');
+    const readScope = () => this.read('scope', Math.min(deadline, Date.now() + 5000), () =>
+      freeResidencyScope(process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? ''));
     const scope = settings.activate ? await readScope() : null;
     const includeFree = scope?.writable === true;
     const scopeDigest = residencyDigest(scope);
@@ -148,13 +203,15 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       const reference = references[scan.next++];
       let stage: 'candidate' | 'binding' | 'expired' = 'candidate';
       try {
-        const candidate = await this.viva.readResidencyPaymentCandidate(reference, deadline, includeFree);
+        const candidate = await this.read('candidate', Math.min(deadline, Date.now() + 32_000), () =>
+          this.viva.readResidencyPaymentCandidate(reference, deadline, includeFree));
         // Gifts are not sales. Errors still invalidate the completed coverage check.
         if (candidate?.freeIssue) {
           if (includeFree && !this.stopped) {
             metrics.freeCandidates += 1;
             try {
               if (!candidate.clientSubscriptionId) throw Error('FREE_INSTANCE_MISSING');
+              this.stage = 'free';
               const state = await this.owner.reconcileFreeIssue({ providerClientId: reference.clientId,
                 providerTransactionId: reference.transactionId, clientSubscriptionId: candidate.clientSubscriptionId });
               if (state === 'OUT_OF_SCOPE' || state === 'INELIGIBLE') metrics.freeExcluded += 1;
@@ -179,11 +236,15 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         if (!candidate.clientSubscriptionId) metrics.noIssuedInstance += 1;
         let active = false;
         if (candidate.eligible && candidate.clientSubscriptionId) {
-          stage = 'binding';
-          const result = await this.owner.reconcilePublicPayment({
+          this.stage = stage = 'binding';
+          const binding = {
             providerClientId: reference.clientId, providerTransactionId: reference.transactionId,
             clientSubscriptionId: candidate.clientSubscriptionId
-          }, settings.activate && !this.stopped);
+          };
+          const result = settings.activate
+            ? await this.owner.reconcilePublicPayment(binding, !this.stopped)
+            : await this.read('binding', Math.min(deadline, Date.now() + 32_000), () =>
+              this.owner.reconcilePublicPayment(binding, false));
           active = result.active;
           if (result.activated && active) metrics.activated += 1;
         }
@@ -196,9 +257,10 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
           // Record the real gap even when a separate operator decision may explain it.
           if (!candidate.eligible && candidate.clientSubscriptionId && 'expiredDigest' in candidate && candidate.expiredDigest) {
             stage = 'expired';
-            const row = await this.owner.expiredPaymentEvidence({ providerClientId: reference.clientId,
-              providerTransactionId: reference.transactionId, clientSubscriptionId: candidate.clientSubscriptionId },
-              candidate, deadline);
+            const clientSubscriptionId = candidate.clientSubscriptionId;
+            const row = await this.read('expired', Math.min(deadline, Date.now() + 32_000), () =>
+              this.owner.expiredPaymentEvidence({ providerClientId: reference.clientId,
+                providerTransactionId: reference.transactionId, clientSubscriptionId }, candidate, deadline));
             scan.expired.push(row.purchase + '/' + row.proof + '/' + row.until);
           }
         }
@@ -208,7 +270,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         metrics.unverified += 1;
       }
     }
-    if (settings.activate && residencyDigest(await readScope()) !== scopeDigest) {
+    if (settings.activate && (Date.now() >= deadline || residencyDigest(await readScope()) !== scopeDigest)) {
       this.pendingScan = undefined;
       return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: metrics.unverified + 1, sliceFailed: true };
     }

@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { verifyScanScheduler } from './residency-scan-scheduler.test';
 import { randomUUID } from 'node:crypto';
 import { directInvoice, InvoiceJournal, residencyPromoAmount } from '../src/subscriptions/direct-invoice';
 import * as assert from 'node:assert/strict';
@@ -1105,6 +1106,7 @@ function checkSplitPayment() {
 }
 
 async function main() {
+  await verifyScanScheduler();
   checkSplitPayment();
   await testExpiredEvidence();
   let cases = 0;
