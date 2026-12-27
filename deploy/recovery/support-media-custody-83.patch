@@ -7424,3 +7424,225 @@ index 99dea30d05008822f2a79fb4d3a39d7f635bf0c0..e13ef9dfb62b02298a154a8d49615c55
 @@ -5523 +6042 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 -    client: SupportClientProfile | undefined,
 +    client: SupportDialogSummaryClient | undefined,
+diff --git a/src/integrations/viva/viva-tournaments.service.ts b/src/integrations/viva/viva-tournaments.service.ts
+index cb475eeb2392e9ce592997f79f0292f169b0f1b6..ac33bdd061c590f870ee95e059c60ddae5585298 100644
+--- a/src/integrations/viva/viva-tournaments.service.ts
++++ b/src/integrations/viva/viva-tournaments.service.ts
+@@ -1273 +1272,0 @@ export class VivaTournamentsService {
+-      levelLabel: this.readParticipantLevelLabel(subject, record) ?? undefined,
+@@ -1283,215 +1281,0 @@ export class VivaTournamentsService {
+-  private readParticipantLevelLabel(
+-    subject: VivaRawRecord | null,
+-    record: VivaRawRecord
+-  ): string | undefined {
+-    const numericLevel =
+-      this.readFirstLevelScore(subject) ??
+-      this.readFirstLevelScore(record);
+-    if (numericLevel) {
+-      return numericLevel;
+-    }
+-
+-    return (
+-      this.readString(subject?.levelLabel) ??
+-      this.readString(subject?.level_label) ??
+-      this.readString(subject?.level) ??
+-      this.readString(subject?.grade) ??
+-      this.readString(subject?.ratingLabel) ??
+-      this.readString(subject?.rating_label) ??
+-      this.readString(subject?.rating) ??
+-      this.readString(record.levelLabel) ??
+-      this.readString(record.level_label) ??
+-      this.readString(record.level) ??
+-      this.readString(record.grade) ??
+-      this.readString(record.ratingLabel) ??
+-      this.readString(record.rating_label) ??
+-      this.readString(record.rating)
+-    );
+-  }
+-
+-  private readFirstLevelScore(record: VivaRawRecord | null): string | undefined {
+-    return this.readLevelScoreFromValue(record, new Set(), 0);
+-  }
+-
+-  private readLevelScoreFromValue(
+-    value: unknown,
+-    visited: Set<VivaRawRecord>,
+-    depth: number
+-  ): string | undefined {
+-    if (depth > 4) {
+-      return undefined;
+-    }
+-
+-    const directScore = this.readLevelScore(value);
+-    if (directScore) {
+-      return directScore;
+-    }
+-
+-    if (Array.isArray(value)) {
+-      for (const item of value) {
+-        const score = this.readLevelScoreFromValue(item, visited, depth + 1);
+-        if (score) {
+-          return score;
+-        }
+-      }
+-      return undefined;
+-    }
+-
+-    const record = this.readRecord(value);
+-    if (!record || visited.has(record)) {
+-      return undefined;
+-    }
+-    visited.add(record);
+-
+-    const keys = [
+-      'levelScore',
+-      'level_score',
+-      'levelNumeric',
+-      'level_numeric',
+-      'ratingNumeric',
+-      'rating_numeric',
+-      'ratingValue',
+-      'rating_value',
+-      'gameRating',
+-      'game_rating',
+-      'numericValue',
+-      'numeric_value',
+-      'numberValue',
+-      'number_value',
+-      'score',
+-      'value',
+-      'padelLevel',
+-      'padel_level',
+-      'rating',
+-      'level'
+-    ];
+-
+-    for (const key of keys) {
+-      const score = this.readLevelScore(record[key]);
+-      if (score) {
+-        return score;
+-      }
+-    }
+-
+-    const fieldArrayKeys = [
+-      'fields',
+-      'customFields',
+-      'custom_fields',
+-      'additionalFields',
+-      'additional_fields',
+-      'attributes',
+-      'properties',
+-      'parameters'
+-    ];
+-    for (const key of fieldArrayKeys) {
+-      const score = this.readLevelScoreFromFieldArray(record[key], visited, depth + 1);
+-      if (score) {
+-        return score;
+-      }
+-    }
+-
+-    const nestedKeys = [
+-      'clientLevel',
+-      'client_level',
+-      'sportLevel',
+-      'sport_level',
+-      'gameLevel',
+-      'game_level',
+-      'skillLevel',
+-      'skill_level',
+-      'padelLevel',
+-      'padel_level',
+-      'rating',
+-      'level',
+-      'profile',
+-      'stats',
+-      'metadata'
+-    ];
+-    for (const key of nestedKeys) {
+-      const score = this.readLevelScoreFromValue(record[key], visited, depth + 1);
+-      if (score) {
+-        return score;
+-      }
+-    }
+-
+-    return undefined;
+-  }
+-
+-  private readLevelScoreFromFieldArray(
+-    value: unknown,
+-    visited: Set<VivaRawRecord>,
+-    depth: number
+-  ): string | undefined {
+-    if (!Array.isArray(value)) {
+-      return undefined;
+-    }
+-
+-    for (const item of value) {
+-      const record = this.readRecord(item);
+-      if (!record) {
+-        continue;
+-      }
+-
+-      const label = [
+-        this.readString(record.key),
+-        this.readString(record.code),
+-        this.readString(record.name),
+-        this.readString(record.title),
+-        this.readString(record.label),
+-        this.readString(record.fieldName),
+-        this.readString(record.field_name)
+-      ]
+-        .filter(Boolean)
+-        .join(' ')
+-        .toLowerCase();
+-      if (label && !/(level|rating|skill|уров|рейтинг)/i.test(label)) {
+-        continue;
+-      }
+-
+-      const valueKeys = [
+-        'value',
+-        'numericValue',
+-        'numeric_value',
+-        'numberValue',
+-        'number_value',
+-        'score',
+-        'rating',
+-        'level',
+-        'answer',
+-        'content'
+-      ];
+-      for (const key of valueKeys) {
+-        const score = this.readLevelScoreFromValue(record[key], visited, depth + 1);
+-        if (score) {
+-          return score;
+-        }
+-      }
+-    }
+-
+-    return undefined;
+-  }
+-
+-  private readLevelScore(value: unknown): string | undefined {
+-    if (typeof value === 'number') {
+-      return this.formatLevelScore(value);
+-    }
+-
+-    const normalized = this.readString(value)?.replace(',', '.');
+-    if (!normalized || !/^\d+(?:\.\d+)?$/.test(normalized)) {
+-      return undefined;
+-    }
+-
+-    return this.formatLevelScore(Number(normalized));
+-  }
+-
+-  private formatLevelScore(value: number): string | undefined {
+-    if (!Number.isFinite(value) || value <= 0 || value > 10) {
+-      return undefined;
+-    }
+-
+-    return value
+-      .toFixed(3)
+-      .replace(/0+$/, '')
+-      .replace(/\.$/, '');
+-  }
+-
