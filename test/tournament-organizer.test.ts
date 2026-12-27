@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { TournamentsController } from '../src/tournaments/tournaments.controller';
 import * as assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
@@ -71,4 +72,46 @@ test('canonical/provider namespaces differ legitimately; foreign row or current 
 test('near-expiry proof cannot consume journal budget; adequate original signed lifetime can commit',async()=>{
  const f=fixture(),a=cmd();f.nearExpiry=true;await assert.rejects(f.send(a),(e:any)=>e.getResponse().code==='TOURNAMENT_ORGANIZER_LOOKUP_EXPIRED');assert.equal(f.writes,0);
  f.nearExpiry=false;const result=await f.send(a);assert.equal(result.status,'CONFIRMED');assert.equal(f.writes,1);assert.ok(Date.parse(f.row.tournamentOrganizerV1.operations[0].lookupExpiresAt)>Date.now()+5000);
+});
+
+test('editor mode requires canonical namespace, write permission and exact station scope without profile lookup',async()=>{
+ const f=fixture();
+ assert.equal(await f.service.editorMode(f.row.id,actor),'manage');
+ assert.equal(await f.service.editorMode(f.row.id,undefined),'hidden');
+ assert.equal(await f.service.editorMode(f.row.id,{...actor,permissions:['tournaments:read']}),'hidden');
+ f.row.studioId='other';
+ assert.equal(await f.service.editorMode(f.row.id,actor),'hidden');
+ f.row.studioId='synthetic-station';
+ f.row.localParticipationTenantKey='other-tenant';
+ assert.equal(await f.service.editorMode(f.row.id,actor),'hidden');
+ delete f.row.localParticipationTenantKey;
+ f.lookup.config.enabled=false;
+ assert.equal(await f.service.editorMode(f.row.id,actor),'hidden');
+ Object.assign(f.lookup.config,{tenantId:'',tenantKey:''});
+ assert.equal(await f.service.editorMode(f.row.id,actor),'hidden');
+ await assert.rejects(f.service.read(f.row.id,actor),(e:any)=>e.getResponse().code==='TOURNAMENT_ORGANIZER_DISABLED');
+ assert.equal(f.calls,0);assert.equal(f.writes,0);
+});
+
+test('source links, exercise references and paid tournaments do not offer unsupported assignments',async()=>{
+ for(const change of [{exerciseId:randomUUID()},{sourceTournamentId:'source'},{details:{booking:{enabled:true,paymentRequired:true}}}]){
+  const f=fixture();Object.assign(f.row,change);
+  assert.equal(await f.service.editorMode(f.row.id,actor),'hidden');
+  await assert.rejects(f.send(cmd()),(e:any)=>e.getResponse().code==='TOURNAMENT_LOCAL_UNSUPPORTED');
+  assert.equal(f.calls,0);assert.equal(f.writes,0);
+ }
+ const f=fixture();await f.send(cmd());f.row.archived=true;f.lookup.config.enabled=false;
+ assert.equal(await f.service.editorMode(f.row.id,actor),'revoke');
+ assert.equal(f.calls,1);assert.equal(f.writes,1);
+});
+
+test('authorized detail preserves tournament data, isolates panel errors and exposes no private fields',async()=>{
+ const f=fixture();const detail=Object.freeze({id:f.row.id,name:'fixture',participants:[],details:{booking:{enabled:false}}});
+ const controller=new TournamentsController({findCustomById:async()=>detail} as never,{} as never,{} as never,undefined,undefined,f.service);
+ assert.deepEqual(await controller.findCustomById(f.row.id,actor),{...detail,organizerEditorMode:'manage'});
+ f.row.tournamentOrganizerV1=null;
+ assert.deepEqual(await controller.findCustomById(f.row.id,actor),{...detail,organizerEditorMode:'unavailable'});
+ const denied=new TournamentsController({findCustomById:async()=>{throw Error('access denied');}} as never,{} as never,{} as never,undefined,undefined,f.service);
+ await assert.rejects(denied.findCustomById(f.row.id,actor),/access denied/);
+ assert.equal(f.writes,0);assert.equal(f.calls,0);
 });
