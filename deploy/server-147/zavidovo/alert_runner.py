@@ -1,5 +1,9 @@
 """Independent systemd watchdog. Collect local status, then irrevocably drop privilege before HTTP."""
 import fcntl
+import hashlib
+import socket
+import stat
+import types
 import json
 import os
 import pwd
@@ -10,10 +14,6 @@ from pathlib import Path
 
 BASE = Path('/opt/phab-zavidovo-alerts')
 STATE = Path('/var/lib/phab-zavidovo-alerts')
-import hashlib
-import socket
-import stat
-import types
 
 # Replaced at packaging time with the exact two source digests.
 PINS = {}
@@ -41,8 +41,7 @@ def restricted(status):
                for k, value in [('CapEff', '0+'), ('CapPrm', '0+'), ('NoNewPrivs', '1')])
 
 
-def notify(value):
-    address = os.environ['NOTIFY_SOCKET']
+def notify(address, value):
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
         sock.sendto(value.encode(), ('\0' + address[1:]) if address.startswith('@') else address)
 
@@ -63,8 +62,8 @@ def collect():
     try:
         mirror = alerts.snapshot(alerts.MIRROR)
         review = alerts.snapshot(alerts.REVIEW)
-        db = Path('/var/lib/phab-schedule-review/zavidovo-observed.sqlite')
-        stamp = max((f.stat().st_mtime for f in (db, Path(str(db) + '-wal')) if f.exists()), default=0)
+        db = Path('/run/phab-zavidovo-observed/zavidovo-observed.sqlite')
+        stamp = max((f.stat().st_mtime for f in (db, Path(str(db) + '-wal')) if f.is_file() and not f.is_symlink()), default=0)
         return mirror, review, stamp
     except Exception:
         return None
@@ -95,9 +94,9 @@ def deliver(user, samples, chat, bot, mode):
                 # connect() failed before any request bytes could be sent.
                 (STATE / 'test-attempted').unlink()
         elif mode == '--check':
-            require(samples and samples[0][0] and samples[1][0])
+            require(samples and samples[0][0] and samples[1][0] and 0 <= now - samples[2] <= 180)
             active, _, _ = alerts.assess(now, {}, *samples)
-            print('ALERT_CHECK', json.dumps(sorted(active)), flush=True)
+            print('ALERT_CHECK', json.dumps(sorted(active)), 'review_age_s', int(now - samples[2]), flush=True)
             return
         else:
             result = alerts.process(STATE / 'state.json', now, samples, send)
@@ -120,6 +119,8 @@ def main():
     route = json.loads(trusted(BASE / 'route').read_text())
     chat = route['chat']
     require(re.fullmatch(r'[1-9][0-9]{4,18}', chat))
+    address = os.environ.pop('NOTIFY_SOCKET', '')
+    require(mode or address)
     bot = read_bot()
     require(re.fullmatch(r'[1-9][0-9]{4,15}:[A-Za-z0-9_-]{30,100}', bot)
             and bot.split(':')[0] == route['bot'])
@@ -138,7 +139,7 @@ def main():
         require(os.waitpid(child, 0)[1] == 0)
         if mode:
             return
-        notify('READY=1\nWATCHDOG=1' if first else 'WATCHDOG=1')
+        notify(address, 'READY=1\nWATCHDOG=1' if first else 'WATCHDOG=1')
         first = False
         time.sleep(max(1, 30 - (time.monotonic() - started)))
 

@@ -19,6 +19,7 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 PrivateTmp=yes
 PrivateDevices=yes
+BindReadOnlyPaths=-/var/lib/private/phab-schedule-review:/run/phab-zavidovo-observed
 ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes

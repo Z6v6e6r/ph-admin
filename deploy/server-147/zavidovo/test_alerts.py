@@ -115,6 +115,17 @@ class AlertsTest(unittest.TestCase):
             self.assertEqual(a.telegram('test', '-11111', 'test'), (900, 'UNKNOWN'))
 
 
+    def test_review_mount(self):
+        target = '/run/phab-zavidovo-observed'
+        unit = (Path(__file__).parent / 'phab-zavidovo-alerts.service').read_text()
+        self.assertIn('BindReadOnlyPaths=-/var/lib/private/phab-schedule-review:' + target, unit)
+        db = self.path.parent / 'zavidovo-observed.sqlite'
+        db.touch()
+        with patch.object(runner, 'Path', return_value=db) as use_path, patch.object(
+                runner, 'alerts', a, create=True), patch.object(a, 'snapshot', return_value=(True, 'x', [])):
+            self.assertEqual(runner.collect()[2], db.stat().st_mtime)
+            use_path.assert_any_call(target + '/zavidovo-observed.sqlite')
+
     def test_bad_state(self):
         for raw in ('{', '[]', '{"pending": 1}', '{"sent":{"private": 3}}',
                     '{"pending":{"CONFLICT:private":"private"}}',
