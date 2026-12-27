@@ -126,6 +126,19 @@ class AlertsTest(unittest.TestCase):
             self.assertEqual(runner.collect()[2], db.stat().st_mtime)
             use_path.assert_any_call(target + '/zavidovo-observed.sqlite')
 
+    def test_recovery_survives_telegram_outage_between_day_checks(self):
+        self.step(0, samples([event('UNKNOWN')], running=False))
+        sweep = [event('CURRENT', 25, generation='c')]
+        self.step(30, samples(sweep, generation='c'), 60)
+        sweep.append(event('CURRENT', 50, day='2026-12-28', generation='c'))
+        self.assertEqual(self.step(60, samples(sweep, generation='c')), 'BACKOFF')
+        sweep.append(event('CURRENT', 75, day='2026-12-29', generation='c'))
+        self.step(90, samples(sweep, generation='c'))
+        self.assertEqual(json.loads(self.path.read_text())['active'], {})
+        self.assertIn('🟢', self.messages[-1])
+        self.assertNotIn('Результат записи неизвестен', self.messages[-1])
+        self.assertIn('UNKNOWN', self.messages[-1])
+
     def test_bad_state(self):
         for raw in ('{', '[]', '{"pending": 1}', '{"sent":{"private": 3}}',
                     '{"pending":{"CONFLICT:private":"private"}}',

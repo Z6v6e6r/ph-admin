@@ -142,17 +142,22 @@ def assess(now, previous, mirror, review, observed):
             if code in {'ACTIVE_GAP', 'UNAVAILABLE'} and target < dt.datetime.fromtimestamp(now, MSK).date().isoformat():
                 continue
             active[key(code, detail)] = detail
+    # A failed Telegram delivery advances the scan cursor, but does not erase
+    # positive evidence acquired since the last acknowledged incident report.
+    def reported(k):
+        return min(last, previous.get('sent', {}).get(k, last))
+
     # After restart, require positive evidence on the affected day before closing a stop.
     for k, detail in previous.get('active', {}).items():
         if k.split(':')[0] in STOP | {'ACTIVE_GAP', 'UNAVAILABLE'} and k not in active:
             if detail >= dt.datetime.fromtimestamp(now, MSK).date().isoformat() and not any(
-                source == mirror[1] and day == detail and code == 'CURRENT' and stamp > last
+                mirror[0] and source == mirror[1] and day == detail and code == 'CURRENT' and reported(k) < stamp <= now
                 for stamp, source, code, day in mirror[2]):
                 active[k] = detail
     # A running PID alone is not proof of resumption.
-    for role, healthy in [('MIRROR', any(t > last and src == mirror[1] and c in GOOD
+    for role, healthy in [('MIRROR', any(reported('MIRROR_DOWN') < t <= now and src == mirror[1] and c in GOOD
                                           for t, src, c, _ in mirror[2])),
-                          ('REVIEW', observed > last)]:
+                          ('REVIEW', observed > reported('REVIEW_DOWN'))]:
         k = role + '_DOWN'
         if k in previous.get('active', {}) and not healthy:
             active[k] = ''
@@ -182,7 +187,9 @@ def notification(now, state, active, recent):
     brief = {k: v for k, v in recent.items() if k not in active and k not in sent}
     if not (due or closed or brief):
         return ''
-    title = '🔴 Требуется проверка' if active else ('🟠 Сбой за период' if brief else '🟢 Сигнал снят')
+    recovered = closed and all(k.startswith('RESTART:') for k in brief)
+    title = '🔴 Требуется проверка' if active else (
+        '🟢 Сигнал снят' if recovered or not brief else '🟠 Сбой за период')
     parts = ['Завидово · Viva ↔ Лунда', title + ' · ' + dt.datetime.fromtimestamp(now, MSK).strftime('%d.%m %H:%M МСК')]
     for group, prefix in [(active, ''), (brief, 'Зафиксировано · ')]:
         for k, detail in sorted(group.items(), key=lambda p: p[0].split(':')[0] not in STOP):
