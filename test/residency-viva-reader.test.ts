@@ -177,6 +177,21 @@ async function main() {
     assert.equal(result.calls.length, 3);
     cases++;
     process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'true';
+    for (const phase of ['fetch', 'body', 'cancel']) {
+      let signal: AbortSignal | undefined;
+      const stall = () => new Promise<never>(() => {});
+      globalThis.fetch = (async (url: string, init: RequestInit) => {
+        signal = init.signal!;
+        if (phase === 'fetch') return stall();
+        return { url, redirected: false, status: phase === 'cancel' ? 503 : 200,
+          body: { cancel: stall, getReader: () => ({ read: stall, releaseLock() {} }) } };
+      }) as any;
+      const started = Date.now();
+      await assert.rejects(service.scanResidencyTransactions(1, input.studioId, started + 80),
+        (e: any) => e.getResponse()?.code === 'RESIDENCY_SYNC_SCAN_TRANSIENT');
+      assert.ok(signal?.aborted && Date.now() - started < 1500);
+      cases++;
+    }
     service.getResolvedSettings = async () => ({ config: { baseUrl: 'https://evil.example' } });
     await assert.rejects(service.readResidencySubscriptionEvidence(input)); cases++;
     for (const phase of ['requireAccessToken', 'getResolvedSettings']) {
