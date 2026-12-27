@@ -1681,6 +1681,13 @@ export class TournamentCheckoutService {
         await assertNoFprDispatch();
         return this.view(winner);
       }
+      if (!residency7291 && !winner && !previous
+        && await this.persistence.subscriptionCapacityFull(context.tournament.id, operation, rule)) {
+        await assertNoFprDispatch();
+        throw new ConflictException({ code: 'TOURNAMENT_FULL', schemaVersion: 1,
+          requestOperationId: body.operationId, exerciseId: context.exerciseId, actorClientId: context.actor.clientId,
+          clientSubscriptionId: body.clientSubscriptionId });
+      }
       throw new ConflictException({ code: 'TOURNAMENT_RULE_OR_CAPACITY_CHANGED' });
     }
     await assertNoFprDispatch();

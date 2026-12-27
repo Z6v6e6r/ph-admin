@@ -1569,25 +1569,10 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     }
   }
 
-  async reservePublicJoinPayment(
-    id: string,
-    pending: Record<string, unknown>,
-    admissionRule?: TournamentAdmissionRule,
-    fpr?: { session: ClientSession; mappingChecks: Document[]; admission: FprAdmission }
-  ): Promise<CustomTournament | null> {
-    const collection = await this.collection(!fpr);
-    const phone = this.pickString(pending.phone);
-    const transactionId = this.pickString(pending.transactionId);
-    if (!phone || !transactionId) {
-      return null;
-    }
-    const ownerKind = this.toRecord(pending.ownerCommand)?.kind;
-    if ((ownerKind === 'CHECKOUT' || ownerKind === 'FREE_BOOKING')
-      && typeof pending.exerciseId === 'string' && typeof pending.clientId === 'string'
-      && await this.hasFprBookingAttempt(pending.exerciseId, pending.clientId)) return null;
-    const updatedAt = new Date().toISOString();
-    const document = await collection.findOneAndUpdate(
-      {
+  // The diagnostic read must match every reservation predicate except capacity.
+  private joinReservationFilter(id: string, pending: Record<string, unknown>, phone: string, transactionId: string,
+    admissionRule?: TournamentAdmissionRule, fpr?: { mappingChecks: Document[]; admission: FprAdmission }, full = false) {
+    return {
         ...this.buildIdFilter(id), localParticipationOperations: { $exists: false }, tournamentOrganizerV1: { $exists: false }, tournamentChatV1: { $exists: false }, tournamentChatReadV1: { $exists: false },
         ...(admissionRule ? { gender: admissionRule.gender, updatedAt: admissionRule.updatedAt, ...(admissionRule.accessLevels ? { accessLevels: admissionRule.accessLevels, levelTolerance: admissionRule.levelTolerance ?? { $in: [null, 0] } } : {}) } : {}),
         ...(fpr ? { archived: { $ne: true }, ...(fpr.admission.exceptionRevision ? {
@@ -1629,7 +1614,7 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
           }
         },
         $expr: { $and: [...(fpr?.mappingChecks ?? []), {
-          $lt: [
+          [full ? '$gte' : '$lt']: [
             {
               $add: [
                 { $size: { $ifNull: ['$participants', []] } },
@@ -1664,7 +1649,43 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
             { $max: [2, { $ifNull: ['$maxPlayers', 8] }] }
           ]
         }] }
-      } as Filter<MongoCustomTournamentDocument>,
+      } as Filter<MongoCustomTournamentDocument>;
+  }
+
+  async subscriptionCapacityFull(id: string, pending: Record<string, unknown>, rule?: TournamentAdmissionRule): Promise<boolean> {
+    const phone = this.pickString(pending.phone);
+    const transactionId = this.pickString(pending.transactionId);
+    if (!phone || !transactionId || !rule?.updatedAt || !this.pickString(pending.clientId)) return false;
+    const collection = await this.collection();
+    const filter = this.joinReservationFilter(id, pending, phone, transactionId, rule, undefined, true);
+    const match = await collection.findOne({
+      ...filter, archived: { $ne: true },
+      $and: [{ 'details.booking.pendingJoinPayments': { $not: { $elemMatch: {
+        $or: [{ phone }, { clientId: pending.clientId }]
+      } } } }]
+    } as Filter<MongoCustomTournamentDocument>, { projection: { _id: 1 }, readPreference: 'primary', readConcern: { level: 'majority' } });
+    return !!match;
+  }
+
+  async reservePublicJoinPayment(
+    id: string,
+    pending: Record<string, unknown>,
+    admissionRule?: TournamentAdmissionRule,
+    fpr?: { session: ClientSession; mappingChecks: Document[]; admission: FprAdmission }
+  ): Promise<CustomTournament | null> {
+    const collection = await this.collection(!fpr);
+    const phone = this.pickString(pending.phone);
+    const transactionId = this.pickString(pending.transactionId);
+    if (!phone || !transactionId) {
+      return null;
+    }
+    const ownerKind = this.toRecord(pending.ownerCommand)?.kind;
+    if ((ownerKind === 'CHECKOUT' || ownerKind === 'FREE_BOOKING')
+      && typeof pending.exerciseId === 'string' && typeof pending.clientId === 'string'
+      && await this.hasFprBookingAttempt(pending.exerciseId, pending.clientId)) return null;
+    const updatedAt = new Date().toISOString();
+    const document = await collection.findOneAndUpdate(
+      this.joinReservationFilter(id, pending, phone, transactionId, admissionRule, fpr),
       [{
         $set: {
           // Legacy imports can store a null parent. Initialize it while reserving the seat.
