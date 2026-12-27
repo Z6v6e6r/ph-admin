@@ -368,7 +368,8 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   check(days.length>0 && days.length<=14 && days.every(day=>/^\d{4}-\d\d-\d\d$/.test(day) &&
     new Date(day).toISOString().startsWith(day) && day>=operationalDay(now) && day<=operationalDay(now,13)));
   // A fixed approval must never silently become a rolling window.
-  if(options.rolling14) check(days.length===14 && mirrorDays(now).every((day,i)=>days[i]===day));
+  const rolling=options.rolling14===true;
+  if(rolling) check(days.length===14 && mirrorDays(now).every((day,i)=>days[i]===day));
   const pollMs=Math.max(100,Math.floor(options.pollMs??5000));
   const allowed=new Set(days);
   const pending:string[]=[];
@@ -378,17 +379,20 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   const stop=()=>{if(stopped)return;stopped=true;if(timer)clearTimeout(timer);};
   const add=(dates:readonly string[])=>{for(const date of dates) if(allowed.has(date)&&
     date>=operationalDay(Date.now())&&!pending.includes(date)) pending.push(date);};
+  // Midnight can occur inside an awaited feed page or a pending-day sync.
+  // Never splice an expired day out of a rolling window without replacing it.
+  const refreshWindow=(at:number)=>{
+    if(!rolling || days[0]===operationalDay(at)) return;
+    days.splice(0,days.length,...mirrorDays(at));
+    allowed.clear();
+    for(const day of days) allowed.add(day);
+    index=0;
+  };
   const tick=async()=>{
     if(stopped)return;
     const started=Date.now();
     try {
-      if(options.rolling14 && days[0]!==operationalDay(started)) {
-        const next=mirrorDays(started);
-        days.splice(0,days.length,...next);
-        allowed.clear();
-        for(const day of days) allowed.add(day);
-        index=0;
-      }
+      refreshWindow(started);
       const recovery=worker.pendingDate?.();
       if(recovery) {
         if(!allowed.has(recovery)) {report(recovery,'UNKNOWN');stop();return;}
@@ -409,6 +413,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           return;
         }
         feedFailures=0;
+        refreshWindow(Date.now());
         const signature=JSON.stringify([page.next,page.more,page.bookings.map(b=>[
           b.key,b.updatedAt??null,b.listedAt??null,b.cancelled,b.outsideCourt??false,b.slots])]);
         if(signature!==pageSignature){pageSignature=signature;add(worker.changeDates(page.bookings));}
@@ -416,8 +421,9 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         if(!page.more) break;
       }
       while(!stopped&&pending.length) {
-        const date=pending[0];
-        if(date<operationalDay(Date.now())){pending.shift();continue;}
+        const date=pending[0], at=Date.now();
+        refreshWindow(at);
+        if(!allowed.has(date)||date<operationalDay(at)){pending.shift();continue;}
         const state=await worker.syncNext(date);
         report(date,state);
         if(stopped)return;
@@ -433,7 +439,9 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
       }
       if(stopped)return;
       if(!pending.length) {
-        while(days[index]<operationalDay(Date.now())) {
+        const at=Date.now();
+        refreshWindow(at);
+        while(!rolling && days[index]<operationalDay(at)) {
           days.splice(index,1);
           if(!days.length){stop();return;}
           index%=days.length;

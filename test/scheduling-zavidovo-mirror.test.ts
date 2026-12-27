@@ -461,6 +461,7 @@ async function run(){
   await feedPaginationTest();
   await feedRolloverTest();
   await rollingRecoveryTest();
+  await rolloverDuringReadTest();
   await feedErrorTest();
   await feedRepeatBoundaryTest();
   await mirrorChangesBoundaryTest();
@@ -581,6 +582,42 @@ async function rollingRecoveryTest() {
     assert.equal(calls.filter(d=>d==='2030-12-22').length,1);
     assert(!calls.includes('2031-01-06'));
   } finally {await stop();clock=saved;}
+}
+
+async function rolloverDuringReadTest() {
+  const saved=clock;
+  for (const phase of ['page','pending','fixed']) {
+    clock=Date.parse('2030-12-22T23:59:59+03:00');
+    const before=mirrorDays(clock), after=mirrorDays(clock+2000);
+    const calls:string[]=[];
+    const edge=after[13], changed=after[2];
+    let first=true;
+    const worker:any={
+      async changes() {
+        if (first && phase!=='pending') clock+=2000;
+        first=false;
+        return {more:false,next:'p',bookings:[]};
+      },
+      changeDates(){return phase==='pending'?[changed]:[before[0],edge];},
+      async syncNext(d:string) {
+        calls.push(d);
+        if (phase==='pending' && calls.length===1) clock+=2000;
+        return 'CURRENT';
+      },
+    };
+    const stop=runZavidovoMirrorFeed(worker,before,()=>{}, {rolling14:phase!=='fixed',pollMs:100});
+    try {
+      for(let i=0;i<650 && calls.length<15;i++) await new Promise(resolve=>setTimeout(resolve,5));
+      assert(!calls.includes(before[0]));
+      if (phase==='fixed') {
+        assert(!calls.includes(edge));
+        assert.deepEqual(calls.slice(0,13),before.slice(1));
+      } else {
+        if (phase==='page') assert.equal(calls[0],edge);
+        assert.deepEqual([...new Set(calls)].sort(),after);
+      }
+    } finally {await stop();clock=saved;}
+  }
 }
 
 async function feedErrorTest() {
