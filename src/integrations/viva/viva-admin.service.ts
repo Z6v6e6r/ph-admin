@@ -1361,7 +1361,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
   // The invoice journal is authoritative only on the same configured MongoDB deployment.
   private async paidResidencyPromo(tx: Record<string, unknown>, clientId: string, deadline: number) {
-    if (tx.status !== 'PAID' || typeof tx.toPay !== 'number' || !(tx.toPay > 0 && tx.toPay < PAID_RESIDENCY_ORDER_AMOUNT_MINOR)) return;
+    if (tx.status !== 'PAID' || (tx.deposit != null && tx.deposit !== 0) || typeof tx.toPay !== 'number' || !(tx.toPay > 0 && tx.toPay < PAID_RESIDENCY_ORDER_AMOUNT_MINOR)) return;
     exactProviderId(residencyClientAliases(tx), clientId);
     const id = exactProviderId([tx.id, tx.uuid, tx.transactionId, tx.transactionUuid]);
     const journal = this.requireDb().client.db('games').collection<InvoiceJournal>('lk_storefront_invoice_v1');
@@ -1415,12 +1415,13 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   /** The existing Viva admin transaction list, including open transactions on every scan. */
   async scanResidencyTransactions(expectedStudios: number, studioId: string, deadline: number) {
     const get = await this.residencyAdminReader(deadline, 'sync', true);
+    const transient = (error: unknown) => error instanceof ServiceUnavailableException
+      && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_SCAN_TRANSIENT';
     // Retry just the failed GET once. Never replay a mutation or accept incomplete pages.
     const read: ResidencyAdminReader = async path => {
       try { return await get(path); }
       catch (error) {
-        const code = error instanceof ServiceUnavailableException ? (error.getResponse() as { code?: string }).code : '';
-        if (code !== 'RESIDENCY_SYNC_SCAN_TRANSIENT' || deadline - Date.now() < 1500) throw error;
+        if (!transient(error) || deadline - Date.now() < 1500) throw error;
         await new Promise(resolve => setTimeout(resolve, 300));
         return get(path);
       }
@@ -1429,23 +1430,38 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       row => exactProviderId([row.id]));
     if (studios.size !== expectedStudios || !studios.has(studioId)) residencyFailure('STUDIO_SCOPE');
     const transactions = new Map<string, { clientId: string; status: string }>();
-    for (const id of studios.keys()) {
-      const page = await this.residencyPages(read, '/api/v1/transactions',
-        { studioId: id, productIds: RESIDENCY_PRODUCT_ID, sort: 'createDate,DESC' }, 100, 100,
-        row => exactProviderId([row.id, row.uuid, row.transactionId]));
-      for (const [transactionId, row] of page) {
-        if (!Array.isArray(row.products) || !row.products.some(value => {
-          const line = providerObject(value);
-          return [line.id, line.uuid, line.productId, line.product?.id].includes(RESIDENCY_PRODUCT_ID);
-        })) residencyFailure('PRODUCT_FILTER_MISMATCH');
-        const entry = { clientId: exactProviderId(residencyClientAliases(row)),
-          status: exactProviderId([row.status, row.state, row.paymentStatus]) };
-        const previous = transactions.get(transactionId);
-        if (previous && (previous.clientId !== entry.clientId || previous.status !== entry.status)) {
-          residencyFailure('TRANSACTION_LIST_DRIFT');
+    // Bound fan-out to two independent GET streams. Drain both before starting another
+    // pair or returning an error. Pages within a studio must remain sequential.
+    const ids = [...studios.keys()];
+    for (let i = 0; i < ids.length; i += 2) {
+      const pair = await Promise.allSettled(ids.slice(i, i + 2).map(studioId =>
+        this.residencyPages(read, '/api/v1/transactions',
+          { studioId, productIds: RESIDENCY_PRODUCT_ID, sort: 'createDate,DESC' }, 100, 100,
+          row => exactProviderId([row.id, row.uuid, row.transactionId]))));
+      // Never let a recoverable timeout hide a permanent error in the sibling stream.
+      let deferred: unknown;
+      for (const result of pair) {
+        if (result.status === 'rejected') {
+          if (!transient(result.reason)) throw result.reason;
+          deferred = result.reason;
+          continue;
         }
-        transactions.set(transactionId, entry);
+        const page = result.value;
+        for (const [transactionId, row] of page) {
+          if (!Array.isArray(row.products) || !row.products.some(value => {
+            const line = providerObject(value);
+            return [line.id, line.uuid, line.productId, line.product?.id].includes(RESIDENCY_PRODUCT_ID);
+          })) residencyFailure('PRODUCT_FILTER_MISMATCH');
+          const entry = { clientId: exactProviderId(residencyClientAliases(row)),
+            status: exactProviderId([row.status, row.state, row.paymentStatus]) };
+          const previous = transactions.get(transactionId);
+          if (previous && (previous.clientId !== entry.clientId || previous.status !== entry.status)) {
+            residencyFailure('TRANSACTION_LIST_DRIFT');
+          }
+          transactions.set(transactionId, entry);
+        }
       }
+      if (deferred) throw deferred;
     }
     return [...transactions].filter(([, row]) => ['PAID', 'COMPLETED'].includes(row.status))
       .map(([transactionId, { clientId }]) => ({ transactionId, clientId }));
@@ -1685,9 +1701,10 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       const remaining = deadline - Date.now();
       if (remaining <= 0) return fail();
       const url = new URL(path, 'https://api.vivacrm.ru').toString();
+      const limit = scan && path.startsWith('/api/v1/transactions?') ? 16_000 : 8_000;
+      const signal = AbortSignal.timeout(Math.min(remaining, limit));
       const response = await fetch(url, { method: 'GET', redirect: 'error',
-        headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(Math.min(remaining, 8000)) });
+        headers: { Accept: 'application/json', Authorization: `Bearer ${token}` }, signal });
       if (scan && !response.redirected && response.url === url && [502, 503, 504].includes(response.status)) {
         await response.body?.cancel().catch(() => undefined);
         residencyFailure('SCAN_TRANSIENT');
@@ -1707,15 +1724,26 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (!this.isRecord(parsed)) return fail();
         return parsed;
+      } catch (error) {
+        // A body interrupted after headers may report AbortError instead of TimeoutError.
+        if (scan && signal.aborted && error instanceof Error && error.name === 'AbortError') throw signal.reason;
+        throw error;
       } finally { reader.releaseLock(); }
     };
     if (!scan) return read;
     return async path => {
+      const started = Date.now();
       try { return await read(path); }
       catch (error) {
         const cause = (error as { cause?: { code?: string } })?.cause?.code;
-        if ((error instanceof Error && error.name === 'TimeoutError')
-          || ['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(cause ?? '')) {
+        const timeout = error instanceof Error && error.name === 'TimeoutError';
+        const transport = ['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(cause ?? '');
+        const gateway = error instanceof ServiceUnavailableException
+          && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_SCAN_TRANSIENT';
+        if (timeout || transport || gateway) {
+          this.logger.warn(JSON.stringify({ type: 'residency_scan_read', resource: path.startsWith('/api/v1/studios?')
+            ? 'studios' : 'transactions', reason: timeout ? 'TIMEOUT' : transport ? 'TRANSPORT' : 'GATEWAY',
+            elapsedMs: Date.now() - started }));
           residencyFailure('SCAN_TRANSIENT');
         }
         throw error;

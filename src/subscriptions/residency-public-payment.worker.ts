@@ -16,6 +16,7 @@ type PaymentScan = {
   references: Awaited<ReturnType<VivaAdminService['scanResidencyTransactions']>>;
   next: number;
   additions: number;
+  refreshPending?: boolean;
   freeScopeDigest?: string;
   verified: Set<string>;
   expired: string[];
@@ -113,10 +114,17 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         }
         pending.references.splice(pending.next, 0, ...additions);
         pending.additions += additions.length;
+        // Only a new complete discovery can clear a transport failure. Candidate,
+        // identity, coverage and overflow errors remain in the cumulative count.
+        pending.refreshPending = false;
       } catch (error) {
         this.reportFailure('refresh', error);
-        // Keep the original cursor, report degraded discovery and back off.
-        pending.metrics.unverified += 1;
+        if (error instanceof ServiceUnavailableException
+          && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_SCAN_TRANSIENT') {
+          pending.refreshPending = true;
+        } else {
+          pending.metrics.unverified += 1;
+        }
       }
     }
     const { references, metrics, windows } = scan;
@@ -134,7 +142,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       if (this.stopped || Date.now() + 32_000 > deadline
         || (settings.activate && Date.now() >= started + ACTIVE_SLICE_MS)) {
         return { ...metrics, state: 'IN_PROGRESS', remainingPayments: references.length - scan.next,
-          sliceFailed: metrics.unverified > previousErrors };
+          unverified: metrics.unverified + Number(!!scan.refreshPending),
+          sliceFailed: !!scan.refreshPending || metrics.unverified > previousErrors };
       }
       const reference = references[scan.next++];
       let stage: 'candidate' | 'binding' | 'expired' = 'candidate';
@@ -209,6 +218,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       own.sort((a, b) => a.paidAt - b.paidAt);
       return own.some((window, index) => index > 0 && own[index - 1].until > window.paidAt);
     }).length;
+    if (scan.refreshPending) metrics.unverified += 1;
     if (metrics.unverified) metrics.state = 'INCOMPLETE';
     else if (metrics.paidWithoutRights || metrics.competingClients) metrics.state = 'ALERT';
     return { ...metrics, expiredCandidates: scan.expired.length,

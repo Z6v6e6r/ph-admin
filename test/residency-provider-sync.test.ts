@@ -5,7 +5,7 @@ import * as assert from 'node:assert/strict';
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { normalizeResidencyProviderFacts, providerInstant, residencyDigest, residencyInstanceId, StoredResidencyObservation, withinResidencyDeadline } from '../src/subscriptions/residency-provider-observation';
+import { validateResidencyPublicPayment, normalizeResidencyProviderFacts, providerInstant, residencyDigest, residencyInstanceId, StoredResidencyObservation, withinResidencyDeadline } from '../src/subscriptions/residency-provider-observation';
 import { RESIDENCY_PRODUCT_ID, buildResidencyPolicyCandidate, RESIDENCY_BOOKING_COMPATIBILITY, RESIDENCY_TOURNAMENT_COMPATIBILITY } from '../src/subscriptions/residency-booking-policy';
 import { compileSubscriptionRuntimeProjection } from '../src/subscriptions/subscription-runtime-projection';
 import { SubscriptionsService } from '../src/subscriptions/subscriptions.service';
@@ -64,6 +64,23 @@ async function checkPriorityScan() {
     assert.equal(completed.activeRights, 5);
     assert.equal(completed.withinGrace, 1);
 
+    costs = 90_000;
+    const discover = viva.scanResidencyTransactions;
+    const transient = async (): Promise<never> => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_SCAN_TRANSIENT' }); };
+    await run();
+    viva.scanResidencyTransactions = transient;
+    const degraded = await run();
+    assert.equal(degraded.sliceFailed, true);
+    assert.equal(degraded.unverified, 1);
+    viva.scanResidencyTransactions = discover;
+    costs = 0;
+    assert.equal((await run()).unverified, 0);
+    costs = 90_000;
+    await run();
+    viva.scanResidencyTransactions = transient;
+    costs = 0;
+    assert.equal((await run()).state, 'INCOMPLETE');
+    viva.scanResidencyTransactions = discover;
     costs = 90_000;
     await run();
     rows.push(...Array.from({ length: 17 }, (_, i) => row('extra-' + i)));
@@ -1014,7 +1031,46 @@ async function testStorefrontPromo() {
   console.log('Residency promo quote, issued card, activation, replay and refund PASS');
 }
 
+function checkSplitPayment() {
+  const fixture = providerFixture();
+  const debit = { source: 'DEPOSIT', amountKopecks: 50000 };
+  const online = { source: 'CARD_ONLINE', amountKopecks: 29000 };
+  const tx = { ...fixture.transaction, createDate: fixture.transaction.paymentDate, transactionFormat: 'SUBSCRIPTION',
+    paymentMethod: 'SMS', deposit: 50000, toPay: 29000, paymentLegs: [debit, online],
+    possibleDoublePayment: false, promoUsageOverLimit: false, transactionRefunds: [],
+    products: [{ ...fixture.transaction.products[0], type: 'SUBSCRIPTION' }], cardPaymentInfo: { status: 'CONFIRMED' } };
+  const verify = (transaction: any) => validateResidencyPublicPayment(transaction, Date.parse(NOW));
+  const facts = (transaction: any) => normalize({ ...fixture, transaction });
+  for (const paymentLegs of [[debit, online], [online, debit]]) {
+    assert.ok(verify({ ...tx, paymentLegs }));
+    assert.equal(facts({ ...tx, paymentLegs }).purchaseAmountMinor, 79000);
+    assert.ok(facts({ ...tx, paymentLegs }).eligible);
+  }
+  for (const patch of [
+    { deposit: 0 }, { deposit: 49999 }, { toPay: 79000 }, { deposit: 0, toPay: 79000 },
+    { deposit: 49999.5, toPay: 29000.5 }, { paymentMethod: 'WIDGET' }, { paymentMethod: 'NO_PAYMENT' },
+    { paymentLegs: [online] }, { paymentLegs: [debit, debit] }, { paymentLegs: [online, debit, online] },
+    { paymentLegs: [{ ...debit, amountKopecks: 49000 }, { ...online, amountKopecks: 30000 }] },
+    { paymentLegs: [debit, { ...online, status: 'WAITING' }] },
+    { paymentLegs: [{ ...debit, currency: 'USD' }, online] }, { cardPaymentInfo: { status: 'PENDING' } },
+    { cardPaymentInfo: { status: 'CONFIRMED', amountKopecks: 79000 } },
+    { cardPaymentInfo: { status: 'CONFIRMED', declineMessage: 'declined' } },
+    { cardPaymentInfo: { status: 'CONFIRMED', refunded: true } }, { processingStatus: 'PENDING' },
+    { possibleDoublePayment: true }, { appliedPromotions: [{}] }, { promoUsageOverLimit: true },
+    { productsCount: 2 }, { transactionRefunds: undefined }, { currency: 'USD' }
+  ]) {
+    assert.throws(() => verify({ ...tx, ...patch }));
+    assert.throws(() => facts({ ...tx, ...patch }));
+  }
+  for (const patch of [{ refundSum: 1 }, { transactionRefunds: [{ status: 'PENDING' }] }, { cancelled: true }]) {
+    assert.equal(verify({ ...tx, ...patch }), null);
+    assert.equal(facts({ ...tx, ...patch }).eligible, false);
+  }
+  assert.throws(() => validateResidencyPublicPayment(tx, Date.parse(NOW), 29000));
+}
+
 async function main() {
+  checkSplitPayment();
   await testExpiredEvidence();
   let cases = 0;
   assert.equal(normalize().eligible, true); assert.equal(normalize().purchaseAmountMinor, 79000); cases += 1;
