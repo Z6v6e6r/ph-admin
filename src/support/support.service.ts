@@ -1,3 +1,5 @@
+import { StationEventDto } from './dto/station-event.dto';
+import { ownsStationDialog, stationDialogId, stationPrefix } from './lk2-station';
 import {
   SupportDialogResolutionChange,
   supportClientReplyBinding,
@@ -24,7 +26,7 @@ import {
   OnModuleInit,
   ServiceUnavailableException
 } from '@nestjs/common';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { isProductionRuntime } from '../common/mongo-index.guard';
 import { RequestUser } from '../common/rbac/request-user.interface';
 import { Role, STAFF_ROLES } from '../common/rbac/role.enum';
@@ -303,9 +305,9 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       return { client: null, dialogs: [] };
     }
 
-    const dialogs = this.listDialogsForClient(client.id).map((dialog) =>
-      this.toDialogSummary(dialog, dialog.lastInboundConnector ?? dialog.connectors[0])
-    );
+    const dialogs = this.listDialogsForClient(client.id)
+      .filter(dialog => dialog.dialogScope !== SupportDialogScope.STATION)
+      .map(dialog => this.toDialogSummary(dialog, dialog.lastInboundConnector ?? dialog.connectors[0]));
     return { client, dialogs };
   }
 
@@ -576,13 +578,81 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     }, true);
   }
 
+  async stationDialogs(viewer: string) {
+    const dialogs = await this.persistence.listStationDialogs(stationPrefix(viewer));
+    return { dialogs: dialogs.filter(dialog => ownsStationDialog(viewer, dialog))
+      .sort((a, b) => this.toTimestamp(b.updatedAt) - this.toTimestamp(a.updatedAt))
+      .slice(0, 200).map(dialog => ({
+        id: dialog.id, dialogScope: dialog.dialogScope, stationId: dialog.stationId,
+        stationName: dialog.stationName, status: dialog.status, updatedAt: dialog.updatedAt,
+        updatedTs: this.toTimestamp(dialog.updatedAt),
+        lastMessage: dialog.lastMessageAt ? {
+          preview: dialog.lastMessageText, createdAt: dialog.lastMessageAt,
+          createdTs: this.toTimestamp(dialog.lastMessageAt),
+          direction: dialog.lastMessageSenderRole === Role.CLIENT ? 'INBOUND' : 'OUTBOUND',
+          authorType: dialog.lastMessageSenderRole
+        } : null
+      })) };
+  }
+
+  async stationMessages(viewer: string, id: string, limit: number, before: number) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50 ||
+        !Number.isFinite(new Date(before).getTime())) throw new BadRequestException();
+    if (!id.startsWith(stationPrefix(viewer))) throw new NotFoundException();
+    const deadline = performance.now() + 5000;
+    const load = () => this.persistence.loadHistoryDialog(id, deadline);
+    const dialog = await load();
+    if (!dialog || !ownsStationDialog(viewer, dialog)) throw new NotFoundException();
+    const messages = await this.persistence.findHistoryMessages(dialog, {
+      connectors: [SupportConnectorRoute.LK_WEB_MESSENGER], limit,
+      before: new Date(before).toISOString(), includeService: false
+    }, deadline);
+    const latest = await load();
+    if (!latest || !ownsStationDialog(viewer, latest) || latest.clientId !== dialog.clientId) {
+      throw new ServiceUnavailableException({ code: 'SUPPORT_HISTORY_CONTEXT_CHANGED' });
+    }
+    return { messages: messages.filter(message => message.dialogId === id && message.clientId === dialog.clientId &&
+        message.connector === SupportConnectorRoute.LK_WEB_MESSENGER &&
+        message.direction !== SupportMessageDirection.SYSTEM && this.toTimestamp(message.createdAt) < before)
+      .sort((a, b) => this.toTimestamp(a.createdAt) - this.toTimestamp(b.createdAt)).slice(-limit)
+      .map(({ id, dialogId, direction, senderRole, senderName, text, createdAt, externalMessageId, attachments, meta }) => {
+        const hashes = meta?.stationSourceHashes;
+        return { id, dialogId, direction, authorType: senderRole, senderName, text, createdAt, externalMessageId,
+          attachments: attachments?.map((attachment, index) => ({
+            ...attachment, ...(Array.isArray(hashes) ? { sourceSha256: hashes[index] } : {})
+          })) };
+      }) };
+  }
+
+  async stationEvent(viewer: string, dto: StationEventDto) {
+    if (!this.persistence.isEnabled()) throw new ServiceUnavailableException();
+    if (dto.stationId !== this.normalizeStationId(dto.stationId)) {
+      throw new BadRequestException('Canonical station key required');
+    }
+    if (!dto.text.trim() || dto.attachments?.some(a => !a || a.type !== 'IMAGE' ||
+        !/^data:image\/webp;base64,[a-zA-Z0-9+/]+=*$/.test(a.url))) throw new BadRequestException();
+    const { dialog } = await this.ingestEventInternal({
+      connector: SupportConnectorRoute.LK_WEB_MESSENGER, dialogScope: SupportDialogScope.STATION,
+      direction: SupportMessageDirection.INBOUND, kind: SupportMessageKind.TEXT, authorType: 'CLIENT',
+      phone: dto.phone, stationId: dto.stationId, stationName: dto.stationName, text: dto.text,
+      externalMessageId: dto.externalMessageId, attachments: dto.attachments,
+      meta: { stationSourceHashes: (dto.attachments ?? []).map(a => createHash('sha256')
+        .update(Buffer.from(a.url.split(',')[1], 'base64')).digest('hex')),
+        stationCommand: createHash('sha256').update(JSON.stringify([
+        dto.stationId, dto.text.trim(), (dto.attachments ?? []).map(a => [a.url, a.name, a.mimeType, a.size])
+      ])).digest('hex') }
+    }, false, viewer);
+    return { dialog: { id: dialog.id, stationId: dialog.stationId, dialogScope: dialog.dialogScope } };
+  }
+
   async ingestEvent(dto: IngestSupportEventDto): Promise<SupportIngestEventResult> {
     return this.ingestEventInternal(dto, false);
   }
 
   private async ingestEventInternal(
     dto: IngestSupportEventDto,
-    verifiedMaxContact: boolean
+    verifiedMaxContact: boolean,
+    stationViewer?: string
   ): Promise<SupportIngestEventResult> {
     // References belong to storage/read paths only. A raw ingress must never persist a forged
     // reference that later prevents reading the whole history page, even with media disabled.
@@ -592,11 +662,37 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       throw new BadRequestException({ code: 'SUPPORT_MEDIA_INPUT_INVALID', message: 'Прикрепите фото заново с устройства.' });
     }
     const normalizedDto = this.normalizeIncomingEvent(dto);
+    const scoped = normalizedDto.dialogScope === SupportDialogScope.STATION;
+    if (scoped) {
+      const station = this.normalizeStationId(normalizedDto.stationId);
+      if (!station || station === SUPPORT_UNASSIGNED_STATION_ID ||
+          normalizedDto.connector !== SupportConnectorRoute.LK_WEB_MESSENGER ||
+          (normalizedDto.selectedStationId && station !== normalizedDto.selectedStationId)) {
+        throw new BadRequestException('Explicit station required');
+      }
+      normalizedDto.selectedStationId = station;
+      normalizedDto.selectedStationName = normalizedDto.stationName;
+      if (stationViewer) {
+        const id = stationDialogId(stationViewer, station);
+        const stored = await this.persistence.loadHistoryDialog(id);
+        if (stored) {
+          if (!ownsStationDialog(stationViewer, stored) || stored.status !== SupportDialogStatus.OPEN) {
+            throw new BadRequestException('Station dialog unavailable');
+          }
+          if (!this.dialogs.has(id)) this.dialogs.set(id, this.normalizeLoadedDialog(stored));
+        }
+      }
+    }
+    const inboundId = stationViewer ? 'lk2-msg-' + createHash('sha256')
+      .update(stationViewer + ':' + normalizedDto.externalMessageId).digest('hex') : undefined;
     if (dto.attachments?.length && this.media.managedIngestEnabled &&
         (this.isMaxConnector(normalizedDto.connector) || this.isLkConnector(normalizedDto.connector))) {
-      normalizedDto.attachments = await this.media.prepare(dto.attachments,
-        JSON.stringify([normalizedDto.connector, normalizedDto.externalUserId, normalizedDto.externalChatId]),
-        this.isMaxConnector(normalizedDto.connector));
+      const owner = stationViewer ? stationDialogId(stationViewer, normalizedDto.selectedStationId!) :
+        JSON.stringify([normalizedDto.connector, normalizedDto.externalUserId, normalizedDto.externalChatId]);
+      const prior = inboundId ? await this.persistence.stationMediaReceipt(inboundId, owner,
+        String(dto.meta?.stationCommand)) : null;
+      normalizedDto.attachments = prior?.attachments ?? await this.media.prepare(dto.attachments,
+        owner, this.isMaxConnector(normalizedDto.connector), undefined, inboundId);
     }
     supportDiagnostics.observe(dto, 'max_ingress', { connector: normalizedDto.connector,
       targetSource: 'inbound', targetPresent: Boolean(normalizedDto.externalChatId || normalizedDto.externalUserId),
@@ -693,14 +789,14 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
         stationId
       ) ?? SUPPORT_UNASSIGNED_STATION_NAME;
 
-    if (selectedStationId) {
+    if (selectedStationId && !scoped) {
       client.currentStationId = stationId;
       client.currentStationName = stationName;
       client.updatedAt = createdAt;
     }
     // Queue one profile snapshot after applying the station to avoid an older
     // asynchronous write restoring the previous station.
-    this.persistClient(client);
+    if (!stationViewer) this.persistClient(client);
 
     const dialog = this.resolveDialog(
       client,
@@ -710,7 +806,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       normalizedDto.connector,
       selectedStationId,
       this.resolveDialogScope(normalizedDto.dialogScope),
-      createdAt
+      createdAt,
+      stationViewer
     );
     const kind = this.resolveMessageKind(normalizedDto, normalizedPhone, normalizedEmail);
     const direction = this.resolveIncomingDirection(normalizedDto, kind);
@@ -753,6 +850,34 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 
     let outbox: SupportOutboxCommand | undefined;
     let emittedMessage = message;
+    if (stationViewer) {
+      if (!message) throw new BadRequestException('Station message required');
+      message.id = inboundId!;
+      const result = await this.persistence.acceptStationMessage(client, message, stored => {
+        const next = structuredClone(stored ?? dialog);
+        if (!ownsStationDialog(stationViewer, next) || next.clientId !== client.id ||
+            next.status !== SupportDialogStatus.OPEN) throw new ServiceUnavailableException();
+        next.unreadCount += 1;
+        next.isResolved = false;
+        next.resolvedAt = undefined;
+        next.resolvedByUserId = undefined;
+        next.waitingForStaffSince ??= createdAt;
+        next.pendingClientMessageIds = this.mergeIds(next.pendingClientMessageIds, [message.id]);
+        next.lastInboundConnector = message.connector;
+        next.lastClientMessageAt = this.maxDate([next.lastClientMessageAt, createdAt]);
+        if (this.toTimestamp(createdAt) >= this.toTimestamp(next.lastMessageAt)) {
+          next.lastMessageAt = next.lastRankingMessageAt = next.updatedAt = createdAt;
+          next.lastMessageText = this.formatDialogPreview(message);
+          next.lastMessageSenderRole = message.senderRole;
+          next.ai = message.ai;
+        }
+        this.syncDialogMarkers(next);
+        return next;
+      });
+      if (!ownsStationDialog(stationViewer, result.dialog)) throw new ServiceUnavailableException();
+      this.cacheStationReceipt(result.dialog, result.message);
+      return { client, dialog: result.dialog, message: result.message, canReplyToClient: this.canReplyToDialog(result.dialog) };
+    }
     const duplicateInboundMessage =
       message && direction === SupportMessageDirection.INBOUND
         ? this.findDuplicateInboundMessage(dialog.id, message)
@@ -1247,7 +1372,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
   async replyToDialogWithReadThrough(
     dialogId: string,
     dto: ReplySupportDialogDto,
-    user: RequestUser
+    user: RequestUser,
+    commandKey?: string
   ): Promise<{ dialog: SupportDialog; message: SupportMessage; outbox?: SupportOutboxCommand }> {
     this.ensureStaff(user);
     const cached = this.dialogs.get(dialogId);
@@ -1278,13 +1404,14 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
         this.coldReplyContext.set(dialogId, { latestInbound: context.latestInbound, firstInboundId: context.firstInboundId });
       }
     }
-    return this.replyToDialog(dialogId, dto, user);
+    return this.replyToDialog(dialogId, dto, user, commandKey);
   }
 
   async replyToDialog(
     dialogId: string,
     dto: ReplySupportDialogDto,
-    user: RequestUser
+    user: RequestUser,
+    commandKey?: string
   ): Promise<{ dialog: SupportDialog; message: SupportMessage; outbox?: SupportOutboxCommand }> {
     const dialog = this.getDialogOrThrow(dialogId);
     this.ensureDialogAccess(dialog, user);
@@ -1301,12 +1428,28 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       ? this.resolveAllowedReplyConnector(dialog, user, dto.connector)
       : this.resolveAllowedReplyConnector(dialog, user);
     this.ensureReplyRecipient(this.clients.get(dialog.clientId), connector);
+    const stationReply = dialog.dialogScope === SupportDialogScope.STATION;
+    if (stationReply && (dto.attachments?.length ?? 0) > 4) {
+      throw new BadRequestException({ code: 'SUPPORT_MEDIA_TOO_MANY', message: 'Можно прикрепить до четырёх фото.' });
+    }
+    if (stationReply && (!commandKey || !/^[a-zA-Z0-9_-]{16,128}$/.test(commandKey))) {
+      throw new BadRequestException({ code: 'STATION_REPLY_KEY_REQUIRED' });
+    }
     const createdAt = new Date().toISOString();
     const senderRole = this.resolveSenderRole(user.roles);
     const binding = supportClientReplyBinding(this.clients.get(dialog.clientId)!);
     const dialogBinding = supportDialogHistoryBinding(dialog);
+    const text = String(dto.text ?? '').trim();
+    const replyId = stationReply ? 'lk2-reply-' + createHash('sha256')
+      .update(JSON.stringify([user.id, dialog.id, commandKey])).digest('hex') : undefined;
+    const stationCommand = stationReply ? createHash('sha256').update(JSON.stringify([
+      text, connector, dto.quickReplyRuleId, (dto.attachments ?? []).map(a => [a.type, a.url, a.name, a.mimeType, a.size])
+    ])).digest('hex') : undefined;
+    const prior = replyId && stationCommand && dto.attachments?.length
+      ? await this.persistence.stationMediaReceipt(replyId, dialog.id, stationCommand) : null;
     const attachments = dto.attachments?.length
-      ? await this.media.prepare(dto.attachments, JSON.stringify([dialog.clientId, dialog.id])) : [];
+      ? prior?.attachments ?? await this.media.prepare(dto.attachments, JSON.stringify([dialog.clientId, dialog.id]),
+        false, undefined, replyId) : [];
     if (attachments.length && this.persistence.isEnabled()) {
       const fresh = await this.persistence.loadReplyContext(dialogId);
       if (!fresh || supportClientReplyBinding(fresh.client) !== binding ||
@@ -1325,7 +1468,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     }
     this.resolveAllowedReplyConnector(dialog, user, connector);
     this.ensureReplyRecipient(this.clients.get(dialog.clientId), connector);
-    const text = String(dto.text ?? '').trim();
     const lastClientMessage = this.getLatestClientMessage(dialog.id);
     this.ensureMessageHasBody(text, attachments);
     const message: SupportMessage = {
@@ -1344,27 +1486,48 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       meta: this.buildStaffMessageMeta(user)
     };
 
-    this.appendMessage(dialog, message);
-    dialog.lastStaffMessageAt = createdAt;
-    dialog.lastReplyConnector = connector;
-    dialog.unreadCount = 0;
-
-    let outbox: SupportOutboxCommand | undefined;
-    const responseMetric = this.createResponseMetric(dialog, user.id, connector, createdAt);
-    if (responseMetric) {
-      this.storeResponseMetric(responseMetric);
-      dialog.lastFirstResponseMs = responseMetric.responseTimeMs;
-      dialog.responseTimeTotalMs += responseMetric.responseTimeMs;
-      dialog.responseCount += 1;
-      dialog.averageFirstResponseMs = Math.round(
-        dialog.responseTimeTotalMs / dialog.responseCount
-      );
+    if (stationReply) {
+      message.id = replyId!;
+      message.stationId = dialog.stationId;
+      message.stationName = dialog.stationName;
+      message.meta = { ...message.meta, stationCommand };
+      let metric: SupportResponseMetric | null = null;
+      const result = await this.persistence.acceptStationMessage(this.clients.get(dialog.clientId)!, message, stored => {
+        if (!stored || stored.status !== SupportDialogStatus.OPEN ||
+            supportDialogHistoryBinding(stored) !== dialogBinding ||
+            stored.lastClientMessageAt !== dialog.lastClientMessageAt) {
+          throw new ConflictException({ code: 'SUPPORT_REPLY_CONTEXT_CONFLICT' });
+        }
+        const next = structuredClone(stored);
+        this.ensureDialogAccess(next, user);
+        if (!this.isDialogActiveForUser(next, user)) throw new ConflictException();
+        this.resolveAllowedReplyConnector(next, user, connector);
+        next.lastMessageAt = next.lastRankingMessageAt = createdAt;
+        next.lastMessageText = this.formatDialogPreview(message);
+        next.lastMessageSenderRole = senderRole;
+        metric = this.projectStaffReply(next, message);
+        this.syncDialogMarkers(next);
+        return next;
+      }, () => metric);
+      if (result.dialog.dialogScope !== SupportDialogScope.STATION ||
+          result.dialog.stationId !== dialog.stationId || result.dialog.clientId !== dialog.clientId) {
+        throw new ConflictException({ code: 'SUPPORT_REPLY_CONTEXT_CONFLICT' });
+      }
+      this.ensureDialogAccess(result.dialog, user);
+      this.cacheStationReceipt(result.dialog, result.message);
+      if (!result.replayed) {
+        if (metric) this.storeResponseMetric(metric, false);
+        if (dto.quickReplyRuleId) this.quickReplies.registerUsage(dto.quickReplyRuleId,
+          this.buildQuickReplyMatchContext(result.dialog, connector, lastClientMessage, createdAt), user.id);
+      }
+      return { dialog: result.dialog, message: result.message };
     }
-    dialog.waitingForStaffSince = undefined;
-    dialog.pendingClientMessageIds = [];
-    dialog.updatedAt = createdAt;
-    this.persistDialog(dialog);
 
+    this.appendMessage(dialog, message);
+    const responseMetric = this.projectStaffReply(dialog, message);
+    if (responseMetric) this.storeResponseMetric(responseMetric);
+    this.persistDialog(dialog);
+    let outbox: SupportOutboxCommand | undefined;
     outbox = this.createOutboxCommand(dialog, message, connector);
     if (outbox) {
       outbox = await this.acceptOutbox(outbox);
@@ -1379,6 +1542,32 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     }
 
     return { dialog, message, outbox };
+  }
+
+
+  private cacheStationReceipt(dialog: SupportDialog, message: SupportMessage): void {
+    const current = this.dialogs.get(dialog.id);
+    if (!current || this.toTimestamp(current.updatedAt) <= this.toTimestamp(dialog.updatedAt)) {
+      this.dialogs.set(dialog.id, dialog);
+    }
+    this.messages.set(dialog.id, this.deduplicateMessagesById([...(this.messages.get(dialog.id) ?? []), message]));
+  }
+
+  private projectStaffReply(dialog: SupportDialog, message: SupportMessage): SupportResponseMetric | null {
+    dialog.lastStaffMessageAt = message.createdAt;
+    dialog.lastReplyConnector = message.connector;
+    dialog.unreadCount = 0;
+    const metric = this.createResponseMetric(dialog, message.senderId, message.connector, message.createdAt);
+    if (metric) {
+      dialog.lastFirstResponseMs = metric.responseTimeMs;
+      dialog.responseTimeTotalMs += metric.responseTimeMs;
+      dialog.responseCount += 1;
+      dialog.averageFirstResponseMs = Math.round(dialog.responseTimeTotalMs / dialog.responseCount);
+    }
+    dialog.waitingForStaffSince = undefined;
+    dialog.pendingClientMessageIds = [];
+    dialog.updatedAt = message.createdAt;
+    return metric;
   }
 
   async setDialogResolution(
@@ -2657,7 +2846,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       client.emails = this.mergeStrings(client.emails, [normalizedEmail]);
     }
 
-    const nextIdentity = this.buildIdentity(dto, createdAt);
+    const nextIdentity = dto.dialogScope === SupportDialogScope.STATION ? undefined : this.buildIdentity(dto, createdAt);
     if (nextIdentity) {
       client.identities = this.upsertIdentity(client.identities, nextIdentity);
     }
@@ -2762,11 +2951,6 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     return canonical;
   }
 
-  /**
-   * The stored scope of an ingest event, defaulting to the legacy client-scoped dialog. Nothing
-   * resolves on this value yet: it exists so the LK2 station tab can declare its scope once the
-   * contract has shipped.
-   */
   private resolveDialogScope(rawScope: unknown): SupportDialogScope {
     return rawScope === SupportDialogScope.STATION
       ? SupportDialogScope.STATION
@@ -2781,26 +2965,36 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     connector: SupportConnectorRoute,
     explicitSelectedStationId: string | undefined,
     dialogScope: SupportDialogScope,
-    createdAt: string
+    createdAt: string,
+    stationViewer?: string
   ): SupportDialog {
-    const existing = this.collapseOpenDialogs(client.id, connector);
+    const scoped = dialogScope === SupportDialogScope.STATION;
+    const scopedId = stationViewer ? stationDialogId(stationViewer, stationId) : undefined;
+    const existing = scopedId ? this.dialogs.get(scopedId) :
+      this.collapseOpenDialogs(client.id, connector, scoped ? stationId : undefined);
+    if (existing && scoped && (existing.clientId !== client.id ||
+        existing.status !== SupportDialogStatus.OPEN ||
+        (stationViewer && !ownsStationDialog(stationViewer, existing)))) {
+      throw new BadRequestException('Station dialog binding changed');
+    }
     const normalizedSubject =
       this.normalizeDialogSubject(subject) ?? this.buildDialogSubject(client, stationName);
 
+    if (existing && stationViewer) return structuredClone(existing);
     if (existing) {
       const hasResolvedStation = stationId !== SUPPORT_UNASSIGNED_STATION_ID;
       const shouldUpdateStation =
         Boolean(explicitSelectedStationId) ||
         (existing.stationId === SUPPORT_UNASSIGNED_STATION_ID && hasResolvedStation);
 
-      if (shouldUpdateStation) {
+      if (shouldUpdateStation && !scoped) {
         existing.stationId = stationId;
         existing.stationName = stationName;
         existing.accessStationIds = this.mergeStationAccessIds(existing.accessStationIds, [
           stationId
         ]);
       } else if (
-        existing.stationId &&
+        !scoped && existing.stationId &&
         existing.stationId !== SUPPORT_UNASSIGNED_STATION_ID
       ) {
         existing.stationName = this.resolveStationName(undefined, undefined, existing.stationId);
@@ -2819,7 +3013,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     }
 
     const dialog: SupportDialog = {
-      id: randomUUID(),
+      id: scopedId ?? randomUUID(),
       clientId: client.id,
       stationId,
       stationName,
@@ -2860,6 +3054,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       updatedAt: createdAt
     };
 
+    if (stationViewer) return dialog;
     this.dialogs.set(dialog.id, dialog);
     this.messages.set(dialog.id, []);
     this.responseMetrics.set(dialog.id, []);
@@ -3164,6 +3359,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
   }
 
   private notifyMessageObservers(dialog: SupportDialog, message: SupportMessage): void {
+    // Legacy web push targets the shared client, not the tenant-bound LK2 viewer.
+    if (dialog.dialogScope === SupportDialogScope.STATION) return;
     for (const observer of this.messageObservers) {
       Promise.resolve(observer(dialog, message)).catch((error: unknown) => {
         if (console && console.error) {
@@ -3282,14 +3479,14 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     };
   }
 
-  private storeResponseMetric(metric: SupportResponseMetric): void {
+  private storeResponseMetric(metric: SupportResponseMetric, persist = true): void {
     const existing = this.responseMetrics.get(metric.dialogId) ?? [];
     existing.push(metric);
     existing.sort(
       (left, right) => this.toTimestamp(left.startedAt) - this.toTimestamp(right.startedAt)
     );
     this.responseMetrics.set(metric.dialogId, existing);
-    this.persistence.persistResponseMetric(metric);
+    if (persist) this.persistence.persistResponseMetric(metric);
   }
 
   private ensureReplyRecipient(client: SupportClientProfile | undefined, connector: SupportConnectorRoute): void {
@@ -3312,6 +3509,8 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       return undefined;
     }
 
+    // LK2 reads the exact dialog history. Never forward a reply to the shared LK1 identity.
+    if (dialog.dialogScope === SupportDialogScope.STATION) return undefined;
     const identity = this.pickIdentityForConnector(client, connector);
     if (
       connector !== SupportConnectorRoute.EMAIL &&
@@ -4085,7 +4284,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       }
 
       const stationIdsFromMessages = dialogMessages.map((message) => message.stationId);
-      if (latestResolvedStationMessage) {
+      if (latestResolvedStationMessage && dialog.dialogScope !== SupportDialogScope.STATION) {
         dialog.stationId =
           this.normalizeStationId(latestResolvedStationMessage.stationId) ??
           dialog.stationId;
@@ -4097,7 +4296,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       }
       dialog.accessStationIds = this.mergeStationAccessIds(dialog.accessStationIds, [
         dialog.stationId,
-        ...stationIdsFromMessages
+        ...(dialog.dialogScope === SupportDialogScope.STATION ? [] : stationIdsFromMessages)
       ]);
       const client = this.clients.get(dialog.clientId);
       if (client) {
@@ -4200,6 +4399,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
       );
       const createdDialog: SupportDialog = {
         id: message.dialogId,
+        ...(message.dialogId.startsWith('lk2-') ? { dialogScope: SupportDialogScope.STATION } : {}),
         clientId: message.clientId,
         stationId,
         stationName,
@@ -4276,21 +4476,23 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     ) {
       existingDialog.lastReplyConnector = message.connector;
     }
-    const normalizedExistingStationId = this.normalizeStationId(existingDialog.stationId);
-    const normalizedMessageStationId = this.normalizeStationId(message.stationId);
-    existingDialog.stationId =
-      normalizedMessageStationId ??
-      normalizedExistingStationId ??
-      SUPPORT_UNASSIGNED_STATION_ID;
-    existingDialog.stationName = this.resolveStationName(
-      message.stationName,
-      existingDialog.stationName,
-      existingDialog.stationId
-    );
-    existingDialog.accessStationIds = this.mergeStationAccessIds(existingDialog.accessStationIds, [
-      existingDialog.stationId,
-      message.stationId
-    ]);
+    if (existingDialog.dialogScope !== SupportDialogScope.STATION) {
+      const normalizedExistingStationId = this.normalizeStationId(existingDialog.stationId);
+      const normalizedMessageStationId = this.normalizeStationId(message.stationId);
+      existingDialog.stationId =
+        normalizedMessageStationId ??
+        normalizedExistingStationId ??
+        SUPPORT_UNASSIGNED_STATION_ID;
+      existingDialog.stationName = this.resolveStationName(
+        message.stationName,
+        existingDialog.stationName,
+        existingDialog.stationId
+      );
+      existingDialog.accessStationIds = this.mergeStationAccessIds(existingDialog.accessStationIds, [
+        existingDialog.stationId,
+        message.stationId
+      ]);
+    }
     existingDialog.authStatus =
       existingDialog.authStatus === SupportClientAuthStatus.VERIFIED ||
       authStatus === SupportClientAuthStatus.VERIFIED
@@ -5232,9 +5434,12 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 
   private collapseOpenDialogs(
     clientId: string,
-    connector: SupportConnectorRoute
+    connector: SupportConnectorRoute,
+    stationId?: string
   ): SupportDialog | undefined {
-    const duplicates = this.findOpenDialogsByConnector(clientId, connector);
+    const duplicates = this.findOpenDialogsByConnector(clientId, connector).filter(dialog =>
+      stationId ? dialog.dialogScope === SupportDialogScope.STATION && dialog.stationId === stationId &&
+        !dialog.id.startsWith('lk2-') : dialog.dialogScope !== SupportDialogScope.STATION);
     if (duplicates.length === 0) {
       return undefined;
     }
@@ -5249,6 +5454,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
   private collapseOpenDialogsForClient(clientId: string): void {
     const groupedByConnector = new Map<string, SupportDialog[]>();
     for (const dialog of this.findOpenDialogs(clientId)) {
+      if (dialog.dialogScope === SupportDialogScope.STATION) continue;
       const key = this.resolveDialogPrimaryConnector(dialog) ?? '__unknown__';
       const bucket = groupedByConnector.get(key) ?? [];
       bucket.push(dialog);
@@ -5781,6 +5987,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     user: RequestUser,
     includePersistence = true
   ): Promise<SupportDialog[]> {
+    if (dialog.dialogScope === SupportDialogScope.STATION) return [dialog];
     const related = new Map<string, SupportDialog>();
     related.set(dialog.id, dialog);
 
@@ -5803,7 +6010,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
           });
           for (const candidateId of candidateIds) {
             const candidate = this.dialogs.get(candidateId);
-            if (candidate && this.canAccessDialog(candidate, user)) {
+            if (candidate && candidate.dialogScope !== SupportDialogScope.STATION && this.canAccessDialog(candidate, user)) {
               related.set(candidate.id, candidate);
             }
           }
@@ -5816,6 +6023,7 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
     if (related.size === 1) {
       for (const candidate of this.listAccessibleDialogs(user)) {
         if (
+          candidate.dialogScope !== SupportDialogScope.STATION &&
           phones.some((phone) => this.dialogMatchesPhone(candidate, phone))
         ) {
           related.set(candidate.id, candidate);

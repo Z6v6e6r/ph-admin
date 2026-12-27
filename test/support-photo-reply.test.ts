@@ -30,6 +30,20 @@ async function main() {
   const photo = { id: 'synthetic-photo', type: Type.IMAGE, url: 'data:image/jpeg;base64,' + jpeg.toString('base64') };
   const media = new SupportMediaService({ enabled: true, secret: 'synthetic-secret-longer-than-thirty-two-bytes',
     store: { put: async () => 'synthetic-version', deliveryUrl: async () => 'https://synthetic.invalid/photo.jpg' } });
+  const versions = new Map<string, string>();
+  const conditional = new SupportMediaService({ enabled: true, secret: 'synthetic-secret-longer-than-thirty-two-bytes',
+    store: { put: async key => {
+      if (!versions.has(key)) versions.set(key, 'v' + versions.size);
+      return versions.get(key)!;
+    }, deliveryUrl: async () => 'https://synthetic.invalid/photo.jpg' } });
+  const prepare = (command: string) => conditional.prepare([photo], 'dialog', false, undefined, command);
+  const [first, concurrent] = await Promise.all([prepare('cmd'), prepare('cmd')]);
+  const afterAbort = await prepare('cmd');
+  assert.equal(versions.size, 1);
+  assert.equal(first[0].mediaRef, concurrent[0].mediaRef);
+  assert.equal(first[0].mediaRef, afterAbort[0].mediaRef);
+  await prepare('different');
+  assert.equal(versions.size, 2);
   for (const count of [1, 10]) {
     const f = fixture(media), result = await f.service.replyToDialogWithReadThrough('synthetic-dialog',
       { text: count === 1 ? '' : 'caption', attachments: Array.from({ length: count }, (_, i) => ({ ...photo, id: `photo-${i}` })) }, user);

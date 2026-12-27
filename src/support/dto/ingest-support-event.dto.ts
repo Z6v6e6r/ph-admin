@@ -142,7 +142,7 @@ export class IngestSupportEventDto {
   stationName?: string;
 
   /**
-   * Declared so the LK2 bridge may ask for a dialog per station. Optional and currently unused: an
+   * Declared so the LK2 bridge may ask for a dialog per station. Optional: an
    * event without it keeps the legacy one-dialog-per-client behaviour.
    */
   @IsOptional()

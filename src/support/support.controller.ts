@@ -1,3 +1,5 @@
+import { authorizeStationViewer } from './lk2-station';
+import { StationEventDto } from './dto/station-event.dto';
 import { MaxReceipt, isMaxConnector } from './max-outbox-store';
 import { timingSafeEqual } from 'node:crypto';
 import { containsMaxReceiptFields, maxOutboxMode } from '../common/release-capabilities';
@@ -46,6 +48,24 @@ import {
 export class SupportController {
   constructor(private readonly supportService: SupportService) {}
 
+  @Get('lk2/dialogs')
+  stationDialogs(@Headers('x-lk2-stations-token') token?: string, @Headers('x-lk2-viewer') viewer?: string) {
+    return this.supportService.stationDialogs(authorizeStationViewer(token, viewer));
+  }
+
+  @Get('lk2/dialogs/:id/messages')
+  stationMessages(@Param('id') id: string, @Query('limit', ParseIntPipe) limit: number,
+    @Query('beforeTs', ParseIntPipe) before: number, @Headers('x-lk2-stations-token') token?: string,
+    @Headers('x-lk2-viewer') viewer?: string) {
+    return this.supportService.stationMessages(authorizeStationViewer(token, viewer), id, limit, before);
+  }
+
+  @Post('lk2/dialogs/events')
+  stationEvent(@Body() dto: StationEventDto, @Headers('x-lk2-stations-token') token?: string,
+    @Headers('x-lk2-viewer') viewer?: string) {
+    return this.supportService.stationEvent(authorizeStationViewer(token, viewer), dto);
+  }
+
   @Get('clients/resolve')
   async resolveClient(
     @Headers('x-integration-token') token?: string,
@@ -74,6 +94,7 @@ export class SupportController {
     @Headers('x-support-media-token') mediaToken?: string
   ): Promise<SupportIngestEventResult> {
     this.assertIntegrationToken(token);
+    if (dto.dialogScope === 'STATION') throw new ForbiddenException();
     if (dto.attachments?.length) this.supportService.authorizeMediaIngest(dto, mediaToken ?? token);
     return this.supportService.ingestEvent(dto);
   }
@@ -245,12 +266,13 @@ export class SupportController {
   replyToDialog(
     @Param('dialogId') dialogId: string,
     @Body() dto: ReplySupportDialogDto,
-    @CurrentUser() user?: RequestUser
+    @CurrentUser() user?: RequestUser,
+    @Headers('idempotency-key') commandKey?: string
   ) {
     if (!user) {
       throw new UnauthorizedException('User context is missing');
     }
-    return this.supportService.replyToDialogWithReadThrough(dialogId, dto, user);
+    return this.supportService.replyToDialogWithReadThrough(dialogId, dto, user, commandKey);
   }
 
   @Patch('dialogs/:dialogId/resolution')
