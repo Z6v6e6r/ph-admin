@@ -43,7 +43,10 @@ function fixture(collection?: unknown) {
   };
   const service = new VivaOrganizerDisplay({
     organizerDisplayCollection: async () => collection || local,
-    readOwnerPreparationCustomRecords: async () => customs
+    readOrganizerDisplayLinks: async (keys: string[]) => {
+      assert.deepEqual(keys, [id, doc.tournaments[0].exerciseId]);
+      return customs;
+    }
   } as unknown as TournamentsPersistenceService, Object.create(TournamentsService.prototype), {
     readOwnerPreparationSnapshot: async () => ({ document: doc, freshnessIntervalMs: 60000 })
   } as unknown as VivaTournamentSnapshotService);
@@ -139,7 +142,11 @@ test('missing or stale observations, duplicates, hidden source, drift and confli
   for (const bad of [{ windowFrom:'2027-02-31' }, { lastSuccessfulAt:'2027-01-03T00:00:00Z' },
     { dateLastSuccessfulAt:{} }, { dateLastSuccessfulAt:{[date]:new Date(now - 60001).toISOString()} }]) {
     const old = { ...doc }; Object.assign(doc, bad);
-    await assert.rejects(service.project(date)); Object.assign(doc, old);
+    if ('dateLastSuccessfulAt' in bad) {
+      assert.deepEqual((await service.project(date)).items, []);
+      assert.equal((await service.read(id, startsAt, actor)).canSet, false);
+    } else await assert.rejects(service.project(date));
+    Object.assign(doc, old);
   }
   const current = await service.read(id, startsAt, actor);
   doc.tournaments[0] = { ...source, startsAt };
@@ -184,6 +191,13 @@ test('two isolated Mongo writers, concurrent insert and replace, status without 
       const db = client.db('synthetic_display_' + randomUUID().replace(/-/g,''));
       const persistence = Object.assign(Object.create(TournamentsPersistenceService.prototype),
         { db, mongoUri: 'synthetic-only', collectionName: 'synthetic_custom', indexesEnsured: false });
+      const raw = db.collection('synthetic_custom');
+      await raw.insertMany(Array.from({ length: 3152 }, (_, index) => ({ id: 'foreign-' + index })));
+      const linked = { ...source, sourceTournamentId: id, id: 'linked', isPublic: true };
+      await raw.insertOne(linked);
+      const keys = [id, source.exerciseId];
+      assert.deepEqual((await persistence.readOrganizerDisplayLinks(keys)).map((r: {id:string}) => r.id), ['linked']);
+      assert.equal((await persistence.readOwnerPreparationCustomRecords()).length, 501);
       const collection = await persistence.organizerDisplayCollection();
       const a = fixture(collection), b = fixture(collection);
       t.mock.method(Date, 'now', () => now);
@@ -198,6 +212,28 @@ test('two isolated Mongo writers, concurrent insert and replace, status without 
         assert.equal((await b.service.project(date)).items[0].displayName, original.displayName);
       }
       assert.equal(await collection.countDocuments(), 1);
+      const real = fixture(collection);
+      Object.assign(real.service, { persistence });
+      assert.equal((await real.service.project(date)).items.length, 1);
+      const aliases = ['id','sourceTournamentId','exerciseId','details.booking.vivaExerciseId',
+        'details.booking.exerciseId','details.booking.viva.exerciseId','details.joinFlow.vivaExerciseId',
+        'details.joinFlow.exerciseId','details.joinFlow.viva.exerciseId','sourceTournamentSnapshot.id',
+        'sourceTournamentSnapshot.exerciseId','details.sourceTournamentSnapshot.id',
+        'details.sourceTournamentSnapshot.exerciseId'];
+      for (const [i, path] of aliases.entries()) {
+        const nested = path.split('.').reduceRight<unknown>((value, key) => ({ [key]: value }), source.exerciseId);
+        await raw.insertOne({ id:'conflicting-' + i, archived:true, ...(nested as object) });
+      }
+      assert.equal((await persistence.readOrganizerDisplayLinks(keys)).length, 14);
+      assert.deepEqual((await real.service.project(date)).items, []);
+      await raw.insertOne({ id:'spaces', sourceTournamentId:' ' + id + ' ', isPublic:false });
+      assert.equal((await persistence.readOrganizerDisplayLinks(keys)).length, 15);
+      await assert.rejects(real.service.project(date));
+      await raw.insertOne({ id:'bom', sourceTournamentId:'\ufeff' + id, isPublic:false });
+      assert.equal((await persistence.readOrganizerDisplayLinks(keys)).length, 16);
+      await raw.insertMany(Array.from({ length: 501 }, (_, i) => ({ id:'extra-' + i, exerciseId:source.exerciseId })));
+      assert.equal((await persistence.readOrganizerDisplayLinks(keys)).length, 501);
+      await assert.rejects(real.service.project(date));
       const same = a.payload(await a.service.read(id, startsAt, actor), 'Тест Одновременный');
       const [left, right] = await Promise.all([a.send(same), b.send(same)]);
       assert.deepEqual(left, right);

@@ -230,13 +230,47 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
   }
 
   /** Complete bounded raw mapping/rule read; no normalization may hide a corrupt row. */
-  async readOwnerPreparationCustomRecords(includeStation = false): Promise<Record<string, unknown>[]> {
+  async readOwnerPreparationCustomRecords(): Promise<Record<string, unknown>[]> {
+    return this.readMappingRecords({}, false);
+  }
+
+  // Include all aliases and archived links, even outside the requested date. Filtering on
+  // date or visibility first would silently hide a conflicting or rescheduled record.
+  async readOrganizerDisplayLinks(keys: string[]): Promise<Record<string, unknown>[]> {
+    if (!Array.isArray(keys) || !keys.length || keys.length > 1000
+      || keys.some(k => typeof k !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(k))) {
+      throw new InternalServerErrorException('Invalid display identity set');
+    }
+    const fields = ['id', ...CHECKOUT_EXERCISE_PATHS];
+    // Legacy reads trim string ids. Include a noncanonical match so validation can
+    // reject it instead of treating a hidden linked tournament as absent.
+    // Match ECMAScript String.trim(), including the byte order mark.
+    const chars = '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007'
+      + '\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff';
+    const normalized = fields.map(field => ({
+      $cond: [
+        { $eq: [{ $type: '$' + field }, 'string'] },
+        { $trim: { input: '$' + field, chars } }, null
+      ]
+    }));
+    const ids = keys.filter(k => /^[a-f0-9]{24}$/i.test(k)).map(k => new ObjectId(k));
+    return this.readMappingRecords({ $or: [
+      ...fields.map(field => ({ [field]: { $in: keys } })), { _id: { $in: ids } },
+      { $expr: { $gt: [{ $size: { $setIntersection: [normalized, { $literal: keys }] } }, 0] } }
+    ] }, true);
+  }
+
+  private async readMappingRecords(filter: Filter<MongoCustomTournamentDocument>, includeStation: boolean) {
     const collection = await this.collection(false);
-    const rows = await collection.find({}, {
+    const rows = await collection.find(filter, {
       readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 2000,
       projection: {
         _id: 1, id: 1, sourceTournamentId: 1, exerciseId: 1, archived: 1,
-        ...(includeStation ? { studioId: 1 } : {}),
+        ...(includeStation ? {
+          studioId: 1, 'sourceTournamentSnapshot.id': 1, 'sourceTournamentSnapshot.exerciseId': 1,
+          'sourceTournamentSnapshot.studioId': 1, 'details.sourceTournamentSnapshot.id': 1,
+          'details.sourceTournamentSnapshot.exerciseId': 1, 'details.sourceTournamentSnapshot.studioId': 1
+        } : {}),
         name: 1, status: 1, startsAt: 1, endsAt: 1, updatedAt: 1,
         isPublic: 1, accessLevels: 1, gender: 1, maxPlayers: 1,
         tournamentType: 1, exerciseTypeId: 1,

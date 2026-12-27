@@ -80,6 +80,11 @@ function eligible(row: Record<string, unknown>, date: string) {
 function validLinks(row: Record<string, unknown>) {
   const details = object(row.details) ? row.details : {};
   const ids = [row.sourceTournamentId, row.exerciseId];
+  for (const snapshot of [row.sourceTournamentSnapshot, details.sourceTournamentSnapshot]) {
+    if (snapshot == null) continue;
+    if (!object(snapshot)) return false;
+    ids.push(snapshot.id, snapshot.exerciseId, snapshot.studioId);
+  }
   for (const key of ['booking', 'joinFlow']) {
     const flow = details[key];
     if (flow === undefined) continue;
@@ -97,12 +102,17 @@ function linksMatch(source: Target, customs: Record<string, unknown>[], date: st
       const flow = details[key];
       return [flow?.exerciseId, flow?.vivaExerciseId, flow?.viva?.exerciseId];
     }).filter(v => v != null);
-    if (![row.id, row.sourceTournamentId, row.exerciseId, ...extra]
+    const snapshots = [row.sourceTournamentSnapshot, details.sourceTournamentSnapshot].filter(object);
+    const aliases = snapshots.flatMap(s => [s.id, s.exerciseId]);
+    if (![row.id, row.sourceTournamentId, row.exerciseId, ...extra, ...aliases]
       .some(id => id === source.feedId || id === source.exerciseId)) continue;
     if (++matches > 1 || row.sourceTournamentId !== source.feedId || !eligible(row, date)
       || iso(row.startsAt) !== source.startsAt || iso(row.endsAt) !== source.endsAt
       || (row.studioId != null && row.studioId !== source.studioId)
       || (row.exerciseId != null && row.exerciseId !== source.exerciseId)
+      || snapshots.some(s => (s.id != null && s.id !== source.feedId)
+        || (s.exerciseId != null && s.exerciseId !== source.exerciseId)
+        || (s.studioId != null && s.studioId !== source.studioId))
       || extra.some(id => id !== source.exerciseId)) return false;
   }
   return true;
@@ -116,12 +126,17 @@ export class VivaOrganizerDisplay {
     private readonly snapshots: VivaTournamentSnapshotService
   ) {}
 
-  private async targets(date: string): Promise<{ targets: Map<string, Target>; deadline: number }> {
+  private async targets(date: string, publicRead = false): Promise<{ targets: Map<string, Target>; deadline: number }> {
     const observation = await this.snapshots.readOwnerPreparationSnapshot(true);
     if (!observation) throw new ServiceUnavailableException();
     const { document: doc, freshnessIntervalMs } = observation;
     const updated = object(doc.dateLastSuccessfulAt) && iso(doc.dateLastSuccessfulAt[date]);
     const now = Date.now();
+    // A scheduled date may not have been refreshed recently. This is a normal empty
+    // projection, not a transport failure that should disable other dates in the adapter.
+    if (publicRead && (!updated || now - Date.parse(updated) >= freshnessIntervalMs)) {
+      return { targets: new Map(), deadline: now };
+    }
     if (!updated || !iso(doc.generatedAt) || !iso(doc.lastSuccessfulAt)
       || updated > iso(doc.generatedAt) || Date.parse(iso(doc.generatedAt)) > now
       || iso(doc.lastSuccessfulAt) > iso(doc.generatedAt) || !validDay(doc.windowFrom) || !validDay(doc.windowTo)
@@ -151,7 +166,8 @@ export class VivaOrganizerDisplay {
     const deadline = Date.parse(updated) + freshnessIntervalMs;
     if (!candidates.length) return { targets: new Map(), deadline };
     if (candidates.length > 500) throw new ServiceUnavailableException();
-    const customs = await this.persistence.readOwnerPreparationCustomRecords(true);
+    const keys = [...new Set(candidates.flatMap(t => [t.feedId, t.exerciseId]))];
+    const customs = await this.persistence.readOrganizerDisplayLinks(keys);
     if (customs.length > 500 || customs.some(row => !object(row) || !identifier(row.id) || !validLinks(row)
       || !object(row.ownerPreparationMappingTypes)
       || Object.keys(row.ownerPreparationMappingTypes).sort().join(',') !== 'booking,bookingViva,details,joinFlow,joinFlowViva'
@@ -172,7 +188,7 @@ export class VivaOrganizerDisplay {
   async project(date: string): Promise<DisplayProjection> {
     if (!validDay(date)) throw new BadRequestException();
     const projection: DisplayProjection = { schema: DISPLAY_SCHEMA, date, items: [] };
-    const { targets, deadline } = await this.targets(date);
+    const { targets, deadline } = await this.targets(date, true);
     if (!targets.size) return projection;
     const collection = await this.persistence.organizerDisplayCollection();
     const docs = await collection.find({ _id: { $in: Array.from(targets.keys(), recordId) } },
