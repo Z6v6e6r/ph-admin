@@ -74,6 +74,8 @@ export const MEDIA_CUSTOMER_CONSOLE_CANDIDATE_SDK_SHA256 = 'd02e19caffa677ee8a61
 // The station-aware candidate sends reply keys. Recovery keeps the historical UI with LK2 disabled.
 export const MEDIA_STATION_DIALOGS_CANDIDATE_SDK_SHA256 = '413817d664be6190de94848e348c13d00e96e6130bf05f86b0a7d91e3b67e517';
 // Same organizer-only changes on the repository and server 147 panels. Recovery stays historical.
+// Approved display name controls only. Never use the candidate as the recovery image.
+export const MEDIA_VIVA_DISPLAY_CANDIDATE_SDK_SHA256 = '285d6ea41f4ad8a86673578a983c084e1b4e8b39905e54ff3fec576a29d47d88';
 export const MEDIA_ORGANIZER_CANDIDATE_SDK_SHA256 = 'dd14eb0c1f112c167bfbba236121d12b5e777069b9de97bc3f260f49f71ac8c8';
 export const MEDIA_ORGANIZER_147_SDK_SHA256 = '2b815a09461b99661b78133bdebe590edbcfc6a2631ba0ee7dca9ad2b289775d';
 const digest = body => createHash('sha256').update(body).digest('hex');
@@ -84,6 +86,7 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
     assert.ok([
       MEDIA_RECOVERY_SDK_SHA256,
       MEDIA_STATION_DIALOGS_CANDIDATE_SDK_SHA256,
+      MEDIA_VIVA_DISPLAY_CANDIDATE_SDK_SHA256,
       MEDIA_ORGANIZER_CANDIDATE_SDK_SHA256,
       MEDIA_ORGANIZER_147_SDK_SHA256,
       MEDIA_FPR_CANDIDATE_SDK_SHA256,
