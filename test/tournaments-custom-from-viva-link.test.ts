@@ -168,7 +168,7 @@ async function main(): Promise<void> {
   assert.equal(mutation.participants[0]?.paymentStatus, 'PAID');
   assert.equal(mutation.participants[1]?.name, 'Игрок 2');
   assert.equal(mutation.participants[1]?.phone, '79995554433');
-  assert.equal(mutation.participants[1]?.levelLabel, 'C+');
+  assert.equal(mutation.participants[1]?.levelLabel, undefined);
   assert.equal(mutation.startsAt, '2026-06-07T10:00:00');
   assert.equal(mutation.endsAt, '2026-06-07T13:00:00');
   assert.equal(created.sourceTournamentId, '8fae2b19-baa4-4eb9-98b8-93c9f988f425');

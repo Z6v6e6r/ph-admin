@@ -1390,59 +1390,6 @@ export class TournamentsPublicController {
           return direct || [firstName, lastName].filter(Boolean).join(' ') || pick(client, ['name', 'fullName', 'displayName']);
         }
 
-        function pickLevel(profile) {
-          var direct = pick(profile, ['levelLabel', 'level', 'ratingLabel', 'rating']);
-          if (direct) return direct;
-          return pickNamedLevel(profile);
-        }
-
-        function normalizeLevelValue(value) {
-          if (Array.isArray(value)) {
-            for (var index = 0; index < value.length; index += 1) {
-              var item = normalizeLevelValue(value[index]);
-              if (item) return item;
-            }
-            return '';
-          }
-          return value !== null && value !== undefined && String(value).trim()
-            ? String(value).trim().replace(',', '.')
-            : '';
-        }
-
-        function pickNamedLevel(value, depth) {
-          depth = depth || 0;
-          if (!value || depth > 5) return '';
-          if (Array.isArray(value)) {
-            for (var index = 0; index < value.length; index += 1) {
-              var nested = pickNamedLevel(value[index], depth + 1);
-              if (nested) return nested;
-            }
-            return '';
-          }
-          if (typeof value !== 'object') return '';
-          var name = [
-            pick(value, ['name']),
-            pick(value, ['title']),
-            pick(value, ['label']),
-            pick(value, ['key']),
-            pick(value, ['code']),
-            pick(value, ['fieldName', 'field_name'])
-          ].filter(Boolean).join(' ').toLowerCase();
-          if (name && /(уровень\\s*падел\\s*числовой|padel\\s*level|level|rating|рейтинг)/i.test(name)) {
-            var level = normalizeLevelValue(value.value)
-              || normalizeLevelValue(value.values)
-              || normalizeLevelValue(value.answer)
-              || normalizeLevelValue(value.content);
-            if (level) return level;
-          }
-          var keys = ['fields', 'customFields', 'custom_fields', 'additionalFields', 'additional_fields', 'attributes', 'properties', 'parameters', 'profile', 'client', 'data', 'result', 'content'];
-          for (var keyIndex = 0; keyIndex < keys.length; keyIndex += 1) {
-            var result = pickNamedLevel(value[keys[keyIndex]], depth + 1);
-            if (result) return result;
-          }
-          return '';
-        }
-
         function normalizeSubscriptions(value) {
           if (!Array.isArray(value)) return [];
           return value.map(function (item, index) {
@@ -1463,7 +1410,6 @@ export class TournamentsPublicController {
           var phone = pickPhone(profile);
           var id = pick(profile, ['id', 'clientId', 'userId', 'uuid']) || pick(client, ['id', 'clientId', 'userId', 'uuid']) || phone;
           var name = pickName(profile);
-          var level = pickLevel(profile);
           var subscriptions =
             normalizeSubscriptions(profile && profile.availableClientSubscriptions)
               .concat(normalizeSubscriptions(profile && profile.subscriptions))
@@ -1471,7 +1417,6 @@ export class TournamentsPublicController {
           var headers = { Accept: 'application/json', 'x-user-id': id || 'viva-client' };
           if (name) headers['x-user-name'] = name;
           if (phone) headers['x-user-phone'] = phone;
-          if (level) headers['x-user-level-label'] = level;
           if (subscriptions.length) headers['x-user-subscriptions'] = JSON.stringify(subscriptions);
           return { headers: headers, phone: phone };
         }

@@ -392,7 +392,8 @@ async function main(): Promise<void> {
   );
   assert.equal(
     canonicalPublicView.participants?.find((participant) => participant.id === 'booking-without-canonical')?.levelLabel,
-    'C'
+    undefined,
+    'unresolved public levels must not fall back to a stored import'
   );
   assert.deepEqual(
     canonicalCalls.find((identity) => identity.phone === '79990007777'),

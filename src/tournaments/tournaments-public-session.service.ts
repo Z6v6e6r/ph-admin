@@ -12,7 +12,6 @@ interface TournamentPublicSessionPayload {
   name?: string;
   phone?: string;
   phoneVerified?: boolean;
-  levelLabel?: string;
   subscriptions?: TournamentClientSubscription[];
   iat: number;
   exp: number;
@@ -75,6 +74,8 @@ export class TournamentsPublicSessionService {
     return this.requireRealAuth;
   }
 
+  // Legacy cookies and x-user-level headers may contain a Viva profile value.
+  // The controller resolves the current CUP level after identity verification.
   ensureAuthorizedClient(
     request: Request,
     response: Response,
@@ -90,7 +91,6 @@ export class TournamentsPublicSessionService {
         name: this.pickString(client.name) ?? undefined,
         phone: this.normalizePhone(client.phone) ?? undefined,
         phoneVerified: Boolean(this.normalizePhone(client.phone)),
-        levelLabel: this.normalizeLevel(client.levelLabel) ?? undefined,
         subscriptions: client.subscriptions,
         iat: now,
         exp: now + this.ttlDays * 24 * 60 * 60
@@ -126,10 +126,6 @@ export class TournamentsPublicSessionService {
     }
   ): TournamentPublicClientProfile {
     const now = Math.floor(Date.now() / 1000);
-    const levelLabel =
-      this.normalizeLevel(patch.levelLabel)
-      ?? this.normalizeLevel(current.levelLabel)
-      ?? undefined;
     const previousPhone = this.normalizePhone(current.phone);
     const nextPhone = this.normalizePhone(patch.phone) ?? previousPhone ?? undefined;
     const payload: TournamentPublicSessionPayload = {
@@ -137,7 +133,6 @@ export class TournamentsPublicSessionService {
       name: this.pickString(patch.name) ?? this.pickString(current.name) ?? undefined,
       phone: nextPhone,
       phoneVerified: current.phoneVerified === true && nextPhone === previousPhone,
-      levelLabel,
       subscriptions: current.subscriptions,
       iat: now,
       exp: now + this.ttlDays * 24 * 60 * 60
@@ -152,8 +147,7 @@ export class TournamentsPublicSessionService {
       name: this.pickString(payload.name) ?? undefined,
       phone: this.normalizePhone(payload.phone) ?? undefined,
       phoneVerified: payload.phoneVerified === true,
-      levelLabel,
-      onboardingCompleted: Boolean(levelLabel),
+      onboardingCompleted: false,
       subscriptions: this.normalizeSubscriptions(payload.subscriptions)
     };
   }
@@ -179,7 +173,6 @@ export class TournamentsPublicSessionService {
       name: current.name,
       phone: normalizedPhone,
       phoneVerified: false,
-      levelLabel: current.levelLabel,
       subscriptions: current.subscriptions,
       iat: Math.floor(Date.now() / 1000),
       exp: Math.floor(Date.now() / 1000) + this.ttlDays * 24 * 60 * 60
@@ -220,7 +213,6 @@ export class TournamentsPublicSessionService {
       name: current.name,
       phone: normalizedPhone,
       phoneVerified: true,
-      levelLabel: current.levelLabel,
       subscriptions: current.subscriptions,
       iat: Math.floor(Date.now() / 1000),
       exp: Math.floor(Date.now() / 1000) + this.ttlDays * 24 * 60 * 60
@@ -291,10 +283,6 @@ export class TournamentsPublicSessionService {
       this.normalizePhone(request.headers['x-user-phone'])
       ?? this.normalizePhone(request.headers['x-user-primary-phone'])
       ?? undefined;
-    const levelLabel =
-      this.normalizeLevel(request.headers['x-user-level-label'])
-      ?? this.normalizeLevel(request.headers['x-user-level'])
-      ?? undefined;
     const subscriptions = this.readSubscriptionsHeader(request.headers['x-user-subscriptions']);
 
     return {
@@ -304,8 +292,7 @@ export class TournamentsPublicSessionService {
       name,
       phone,
       phoneVerified: Boolean(phone),
-      levelLabel,
-      onboardingCompleted: Boolean(levelLabel),
+      onboardingCompleted: false,
       subscriptions
     };
   }
@@ -322,10 +309,6 @@ export class TournamentsPublicSessionService {
     const clientPhone = this.normalizePhone(client.phone);
     const sessionPhone = this.normalizePhone(session.phone);
     const phone = clientPhone ?? sessionPhone ?? undefined;
-    const levelLabel =
-      this.normalizeLevel(client.levelLabel)
-      ?? this.normalizeLevel(session.levelLabel)
-      ?? undefined;
     const subscriptions =
       client.subscriptions.length > 0
         ? client.subscriptions
@@ -336,8 +319,7 @@ export class TournamentsPublicSessionService {
       name,
       phone,
       phoneVerified: clientPhone ? client.phoneVerified === true : session.phoneVerified === true,
-      levelLabel,
-      onboardingCompleted: Boolean(levelLabel),
+      onboardingCompleted: false,
       subscriptions
     };
   }
@@ -356,7 +338,6 @@ export class TournamentsPublicSessionService {
     authSource: 'cookie' | 'headers' | 'anonymous',
     authorized: boolean
   ): TournamentPublicClientProfile {
-    const levelLabel = this.normalizeLevel(payload.levelLabel) ?? undefined;
     return {
       id: payload.clientId,
       authorized,
@@ -364,8 +345,7 @@ export class TournamentsPublicSessionService {
       name: this.pickString(payload.name) ?? undefined,
       phone: this.normalizePhone(payload.phone) ?? undefined,
       phoneVerified: payload.phoneVerified === true,
-      levelLabel,
-      onboardingCompleted: Boolean(levelLabel),
+      onboardingCompleted: false,
       subscriptions: this.normalizeSubscriptions(payload.subscriptions)
     };
   }
@@ -492,16 +472,6 @@ export class TournamentsPublicSessionService {
       return `7${digits.slice(1)}`;
     }
     return digits;
-  }
-
-  private normalizeLevel(value: unknown): string | null {
-    const text = this.pickString(value);
-    if (!text) {
-      return null;
-    }
-    return text
-      .toUpperCase()
-      .replace(/\s+/g, ' ');
   }
 
   private normalizeBaseUrl(value?: string): string | undefined {
