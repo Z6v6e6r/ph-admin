@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { checkScanRecovery } from './residency-scan-recovery';
 import { randomUUID } from 'node:crypto';
 import { directInvoice, InvoiceJournal, residencyPromoAmount } from '../src/subscriptions/direct-invoice';
 import * as assert from 'node:assert/strict';
@@ -1274,6 +1275,8 @@ async function main() {
     await assert.rejects(service.refresh('Bearer test', 'test', { clientSubscriptionId: 'subscription:residency-test' })); cases += 1;
   } finally { env.forEach((k, i) => saved[i] === undefined ? delete process.env[k] : process.env[k] = saved[i]); }
   await checkPriorityScan();
+  await checkScanRecovery();
+  console.log('residency scan recovery PASS');
   console.log(`residency provider normalization + JIT service: ${cases} cases and priority scan PASS`);
 }
 if (require.main === module) main().catch(e => { console.error(e); process.exitCode = 1; });
