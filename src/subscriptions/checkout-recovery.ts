@@ -1,5 +1,5 @@
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
-import { exactProviderId, withinResidencyDeadline } from './residency-provider-observation';
+import { exactProviderId, residencyDigest, withinResidencyDeadline } from './residency-provider-observation';
 import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
 import { directIntent, directInvoice, InvoiceJournal, MissingResidencyChecks, unavailable } from './direct-invoice';
 import { monthlyCheckout } from './monthly-checkout';
@@ -66,10 +66,14 @@ interface Check extends Document {
   closedAt?: Date;
   open: boolean;
   started: Date;
+  residencyWatch?: { owner: string; until: Date; due: Date; attempt: number; lease?: string; alerted?: boolean };
 }
 const readOptions = { readConcern: { level: 'majority' as const }, maxTimeMS: 3000 };
 const enabled = () => process.env.SUBSCRIPTION_CHECKOUT_RECOVERY === 'true';
 const interval = 300_000;
+const watchOwner = (id: string, buyer: string) => residencyDigest(['residency-watch/v1', id, buyer]);
+const watchWrite = { writeConcern: { w: 'majority' as const }, maxTimeMS: 3000, timeoutMS: 4500 };
+const recentEnabled = () => enabled() && process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE === 'activate';
 
 @Injectable()
 export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
@@ -82,8 +86,10 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
   private lastSuccess?: Date;
   private discoveryCursor?: number;
   private loadedHistory = false;
-  // The durable checkout review and full Viva scan remain the recovery paths after restart.
-  private readonly recentResidency = new Map<string, { clientId: string; until: number }>();
+  // Local due times are only hints. The durable lease is always checked by primary key.
+  private readonly wakeups = new Map<string, number>();
+  private nextRecovery = 0;
+  private readonly recentChecks = new Set<Promise<void>>();
   private recentTimer?: NodeJS.Timeout;
   private stopping = false;
   private readonly invoiceGovernor = new VivaRequestGovernorService();
@@ -100,6 +106,7 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
   ) {}
   onModuleInit() {
     if (!enabled()) return;
+    if (recentEnabled() && this.residency) this.scheduleRecent(0);
     this.startup = setTimeout(() => void this.sweep(), 30_000);
     this.timer = setInterval(() => void this.sweep(), interval);
     this.startup.unref();
@@ -108,9 +115,9 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
   async onModuleDestroy() {
     this.stopping = true;
     clearTimeout(this.recentTimer);
-    this.recentResidency.clear();
     clearTimeout(this.startup);
     clearInterval(this.timer);
+    await Promise.allSettled([...this.recentChecks]);
     await this.mongo?.close();
   }
   private db() {
@@ -171,6 +178,9 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
         timeoutMs: 45000,
         execute: () => directInvoice(journal, this.viva, actor, auth, input, this.missingChecks),
       });
+      if (input.action === 'create' && input.offer === 'residency' && 'transactionId' in result) {
+        await this.watchResidency(actor.id, result.transactionId, 'created');
+      }
       if (input.verifyMissing && 'state' in result) this.logger.log('RESIDENCY_INVOICE_CHECK ' + result.state);
       return result;
     } catch {
@@ -181,48 +191,134 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  // Track only authenticated payment redirects, with one sequential poller per process.
-  private watchResidency(clientId: string, transactionId: string, expiresAt: string) {
-    if (this.stopping || !this.residency || process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate'
-      || this.recentResidency.has(transactionId) || this.recentResidency.size >= 24) return;
-    const until = Math.min(Date.parse(expiresAt), Date.now() + 10 * 60_000);
-    if (!(until > Date.now())) return;
-    this.recentResidency.set(transactionId, { clientId, until });
-    if (!this.recentTimer) this.scheduleRecent();
+  async recheckOwnedPayment(clientId: string, transactionId: string) {
+    await this.watchResidency(clientId, transactionId, 'card');
   }
 
-  private scheduleRecent() {
-    this.recentTimer = setTimeout(async () => {
-      try { await this.checkRecent(); }
-      catch { this.logger.warn('RESIDENCY_RECENT_CHECK_INCOMPLETE'); }
-      finally {
-        this.recentTimer = undefined;
-        if (!this.stopping && this.recentResidency.size) this.scheduleRecent();
+  // One short-lived watch per verified invoice, independent of browser return and process lifetime.
+  private async watchResidency(clientId: string, transactionId: string, source: 'created' | 'card' | 'status', expiresAt?: string) {
+    if (this.stopping || !this.residency || !recentEnabled() || !uuid(clientId) || !uuid(transactionId)) return;
+    const now = Date.now();
+    const until = Math.min(now + 20 * 60_000, expiresAt ? Date.parse(expiresAt) + 60_000 : Infinity);
+    if (!(until > now)) return;
+    try {
+      if (source !== 'status') await this.enqueue(transactionId, 'residency', false, source === 'card' ? new Date(now) : undefined);
+      const due = new Date(now + (source === 'card' ? 0 : 2000));
+      const armed = await this.queue().updateOne(
+        { _id: transactionId, offer: 'residency', open: true, $or: [
+          { residencyWatch: { $exists: false } },
+          { 'residencyWatch.until': { $lte: new Date(now) }, 'residencyWatch.due': { $lte: new Date(now) } },
+        ] },
+        { $set: { residencyWatch: { owner: watchOwner(transactionId, clientId), until: new Date(until),
+          due, attempt: 0 } } }, watchWrite);
+      if (!armed.modifiedCount && source === 'card') {
+        // Only expedite a sleeping job. An in-flight verifier retains its lease.
+        await this.queue().updateOne({ _id: transactionId, offer: 'residency', open: true,
+          'residencyWatch.owner': watchOwner(transactionId, clientId), 'residencyWatch.lease': { $exists: false } },
+          { $min: { 'residencyWatch.due': due } }, watchWrite);
       }
-    }, 5000);
+      if (armed.modifiedCount || source === 'card') this.remember(transactionId, +due);
+    } catch {
+      // Never resubmit creation after an ambiguous acknowledgement. The invoice journal and full scan survive.
+      this.logger.warn('RESIDENCY_WATCH_ENQUEUE_INCOMPLETE');
+    }
+  }
+
+  private remember(id: string, due: number) {
+    if (!this.wakeups.has(id) && this.wakeups.size >= 64) {
+      const latest = [...this.wakeups].reduce((a, b) => a[1] > b[1] ? a : b);
+      if (latest[1] <= due) return;
+      this.wakeups.delete(latest[0]);
+    }
+    this.wakeups.set(id, Math.min(due, this.wakeups.get(id) ?? Infinity));
+  }
+
+  private async restoreRecent() {
+    // At startup and every 30s, cover interrupted handoffs and other replicas.
+    const rows = await this.queue().find({ offer: 'residency', 'residencyWatch.due': { $type: 'date' } },
+      { ...readOptions, projection: { _id: 1, 'residencyWatch.due': 1 } })
+      .sort({ 'residencyWatch.due': 1 }).limit(64).toArray();
+    for (const row of rows) if (row.residencyWatch) this.remember(row._id, +row.residencyWatch.due);
+  }
+
+  private scheduleRecent(delay: number) {
+    this.recentTimer = setTimeout(() => {
+      if (this.stopping || !recentEnabled()) return;
+      const run = (check: Promise<void>) => {
+        const work = check.catch(() => { this.logger.warn('RESIDENCY_RECENT_CHECK_INCOMPLETE'); })
+          .finally(() => this.recentChecks.delete(work));
+        this.recentChecks.add(work);
+      };
+      const now = Date.now();
+      if (now >= this.nextRecovery) {
+        this.nextRecovery = now + 30000;
+        run(this.restoreRecent());
+      }
+      for (const [id, due] of [...this.wakeups].sort((a, b) => a[1] - b[1])) {
+        if (this.recentChecks.size >= 2 || due > now) break;
+        this.wakeups.delete(id);
+        run(this.checkRecent(id));
+      }
+      this.scheduleRecent(500);
+    }, delay);
     this.recentTimer.unref();
   }
 
-  private async checkRecent() {
-    for (const [transactionId, entry] of [...this.recentResidency]) {
-      if (this.stopping || !enabled() || process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE !== 'activate') {
-        this.recentResidency.clear();
-        return;
-      }
-      if (Date.now() >= entry.until) { this.recentResidency.delete(transactionId); continue; }
+  private async checkRecent(id: string) {
+    if (this.stopping || !this.residency || !recentEnabled()) return;
+    const lease = randomUUID();
+    const now = Date.now();
+    const queue = this.queue();
+    // Claim atomically across processes. A crashed claimant cannot overwrite its successor's result.
+    const row = await queue.findOneAndUpdate(
+      { _id: id, offer: 'residency', 'residencyWatch.due': { $lte: new Date(now) } },
+      { $set: { 'residencyWatch.lease': lease, 'residencyWatch.due': new Date(now + 60_000) } },
+      { ...watchWrite, returnDocument: 'after' });
+    const job = row?.residencyWatch;
+    if (this.stopping || !recentEnabled()) return;
+    if (!row || !job) {
+      // A stale local hint must not lose the next attempt after another replica rescheduled it.
+      const current = await queue.findOne({ _id: id, offer: 'residency' },
+        { ...readOptions, projection: { 'residencyWatch.due': 1 } });
+      if (current?.residencyWatch) this.remember(id, +current.residencyWatch.due);
+      return;
+    }
+    const filter = { _id: row._id, offer: 'residency' as const, 'residencyWatch.lease': lease };
+    let done = !row.open || !uuid(row._id) || !(job.until instanceof Date && +job.until > now);
+    let paidAt: number | undefined;
+    if (!done) {
       try {
-        const candidate = await this.viva.readResidencyPaymentCandidate(
-          { transactionId, clientId: entry.clientId }, Date.now() + 8000);
-        if (!candidate || candidate.freeIssue || !candidate.eligible || !candidate.clientSubscriptionId || candidate.reversed
-          || this.stopping || this.recentResidency.get(transactionId) !== entry) continue;
-        const result = await this.residency!.reconcilePublicPayment({
-          providerClientId: entry.clientId, providerTransactionId: transactionId,
-          clientSubscriptionId: candidate.clientSubscriptionId
-        }, true, true);
-        if (result.active) this.recentResidency.delete(transactionId);
+        const { clientId, candidate } = await this.viva.readWatchedResidencyPayment(row._id,
+          id => uuid(id) && watchOwner(row._id, id) === job.owner, now + 8000);
+        if (candidate && !candidate.freeIssue && !candidate.reversed) {
+          paidAt = candidate.paidAt;
+          if (candidate.eligible && candidate.clientSubscriptionId && !this.stopping && recentEnabled()
+            && Date.now() < +job.until && Date.now() < now + 60_000) {
+            const result = await this.residency.reconcilePublicPayment({
+              providerClientId: clientId, providerTransactionId: row._id,
+              clientSubscriptionId: candidate.clientSubscriptionId
+            }, true, true);
+            done = result.active;
+          }
+        }
       } catch {
         this.logger.warn('RESIDENCY_RECENT_CHECK_INCOMPLETE');
       }
+    }
+    const age = paidAt === undefined ? undefined : Date.now() - paidAt;
+    const alert = !done && !job.alerted && age !== undefined && age >= 60_000;
+    const attempt = job.attempt + 1;
+    const delay = [2000, 3000, 5000, 8000, 15000][job.attempt] ?? 30000;
+    const alarmAt = paidAt !== undefined && age !== undefined && age < 60000 ? paidAt + 60000 : Infinity;
+    const due = new Date(Math.min(+job.until, alarmAt, Math.max(Date.now() + 1000, now + delay)));
+    const result = await queue.updateOne(filter, done ? { $unset: { residencyWatch: '' } }
+      : { $set: { residencyWatch: { owner: job.owner, until: job.until, attempt,
+        due,
+        alerted: Boolean(alert || job.alerted) } } }, watchWrite);
+    if (result.modifiedCount && !done) this.remember(row._id, +due);
+    if (result.modifiedCount && alert) this.logger.warn('RESIDENCY_PAID_UNBOUND_60S');
+    if (result.modifiedCount && done && age !== undefined) {
+      this.logger.log(JSON.stringify({ type: 'residency_watch_confirmed', ageMs: age }));
     }
   }
 
@@ -323,9 +419,11 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
         await this.enqueue(id, b.offer, false, result.state === 'paid-review' ? beforeBindingCheck : undefined);
       if (Date.now() > deadline) return null;
       if (b.offer === 'residency') {
-        if (result.state === 'active' && result.paymentUrl && result.expiresAt) {
-          this.watchResidency(actor.id, id, result.expiresAt);
-        } else if (result.state === 'paid' || result.state === 'closed') this.recentResidency.delete(id);
+        if (result.state === 'active' && result.expiresAt) {
+          await this.watchResidency(actor.id, id, 'status', result.expiresAt);
+        } else if (result.state === 'paid-review' || result.state === 'pending') {
+          await this.watchResidency(actor.id, id, 'status');
+        }
       }
       return {
         version: 1,

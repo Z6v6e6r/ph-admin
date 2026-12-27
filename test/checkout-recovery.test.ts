@@ -731,7 +731,7 @@ test('paid Residency is ready only after the exact worker confirms the right, wi
         return { active: calls > 2 };
       }
     } as never);
-    Object.assign(svc, { profile: async () => actor, enqueue: async () => { queued++; } });
+    Object.assign(svc, { profile: async () => actor, enqueue: async () => { queued++; }, queue: () => ({ updateOne: async () => ({}) }) });
     const check = () => svc.status('Bearer ' + 'x'.repeat(32), f.input);
     assert.equal((await check())?.state, 'paid-review');
     assert.equal((await check())?.state, 'paid-review');
@@ -752,44 +752,36 @@ test('paid Residency is ready only after the exact worker confirms the right, wi
   }
 });
 
-test('verified bank redirect starts a bounded check even without a browser return', async () => {
+test('authenticated active invoice starts the same durable check before or without redirect', async () => {
   const prior = process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
   const mode = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
   const f = fixture('residency');
   f.transaction.paymentDueDate = new Date(Date.now() + 600000).toISOString();
   Object.assign(f.transaction.cardPaymentInfo, { status: 'NEW', declineReason: null, declineOutcome: null });
-  const id = randomUUID();
-  let checks = 0, binds = 0;
-  const svc = new CheckoutRecovery({ checkoutEvidence: async () => f,
-    readResidencyPaymentCandidate: async (reference: unknown) => {
-      assert.deepEqual(reference, { clientId: customer, transactionId: tx });
-      if (++checks === 1) return null;
-      return { eligible: true, clientSubscriptionId: id };
-    } } as never, {} as never, {
-    reconcilePublicPayment: async (dto: unknown, activate: boolean, immediate: boolean) => {
-      assert.deepEqual(dto, { providerClientId: customer, providerTransactionId: tx, clientSubscriptionId: id });
-      assert.ok(activate && immediate);
-      binds++;
-      return { active: true };
-    }
-  } as never);
-  Object.assign(svc, { profile: async () => actor, enqueue: async () => {} });
+  const writes: any[] = [];
+  const svc = new CheckoutRecovery({ checkoutEvidence: async () => f } as never, {} as never, {} as never);
+  Object.assign(svc, { profile: async () => actor, enqueue: async () => {},
+    queue: () => ({ updateOne: async (...args: unknown[]) => { writes.push(args); return { modifiedCount: 1 }; } }) });
   try {
     process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = 'true';
     process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
     const check = () => svc.status('Bearer ' + 'x'.repeat(32), f.input);
     assert.equal((await check())?.state, 'active');
-    assert.equal(svc['recentResidency'].size, 0);
     f.input.resume = true;
-    for (let i = 0; i < 2; i++) assert.equal((await check())?.paymentUrl, url);
-    assert.equal(svc['recentResidency'].size, 1);
-    await svc['checkRecent']();
-    assert.equal(binds, 0);
-    await svc['checkRecent']();
-    await svc['checkRecent']();
-    assert.equal(checks, 2);
-    assert.equal(binds, 1);
-    assert.equal(svc['recentResidency'].size, 0);
+    assert.equal((await check())?.paymentUrl, url);
+    assert.equal(writes.length, 2);
+    for (const [where, patch] of writes) {
+      assert.deepEqual(where.$or[0], { residencyWatch: { $exists: false } });
+      const now = where.$or[1]['residencyWatch.until'].$lte;
+      assert.ok(now instanceof Date);
+      assert.deepEqual(where, { _id: tx, offer: 'residency', open: true, $or: [where.$or[0],
+        { 'residencyWatch.until': { $lte: now }, 'residencyWatch.due': { $lte: now } }] });
+      assert.equal(patch.$set.residencyWatch.attempt, 0);
+      assert.ok(!JSON.stringify(patch).includes(customer));
+    }
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'monitor';
+    await check();
+    assert.equal(writes.length, 2);
   } finally {
     await svc.onModuleDestroy();
     if (prior === undefined) delete process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;

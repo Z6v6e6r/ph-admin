@@ -1473,6 +1473,22 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const tx = providerObject(transaction);
     exactProviderId([tx.id, tx.uuid, tx.transactionId], input.transactionId);
     exactProviderId(residencyClientAliases(tx), input.clientId);
+    return this.residencyCandidateFromTransaction(input, tx, read, deadline, includeFree);
+  }
+
+  // The durable checkout queue holds a scoped owner digest, never the buyer's credentials or profile.
+  async readWatchedResidencyPayment(transactionId: string, matchesOwner: (id: string) => boolean, deadline: number) {
+    const read = await this.residencyAdminReader(Math.min(deadline, Date.now() + 8000));
+    const tx = providerObject(await read('/api/v1/transactions/' + encodeURIComponent(transactionId)));
+    exactProviderId([tx.id, tx.uuid, tx.transactionId, tx.transactionUuid], transactionId);
+    const clientId = exactProviderId(residencyClientAliases(tx));
+    if (!matchesOwner(clientId)) residencyFailure('PROVIDER_IDENTITY');
+    return { clientId, candidate: await this.residencyCandidateFromTransaction(
+      { clientId, transactionId }, tx, read, deadline, false) };
+  }
+
+  private async residencyCandidateFromTransaction(input: { clientId: string; transactionId: string },
+    tx: ReturnType<typeof providerObject>, read: ResidencyAdminReader, deadline: number, includeFree: boolean) {
     const promoAmount = await this.paidResidencyPromo(tx, input.clientId, deadline);
     const payment = validateResidencyPublicPayment(tx, Date.now(), promoAmount);
     if (!payment && !(includeFree && confirmedFreeResidency(tx, Date.now()))) return null;
@@ -1484,7 +1500,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     if (!match) return { ...payment, clientSubscriptionId: null, eligible: false, reversed: false };
     const [clientSubscriptionId, subscription] = match;
     const facts = normalizeResidencyProviderFacts({ providerClientId: input.clientId, clientSubscriptionId,
-      subscription, transaction, observedAt: new Date().toISOString() });
+      subscription, transaction: tx, observedAt: new Date().toISOString() });
     return { ...payment, clientSubscriptionId, eligible: facts.eligible,
       ...(facts.providerStatus === 'EXPIRED' && facts.denialReason === 'NOT_ACTIVE'
         ? { expiredDigest: facts.sourceDigest } : {}),
