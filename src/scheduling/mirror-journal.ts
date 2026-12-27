@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, writeFileSync, closeSync, fsyncSync, lstatSync, openSync, realpathSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync, closeSync, fsyncSync, lstatSync, openSync, realpathSync, constants, fstatSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { pathToFileURL } from 'node:url';
 import { dirname, isAbsolute } from 'node:path';
 import { cursorValue } from './simulation/observed';
 import type { MirrorSlot } from './viva-break-command';
@@ -38,15 +37,27 @@ function parent(file:string) {
 }
 function connect(file:string,access?:'ro'|'rw'):Database {
   parent(file);
-  const stat=lstatSync(file);
-  check(stat.isFile() && stat.nlink===1 && stat.uid===process.getuid?.() && (stat.mode&0o777)===0o600);
-  // Explicit URI modes forbid creation even if the file disappears after lstat.
-  const path=access ? pathToFileURL(file).href+'?mode='+access : file;
-  const db:Database=new (require('node:sqlite').DatabaseSync)(path);
+  const stat=lstatSync(file,{bigint:true});
+  check(stat.isFile() && stat.nlink===1n && Number(stat.uid)===process.getuid?.() && (stat.mode&0o777n)===0o600n);
+  // Node 22.13 ignores SQLite URI flags. Open without O_CREAT and compare
+  // identities on both sides of SQLite's open before touching the journal.
+  const fd=access ? openSync(file,constants.O_NOFOLLOW|(access==='ro'?constants.O_RDONLY:constants.O_RDWR)) : undefined;
+  const unchanged=()=>{
+    if (fd===undefined) return;
+    const opened=fstatSync(fd,{bigint:true}), current=lstatSync(file,{bigint:true});
+    check(opened.isFile() && opened.dev===stat.dev && opened.ino===stat.ino &&
+      opened.dev===current.dev && opened.ino===current.ino &&
+      opened.nlink===1n && opened.uid===stat.uid && (opened.mode&0o777n)===0o600n);
+  };
   try {
-    db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;');
-    return db;
-  } catch (e) {db.close();throw e;}
+    unchanged();
+    const db:Database=new (require('node:sqlite').DatabaseSync)(file,{readOnly:access==='ro'});
+    try {
+      unchanged();
+      db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;');
+      return db;
+    } catch (e) {db.close();throw e;}
+  } finally {if (fd!==undefined) closeSync(fd);}
 }
 
 // Explicit, offline, single-owner provisioning. A missing journal must never mean
