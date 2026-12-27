@@ -1,3 +1,4 @@
+import { POINTS_VERSION, PointsSnapshot } from './community-monthly-points';
 import {
   Injectable,
   BadRequestException,
@@ -280,6 +281,19 @@ export class CommunitiesPersistenceService implements OnModuleDestroy {
       eventEntries: document.eventEntries,
       stationId: this.pickString(settings.stationId ?? document.stationId) ?? undefined
     };
+  }
+
+  async readMonthlyPoints(id: string, month: string) {
+    const match = await this.findDocumentWithSourceById(id);
+    if (!match || match.document.archived === true) return null;
+    const community = this.toCommunity(match.document);
+    if (!community || community.id !== id) return null;
+    const db = await this.database(match.dbName);
+    // One atomic publication contains the ordered tables, including any tied ranks.
+    const snapshot = await db.collection<PointsSnapshot>('community_rating_snapshots').findOne({
+      communityId: id, period: 'month:' + month, tab: 'overall', calculationVersion: POINTS_VERSION, month
+    }, {maxTimeMS: 5000, projection: { _id: 0, 'rows.monthlyPoints.results': 0, 'leagueTables.rows.monthlyPoints.results': 0 }});
+    return {community, snapshot};
   }
 
   async readCommunityRatingExportSource(id: string): Promise<(CommunityResultsExportSource & {community: Community}) | null> {
