@@ -98,12 +98,25 @@ API работает на `http://localhost:3000/api`.
 - `TELEGRAM_WEBHOOK_SECRET=<secret>` (опционально, проверка вебхука)
 - `TELEGRAM_STATION_MAPPINGS=<json>` (опционально, mapping station<->groupChat)
 - `TELEGRAM_DELIVERY_MODE=outbox|direct` (по умолчанию `outbox`; рекомендован для Node-RED)
-- `TELEGRAM_INTEGRATION_TOKEN=<token>` (опционально, защита outbox API для Node-RED)
+- `TELEGRAM_INTEGRATION_TOKEN=<token>` (обязательно для входа через Telegram в режиме outbox)
 - `BOT_AUTH_ENABLED=false` (общий выключатель входа ЛК через ботов; CUP и LK2 включаются согласованно)
 - `BOT_AUTH_INTEGRATION_TOKEN=<32+ random chars>` (отдельный токен Node-RED → CUP `/api/integrations/bot-auth/max/update`)
 - `BOT_AUTH_CUP_INTEGRATION_TOKEN=<32+ random chars>` (тот же секрет, что в LK2; CUP → LK2 bot-auth API)
 - `BOT_AUTH_LK2_BASE_URL=https://api.padlhub.ru` (origin LK2 API без `/user/api/v1`)
-- `BOT_AUTH_TENANT_KEY=local-padel`, `BOT_AUTH_PENDING_TTL_SECONDS=600`, `BOT_AUTH_TIMEOUT_MS=3000`
+- `BOT_AUTH_LK2_WEB_ORIGIN=https://lk2.padlhub.su` задаёт точный адрес Web без пути и завершающей косой черты.
+  Для тестовой среды укажите её собственный HTTPS origin. Если значение отсутствует или некорректно,
+  ЦУП пишет ошибку при запуске и отправляет только код. До выпуска проверьте наличие кнопки в обоих ботах.
+- Для Telegram обязательны `TELEGRAM_WEBHOOK_SECRET` и настроенный способ отправки.
+  В режиме `outbox` нужен `TELEGRAM_INTEGRATION_TOKEN` на стороне ЦУП и потребителя очереди.
+  Без него выдача сообщения с доказательством запрещена. Для `direct` нужен `TELEGRAM_BOT_TOKEN`.
+  Только авторизованный pull получает приватную команду. В истории, ack и fail нет тела сообщения.
+- После подтверждения контакта ЦУП получает два одноразовых доказательства. Кнопка передаёт
+  секрет во фрагменте ссылки в исходный браузер. Срок ссылки до двух минут. Для другого браузера
+  или компьютера предусмотрен код в том же сообщении. Не журналировать трафик с доказательствами.
+  Повтор контакта после сбоя отправки ограничен тремя попытками без продления срока.
+  Незавершённые попытки и очередь хранятся в памяти процесса. Используйте один экземпляр.
+  После перезапуска начните вход заново. При откате сначала отключите вход через ботов в ЛК2 и ЦУП.
+- `BOT_AUTH_TENANT_KEY=local-padel`, `BOT_AUTH_PENDING_TTL_SECONDS=300`, `BOT_AUTH_TIMEOUT_MS=3000`
 - `MAX_BOT_ACCESS_TOKEN=<bot_token>` (в CUP — только для проверки `hash` контакта MAX и ответов auth-бота; в Node-RED уже используется для отправки MAX)
 - Node-RED flow: `BOT_AUTH_INTEGRATION_TOKEN` должен совпадать с CUP-токеном; URL auth-пробы берётся из `SUPPORT_API_BASE_URL`.
 - `SUPPORT_INTEGRATION_TOKEN=<token>` (опционально, защита `support` integration endpoint'ов для Node-RED/внешних коннекторов)
@@ -690,7 +703,7 @@ Outbound (Nest outbox -> Telegram -> ack/fail):
 6. При успехе -> `POST /api/integrations/telegram/outbox/:id/ack`
 7. При ошибке -> `POST /api/integrations/telegram/outbox/:id/fail` (можно `requeue=true`)
 
-Если задан `TELEGRAM_INTEGRATION_TOKEN`, добавляйте его в заголовок:
+Для доставки входа через бота обязательно задайте `TELEGRAM_INTEGRATION_TOKEN` и передавайте его в заголовке. Для остальных сообщений заголовок нужен при настроенном токене.
 
 - `x-integration-token: <token>`
 

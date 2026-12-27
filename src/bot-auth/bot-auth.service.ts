@@ -12,6 +12,9 @@ export interface BotAuthReply {
   text: string;
   requestContact?: boolean;
   removeKeyboard?: boolean;
+  returnUrl?: string;
+  privateProof?: boolean;
+  onDeliveryFailure?: () => void;
 }
 
 export interface BotAuthOutcome {
@@ -29,16 +32,19 @@ interface PendingAuth {
   userId: string;
   displayName?: string;
   stage: PendingStage;
+  deliveryAttempts?: number;
   expiresAt: number;
 }
 
 type Lk2CallResult =
-  | { ok: true; state?: string; completionCode?: string }
+  | { ok: true; state?: string; completionCode?: string; returnToken?: string }
   | { ok: false; status: number; code: string };
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AUTH_START_PATTERN = /^\/start(?:@[A-Za-z0-9_]+)?$/;
 const CODE_PATTERN = /^\d{6}$/;
+// A pasted return link or forwarded login message must not become a support ticket.
+const PRIVATE_REPLY = /#bot-return=|Код входа\s+\d{6}\b/iu;
 const PROMPT_CODE = 'Введите 6-значный код из окна входа в ЛК.';
 const PROMPT_CONTACT =
   'Код принят. Нажмите «Поделиться номером», чтобы подтвердить телефон и завершить вход.';
@@ -91,6 +97,28 @@ export class BotAuthService {
   private readonly logger = new Logger(BotAuthService.name);
   private readonly pending = new Map<string, PendingAuth>();
 
+  private webOrigin(): string | undefined {
+    const value = (process.env.BOT_AUTH_LK2_WEB_ORIGIN ?? '').trim();
+    try {
+      const url = new URL(value);
+      if (url.protocol === 'https:' && url.origin === value) return value;
+    } catch {
+      return undefined;
+    }
+  }
+
+  onModuleInit(): void {
+    if (!this.isEnabled()) return;
+    if (!this.webOrigin()) {
+      // Preserve the unrelated CUP services and the existing manual code path on upgrade.
+      this.logger.error('BOT_AUTH_LK2_WEB_ORIGIN must be an exact HTTPS origin. Bot login is code-only.');
+    }
+    if ((process.env.TELEGRAM_DELIVERY_MODE ?? 'outbox').toLowerCase() === 'outbox' &&
+        !process.env.TELEGRAM_INTEGRATION_TOKEN?.trim()) {
+      this.logger.error('Telegram bot login unavailable: configure authenticated outbox delivery');
+    }
+  }
+
   public isEnabled(): boolean {
     return (
       String(process.env.BOT_AUTH_ENABLED ?? '')
@@ -117,9 +145,9 @@ export class BotAuthService {
   }
 
   private pendingTtlMs(): number {
-    const configured = Number(process.env.BOT_AUTH_PENDING_TTL_SECONDS ?? 600);
+    const configured = Number(process.env.BOT_AUTH_PENDING_TTL_SECONDS ?? 300);
     const seconds =
-      Number.isFinite(configured) && configured > 0 ? Math.min(configured, 1800) : 600;
+      Number.isFinite(configured) && configured > 0 ? Math.min(configured, 1800) : 300;
     return seconds * 1000;
   }
 
@@ -246,6 +274,7 @@ export class BotAuthService {
           kind,
         {
           method: 'POST',
+          redirect: 'error',
           headers: {
             Accept: 'application/json',
             'Content-Type': 'application/json',
@@ -257,7 +286,7 @@ export class BotAuthService {
         },
       );
       const payload = (await response.json().catch(() => undefined)) as
-        { code?: unknown; state?: unknown; completionCode?: unknown } | undefined;
+        { code?: unknown; state?: unknown; completionCode?: unknown; returnToken?: unknown } | undefined;
       if (!response.ok) {
         return {
           ok: false,
@@ -268,6 +297,7 @@ export class BotAuthService {
       return {
         ok: true,
         ...(typeof payload?.state === 'string' ? { state: payload.state } : {}),
+        ...(typeof payload?.returnToken === 'string' ? { returnToken: payload.returnToken } : {}),
         ...(typeof payload?.completionCode === 'string'
           ? { completionCode: payload.completionCode }
           : {}),
@@ -366,6 +396,7 @@ export class BotAuthService {
     if (!this.isEnabled()) return { handled: false, replies: [] };
     const chatId = String(input.chatId);
     const userId = String(input.userId);
+    if (PRIVATE_REPLY.test(input.text)) return { handled: true, replies: [] };
     const start = this.readAuthStart(input.text);
     if (start.kind === 'valid' && start.attemptId) {
       const outcome = this.startPending(
@@ -433,19 +464,43 @@ export class BotAuthService {
     }
     const result = await this.callLk2Phone(pending, phone, input.displayName);
     if (!result.ok) return this.failureReplies(pending, result);
-    this.markCompleted(pending);
     return {
       handled: true,
-      replies: [{ text: this.successText(result.completionCode), removeKeyboard: true }],
+      replies: [this.successReply(pending, result)],
     };
   }
 
-  private successText(completionCode: string | undefined): string {
-    const base =
-      'Телефон подтверждён. Вернитесь в окно входа в ЛК — оно завершит вход автоматически.';
-    return completionCode
-      ? base + ' Если страница не обновилась, введите код: ' + completionCode + '.'
-      : base;
+  private successReply(pending: PendingAuth, result: Extract<Lk2CallResult, { ok: true }>): BotAuthReply {
+    const originalDeadline = pending.expiresAt;
+    const delivery = (pending.deliveryAttempts ?? 0) + 1;
+    pending.deliveryAttempts = delivery;
+    this.markCompleted(pending);
+    const { completionCode, returnToken } = result;
+    if (result.state !== 'APPROVED' || !completionCode || !CODE_PATTERN.test(completionCode)) {
+      return { text: PENDING_EXPIRED, removeKeyboard: true };
+    }
+    // Never use the API host, request headers, bot payload or a user-supplied redirect.
+    const origin = this.webOrigin();
+    const returnUrl = origin && returnToken && /^[A-Za-z0-9_-]{43}$/.test(returnToken)
+      && UUID_PATTERN.test(pending.attemptId)
+      ? origin + '/#bot-return=' + pending.attemptId + '.' + returnToken
+      : undefined;
+    const lead = returnUrl
+      ? 'Телефон подтверждён. Нажмите «Войти в ПадлХАБ» в течение двух минут. Если начали вход на компьютере или открылся другой браузер, введите код в исходном окне.'
+      : 'Телефон подтверждён. Введите код в окне, где начали вход.';
+    return {
+      text: lead + '\n\nКод входа ' + completionCode +
+        '\n\nНикому не передавайте код и ссылку. Если вы не начинали вход, закройте сообщение.',
+      privateProof: true,
+      // Never automatically replay a provider write with an unknown outcome. Accept
+      // another verified contact only for this pending attempt and its original TTL.
+      onDeliveryFailure: () => {
+        if (delivery >= 3 || pending.deliveryAttempts !== delivery || originalDeadline <= Date.now()) return;
+        pending.expiresAt = originalDeadline;
+        pending.stage = 'contact';
+      },
+      ...(returnUrl ? { returnUrl } : { removeKeyboard: true }),
+    };
   }
 
   private async sendMaxReplies(chatId: string, replies: BotAuthReply[]): Promise<void> {
@@ -455,6 +510,7 @@ export class BotAuthService {
   private async sendMaxMessage(chatId: string, reply: BotAuthReply): Promise<void> {
     const token = String(process.env.MAX_BOT_ACCESS_TOKEN ?? '').trim();
     if (!token) {
+      reply.onDeliveryFailure?.();
       this.logger.warn('MAX bot auth reply skipped: MAX_BOT_ACCESS_TOKEN is empty');
       return;
     }
@@ -462,7 +518,12 @@ export class BotAuthService {
       .trim()
       .replace(/\/+$/, '');
     const body: Record<string, unknown> = { text: reply.text };
-    if (reply.requestContact) {
+    if (reply.returnUrl) {
+      body.attachments = [{
+        type: 'inline_keyboard',
+        payload: { buttons: [[{ type: 'link', text: 'Войти в ПадлХАБ', url: reply.returnUrl }]] },
+      }];
+    } else if (reply.requestContact) {
       body.attachments = [
         {
           type: 'inline_keyboard',
@@ -479,6 +540,7 @@ export class BotAuthService {
     try {
       const response = await fetch(base + '/messages?chat_id=' + encodeURIComponent(chatId), {
         method: 'POST',
+        redirect: 'error',
         headers: {
           Accept: 'application/json',
           'Content-Type': 'application/json',
@@ -487,8 +549,12 @@ export class BotAuthService {
         body: JSON.stringify(body),
         signal: controller.signal,
       });
-      if (!response.ok) this.logger.warn('MAX bot auth reply failed with HTTP ' + response.status);
+      if (!response.ok) {
+        reply.onDeliveryFailure?.();
+        this.logger.warn('MAX bot auth reply failed with HTTP ' + response.status);
+      }
     } catch {
+      reply.onDeliveryFailure?.();
       this.logger.warn('MAX bot auth reply failed');
     } finally {
       clearTimeout(timer);
@@ -506,7 +572,7 @@ export class BotAuthService {
       if (record(source.contact)) return true;
       for (const value of [source.text, source.content]) {
         const text = String(value ?? '').trim();
-        if (CODE_PATTERN.test(text) || this.readAuthStart(text).kind !== 'none') return true;
+        if (PRIVATE_REPLY.test(text) || CODE_PATTERN.test(text) || this.readAuthStart(text).kind !== 'none') return true;
       }
       if (!Array.isArray(source.attachments)) continue;
       for (const item of source.attachments) {
@@ -605,6 +671,7 @@ export class BotAuthService {
     // The authenticated webhook already binds this update to this bot; sender.user_id is checked above.
     const text = stringValue(body?.text) ?? stringValue(message.text);
     const attachments = Array.isArray(body?.attachments) ? body.attachments : [];
+    if (PRIVATE_REPLY.test(text ?? '')) return { handled: true };
     const start = this.readAuthStart(text);
     if (start.kind === 'valid' && start.attemptId) {
       const displayName = displayNameFromSender(sender);
@@ -664,8 +731,7 @@ export class BotAuthService {
         await this.sendMaxReplies(chatId, outcome.replies);
         return { handled: outcome.handled };
       }
-      this.markCompleted(pending);
-      await this.sendMaxReplies(chatId, [{ text: this.successText(result.completionCode) }]);
+      await this.sendMaxReplies(chatId, [this.successReply(pending, result)]);
       return { handled: true };
     }
     if (pending.stage === 'contact') {
