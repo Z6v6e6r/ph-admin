@@ -40,6 +40,8 @@ async function main() {
   }) as typeof fetch;
 
   try {
+    const returnToken = 'q'.repeat(43);
+    process.env.BOT_AUTH_LK2_WEB_ORIGIN = 'https://web.example.test';
     process.env.BOT_AUTH_ENABLED = 'true';
     process.env.BOT_AUTH_INTEGRATION_TOKEN = 'bot-auth-ingress-token-at-least-32-chars';
     process.env.BOT_AUTH_CUP_INTEGRATION_TOKEN = 'bot-auth-cup-token-at-least-32-chars';
@@ -49,6 +51,17 @@ async function main() {
     process.env.MAX_BOT_ACCESS_TOKEN = 'synthetic-max-bot-token';
 
     const service = new BotAuthService();
+    const warnings: string[] = [];
+    const configService = new BotAuthService();
+    Object.assign(configService, { logger: { error: (message: string) => warnings.push(message) } });
+    process.env.TELEGRAM_DELIVERY_MODE = 'direct';
+    for (const origin of ['', 'http://example.test', 'https://example.test/path', 'https://x@example.test']) {
+      process.env.BOT_AUTH_LK2_WEB_ORIGIN = origin;
+      configService.onModuleInit();
+    }
+    process.env.BOT_AUTH_LK2_WEB_ORIGIN = 'https://web.example.test';
+    configService.onModuleInit();
+    assert.equal(warnings.length, 4);
 
     assert.equal(service.isEnabled(), true);
     assert.throws(() => service.assertIngressToken('wrong'), /BOT_AUTH_INGRESS_FORBIDDEN/);
@@ -115,7 +128,7 @@ async function main() {
     // A shared contact belonging to the same Telegram user completes the bot step.
     nextResponse = (url) =>
       url.includes('/phone')
-        ? response(200, { state: 'APPROVED', completionCode: '654321' })
+        ? response(200, { state: 'APPROVED', completionCode: '654321', returnToken })
         : response(200, {});
     const contact = await service.handleTelegramContact({
       chatId: telegramChatId,
@@ -126,7 +139,9 @@ async function main() {
     });
     assert.equal(contact.handled, true);
     assert.match(contact.replies[0]?.text ?? '', /654321/);
-    assert.equal(contact.replies[0]?.removeKeyboard, true);
+    assert.equal(contact.replies[0]?.privateProof, true);
+    assert.equal(contact.replies[0]?.returnUrl, 'https://web.example.test/#bot-return=' + attemptId + '.' + returnToken);
+    assert.ok(!contact.replies[0]?.text.includes(returnToken));
     const phoneBody = JSON.parse(String(calls.at(-1)?.init?.body));
     assert.equal(phoneBody.phoneE164, testPhone);
     assert.equal(
@@ -243,7 +258,7 @@ async function main() {
 
     nextResponse = (url) =>
       url.includes('/phone')
-        ? response(200, { state: 'APPROVED', completionCode: '112233' })
+        ? response(200, { state: 'APPROVED', completionCode: '112233', returnToken })
         : response(200, { ok: true });
     const goodContact = {
       ...invalidContact,
@@ -264,9 +279,24 @@ async function main() {
         },
       },
     };
+    const okReply = nextResponse;
+    for (const fail of ['http', 'timeout']) {
+      nextResponse = (url, body) => {
+        if (!url.startsWith('https://max.example.test')) return okReply(url, body);
+        if (fail === 'timeout') throw new Error('test timeout');
+        return response(503, {});
+      };
+      assert.equal((await service.handleMaxUpdate(goodContact)).handled, true);
+    }
+    nextResponse = okReply;
     const okContact = await service.handleMaxUpdate(goodContact);
     assert.equal(okContact.handled, true);
     assert.match(JSON.parse(String(calls.at(-1)?.init?.body)).text, /112233/);
+    const button = JSON.parse(String(calls.at(-1)?.init?.body)).attachments[0].payload.buttons[0][0];
+    assert.deepEqual(button, {
+      type: 'link', text: 'Войти в ПадлХАБ',
+      url: 'https://web.example.test/#bot-return=' + nextAttemptId + '.' + returnToken,
+    });
     const contactCall = calls.find((call) => call.url.includes('/phone'));
     assert.equal(JSON.parse(String(contactCall?.init?.body)).phoneE164, testPhone);
 
@@ -279,6 +309,19 @@ async function main() {
       ...goodContact,
       message: { ...goodContact.message, body: { text } },
     });
+    for (const text of [button.url, 'Код входа 112233']) {
+      assert.equal((await service.handleMaxUpdate(maxText(text))).handled, true);
+      assert.equal((await service.handleTelegramText({chatId:'other',userId:'other',text})).handled, true);
+    }
+    const restarted = new BotAuthService();
+    const misplaced = await restarted.handleTelegramText({
+      chatId: telegramChatId, userId: telegramUserId, text: ' 654321 ',
+    });
+    assert.equal(misplaced.handled, true);
+    assert.ok(!JSON.stringify(misplaced).includes('654321'));
+    assert.equal((await restarted.handleMaxUpdate(maxText(' 112233 '))).handled, true);
+    assert.ok(!String(calls.at(-1)?.init?.body).includes('112233'));
+    assert.equal((await restarted.handleMaxUpdate(maxText('Бронь 112233'))).handled, false);
     const chatReply = maxText('Можно уточнить время тренировки?');
     const lateCode = maxText(' 123456 ');
     const beforeChat = calls.length;
@@ -385,6 +428,15 @@ async function main() {
     assert.equal(invalidLink.handled, true);
     assert.match(invalidLink.replies[0]?.text ?? '', /недействительна/);
     assert.equal(calls.length, 1);
+
+    process.env.BOT_AUTH_LK2_WEB_ORIGIN = 'http://untrusted.example.test';
+    nextResponse = () => response(200, { state: 'APPROVED', completionCode: '456789', returnToken });
+    const fallback = await service.handleTelegramContact({
+      chatId: '777', userId: '777', contactUserId: '777', phoneNumber: testPhone,
+    });
+    assert.equal(fallback.replies[0]?.returnUrl, undefined);
+    assert.match(fallback.replies[0]?.text ?? '', /456789/);
+    assert.ok(!JSON.stringify(fallback).includes(returnToken));
 
     calls.length = 0;
     nextResponse = (url) =>
