@@ -6,6 +6,9 @@ through a merge commit. Squashing or rebasing the initial convergence loses the
 required ancestry. Changes to the LK FPR digest, studio coverage or required
 runtime files need joint LK / CUP review.
 
+For every promotion and rollback follow the [rating reader checks](../level-reader/README.md).
+Keep the selector and its static drop-in intact across runtime switches.
+
 ## Before an authorized switch
 
 1. Check the exact published main SHA and tree against GitHub and the clean Linux
