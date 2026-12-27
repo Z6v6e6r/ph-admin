@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   Logger,
   NotFoundException,
   Param,
@@ -603,12 +604,13 @@ export class MessengerController {
   sendMessage(
     @Param('threadId') threadId: string,
     @Body() dto: CreateMessageDto,
-    @CurrentUser() user?: RequestUser
+    @CurrentUser() user?: RequestUser,
+    @Headers('idempotency-key') commandKey?: string
   ): Promise<ChatMessage> {
     if (!user) {
       throw new UnauthorizedException('User context is missing');
     }
-    return this.sendCompatibleMessage(threadId, dto, user);
+    return this.sendCompatibleMessage(threadId, dto, user, commandKey);
   }
 
   @Post('dialogs/:dialogId/messages')
@@ -616,12 +618,13 @@ export class MessengerController {
   sendDialogMessage(
     @Param('dialogId') dialogId: string,
     @Body() dto: CreateMessageDto,
-    @CurrentUser() user?: RequestUser
+    @CurrentUser() user?: RequestUser,
+    @Headers('idempotency-key') commandKey?: string
   ): Promise<ChatMessage> {
     if (!user) {
       throw new UnauthorizedException('User context is missing');
     }
-    return this.sendCompatibleMessage(dialogId, dto, user);
+    return this.sendCompatibleMessage(dialogId, dto, user, commandKey);
   }
 
   @Patch('threads/:threadId/resolution')
@@ -759,7 +762,8 @@ export class MessengerController {
   private async sendCompatibleMessage(
     threadId: string,
     dto: CreateMessageDto,
-    user: RequestUser
+    user: RequestUser,
+    commandKey?: string
   ): Promise<ChatMessage> {
     try {
       return await this.messengerService.sendMessageWithMedia(threadId, dto, user);
@@ -774,7 +778,8 @@ export class MessengerController {
           attachments: dto.attachments,
           quickReplyRuleId: dto.quickReplyRuleId
         },
-        user
+        user,
+        commandKey
       );
       return this.mapSupportMessageToLegacy(result.message);
     }

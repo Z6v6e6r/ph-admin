@@ -541,6 +541,80 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy 
     return { timeoutMS };
   }
 
+  // Check before media preparation. The transaction still checks the receipt after the upload.
+  async stationMediaReceipt(id: string, dialogId: string, command: string): Promise<SupportMessage | null> {
+    this.historyBackends();
+    const target = this.resolveTargetBackendForConnector(SupportConnectorRoute.LK_WEB_MESSENGER);
+    if (!target?.client) throw new ServiceUnavailableException();
+    const prior = await this.collection<SupportMessage>(target, 'messages')
+      .findOne({ id }, { projection: { _id: 0 }, timeoutMS: 3000 });
+    if (prior && (prior.dialogId !== dialogId || prior.meta?.stationCommand !== command)) {
+      throw new ConflictException({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    }
+    return prior;
+  }
+
+  // The message id is the command receipt. A retry sees either all three documents or none.
+  async acceptStationMessage(
+    client: SupportClientProfile, message: SupportMessage,
+    project: (stored: SupportDialog | null) => SupportDialog,
+    responseMetric?: () => SupportResponseMetric | null
+  ): Promise<{ dialog: SupportDialog; message: SupportMessage; replayed: boolean }> {
+    this.historyBackends();
+    const target = this.resolveTargetBackendForConnector(message.connector);
+    if (!target?.client) throw new ServiceUnavailableException();
+    const session = target.client.startSession();
+    try {
+      return await session.withTransaction(async () => {
+        const dialogs = this.collection<SupportDialog>(target, 'dialogs');
+        const messages = this.collection<SupportMessage>(target, 'messages');
+        const options = { session, projection: { _id: 0 } };
+        const prior = await messages.findOne({ id: message.id }, options);
+        const stored = await dialogs.findOne({ id: message.dialogId }, options);
+        if (prior) {
+          if (prior.dialogId !== message.dialogId || prior.clientId !== client.id ||
+              prior.meta?.stationCommand !== message.meta?.stationCommand) {
+            throw new ConflictException({ code: 'IDEMPOTENCY_KEY_REUSED' });
+          }
+          if (!stored || stored.clientId !== client.id) throw new ServiceUnavailableException();
+          return { dialog: stored, message: prior, replayed: true };
+        }
+        const dialog = project(stored);
+        await this.collection<SupportClientProfile>(target, 'clients').updateOne(
+          { id: client.id }, { $setOnInsert: client }, { session, upsert: true });
+        await messages.insertOne({ ...message }, { session });
+        await dialogs.updateOne({ id: dialog.id }, { $set: dialog }, { session, upsert: true });
+        const metric = responseMetric?.();
+        if (metric) await this.collection<SupportResponseMetric>(target, 'responseMetrics').insertOne({ ...metric }, { session });
+        return { dialog, message, replayed: false };
+      }, { timeoutMS: 4000, writeConcern: { w: 'majority' } });
+    } catch (error) {
+      if (error instanceof ConflictException) throw error;
+      throw new ServiceUnavailableException({ code: 'STATION_MESSAGE_UNCONFIRMED' });
+    } finally {
+      await session.endSession();
+    }
+  }
+
+  async listStationDialogs(prefix: string): Promise<SupportDialog[]> {
+    const deadline = performance.now() + 5000;
+    const rows = new Map<string, SupportDialog>();
+    for (const backend of this.historyBackends()) {
+      const dialogs = await this.collection<SupportDialog>(backend, 'dialogs').find(
+        { id: { $regex: '^' + prefix } },
+        { projection: { _id: 0 }, limit: 201, ...this.historyReadOptions(deadline) }
+      ).toArray();
+      for (const dialog of dialogs) {
+        const previous = rows.get(dialog.id);
+        if (previous && supportDialogHistoryBinding(previous) !== supportDialogHistoryBinding(dialog)) {
+          throw new ServiceUnavailableException({ code: 'SUPPORT_HISTORY_CONTEXT_CHANGED' });
+        }
+        if (!previous || dialog.updatedAt > previous.updatedAt) rows.set(dialog.id, dialog);
+      }
+    }
+    return [...rows.values()];
+  }
+
   /** Exact-ID read only: never hydrate, reconcile clients or consult the outbox. */
   async loadHistoryDialog(dialogId: string, deadline = performance.now() + 5000): Promise<SupportDialog | null> {
     try {

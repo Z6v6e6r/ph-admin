@@ -8520,6 +8520,43 @@
     var stationHeader = cfg.stationIds.join(',');
     var connectorHeader = cfg.connectorRoutes.join(',');
 
+    // Retain only a digest and the command id until the staff reply is acknowledged.
+    var pendingStationReplies = new Map();
+    var stationStorage = 'phab:pending-station-replies:v1';
+    try {
+      var pendingRows = JSON.parse(window.sessionStorage.getItem(stationStorage) || '[]');
+      pendingRows.slice(-50).forEach(function (row) {
+        if (row && typeof row.digest === 'string' && /^[a-zA-Z0-9_-]{16,128}$/.test(row.key) &&
+            row.expires > Date.now()) pendingStationReplies.set(row.digest, row);
+      });
+    } catch (_) { /* storage disabled */ }
+    function savePendingStationReplies() {
+      while (pendingStationReplies.size > 50) pendingStationReplies.delete(pendingStationReplies.keys().next().value);
+      try {
+        if (pendingStationReplies.size) window.sessionStorage.setItem(stationStorage, JSON.stringify(Array.from(pendingStationReplies.values())));
+        else window.sessionStorage.removeItem(stationStorage);
+      } catch (_) { /* retain in memory */ }
+    }
+    async function sendSupportReply(id, path, payload) {
+      if (!String(id).startsWith('lk2-')) return request(path, 'POST', payload);
+      var pictures = (payload.attachments || []).map(function (a) { return [a.type, a.url, a.name, a.mimeType, a.size]; });
+      var bytes = new TextEncoder().encode(JSON.stringify([cfg.userId, id, payload.text, payload.quickReplyRuleId, pictures]));
+      var hash = await window.crypto.subtle.digest('SHA-256', bytes);
+      var digest = Array.from(new Uint8Array(hash)).join('-');
+      var row = pendingStationReplies.get(digest);
+      if (!row || row.expires <= Date.now()) {
+        row = { digest: digest, key: window.crypto.randomUUID(), expires: Date.now() + 86400000 };
+        pendingStationReplies.set(digest, row);
+        savePendingStationReplies();
+      }
+      var result = await request(path, 'POST', payload, { headers: { 'Idempotency-Key': row.key } });
+      if (pendingStationReplies.get(digest) === row) {
+        pendingStationReplies.delete(digest);
+        savePendingStationReplies();
+      }
+      return result;
+    }
+
     function buildHeaders(extraHeaders) {
       var headers = Object.assign(
         {
@@ -8772,9 +8809,9 @@
         if (String(quickReplyRuleId || '').trim()) {
           payload.quickReplyRuleId = String(quickReplyRuleId).trim();
         }
-        return request(
+        return sendSupportReply(
+          dialogId,
           '/support/dialogs/' + encodeURIComponent(dialogId) + '/reply',
-          'POST',
           payload
         );
       },
@@ -8787,9 +8824,9 @@
         if (String(quickReplyRuleId || '').trim()) {
           payload.quickReplyRuleId = String(quickReplyRuleId).trim();
         }
-        return request(
+        return sendSupportReply(
+          threadId,
           '/messenger/dialogs/' + encodeURIComponent(threadId) + '/messages',
-          'POST',
           payload
         );
       },
