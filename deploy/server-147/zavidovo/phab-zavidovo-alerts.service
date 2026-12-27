@@ -1,0 +1,33 @@
+[Unit]
+Description=Zavidovo Viva and Lunda Telegram alerts
+After=network-online.target phab-api-cup206.service
+StartLimitIntervalSec=180
+StartLimitBurst=6
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=100
+TimeoutStartSec=90
+Restart=on-failure
+RestartSec=40
+DynamicUser=yes
+User=phabalerts
+StateDirectory=phab-zavidovo-alerts
+StateDirectoryMode=0700
+ExecStart=!/usr/bin/python3 -I -B /opt/phab-zavidovo-alerts/alert_runner.py
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+LimitCORE=0
+UMask=0077
+[Install]
+WantedBy=multi-user.target
