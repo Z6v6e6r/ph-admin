@@ -194,6 +194,12 @@ for (const name of ['renew-commercial.py', 'audit.cjs', 'stage.py', 'phab-reside
   fs.copyFileSync(path.join(source, 'deploy/server-147/residency', name), path.join(handoff, name));
 }
 run('python3', ['-B', 'test/residency-handoff.test.py', runtime, output]);
+const reader = path.join(output, 'level-reader');
+fs.mkdirSync(reader);
+for (const name of ['select-release.py', 'zz-cup-level-reader.conf']) {
+  fs.copyFileSync(path.join(source, 'deploy/server-147/level-reader', name), path.join(reader, name));
+}
+run('python3', ['-IB', 'test/cup-level-reader.test.py', runtime, output]);
 const checksums = inventory(output).map(row => `${row.sha256}  ${row.path}`).join('\n') + '\n';
 fs.writeFileSync(path.join(output, 'SHA256SUMS'), checksums);
 assert.equal(git('status', '--porcelain'), '', 'Build altered tracked source');
