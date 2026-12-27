@@ -1,3 +1,4 @@
+import { providerId } from './message-change';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { Collection, MongoOperationTimeoutError } from 'mongodb';
@@ -6,7 +7,7 @@ import { performance } from 'node:perf_hooks';
 import { MaxFailure, MAX_DELIVERY_ATTEMPTS, MAX_LOCAL_DEFERRALS, maxFailure, maxRetryDelay } from './max-outbox-policy';
 import { SupportConnectorRoute, SupportOutboxCommand, SupportOutboxStatus } from './support.types';
 
-export interface MaxReceipt { leaseToken?: unknown; failure?: unknown; retryAfterSeconds?: unknown }
+export interface MaxReceipt { providerMessageId?: unknown; legacyLeaseId?: unknown; leaseToken?: unknown; failure?: unknown; retryAfterSeconds?: unknown }
 export const MAX_OUTBOX_TIMEOUT_MS = 5000;
 export function isMaxConnector(connector: SupportConnectorRoute): boolean {
   return connector === SupportConnectorRoute.MAX_BOT || connector === SupportConnectorRoute.MAX_ACADEMY_BOT;
@@ -23,7 +24,7 @@ const excluded = (row: SupportOutboxCommand) => Object.prototype.hasOwnProperty.
   || Object.prototype.hasOwnProperty.call(row.meta ?? {}, 'legacyMaxArchive');
 const identity = (row: SupportOutboxCommand) => {
   const mutable = new Set(['_id', 'status', 'attempts', 'leasedUntil', 'leaseToken', 'updatedAt', 'nextAttemptAt',
-    'lastReceipt', 'terminalReason', 'lastError', 'lastProviderFailure', 'localDeferrals', 'lastLocalDeferral']);
+    'providerMessageId', 'lastReceipt', 'terminalReason', 'lastError', 'lastProviderFailure', 'localDeferrals', 'lastLocalDeferral']);
   return JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(row).filter(([key]) => !mutable.has(key)))));
 };
 
@@ -45,7 +46,7 @@ export class MaxOutboxStore {
   async enqueue(command: SupportOutboxCommand): Promise<SupportOutboxCommand> {
     if (!isMaxConnector(command.connector) || !command.id || command.status !== SupportOutboxStatus.PENDING
       || command.attempts !== 0 || excluded(command)
-      || ['leaseToken', 'leasedUntil', 'lastReceipt', 'terminalReason'].some(key => key in command)
+      || ['leaseToken', 'leasedUntil', 'lastReceipt', 'terminalReason', 'providerMessageId'].some(key => key in command)
       || (command.meta?.maxOutboxProtocol !== undefined && command.meta.maxOutboxProtocol !== MAX_RECEIPT_PROTOCOL)) {
       throw new ConflictException({ code: 'MAX_OUTBOX_ENQUEUE_CONFLICT' });
     }
@@ -128,6 +129,9 @@ export class MaxOutboxStore {
     }
     const command = await this.collection.findOne({ id, ...maxOutboxEligible() }, { readConcern: { level: 'majority' }, readPreference: 'primary', timeoutMS: remaining() });
     if (!command || !isMaxConnector(command.connector) || excluded(command) || command.meta?.maxOutboxProtocol !== MAX_RECEIPT_PROTOCOL) throw new ConflictException({ code: 'OUTBOX_LEASE_STALE' });
+    const mid = providerId(body.providerMessageId);
+    if (mid && (kind !== 'ack' || !command.supportMessageId ||
+        ((command.providerMessageId || command.lastReceipt) && command.providerMessageId !== mid))) throw new ConflictException('MESSAGE_BINDING_CONFLICT');
     // Majority readback prevents a duplicate reporting success from an applied but uncommitted receipt.
     // A repeated receipt is safe only until the next claim, which clears lastReceipt.
     if (command.lastReceipt?.token === token && command.lastReceipt.kind === kind) return command;
@@ -137,6 +141,7 @@ export class MaxOutboxStore {
     const retry = (localDeferred && (command.localDeferrals ?? 0) < MAX_LOCAL_DEFERRALS) || (failure?.category === 'RATE_LIMITED' && command.attempts < this.maxAttempts);
     const set: Record<string, unknown> = { updatedAt: at, lastReceipt: { token, kind },
       status: kind === 'ack' ? SupportOutboxStatus.SENT : retry ? SupportOutboxStatus.PENDING : SupportOutboxStatus.FAILED };
+    if (mid) set.providerMessageId = mid;
     const unset: Record<string, ''> = { leaseToken: '', leasedUntil: '', nextAttemptAt: '', terminalReason: '' };
     if (failure) {
       if (localDeferred) {
@@ -161,7 +166,7 @@ export class MaxOutboxStore {
     if (updated) return updated; // Mongo acknowledgement precedes API success.
     const concurrent = await this.collection.findOne({ id, ...maxOutboxEligible() }, { readConcern: { level: 'majority' }, readPreference: 'primary', timeoutMS: remaining() });
     if (concurrent && !excluded(concurrent) && concurrent.meta?.maxOutboxProtocol === MAX_RECEIPT_PROTOCOL
-      && concurrent.lastReceipt?.token === token && concurrent.lastReceipt.kind === kind) return concurrent;
+      && concurrent.lastReceipt?.token === token && concurrent.lastReceipt.kind === kind && (!mid || mid === concurrent.providerMessageId)) return concurrent;
     throw new ConflictException({ code: 'OUTBOX_LEASE_STALE' });
   }
 }

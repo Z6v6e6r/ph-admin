@@ -16,6 +16,20 @@ async function main() {
   try {
     process.env.SUPPORT_INTEGRATION_TOKEN = 'synthetic-ingress';
     process.env.SUPPORT_MAX_OUTBOX_INTEGRATION_TOKEN = 'synthetic-queue';
+    const lkId = 'lk-synthetic';
+    for (const method of ['ackOutbox', 'failOutbox'] as const) {
+      assert.throws(() => controller[method]('synthetic-queue', lkId, { leaseToken: 'max-only' }),
+        (e: any) => e.getStatus() === 409 && e.message === 'WEB_OUTBOX_RECEIPT_INVALID');
+      forbidden(() => controller[method]('wrong', lkId, {}));
+    }
+    await assert.rejects(controller.pullOutbox('synthetic-queue', Route.LK_WEB_MESSENGER), (e: any) => e.getStatus() === 403);
+    delete process.env.SUPPORT_INTEGRATION_TOKEN;
+    const unconfigured = (e: any) => e.getStatus() === 503 && e.getResponse().code === 'WEB_OUTBOX_INTEGRATION_UNCONFIGURED';
+    await assert.rejects(controller.pullOutbox(undefined, Route.LK_ACADEMY_WEB_MESSENGER), unconfigured);
+    assert.throws(() => controller.ackOutbox(undefined, lkId), unconfigured);
+    assert.throws(() => controller.failOutbox(undefined, lkId), unconfigured);
+    assert.deepEqual(calls, []);
+    process.env.SUPPORT_INTEGRATION_TOKEN = 'synthetic-ingress';
     assert.deepEqual(controller.getMaxOutboxHealth('synthetic-queue', Route.MAX_BOT), { pending: 0 });
     forbidden(() => controller.getMaxOutboxHealth('synthetic-ingress', Route.MAX_BOT));
     await controller.pullOutbox('synthetic-queue', Route.MAX_BOT, 1, 120, 'max-lease-v1');

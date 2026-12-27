@@ -176,6 +176,13 @@ export interface SupportDialog {
 }
 
 export interface SupportMessage {
+  revision?: number;
+  editedAt?: string;
+  deletedAt?: string;
+  changeState?: 'PENDING' | 'UNKNOWN';
+  deliveryConfirmed?: boolean;
+  canEdit?: boolean;
+  canDelete?: boolean;
   id: string;
   dialogId: string;
   clientId: string;
@@ -412,6 +419,9 @@ export interface SupportDialogsExportResult {
 }
 
 export interface SupportOutboxCommand {
+  messageRevision?: number;
+  supportMessageId?: string;
+  providerMessageId?: string;
   id: string;
   dialogId: string;
   clientId: string;

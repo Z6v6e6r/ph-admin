@@ -56,6 +56,12 @@ export interface ChatThread {
 }
 
 export interface ChatMessage {
+  revision?: number;
+  editedAt?: string;
+  deletedAt?: string;
+  changeState?: 'PENDING' | 'UNKNOWN';
+  canEdit?: boolean;
+  canDelete?: boolean;
   id: string;
   threadId: string;
   senderId: string;

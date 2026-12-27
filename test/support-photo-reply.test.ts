@@ -19,7 +19,7 @@ const context = () => ({ client: { id: 'synthetic-client', authStatus: Auth.VERI
 function fixture(media: SupportMediaService, onLoad = () => context()) {
   const writes: string[] = [];
   const persistence: any = { isEnabled: () => true, loadReplyContext: async () => onLoad(),
-    persistMessage: () => writes.push('message'), persistServiceMessage: () => writes.push('service-message'), persistDialog: () => writes.push('dialog'),
+    insertReply: async () => writes.push('message'), persistMessage: () => writes.push('message'), persistServiceMessage: () => writes.push('service-message'), persistDialog: () => writes.push('dialog'),
     persistOutboxCommand: (command: any) => { writes.push('outbox'); return command; }, persistResponseMetric: () => writes.push('metric') };
   const service = new SupportService(persistence, { resolveRoute: (x: any) => x } as any,
     { registerUsage() {}, findMatchingRules: () => [] } as any, media);

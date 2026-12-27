@@ -17,14 +17,14 @@ const conflict = () => new ConflictException({ code: 'LEGACY_MAX_CUSTODY_CONFLIC
 const options = { timeoutMS: MAX_OUTBOX_TIMEOUT_MS, readPreference: 'primary' as const,
   readConcern: { level: 'majority' as const } };
 const write = { timeoutMS: MAX_OUTBOX_TIMEOUT_MS, writeConcern: { w: 'majority' as const, j: true } };
-const mutable = new Set(['_id', 'status', 'attempts', 'leasedUntil', 'lastError', 'updatedAt', 'clientId', 'dialogId']);
+const mutable = new Set(['_id', 'status', 'attempts', 'leasedUntil', 'lastError', 'providerMessageId', 'updatedAt', 'clientId', 'dialogId']);
 const immutable = (row: SupportOutboxCommand) => JSON.parse(JSON.stringify(
   Object.fromEntries(Object.entries(row).filter(([key]) => !mutable.has(key)))));
 const command = (row: Document): SupportOutboxCommand => {
   const { _id, ...value } = row;
   return value as unknown as SupportOutboxCommand;
 };
-const transitionKeys = ['status', 'attempts', 'leasedUntil', 'lastError'] as const;
+const transitionKeys = ['status', 'attempts', 'leasedUntil', 'lastError', 'providerMessageId'] as const;
 const sameTransition = (a: SupportOutboxCommand, b: SupportOutboxCommand) =>
   isDeepStrictEqual(immutable(a), immutable(b)) && transitionKeys.every(key => isDeepStrictEqual(a[key], b[key]));
 const withoutHeld = (row: SupportOutboxCommand): SupportOutboxCommand => {
@@ -50,7 +50,7 @@ export class LegacyMaxCustodyStore {
       || next.attempts < 0 || ['leaseToken', 'lastReceipt', 'terminalReason'].some(key => key in next)) throw conflict();
     const copy: SupportOutboxCommand = JSON.parse(JSON.stringify(next));
     if (operation === 'enqueue') {
-      if (copy.status !== Status.PENDING || copy.attempts !== 0 || legacyMaxHeld(copy)) throw conflict();
+      if (copy.providerMessageId !== undefined || copy.status !== Status.PENDING || copy.attempts !== 0 || legacyMaxHeld(copy)) throw conflict();
       try { await this.collection.updateOne({ id: copy.id }, { $setOnInsert: copy }, { ...write, upsert: true }); }
       catch { /* The exact majority readback below is the only acceptance receipt. */ }
       const row = await this.read(copy.id, copy.connector).catch(() => null);
@@ -58,6 +58,9 @@ export class LegacyMaxCustodyStore {
       return command(row);
     }
     if (!previous || previous.id !== copy.id || previous.connector !== copy.connector) throw conflict();
+    if (previous.providerMessageId !== copy.providerMessageId &&
+        (operation !== 'ack' || previous.status !== Status.LEASED || !previous.supportMessageId ||
+         previous.providerMessageId !== undefined || !(Date.parse(previous.leasedUntil ?? '') > Date.now()))) throw conflict();
     if (!((operation === 'lease' && previous.status === Status.PENDING && copy.status === Status.LEASED
       && copy.attempts === previous.attempts + 1 && typeof copy.leasedUntil === 'string' && Date.parse(copy.leasedUntil) > Date.now()
       && typeof copy.meta?.legacyMaxLeaseId === 'string' && /^[a-f0-9-]{36}$/.test(copy.meta.legacyMaxLeaseId)

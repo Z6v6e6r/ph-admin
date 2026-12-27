@@ -10,6 +10,8 @@ export const MEDIA_RECOVERY_TS = Object.freeze([
   ...['support-media-auth', 'support-media.controller', 'support-media-download', 'support-media.interceptor',
     'support-media.service', 'support-media-store'].map(n => `src/support/${n}.ts`),
   'src/support/dto/confirm-max-station-contact.dto.ts',
+  'src/support/message-change.ts', 'src/support/message-change-store.ts', 'src/support/web-outbox-store.ts',
+  'src/support/support.types.ts', 'src/messenger/messenger.types.ts',
   'src/support/support.controller.ts', 'src/support/support.module.ts',
   'src/messenger/messenger.controller.ts', 'src/messenger/messenger.service.ts',
   'src/common/messages/message-attachment.types.ts',
@@ -68,6 +70,8 @@ export const MEDIA_CUSTOMER_TEAM_CANDIDATE_SDK_SHA256 = '87dc3706ac4292b5d5523fa
 export const MEDIA_CUSTOMER_JOURNEY_CANDIDATE_SDK_SHA256 = 'e044553481dbe408bfdf0d59efe43b6b3f777939cdb0320279d283a0b89ca989';
 export const MEDIA_CUSTOMER_OVERVIEW_CANDIDATE_SDK_SHA256 = '7f7c1d48100ee6d565beb5c15f55d6fea070d541a8484a3e32cff6a587840f34';
 export const MEDIA_CUSTOMER_CONSOLE_CANDIDATE_SDK_SHA256 = 'd02e19caffa677ee8a616fd8929817fd188dc2d439fcc8172366bc971abe7493';
+// Staff message actions are absent from the pinned recovery panel.
+export const MEDIA_MESSAGE_ACTIONS_SDK_SHA256 = '6a228fab7c2f96a80b0c5a50be948a7d607fecbf3908723184915743b1f22570';
 const digest = body => createHash('sha256').update(body).digest('hex');
 
 export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recoverySha256) {
@@ -75,6 +79,7 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
     assert.equal(recoverySha256, MEDIA_RECOVERY_SDK_SHA256, 'Media recovery SDK drift');
     assert.ok([
       MEDIA_RECOVERY_SDK_SHA256,
+      MEDIA_MESSAGE_ACTIONS_SDK_SHA256,
       MEDIA_FPR_CANDIDATE_SDK_SHA256,
       MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256,
       MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256,
@@ -153,7 +158,7 @@ export function verifyMediaRecoveryCompilation(beforeRows, after) {
   const allowed = new Set([...modules.flatMap(m => ['js', 'd.ts', 'js.map'].map(ext => `${m}.${ext}`)), ...sdk]);
   assert.ok(changed.every(r => allowed.has(r.path)), 'Media recovery compiled closure expanded');
   const executable = changed.filter(r => r.path.endsWith('.js'));
-  const required = [...modules.filter(m => m !== 'common/messages/message-attachment.types').map(m => m + '.js'), ...sdk].sort();
+  const required = [...modules.filter(m => !['common/messages/message-attachment.types', 'support/support.types', 'messenger/messenger.types'].includes(m)).map(m => m + '.js'), ...sdk].sort();
   assert.deepEqual(executable.map(r => r.path).sort(), required, 'Media recovery reader/custody closure incomplete');
   return executable;
 }
