@@ -48,9 +48,11 @@ fingerprints in the restricted operating record.
 
 ## Monitoring
 
+See [scan recovery and commercial admission](residency-scan-recovery.md) for stalled reads, uncertain writes, STOP and reconciliation.
+
 `SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE` defaults to off. Set `monitor` for a read-only rehearsal and `activate` only after the separate production approval. Set `SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXPECTED_STUDIOS` to the attested count and `SUBSCRIPTIONS_RESIDENCY_PUBLIC_ALERT_GRACE_MINUTES` to the agreed operational SLA. The initial scan runs at startup. Monitor mode waits two minutes between runs.
 
-Activation yields after roughly 90 seconds of work, resumes after five seconds and checks for newly paid transactions before continuing the queue. The single worker can insert up to 16 new orders across a scan. Additional orders wait for the next scan. A change in the holder of a transaction aborts the scan. A list omission, overflow or failed read invalidates completeness. A slice with new errors waits two minutes before retrying. Healthy completed cycles wait 30 seconds. On the next full list only previously verified active transactions move to the back. A restart loses this in-memory ordering hint. All purchases go through the same provider checks and reconciliation.
+Activation yields after roughly 90 seconds of work, resumes after five seconds and checks for newly paid transactions before continuing the queue. The single worker can insert up to 16 new orders across a scan. Additional orders wait for the next scan. A change in the holder of a transaction aborts the scan. A list omission, overflow or failed read invalidates completeness. In activation mode an incomplete slice with new errors waits 30 seconds before retrying. Healthy completed cycles wait 30 seconds. On the next full list only previously verified active transactions move to the back. A restart loses this in-memory ordering hint. All purchases go through the same provider checks and reconciliation.
 
 Measure discovery latency, list traffic across all studios, provider rate limits, full scan intervals, and activation time on an authorized deployment. More frequent lists add provider reads. A healthy partial scan is never proof of a reconciled cohort.
 
