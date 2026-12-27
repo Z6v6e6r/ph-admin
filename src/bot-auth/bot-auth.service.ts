@@ -45,6 +45,7 @@ const AUTH_START_PATTERN = /^\/start(?:@[A-Za-z0-9_]+)?$/;
 const CODE_PATTERN = /^\d{6}$/;
 // A pasted return link or forwarded login message must not become a support ticket.
 const PRIVATE_REPLY = /#bot-return=|Код входа\s+\d{6}\b/iu;
+const MISPLACED_CODE = 'Код входа вводите только в личном кабинете. Если это номер для поддержки, добавьте к нему пояснение.';
 const PROMPT_CODE = 'Введите 6-значный код из окна входа в ЛК.';
 const PROMPT_CONTACT =
   'Код принят. Нажмите «Поделиться номером», чтобы подтвердить телефон и завершить вход.';
@@ -411,7 +412,11 @@ export class BotAuthService {
     }
     if (start.kind === 'invalid') return { handled: true, replies: [{ text: INVALID_LINK }] };
     const pending = this.pendingFor('TELEGRAM', chatId);
-    if (!pending) return { handled: false, replies: [] };
+    if (!pending) {
+      return CODE_PATTERN.test(input.text.trim())
+        ? { handled: true, replies: [{ text: MISPLACED_CODE }] }
+        : { handled: false, replies: [] };
+    }
     if (this.expiredPending(pending)) {
       this.markCompleted(pending);
       return { handled: true, replies: [{ text: PENDING_EXPIRED }] };
@@ -700,7 +705,11 @@ export class BotAuthService {
       return { handled: true };
     }
     const pending = this.pendingFor('MAX', chatId);
-    if (!pending) return { handled: false };
+    if (!pending) {
+      if (!CODE_PATTERN.test((text ?? '').trim())) return { handled: false };
+      await this.sendMaxReplies(chatId, [{ text: MISPLACED_CODE }]);
+      return { handled: true };
+    }
     if (pending.userId !== userId) return { handled: true };
     const expired = this.expiredPending(pending);
     if (expired || pending.stage === 'completed') {

@@ -313,6 +313,15 @@ async function main() {
       assert.equal((await service.handleMaxUpdate(maxText(text))).handled, true);
       assert.equal((await service.handleTelegramText({chatId:'other',userId:'other',text})).handled, true);
     }
+    const restarted = new BotAuthService();
+    const misplaced = await restarted.handleTelegramText({
+      chatId: telegramChatId, userId: telegramUserId, text: ' 654321 ',
+    });
+    assert.equal(misplaced.handled, true);
+    assert.ok(!JSON.stringify(misplaced).includes('654321'));
+    assert.equal((await restarted.handleMaxUpdate(maxText(' 112233 '))).handled, true);
+    assert.ok(!String(calls.at(-1)?.init?.body).includes('112233'));
+    assert.equal((await restarted.handleMaxUpdate(maxText('Бронь 112233'))).handled, false);
     const chatReply = maxText('Можно уточнить время тренировки?');
     const lateCode = maxText(' 123456 ');
     const beforeChat = calls.length;
