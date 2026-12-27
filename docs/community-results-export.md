@@ -72,3 +72,23 @@ Browser rehearsal covers all four periods, a real Figma PNG, loading/error/empty
 `PHAB_TEST_SCRATCH=/absolute/owned/scratch node test/community-results-templates.browser.mjs` additionally produces four real 1080×1350 PNGs and an overview, checks canonical pagination at 1/2/3/10/11/23/50 rows and first-place highlighting, removes sample/unsupported metadata, verifies literal/injection-like player text, numeric fit, all supplied fonts/logos, and absence of external requests. Chromium is exercised; other browser engines are not certified by this rehearsal.
 
 Stop signal: source/version mismatch, partial generation, permission denial or missing canonical data. Stop method: refuse export and keep download disabled; retry after the existing rating worker publishes a complete generation. No recalculation, index creation, migration, backfill, Node-RED import, database repair or deployment is part of this feature. Reverting this focused source change removes the feature without data rollback. Merge/deploy require separate authority.
+
+## Месячный зачёт с 1 января 2027 года
+
+Для текущего месяца по Москве и ID из JSON-массива `COMMUNITY_POINTS_IDS` экспорт читает
+тот же снимок, что и ЛК1. Ключ в `community_rating_snapshots` включает communityId,
+period = month:YYYY-MM, tab = overall и calculationVersion = community-rating-v2.0.0.
+Список должен совпадать у ЦУП, расчётчика и Node-RED. Без настройки действует v1.
+Недельный, произвольный и общий периоды сохраняют прежнюю формулу.
+
+Места и победы берутся из снимка. В официальный итог Лиги входят все завершённые
+турниры сообщества независимо от направления Viva. В многодивизионной Лиге запрос
+с details=templates-v1 сначала возвращает список зачётов и пустые строки.
+Пользователь выбирает зачёт параметром division, отдельно от оформления PNG.
+Проверка прав выполняется и до чтения, и на повторно загруженном сообществе.
+Снимок старше 45 минут, запись другой версии или отсутствие готовой таблицы
+блокируют экспорт. Заранее созданная пустая таблица годна первые 45 минут месяца.
+
+До включения сравнить места, баллы, число турниров и побед с ЛК1 для одного и того же
+снимка, проверить доступ по станции и выгрузку PNG. При откате синхронно вернуть
+прежнюю конфигурацию ЦУП, ЛК1 и Node-RED, остановить новый таймер и сохранить снимки.

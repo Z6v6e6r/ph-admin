@@ -83,3 +83,29 @@ const identifierFacts=[{...visit('private-id',0,'2026-10-14T12:00:00Z'),playerId
 const identifierSnapshot=buildCommunityRatingSnapshot({communityId:'synthetic-community',members:identifierMembers,facts:identifierFacts,period:'all',nowTs:now});
 const identifierExport=buildCommunityResultsExport('synthetic-community',{snapshot:identifierSnapshot,facts:identifierFacts},resolveCommunityResultsWindow({period:'all'},now));
 assert.doesNotMatch(JSON.stringify(identifierExport),/opaque-private-id/);
+
+import { exportPoints, pointsMonth, POINTS_VERSION } from '../src/communities/community-monthly-points';
+const january = resolveCommunityResultsWindow({period:'month', details:'templates-v1'}, Date.parse('2026-12-31T21:05:00Z'));
+const scope = '["club"]';
+assert.equal(pointsMonth('club', january, scope), '2027-01');
+assert.equal(pointsMonth('club', january, ''), null);
+assert.equal(pointsMonth('other', january, scope), null);
+assert.equal(pointsMonth('club', {...january, period: 'week'}, scope), null);
+assert.equal(pointsMonth('club', {...january, nowTs:january.startTs!-1}, scope), null);
+const entry = { rank:1, playerName:'Игрок', playerId:'private', tournamentsPlayed:2, overallScore:490, monthlyPoints:{ wins:1 } };
+const points = { communityId:'club', period:'month:2027-01', month:'2027-01', tab:'overall', calculationVersion:POINTS_VERSION,
+  updatedAtTs:january.nowTs, updatedAt:new Date(january.nowTs).toISOString(), prewarm:false,
+  rows:[entry, {...entry, playerName:'private'}, {...entry, rank:3, monthlyPoints:{wins:0}}], leagueTables:[] };
+const exported = exportPoints('club','2027-01',points,january,undefined);
+assert.deepEqual(exported.rows.map(r => [r.rank, r.score]), [[1,490],[1,490],[3,490]]);
+assert.deepEqual(exported.rows[0].statistics, { tournamentsWon:1, tournamentsPlayed:2 });
+assert.ok(!JSON.stringify(exported).includes('private'));
+for (const invalid of [null, {...points, month:'2026-12'}, {...points, communityId:'wrong'},
+  {...points,rows:[{...entry, rank:2}]}, {...points,prewarm:true}]) {
+  assert.throws(() => exportPoints('club','2027-01',invalid,january,undefined), /NOT_READY/);
+}
+assert.throws(() => exportPoints('club','2027-01',points,{...january,nowTs:january.nowTs+2700001},undefined),/NOT_READY/);
+const split = {...points,leagueTables:[{id:'one',name:'A',rows:[]},{id:'two',name:'B',rows:[entry]}]};
+assert.deepEqual(exportPoints('club','2027-01',split,january,undefined).rows, []);
+assert.equal(exportPoints('club','2027-01',split,january,'two').rows[0].score,490);
+assert.throws(() => exportPoints('club','2027-01',split,january,'unknown'), /INVALID_DIVISION/);

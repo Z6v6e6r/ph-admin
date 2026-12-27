@@ -35,6 +35,12 @@ const server = createServer(async (req,res) => {
     const mode = query.mode;
     if (mode === 'delay') await new Promise(resolve => setTimeout(resolve,250));
     const result = buildCommunityResultsExport('fixture-community',{snapshot,facts},resolveCommunityResultsWindow(query,now));
+    if (mode === 'points') {
+      result.calculationVersion = 'community-rating-v2.0.0';
+      result.divisions = [{id:'first',name:'Первый'}, {id:'second',name:'Второй'}];
+      result.division = query.division || null;
+      result.rows = query.division ? [{rank:1,name:'Тест',score:-12,statistics:{tournamentsPlayed:1,tournamentsWon:0}}] : [];
+    }
     if (mode === 'empty') result.rows = [];
     if (mode === 'wrong-period') result.period = 'all';
     if (mode === 'many') result.rows = Array.from({length:Number(query.places)},(_,i)=>({rank:i+1,name:'Тестовый игрок '+(i+1),score:100-i,statistics:{tournamentsPlayed:4,tournamentsWon:1}}));
@@ -146,6 +152,13 @@ try {
   await evaluate(`var form=document.querySelector('form');form.elements.period.value='custom';form.elements.period.dispatchEvent(new Event('change',{bubbles:true}));form.elements.from.value='${date}';form.elements.to.value='${date}';form.requestSubmit()`);
   await statusIncludes('Готово.');
   assert.equal(await evaluate('window.lastOptions.from'),date);
+  await generate('month','points'); await statusIncludes('Выберите зачёт Лиги');
+  assert.equal(await evaluate("document.querySelector('[data-download]').disabled"),true);
+  assert.equal(await evaluate("document.activeElement.name"),'pointsDivision');
+  await evaluate("document.querySelector('[name=pointsDivision]').value='second'");
+  await generate('month','points'); await statusIncludes('Готово.');
+  assert.equal(await evaluate('window.lastOptions.division'),'second');
+  assert.equal(await evaluate("document.querySelector('[data-download]').disabled"),false);
   await generate('week','empty'); await statusIncludes('результатов нет');
   assert.equal(await evaluate("document.querySelector('[data-download]').disabled"),true);
   await generate('week','error'); await statusIncludes('Не удалось загрузить');

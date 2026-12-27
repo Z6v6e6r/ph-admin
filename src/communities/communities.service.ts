@@ -1,3 +1,4 @@
+import { exportPoints, pointsMonth } from './community-monthly-points';
 import { randomUUID } from 'crypto';
 import { getStationScopeForPermission, hasAdminPermission } from '../common/rbac/permissions';
 import { releaseCapabilities } from '../common/release-capabilities';
@@ -208,6 +209,14 @@ export class CommunitiesService {
     const community = await this.communitiesPersistence.findCommunityById(id);
     if (!community) throw new NotFoundException('Community not found');
     assertAccess(community);
+    const month = pointsMonth(id, window);
+    if (month) {
+      const current = await this.communitiesPersistence.readMonthlyPoints(id, month);
+      if (!current) throw new ServiceUnavailableException('RESULTS_EXPORT_RATING_NOT_READY');
+      assertAccess(current.community);
+      return exportPoints(id, month, current.snapshot, window, query.division);
+    }
+    if (query.division !== undefined) throw new BadRequestException('RESULTS_EXPORT_INVALID_DIVISION');
     const source = await this.communitiesPersistence.readCommunityRatingExportSource(id);
     if (!source) throw new ServiceUnavailableException('RESULTS_EXPORT_RATING_NOT_READY');
     assertAccess(source.community);

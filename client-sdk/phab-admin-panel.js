@@ -8130,6 +8130,7 @@
       '<label>Дивизион<select name="division" required><option value="">Выберите дивизион</option>' +
       divisions.map(function (entry) {return '<option value="' + entry[0] + '">' + entry[1] + '</option>';}).join('') +
       '</select><small>Дивизион задаёт оформление. В таблице — рейтинг выбранного сообщества.</small></label>' +
+      '<label data-points-division hidden>Зачёт Лиги<select name="pointsDivision"></select></label>' +
       '<div class="phab-results-fields"><label>Количество мест<input name="places" type="number" min="1" max="50" step="1" value="10" required></label>' +
       '<label>Период<select name="period"><option value="month">Текущий месяц</option><option value="week">Текущая неделя</option><option value="all">Всё время</option><option value="custom">Дата от — до</option></select></label></div>' +
       '<div class="phab-results-fields" data-dates hidden><label>Дата от<input name="from" type="date"></label><label>Дата до<input name="to" type="date"></label></div>' +
@@ -8183,6 +8184,10 @@
       submit.disabled = false;
       status.textContent = 'Параметры изменены. Сформируйте изображение.';
       dialog.querySelector('[data-dates]').hidden = period.value !== 'custom';
+      if (period.value !== 'month') {
+        form.elements.pointsDivision.replaceChildren();
+        dialog.querySelector('[data-points-division]').hidden = true;
+      }
       form.elements.from.required = period.value === 'custom';
       form.elements.to.required = period.value === 'custom';
     }
@@ -8203,9 +8208,26 @@
         options.details = 'templates-v1';
         submit.disabled = true;
         status.textContent = 'Загружаем результаты…';
+        if (options.period === 'month' && form.elements.pointsDivision.value) options.division = form.elements.pointsDivision.value;
         var payload = await loadRanking(options);
         if (closed || current !== revision) return;
         var rows = communityResultsExportRows(payload, community.id, options);
+        var points = payload.calculationVersion === 'community-rating-v2.0.0';
+        var standings = points && Array.isArray(payload.divisions) ? payload.divisions : [];
+        var selection = form.elements.pointsDivision;
+        selection.replaceChildren();
+        if (standings.length > 1) selection.add(new Option('Выберите зачёт', ''));
+        standings.forEach(function (table) {
+          selection.add(new Option(table.name, table.id, false, table.id === payload.division));
+        });
+        dialog.querySelector('[data-points-division]').hidden = standings.length < 2;
+        if (standings.length > 1 && !options.division) {
+          selection.focus();
+          throw new Error('Выберите зачёт Лиги и сформируйте изображение ещё раз.');
+        }
+        if (options.division && (options.division !== payload.division || selection.value !== payload.division)) {
+          throw new Error('Зачёт Лиги изменился. Обновите результаты.');
+        }
         if (!rows.length) throw new Error('За выбранный период результатов нет.');
         {
           if (!loadTemplates) throw new Error('Шаблоны не подключены.');
@@ -8220,6 +8242,7 @@
             : payload.rangeFrom && payload.rangeToExclusive
               ? new Date(payload.rangeFrom).toLocaleDateString('ru-RU', {timeZone: 'Europe/Moscow'}) + ' — ' + new Date(Date.parse(payload.rangeToExclusive) - 1).toLocaleDateString('ru-RU', {timeZone: 'Europe/Moscow'})
               : 'Выбранный период';
+          if (points) presetPeriodLabel += ' · ' + (standings.length > 1 ? selection.selectedOptions[0].textContent : 'Очки за турниры');
           for (var page = 0; page < chunks.length; page++) {
             rendered.push(await library.renderer.render({design: chosenTemplate, division: division, rows: chunks[page],
               communityName: String(community.name || 'Сообщество'), periodLabel: presetPeriodLabel, dataAsOf: payload.dataAsOf,
@@ -9281,6 +9304,7 @@
         if (query.from) params.set('from', String(query.from));
         if (query.to) params.set('to', String(query.to));
         if (query.details === 'templates-v1') params.set('details', query.details);
+        if (query.division) params.set('division', query.division);
         return request('/communities/' + encodeURIComponent(communityId) + '/results-export?' + params.toString(), 'GET');
       },
       exportCommunityEventRegistrations: function (communityId) {

@@ -38,6 +38,27 @@ async function main() {
   await assert.rejects(() => service.getResultsExport('synthetic-community',{period:'all',details:'templates-v1'},user),/RESULTS_EXPORT_ACCESS_DENIED/);
   persistence.findCommunityById = async () => actualMapper.toCommunity({id:'synthetic-community',name:'Тест'});
   await assert.rejects(() => service.getResultsExport('synthetic-community',{period:'all'},user),/RESULTS_EXPORT_ACCESS_DENIED/);
+  const savedNow = Date.now, scope = process.env.COMMUNITY_POINTS_IDS;
+  try {
+    process.env.COMMUNITY_POINTS_IDS = '["synthetic-community"]';
+    Date.now = () => Date.parse('2027-01-03T11:00:00+03:00');
+    let pointsReads = 0;
+    (persistence as any).readMonthlyPoints = async () => {
+      pointsReads++;
+      return {community:exportedCommunity, snapshot:null};
+    };
+    await assert.rejects(() => service.getResultsExport('synthetic-community',{period:'month'},user),/ACCESS_DENIED/);
+    assert.equal(pointsReads,0);
+    persistence.findCommunityById = async () => mapped;
+    await assert.rejects(() => service.getResultsExport('synthetic-community',{period:'month'},user),/ACCESS_DENIED/);
+    exportedCommunity = mapped;
+    await assert.rejects(() => service.getResultsExport('synthetic-community',{period:'month'},user),/RATING_NOT_READY/);
+    assert.equal(pointsReads,2);
+  } finally {
+    Date.now = savedNow;
+    if (scope === undefined) delete process.env.COMMUNITY_POINTS_IDS;
+    else process.env.COMMUNITY_POINTS_IDS = scope;
+  }
   console.log('Community results export auth, station scope and no-store tests passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -42,6 +42,20 @@ async function main() {
   await assert.rejects(() => persistence.readCommunityRatingExportSource('synthetic-community'), /RESULTS_EXPORT_TOO_LARGE/);
   rows = []; missing = true;
   assert.equal(await persistence.readCommunityRatingExportSource('synthetic-community'),null);
+  assert.equal(await persistence.readMonthlyPoints('alias','2027-01'),null);
+  impl.database = async (name:string) => {
+    assert.equal(name,'synthetic-db');
+    return {collection(collection:string) {
+      assert.equal(collection,'community_rating_snapshots');
+      return {async findOne(filter:any, options:any) {
+        assert.deepEqual(filter, {communityId:'synthetic-community',tab:'overall',period:'month:2027-01',
+          month:'2027-01',calculationVersion:'community-rating-v2.0.0'});
+        assert.equal(options.projection['rows.monthlyPoints.results'],0);
+        return {updatedAt:generation};
+      }};
+    }};
+  };
+  assert.equal((await persistence.readMonthlyPoints('synthetic-community','2027-01'))?.snapshot?.updatedAt,generation);
   console.log('Community results persistence bounded, same-database, read-only generation tests passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
