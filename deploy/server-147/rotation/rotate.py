@@ -1,0 +1,610 @@
+"""Conservative rotation on LK/CUP host 147. Without --apply only inspect."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tarfile
+import time
+from collections import Counter
+
+WEB = Path('/var/www/html')
+LK = WEB / 'lk-frontend-releases'
+CUP = Path('/opt/ph-admin-releases')
+NR = Path('/root/.node-red')
+BACKUPS = NR / '.padlhub-reviewed-flow-backups'
+STATE = Path('/var/lib/phab-release-rotation')
+PINS = Path('/etc/phab-release-rotation/keep')
+HANDOFF = Path('/var/lib/phab-cup206-handoff')
+DAY, MIB = 86400, 1048576
+MIN_AGE, KEEP = 14 * DAY, 10
+LK_ID = re.compile(r'[0-9a-f]{40}-[0-9a-f]{16}')
+CUP_ID = re.compile(r'ph-admin-backend-([0-9a-f]{40})')
+STAGE = re.compile(r'\.padlhub-reviewed-flow-stage-\d{8}T\d{6}[+-]\d{4}-\d+')
+STATIC = {s + '.js' for s in (
+    'bundle games tournaments tournament-signup group-schedule padel-day-schedule '
+    'tournament-subscription tournament-subscription-referral onboarding levels-info communities'
+).split()} | {'release.json'} | {'fonts/' + s + '.woff2' for s in (
+    'rf-dewi-ultrabold rf-dewi-expanded-ultrabold-italic SourceCodePro-Medium SourceCodePro-Regular'
+).split()}
+CUP_REQUIRED = {'dist/main.js', 'package.json', 'package-lock.json',
+                'dist/subscriptions/residency-provider-sync.service.js',
+                'dist/tournaments/tournament-level-admission.js',
+                'dist/tournaments/residency-fpr-v5.js', 'dist/integrations/viva/viva-admin.service.js'}
+OWNER = 0
+
+
+class Hold(Exception):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise Hold(reason)
+
+
+def emit(**data):
+    print(json.dumps(data, sort_keys=True), flush=True)
+
+
+def secure(path, directory=False):
+    st = path.lstat()
+    require((stat.S_ISDIR if directory else stat.S_ISREG)(st.st_mode)
+            and st.st_uid == OWNER and not st.st_mode & 0o022
+            and (directory or st.st_nlink == 1), 'ownership-link-or-mode')
+    return st
+
+
+def trusted(path, directory=False):
+    require(path.resolve(strict=True) == path, 'indirect-path')
+    return secure(path, directory)
+
+
+def read(path):
+    trusted(path)
+    return json.loads(path.read_bytes())
+
+
+def digest(path):
+    secure(path)
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def old(st, age=MIN_AGE):
+    return max(st.st_mtime, st.st_ctime) <= time.time() - age
+
+
+def entries(path):
+    return list(path.iterdir())  # propagate inaccessible / missing roots
+
+
+def absent(*paths):
+    for p in paths:
+        try:
+            p.lstat()
+        except FileNotFoundError:
+            continue
+        raise Hold('lease-or-transaction')
+
+
+def pins():
+    trusted(PINS)
+    raw = PINS.read_text()
+    require(raw.splitlines()[0] == '# host ' + os.uname().nodename, 'wrong-host')
+    data = {x.strip() for x in raw.splitlines() if x.strip() and not x.startswith('#')}
+    require(data and all(re.fullmatch(r'[.a-zA-Z0-9_+-]{7,180}', x) for x in data), 'invalid-pins')
+    return data
+
+
+def matches(name, source, protected):
+    return any(s in (name, source) or source.startswith(s) for s in protected)
+
+
+@contextlib.contextmanager
+def locked(paths):
+    with contextlib.ExitStack() as stack:
+        for path in paths:
+            st = trusted(path)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            require(os.path.samestat(st, os.fstat(fd)), 'lock-changed')
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def locks(kind):
+    if kind == 'lk':
+        return [WEB / '.lk-frontend-bootstrap.lock', Path('/etc/nginx/.padlhub-nginx-writer.lock'), LK / '.lock']
+    if kind == 'cup':
+        return [Path('/run/lock') / (name + '.lock') for name in (
+            'cup147-application-release', 'phab-api-release', 'phab-cup-release',
+            'phab-cup206-handoff', 'phab-subscriptions-ops')]
+    return [NR / '.padlhub-reviewed-flow-deploy.lock']
+
+
+def fileset(d, kind, aged=True):
+    """Verify every file and reject any non-release payload."""
+    trusted(d, True)
+    if kind == 'lk':
+        require(LK_ID.fullmatch(d.name), 'invalid-id')
+        receipt = read(LK / (d.name + '.receipt.json'))
+        state = receipt['state']
+        m = read(d / 'release.json')
+        require(receipt['rolledBack'] is False
+                and receipt['source'] == state['source'] == m['sourceCommit'] == d.name[:40]
+                and state['version'] == m['version'] and m['sourceDirty'] is False
+                and set(state['hashes']) == STATIC, 'unconfirmed-release')
+        expected = state['hashes']
+    else:
+        f = d / 'runtime-manifest.json'
+        m = read(f)
+        require(CUP_ID.fullmatch(d.name) and m['schema'] == 'PHAB_CUP_RUNTIME_RELEASE_V1'
+                and m['repository'] == 'Z6v6e6r/ph-admin' and m['sourceCommit'] == d.name[-40:]
+                and m['configurationIncluded'] is False and m['databaseChanges'] is False, 'invalid-cup')
+        expected = {r['path']: r['sha256'] for r in m['files']}
+        require(len(expected) == len(m['files']) and 'runtime-manifest.json' not in expected
+                and CUP_REQUIRED <= expected.keys(), 'manifest')
+        expected[f.name] = digest(f)
+    dirs = {'.'}
+    for key in expected:
+        p = Path(key)
+        require(not p.is_absolute() and '..' not in p.parts and str(p) == key
+                and not any(s.startswith('.env') for s in p.parts), 'invalid-member')
+        dirs.update(str(parent) for parent in p.parents)
+    inventory = {}
+    def visit(path):
+        name = str(path.relative_to(d))
+        directory = name in dirs
+        require(directory or name in expected, 'unknown-member')
+        st = secure(path, directory)
+        require(st.st_dev == d.stat().st_dev and (not aged or old(st)), 'young-or-mounted')
+        require(not os.listxattr(path, follow_symlinks=False), 'extended-attributes')
+        if directory:
+            for child in sorted(entries(path)):
+                visit(child)
+        else:
+            require(digest(path) == expected[name], 'hash-mismatch')
+        inventory[name] = (st.st_ino, st.st_ctime_ns, st.st_size, st.st_mode, st.st_uid, st.st_gid,
+                           None if directory else expected[name])
+    visit(d)
+    require(set(inventory) == dirs | expected.keys(), 'incomplete-tree')
+    return inventory
+
+
+def lk_policy():
+    trusted(LK, True)
+    absent(WEB / '.lk-frontend-bootstrap.lease.json', LK / '.lease.json')
+    active = WEB / 'lk-frontend-current'
+    require(active.is_symlink(), 'missing-current')
+    current = active.resolve(strict=True)
+    require(current.parent == LK and LK_ID.fullmatch(current.name), 'unknown-current')
+    items = entries(LK)
+    require(not any(p.name.startswith('.') and p.name not in ('.lock', '.bootstrap-evidence')
+                    for p in items), 'unfinished-release')
+    protected = {current.name[:40]}
+    history = []
+    for p in items:
+        if not p.name.endswith('.receipt.json'):
+            continue
+        r = read(p)
+        src = r['source']
+        require(re.fullmatch('[a-f0-9]{40}', src) and r['state']['source'] == src, 'bad-receipt')
+        if r['rolledBack'] is True:
+            protected.add(src)
+            protected.add(p.name[:40])
+        elif r['rolledBack'] is False and LK_ID.fullmatch(p.name[:-13]):
+            history.append((p.stat().st_ctime_ns, p.name[:-13]))
+        else:
+            raise Hold('unknown-receipt')
+    history.sort(reverse=True)
+    require(len(history) >= KEEP and history[0][1] == current.name, 'unknown-prior')
+    previous = LK / history[1][1]
+    require(previous != current, 'unknown-prior')
+    fileset(current, 'lk', False)
+    fileset(previous, 'lk', False)
+    active_manifest = read(current / 'release.json')
+    require(active_manifest.get('inheritedRelease') == read(previous / 'release.json')['version']
+            and active_manifest.get('inheritedManifestSha256') == digest(previous / 'release.json'),
+            'unknown-inherited-predecessor')
+    for manifest in (active_manifest, read(previous / 'release.json')):
+        for entry in manifest.get('assetSources', {}).values():
+            protected.add(entry['sourceCommit'])
+    protected.update(name[:40] for _, name in history[:KEEP])
+    return protected, [LK / name for _, name in reversed(history[KEEP:])
+                       if (LK / name).is_dir() and old((LK / (name + '.receipt.json')).stat())]
+
+
+def cup_policy():
+    trusted(CUP, True)
+    unit = subprocess.check_output(['systemctl', 'show', 'phab-api-cup206.service',
+        '-p', 'ActiveState', '-p', 'MainPID', '-p', 'WorkingDirectory', '-p', 'SubState', '-p', 'Job',
+        '-p', 'NeedDaemonReload'], text=True, timeout=8)
+    props = dict(s.split('=', 1) for s in unit.splitlines())
+    require(not props['Job'] and props['SubState'] == 'running'
+            and props['NeedDaemonReload'] == 'no', 'cup-transition')
+    pid = int(props['MainPID'])
+    current = Path(props['WorkingDirectory'])
+    require(props['ActiveState'] == 'active' and pid > 0 and current.parent == CUP
+            and CUP_ID.fullmatch(current.name) and current.resolve(strict=True) == current
+            and Path('/proc', str(pid), 'cwd').resolve(strict=True) == current, 'cup-not-stable')
+    src = current.name[-40:]
+    prior = set()
+    for folder in entries(HANDOFF):
+        if src[:12] not in folder.name or not folder.is_dir():
+            continue
+        f = folder / 'old-unit.before'
+        if f.is_file() and read(folder / 'info.json')['source'] == src:
+            trusted(f)
+            prior.update(re.findall(r'/opt/ph-admin-releases/ph-admin-backend-([a-f0-9]{40})\b', f.read_text()))
+    require(len(prior) == 1 and src not in prior, 'unknown-cup-predecessor')
+    for s in {src} | prior:
+        d = CUP / ('ph-admin-backend-' + s)
+        trusted(d, True)
+        require(read(d / 'runtime-manifest.json')['sourceCommit'] == s, 'unverified-cup-chain')
+    recent = sorted([d for d in entries(CUP) if CUP_ID.fullmatch(d.name)],
+                    key=lambda p: p.lstat().st_ctime_ns, reverse=True)
+    return prior | {src} | {d.name[-40:] for d in recent[:KEEP]}, list(reversed(recent[KEEP:]))
+
+
+def nr_policy():
+    trusted(NR, True)
+    trusted(BACKUPS, True)
+    lease = NR / '.padlhub-reviewed-flow-deploy.lease.json'
+    require(not any(p.name.endswith(('.tmp', '.pending')) for p in entries(NR)), 'node-red-transition')
+    if os.path.lexists(lease):
+        l = read(lease)
+        require(l['phase'] == 'soaking' and l['expiresAtMs'] < time.time() * 1000
+                and l['candidateSha256'] == digest(NR / 'flows.json'), 'node-red-lease')
+    contracts = sorted((p for p in entries(BACKUPS) if p.name.startswith('contract-')
+                        and p.name.endswith('.json')), key=lambda p: p.lstat().st_ctime_ns, reverse=True)
+    require(len(contracts) >= KEEP, 'missing-backups')
+    live = digest(NR / 'flows.json')
+    latest = read(contracts[0])
+    if os.path.lexists(lease):
+        require(l['formatVersion'] == 2 and latest['contractKind'] == 'exact-graph'
+                and latest['formatVersion'] == 2 and l['acquiredAtMs'] < l['expiresAtMs']
+                and all(l[key] == latest[key] for key in ('deploymentId', 'sourceSha256', 'candidateSha256')),
+                'unconfirmed-soak')
+    suffix = contracts[0].name[9:-5]
+    require(live == latest['candidateSha256'] == digest(BACKUPS / ('candidate-' + suffix + '.flow.json'))
+            and latest['sourceSha256'] == digest(BACKUPS / ('flows-pre-' + suffix + '.json')),
+            'unknown-node-red-predecessor')
+    protected = {live}
+    for f in contracts[:KEEP]:
+        r = read(f)
+        protected.update([r['sourceSha256'], r['candidateSha256']])
+    stages = sorted((p for p in entries(NR) if STAGE.fullmatch(p.name)),
+                    key=lambda p: p.lstat().st_ctime_ns, reverse=True)
+    return protected, [p for p in reversed(stages[KEEP:]) if (p / 'candidate.flow.json').is_file()]
+
+
+def duplicate(stage):
+    f = stage / 'candidate.flow.json'
+    c = stage / 'contract.json'
+    require(stat.S_IMODE(trusted(stage, True).st_mode) == 0o700 and old(secure(f))
+            and stat.S_IMODE(secure(f).st_mode) == 0o600 and old(secure(c)), 'stage-mode')
+    data = read(c)
+    tag = data['deploymentId']
+    sha = digest(f)
+    require(data['contractKind'] == 'exact-graph' and data['formatVersion'] == 2
+            and re.fullmatch('[a-z0-9._-]{1,140}', tag)
+            and sha == data['candidateSha256'], 'stage-contract')
+    for record in BACKUPS.glob('contract-' + tag + '-*.json'):
+        suffix = record.name[9:-5]
+        if (re.fullmatch(re.escape(tag) + r'-\d{8}T\d{6}[+-]\d{4}', suffix)
+                and digest(record) == digest(c)):
+            before = BACKUPS / ('flows-pre-' + suffix + '.json')
+            after = BACKUPS / ('candidate-' + suffix + '.flow.json')
+            require(digest(before) == data['sourceSha256'] and digest(after) == sha
+                    and after.read_bytes() == f.read_bytes(), 'backup-mismatch')
+            return sha, after
+    raise Hold('no-completed-backup')
+
+
+def source(kind, name):
+    return name[:40] if kind == 'lk' else name[-40:] if kind == 'cup' else name
+
+
+def references(kind, names, deep):
+    """Match identifiers rather than evaluating scripts or sourcing environment files."""
+    if not names:
+        return set()
+    tokens = {}
+    for name in names:
+        src = source(kind, name)
+        for token in ([name] if kind == 'nr' else [name, src, src[:7]]):
+            tokens.setdefault(token.encode(), set()).add(name)
+    pattern = re.compile(b'|'.join(map(re.escape, tokens)))
+    hit = set()
+
+    def scan(data):
+        for t in pattern.findall(data):
+            hit.update(tokens[t])
+
+    def scanfile(f):
+        if f.name.startswith('.env') or f.resolve().name.startswith('.env') or not f.is_file():
+            return
+        with f.open('rb') as stream:
+            tail = b''
+            while block := stream.read(MIB):
+                scan(tail + block)
+                tail = block[-256:]
+
+    for proc in entries(Path('/proc')):
+        if not proc.name.isdigit() or proc.name == str(os.getpid()):
+            continue
+        try:
+            for file in ('cmdline', 'maps'):
+                scan((proc / file).read_bytes())
+            for f in [proc / 'exe', proc / 'cwd', *entries(proc / 'fd')]:
+                try:
+                    scan(os.readlink(f).encode(errors='surrogateescape'))
+                except FileNotFoundError:
+                    pass
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    scan(Path('/proc/self/mountinfo').read_bytes())
+    # No release payloads are interpreted. Inspect live definitions and retained rollback files.
+    roots = ['/usr/lib/systemd/system', '/etc/cron.daily', '/etc/cron.hourly', '/etc/cron.weekly',
+             '/etc/cron.monthly', '/etc/systemd/system', '/run/systemd/system', '/etc/cron.d', '/var/spool/cron',
+             '/etc/nginx', '/etc/phab-residency', '/etc/padlhub', '/etc/phab', '/etc/default',
+             '/usr/local/bin', '/usr/local/sbin', '/opt/ph-admin-ops', '/opt/ph-admin-deployments']
+    if kind == 'cup':
+        roots.extend([str(HANDOFF), '/var/lib/ph-admin'])
+    roots += ['/opt/ph-admin-release-backups', '/var/backups', '/opt/ph-admin/deploy']
+    for f in ['/etc/crontab', '/etc/rc.local', '/root/.pm2/dump.pm2', '/root/.node-red/flows.json']:
+        scanfile(Path(f))
+
+    def fail(error):
+        raise error
+
+    for folder in roots:
+        try:
+            os.stat(folder)
+        except FileNotFoundError:
+            continue
+        for parent, dirs, files in os.walk(folder, onerror=fail):
+            dirs[:] = [d for d in dirs if d not in ('node_modules', '.git', '__pycache__')]
+            for dirname in dirs:
+                if (Path(parent) / dirname).is_symlink():
+                    scan(os.fsencode(os.path.realpath(Path(parent) / dirname)))
+            for filename in files:
+                f = Path(parent) / filename
+                if f.is_symlink():
+                    scan(os.fsencode(os.path.realpath(f)))
+                    if f.suffix in ('.service', '.timer', '.conf', '.sh', '.py'):
+                        scanfile(f)
+                elif f.suffix not in ('.gz', '.tgz', '.tar', '.zst', '.zip', '.crt', '.key',
+                                       '.pem', '.sqlite', '.log', '.png', '.pdf', '.db'):
+                    scanfile(f)
+    for f in entries(Path('/root')):
+        if f.suffix in ('.py', '.sh', '.mjs', '.cjs', '.service') and not f.is_symlink():
+            scanfile(f)
+    for root in (Path('/opt'), WEB, CUP, LK, NR, Path('/root'), Path('/var/lib')):
+        for p in entries(root):
+            if p.is_symlink():
+                scan(os.fsencode(os.path.realpath(p)))
+    # Initial whole-device inventory. Repeat within the transaction for the
+    # roots that may publish a link, excluding immutable dependency payloads.
+    roots = ['/'] if deep else ['/etc', '/opt', '/var/www', '/var/lib/phab-cup206-handoff',
+                               '/root', '/usr/local', '/run/systemd/system']
+    prune = [] if deep else ['(', '-name', 'node_modules', '-o', '-name', '.git', ')', '-prune', '-o']
+    links = subprocess.check_output(['find', *roots, '-xdev', *prune, '-type', 'l', '-printf', '%l\\0'],
+                                    timeout=240, stderr=subprocess.DEVNULL)
+    scan(links)
+    return hit
+
+
+def sync_dir(d):
+    fd = os.open(d, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def verify_archive(path, tree, name):
+    found = set()
+    with tarfile.open(path, 'r:gz') as archive:
+        for record in archive:
+            require(record.name == name or record.name.startswith(name + '/'), 'archive-root')
+            key = '.' if record.name == name else record.name[len(name) + 1:]
+            require(key in tree and key not in found, 'archive-path')
+            found.add(key)
+            _, _, size, mode, uid, gid, checksum = tree[key]
+            require((record.mode, record.uid, record.gid) == (stat.S_IMODE(mode), uid, gid), 'archive-mode')
+            if checksum is None:
+                require(record.isdir(), 'archive-directory')
+            else:
+                require(record.isfile() and record.size == size
+                        and hashlib.file_digest(archive.extractfile(record), 'sha256').hexdigest() == checksum,
+                        'archive-hash')
+    require(found == set(tree), 'incomplete-archive')
+
+
+def prepare(d, tree, pending, f):
+    require(sum(v[2] for v in tree.values()) < 400 * MIB, 'oversize')
+    fs = os.statvfs(STATE)
+    require(fs.f_bavail * fs.f_frsize > 1024 * MIB, 'low-space')
+    with tarfile.open(fileobj=f, mode='w:gz', compresslevel=6, format=tarfile.PAX_FORMAT) as tar:
+        for key in sorted(tree):
+            tar.add(d / key, arcname=d.name if key == '.' else d.name + '/' + key, recursive=False)
+    f.flush()
+    os.fsync(f.fileno())
+    sync_dir(STATE)
+    verify_archive(pending, tree, d.name)
+    return digest(pending)
+
+
+def publish(path, text):
+    with path.open('x') as out:
+        out.write(text)
+        out.flush()
+        os.fsync(out.fileno())
+    sync_dir(path.parent)
+
+
+def retire(d, kind, tree, pending, checksum):
+    final = STATE / (d.name + '.tar.gz')
+    receipt = STATE / (d.name + '.json')
+    shadow = d.parent / ('.' + d.name + '.moving')
+    absent(final, receipt, shadow)
+    require(digest(pending) == checksum and fileset(d, kind) == tree, 'preimage-changed')
+    # Only the final switch overlaps the residency guard. Production deploy
+    # locks are already held throughout the last inventory and link recheck.
+    admission = [Path('/etc/phab-residency/.seven-recovery.lock')] if kind == 'cup' else []
+    with locked(admission):
+        if kind == 'cup':
+            _, allowed, _ = choices(kind, pending)
+            require(allowed.get(d) == 'archive', 'cup-guard-changed')
+        os.rename(pending, final)
+        sync_dir(STATE)
+        publish(receipt, json.dumps(dict(name=d.name, kind=kind, sha256=checksum, created=int(time.time()))))
+        os.rename(d, shadow)
+    sync_dir(d.parent)
+    sync_dir(STATE)
+    # A renamed root gets a fresh ctime. All members must remain byte-for-byte identical.
+    try:
+        for key, row in tree.items():
+            f = shadow / key
+            st = secure(f, row[-1] is None)
+            require(st.st_ino == row[0] and (key == '.' or st.st_ctime_ns == row[1]), 'quarantine-drift')
+    except Exception:
+        absent(d)
+        os.rename(shadow, d)
+        sync_dir(d.parent)
+        raise
+    for key, row in tree.items():
+        f = shadow / key
+        if row[-1] is None:
+            f.rmdir()
+        else:
+            require(secure(f).st_ino == row[0], 'inode-drift')
+            f.unlink()
+    sync_dir(d.parent)
+    emit(event='archived', name=d.name, checksum=checksum, kind=kind)
+
+
+def choices(kind, owned=None):
+    if kind == 'nr':
+        protected, dirs = nr_policy()
+    else:
+        root, policy = (LK, lk_policy) if kind == 'lk' else (CUP, cup_policy)
+        require(not any(p.name.endswith('.moving') for p in entries(root)), 'interrupted-rotation')
+        protected, dirs = policy()
+        require(not any(p.name.endswith('.pending') and p != owned for p in entries(STATE)),
+                'interrupted-rotation')
+    protected.update(pins())
+    possible = {}
+    counts = Counter()
+    for d in dirs:
+        if matches(d.name, source(kind, d.name), protected):
+            counts['protected'] += 1
+        elif not old(d.lstat()):
+            counts['young'] += 1
+        elif d.lstat().st_uid != OWNER:
+            counts['owner'] += 1
+        else:
+            possible[d] = 'duplicate' if kind == 'nr' else 'archive'
+    return protected, possible, counts
+
+
+def rotate(kind, apply):
+    protected, possible, counts = choices(kind)
+    if possible and kind != 'nr':
+        hit = references(kind, [d.name for d in possible], True)
+        for d in list(possible):
+            if d.name in hit:
+                counts['referenced'] += 1
+                del possible[d]
+    batch = []
+    for d, op in possible.items():
+        if kind != 'nr' and len(batch) >= {'lk': 4, 'cup': 2}[kind]:
+            break
+        try:
+            if op == 'duplicate':
+                sha, after = duplicate(d)
+                if matches(d.name, sha, protected):
+                    counts['protected'] += 1
+                    continue
+                batch.append((d, op, (sha, after)))
+            else:
+                tree = fileset(d, kind)
+                absent(STATE / (d.name + '.tar.gz'), STATE / (d.name + '.json'))
+                batch.append((d, op, tree))
+        except (Hold, KeyError, ValueError, FileNotFoundError) as exc:
+            counts['unverified'] += 1
+            emit(kind=kind, skipped=d.name, reason=str(exc) if isinstance(exc, Hold) else type(exc).__name__)
+    if kind == 'nr' and batch:
+        hit = references(kind, [d.name for d, _, _ in batch], True)
+        counts['referenced'] += len(hit)
+        batch = [entry for entry in batch if entry[0].name not in hit][:6]
+    emit(kind=kind, apply=apply, counts=dict(counts), planned=[(d.name, op) for d, op, _ in batch])
+    if not batch:
+        return
+    if not apply:
+        with locked(locks(kind)):
+            choices(kind)
+        return
+    for d, op, evidence in batch:
+        pending = STATE / (d.name + '.pending')
+        owned = None
+        try:
+            if op == 'archive':
+                available = 1536 * MIB - sum(p.stat().st_size for p in entries(STATE))
+                require(available > 0, 'archive-capacity-transfer-required')
+                with pending.open('xb') as fd:
+                    owned = pending
+                    checksum = prepare(d, evidence, pending, fd)
+                    require(pending.stat().st_size + 4096 <= available, "archive-capacity-transfer-required")
+            with locked(locks(kind)):
+                fresh, allowed, _ = choices(kind, owned)
+                require(allowed.get(d) == op and not references(kind, [d.name], False), 'pin-or-policy-changed')
+                if op == 'archive':
+                    retire(d, kind, evidence, pending, checksum)
+                else:
+                    sha, after = duplicate(d)
+                    require((sha, after) == evidence and not matches(d.name, sha, fresh), 'duplicate-changed')
+                    (d / 'candidate.flow.json').unlink()
+                    sync_dir(d)
+                    emit(event='deduplicated', stage=d.name, sha256=sha, backup=after.name)
+        finally:
+            # Only disposable new copies, never the committed archive or recovery record.
+            if owned and owned.is_file() and not owned.is_symlink():
+                owned.unlink()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--apply", action="store_true")
+    action.add_argument("--plan", action="store_true")
+    args = parser.parse_args()
+    os.umask(0o077)
+    require(os.getuid() == OWNER, 'wrong-host')
+    require(stat.S_IMODE(trusted(STATE, True).st_mode) == 0o700, 'state-mode')
+    status = 0
+    fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for kind in ('lk', 'cup', 'nr'):
+            try:
+                rotate(kind, args.apply)
+            except BlockingIOError:
+                emit(kind=kind, skipped='busy')
+            except Exception as exc:
+                emit(kind=kind, blocked=str(exc) if isinstance(exc, Hold) else type(exc).__name__)
+                status = 1
+    finally:
+        os.close(fd)
+    return status
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
