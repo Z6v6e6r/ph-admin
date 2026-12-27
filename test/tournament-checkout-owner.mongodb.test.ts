@@ -199,6 +199,25 @@ async function main() {
       assert.ok(receipt.transactionId); assert.equal(receipt.operationId, outcomes[0].operationId);
       assert.equal(postCount - before, 1);
     });
+    await check('physical Mongo: subscription refusal counts pending seats, rejects stale rules and preserves replays', async () => {
+      const name = 'admission-full';
+      await seed(name, 2);
+      const f = instance(811), next = instance(812);
+      const admit = (s: typeof f, key: string) => s.service.subscriptionAdmission('exercise-' + name,
+        'Bearer synthetic-token', { operationId: key, clientSubscriptionId: 'synthetic-sub' });
+      const grant = await admit(f, 'first');
+      const original = next.repo.reservePublicJoinPayment.bind(next.repo);
+      await collection.updateOne({ id: name }, { $push: { participants: { phone: actor(813).phoneNorm } } } as any);
+      await assert.rejects(admit(next, 'second'), (e: any) => e.getResponse().code === 'TOURNAMENT_FULL');
+      assert.deepEqual(await admit(f, 'first'), grant);
+      next.repo.reservePublicJoinPayment = async (...args) => {
+        await collection.updateOne({ id: name }, { $set: { updatedAt: '2026-11-19T00:00:00.000Z' } });
+        return original(...args);
+      };
+      await assert.rejects(admit(next, 'second'), (e: any) => e.getResponse().code === 'TOURNAMENT_RULE_OR_CAPACITY_CHANGED');
+      assert.equal((await collection.findOne({ id: name }))!.details.booking.pendingJoinPayments.length, 1);
+    });
+
     await check('physical Mongo: canonical tournament maxPlayers includes cross-path pending reservations', async () => {
       await seed('capacity', 2);
       await collection.updateOne({ id: 'capacity' }, { $set: { participants: [{ phone: '12025550999', name: 'Existing', status: 'REGISTERED' }] } });

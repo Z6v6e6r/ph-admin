@@ -13,3 +13,11 @@ CUP owns the binding. Viva owns the issued subscription, owner and transaction. 
 ## Recovery
 
 Before any import the prior release remains a rollback option under the usual reconciliation and approval procedure. After import keep a compatible reader. To pause only free imports, atomically switch the protected control to `read-issued-free` with the same tenant, cutoff and fingerprints. Verify readback while writes are stopped. Primary STOP also prevents new imports. Restore a missing control only from its verified private backup under operator authority. Do not revert to a reader that only accepts the two legacy grants, delete observations, edit payments or replay writes after a lost response. Verify exact persisted evidence first. Rehearse recovery and refund denial on the isolated replica set in the Residency contracts workflow.
+
+## Existing v2 gifts after the v3 migration
+
+The optional root-owned 0600 sibling control `.issued-free-v3` is a read-only receipt (maximum 1024 bytes). Its compact JSON contains version 1, the original v2 policyDigest and publicationId, and two arrays of **current v3** legacyZeroBindingDigest values (issued for the seven approved gifts and legacy for the two individual approvals). Derive each pair from verified before/after snapshots with unchanged tenant, holder, instance, transaction, dates, mapping and type. Validate current Viva evidence and the stored v3 observation before installation. Never include a refunded or ambiguous instance. Keep the receipt on the host.
+
+The original v2 approval in the corresponding group must still match. This receipt never permits insertion, replacement or a changed term. To revoke the compatibility path, remove the receipt from the active path under the release and subscription locks, preserving a private backup. Verify denied reads and unchanged observations. Compare gift coverage and paid counts independently after every policy change.
+
+A scan deadline only abandons reads. At 180 seconds a stalled slice reports its stage and an incomplete scan. A potentially committing write must settle before another scan starts. Check the stage, provider and majority readback before intervention.

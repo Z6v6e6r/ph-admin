@@ -284,6 +284,23 @@ test('restart before dispatch rechecks changed admission rather than spending ag
   assert.equal(postCalls(f).length, 0, 'a prepared reservation is not a provider-dispatched payment');
 });
 
+test('subscription admission distinguishes full capacity from a changed rule and binds the refusal', async () => {
+  const f = fixture();
+  const input = { operationId: 'capacity-operation', clientSubscriptionId: 'synthetic-subscription' };
+  let full = false;
+  Object.assign(f.persistence, { reservePublicJoinPayment: async () => null, subscriptionCapacityFull: async () => full });
+  const admit = () => f.service.subscriptionAdmission(exerciseId, auth, input);
+  await assert.rejects(admit(), errorCode('TOURNAMENT_RULE_OR_CAPACITY_CHANGED'));
+  full = true;
+  await assert.rejects(admit(), (e: any) => {
+    assert.equal(e.getStatus(), 409);
+    assert.deepEqual(e.getResponse(), { code: 'TOURNAMENT_FULL', schemaVersion: 1, exerciseId,
+      actorClientId: actor.clientId, requestOperationId: input.operationId, clientSubscriptionId: input.clientSubscriptionId });
+    return true;
+  });
+  assert.equal(postCalls(f).length, 0);
+});
+
 test('subscription admission is durable, replays its identity and blocks a second operation', async () => {
   const f = fixture(); const input = { operationId: 'subscription-operation', clientSubscriptionId: 'synthetic-subscription' };
   const first = await f.service.subscriptionAdmission(exerciseId, auth, input);

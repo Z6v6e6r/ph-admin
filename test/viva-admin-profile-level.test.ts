@@ -42,25 +42,13 @@ async function main(): Promise<void> {
         content: [
           {
             id: 'client-1',
+            ...(calls.length > 1 ? {
+              rating: '6.5', levelLabel: 'A',
+              customFields: [{ name: 'Уровень падел числовой', value: ['5.12345'] }]
+            } : {}),
             firstName: 'Евгения',
             lastName: 'Чабыкина',
             avatarUrl: 'https://example.com/chabykina.jpg'
-          }
-        ]
-      });
-    }
-
-    if (url === 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/profile') {
-      assert.equal(headers?.Authorization, 'Bearer admin-token');
-      assert.equal(headers?.['x-user-id'], 'client-1');
-      assert.equal(headers?.['x-user-phone'], '79144722120');
-      return response({
-        fields: [
-          {
-            value: ['3.04934'],
-            id: 'eabfe27b-3f72-4496-9185-1a2ec6e6465e',
-            name: 'Уровень падел числовой',
-            type: 'INPUT'
           }
         ]
       });
@@ -75,7 +63,10 @@ async function main(): Promise<void> {
 
     assert.equal(lookup?.status, 'FOUND');
     assert.equal(lookup?.displayName, 'Евгения Чабыкина');
-    assert.equal(lookup?.levelLabel, '3.04934');
+    assert.ok(lookup && !('levelLabel' in lookup));
+    assert.equal(calls.length, 1, 'a missing level must not trigger an end-user profile lookup');
+    const withProviderLevel = await new VivaAdminService().lookupClientCabinetByPhone(lookup.phone);
+    assert.deepEqual(withProviderLevel, lookup, 'direct and custom Viva fields are ignored');
     assert.equal(calls.length, 2);
   } finally {
     global.fetch = originalFetch;

@@ -51,7 +51,9 @@ export class TelegramConnectorController {
   ): { commands: TelegramOutboxCommand[] } {
     this.assertIntegrationToken(token);
     return {
-      commands: this.telegramOutboxService.pull(limit ?? 20, leaseSec ?? 30)
+      commands: this.telegramOutboxService.pull(
+        limit ?? 20, leaseSec ?? 30, Boolean(process.env.TELEGRAM_INTEGRATION_TOKEN?.trim())
+      )
     };
   }
 

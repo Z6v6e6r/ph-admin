@@ -1,3 +1,4 @@
+import { OrganizerEditorMode, TournamentOrganizerService } from './tournament-organizer.service';
 import { TournamentCheckoutService } from './tournament-checkout.service';
 import {
   BadRequestException,
@@ -57,7 +58,8 @@ export class TournamentsController {
     private readonly vivaStatusSyncService: TournamentsVivaStatusSyncService,
     private readonly tournamentResultsExportService: TournamentResultsExportService,
     @Optional() private readonly serverBookingService?: TournamentServerBookingService,
-    @Optional() private readonly checkoutService?: TournamentCheckoutService
+    @Optional() private readonly checkoutService?: TournamentCheckoutService,
+    @Optional() private readonly organizerService?: TournamentOrganizerService
   ) {}
 
   @Get()
@@ -218,11 +220,13 @@ export class TournamentsController {
 
   @Get('custom/:id')
   @Permissions('tournaments:read')
-  findCustomById(
+  async findCustomById(
     @Param('id') id: string,
     @CurrentUser() user?: RequestUser
-  ): Promise<CustomTournament> {
-    return this.tournamentsService.findCustomById(id, user);
+  ): Promise<CustomTournament & { organizerEditorMode: OrganizerEditorMode }> {
+    const tournament = await this.tournamentsService.findCustomById(id, user);
+    const organizerEditorMode = await this.organizerService?.editorMode(id, user) ?? 'hidden';
+    return { ...tournament, organizerEditorMode };
   }
 
   /** Read-only: v2 level decision for everyone already on the roster (incl. Viva-synced bookings). */

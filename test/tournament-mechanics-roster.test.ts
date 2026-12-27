@@ -59,8 +59,7 @@ test('active blank names and duplicate display names retain distinct Viva client
   ]);
   assert.ok(roster.every(row => !('phone' in row)));
   assert.equal(roster[1]?.paymentStatus, 'PAID');
-  assert.equal(roster[1]?.levelLabel, '3.125');
-  assert.equal(roster[2]?.levelLabel, '3.25');
+  assert.ok(roster.every(row => !('levelLabel' in row)), 'provider levels cannot enter the roster cache');
   assert.equal(roster[2]?.avatarUrl, '/synthetic/avatar.png');
   records.push({ id: 'wrong-target', exerciseId: firstClient, client: { id: firstClient, firstName: '' } });
   await assert.rejects(viva.readMechanicsParticipants(exerciseId), { status: 503 });
@@ -82,6 +81,7 @@ test('mechanics reads preserve active players while refresh persists exactly one
   const rosterAccessChecks = [{ $eq: ['$allowedManagerPhones', []] }];
   let organizer = true;
   let player = thirdClient;
+  let currentRating: number | null = 3.14159;
   let readCount = 0;
   let writes = 0;
   let saved: any = null;
@@ -94,6 +94,14 @@ test('mechanics reads preserve active players while refresh persists exactly one
     requireTournamentLkAccessToken: async () => 'fixture',
     hasTournamentHostingAccess: () => organizer,
     fetchVivaOwnProfile: async () => ({ id: player }),
+    playerRatingsService: {
+      resolveRosterLevels: async (ids: string[]) => {
+        assert.deepEqual(ids, [firstClient, secondClient, thirdClient]);
+        if (currentRating === null) throw new Error('rating unavailable');
+        return new Map([[secondClient, String(currentRating)]]);
+      }
+    },
+    logger: { warn: () => undefined },
     vivaMechanicsRosterCache: new Map(),
     vivaMechanicsRosterInFlight: new Map(),
     getPendingJoinPayments: () => holds,
@@ -130,7 +138,18 @@ test('mechanics reads preserve active players while refresh persists exactly one
   assert.equal(saved.participants[0].confirmationPending, undefined);
   assert.ok(first.participants.every(row => row.vivaBookingId === undefined));
   assert.deepEqual(fixture, original);
-  assert.equal((await service.getVivaMechanicsRoster(input)).refreshed, false);
+  assert.deepEqual(first.participants.map(row => row.levelLabel), [undefined, '3.14159', undefined]);
+  assert.ok(saved.participants.every((row: object) => !('levelLabel' in row)));
+  // A pre-upgrade cached roster must not supply a rating, even during a CUP failure.
+  for (const participant of saved.participants) Object.assign(participant, { levelLabel: '6.9', ratingNumeric: 6.9 });
+  currentRating = 3.25841;
+  const cached = await service.getVivaMechanicsRoster(input);
+  assert.equal(cached.refreshed, false);
+  assert.deepEqual(cached.participants.map(row => row.levelLabel), [undefined, '3.25841', undefined]);
+  currentRating = null;
+  const unavailable = await service.getVivaMechanicsRoster(input);
+  assert.ok(unavailable.participants.every(row => !('levelLabel' in row) && !('ratingNumeric' in row)));
+  assert.equal(saved.participants[1].levelLabel, '6.9', 'reading the roster does not rewrite it');
   assert.equal(writes, 1);
   fixture.details.booking.vivaExerciseId = firstClient;
   await assert.rejects(service.getVivaMechanicsRoster(input), { status: 409 });

@@ -65,6 +65,28 @@ async function main() {
         }
       }
     }
+    // Both worker GET paths must forward cancellation to fetch and suppress retries.
+    for (const list of [true, false]) {
+      const cancel = new AbortController();
+      let requests = 0;
+      globalThis.fetch = async (_url, init) => {
+        requests++;
+        assert.equal(init?.method, 'GET');
+        const signal = init?.signal!;
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          cancel.abort();
+          assert.ok(signal.aborted);
+        });
+      };
+      const operation = list
+        ? service.scanResidencyTransactions(1, input.studioId, Date.now() + 5000, cancel.signal)
+        : service.readResidencyPaymentCandidate({ clientId: 'fixture', transactionId: 'fixture' },
+            Date.now() + 5000, false, cancel.signal);
+      await assert.rejects(operation, (error: Error) => error.name === 'AbortError');
+      assert.equal(requests, 1);
+      cases++;
+    }
     // Two streams at most, stop after the failed pair and await its other request.
     for (const reject of [true, false]) {
       let active = 0, max = 0, requests = 0;
@@ -155,6 +177,21 @@ async function main() {
     assert.equal(result.calls.length, 3);
     cases++;
     process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'true';
+    for (const phase of ['fetch', 'body', 'cancel']) {
+      let signal: AbortSignal | undefined;
+      const stall = () => new Promise<never>(() => {});
+      globalThis.fetch = (async (url: string, init: RequestInit) => {
+        signal = init.signal!;
+        if (phase === 'fetch') return stall();
+        return { url, redirected: false, status: phase === 'cancel' ? 503 : 200,
+          body: { cancel: stall, getReader: () => ({ read: stall, releaseLock() {} }) } };
+      }) as any;
+      const started = Date.now();
+      await assert.rejects(service.scanResidencyTransactions(1, input.studioId, started + 80),
+        (e: any) => e.getResponse()?.code === 'RESIDENCY_SYNC_SCAN_TRANSIENT');
+      assert.ok(signal?.aborted && Date.now() - started < 1500);
+      cases++;
+    }
     service.getResolvedSettings = async () => ({ config: { baseUrl: 'https://evil.example' } });
     await assert.rejects(service.readResidencySubscriptionEvidence(input)); cases++;
     for (const phase of ['requireAccessToken', 'getResolvedSettings']) {

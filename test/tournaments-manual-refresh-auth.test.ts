@@ -75,7 +75,7 @@ async function main(): Promise<void> {
         reason: 'refreshed',
         date,
         snapshotAvailable: true,
-        tournaments: []
+        tournaments: [{ source: 'VIVA', participants: [{ name: 'Synthetic', levelLabel: 'A', ratingNumeric: 6.9 }] }]
       };
     });
 
@@ -98,6 +98,7 @@ async function main(): Promise<void> {
     profileGate = undefined;
     const [result, duplicateResult] = await Promise.all([first, duplicate]);
     assert.equal(result.refreshed, true);
+    assert.deepEqual(result.tournaments[0]?.participants, [{ name: 'Synthetic' }]);
     assert.equal(duplicateResult.refreshed, true);
     assert.equal(refreshCalls, 2);
 

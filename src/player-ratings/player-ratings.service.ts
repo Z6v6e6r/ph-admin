@@ -172,16 +172,8 @@ export class PlayerRatingsService implements OnModuleDestroy {
         message: 'Canonical rating identity is inconsistent'
       });
     }
-    const normalizedRating = normalizeRatingNumeric(state.ratingNumeric);
-    const expectedGrade = normalizedRating === null
-      ? null
-      : ratingNumericToGrade(normalizedRating);
-    if (
-      state.ownership !== 'CUP_CANONICAL'
-      || normalizedRating === null
-      || !expectedGrade
-      || state.rating !== expectedGrade
-    ) {
+    const normalizedRating = this.canonicalRating(state);
+    if (normalizedRating === null) {
       throw new ConflictException({
         code: 'RATING_STATE_NOT_CANONICAL',
         message: 'Canonical rating state is invalid'
@@ -193,6 +185,32 @@ export class PlayerRatingsService implements OnModuleDestroy {
       levelLabel: String(normalizedRating),
       ratingNumeric: normalizedRating
     };
+  }
+
+  private canonicalRating(state: Pick<PlayerRatingStateDocument, 'ownership' | 'ratingNumeric' | 'rating'>): number | null {
+    const value = normalizeRatingNumeric(state.ratingNumeric);
+    if (state.ownership !== 'CUP_CANONICAL' || value === null) return null;
+    const grade = ratingNumericToGrade(value);
+    return grade && state.rating === grade ? value : null;
+  }
+
+  /** Exact roster IDs only. A missing, conflicting or invalid state has no display label. */
+  async resolveRosterLevels(clientIds: string[]): Promise<Map<string, string>> {
+    const requested = new Set(clientIds.filter(id => typeof id === 'string' && id.trim()));
+    const levels = new Map<string, string>();
+    if (!requested.size) return levels;
+    const states = await this.call(() => this.repository.rosterLevels([...requested]));
+    for (const state of states) {
+      const id = state.clientId;
+      if (!id) continue;
+      if (!requested.delete(id)) {
+        levels.delete(id);
+        continue;
+      }
+      const rating = this.canonicalRating(state);
+      if (rating !== null) levels.set(id, String(rating));
+    }
+    return levels;
   }
 
   async events(playerKey: string, input: { limit?: number; cursor?: string; eventType?: string; dateFrom?: string; dateTo?: string }): Promise<PlayerRatingEventsResult> {

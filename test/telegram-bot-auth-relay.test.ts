@@ -1,5 +1,6 @@
 import * as assert from 'node:assert/strict';
 import type { BotAuthService } from '../src/bot-auth/bot-auth.service';
+import { TelegramOutboxService } from '../src/integrations/telegram/telegram-outbox.service';
 import { TelegramConnectorController } from '../src/integrations/telegram/telegram-connector.controller';
 import { TelegramConnectorService } from '../src/integrations/telegram/telegram-connector.service';
 
@@ -130,6 +131,52 @@ async function main() {
 
     const viaController = await controller.botAuthRelay(startUpdate(), secret);
     assert.deepEqual(viaController, { ok: true, handled: false });
+
+    const url = 'https://web.example.test/#bot-return=synthetic';
+    let failures = 0;
+    const privateBot = {
+      handleTelegramText: async () => ({
+        handled: true, replies: [{ text: 'private-proof', returnUrl: url, privateProof: true, onDeliveryFailure: () => { failures++; } }]
+      })
+    } as unknown as BotAuthService;
+    process.env.TELEGRAM_DELIVERY_MODE = 'outbox';
+    delete process.env.TELEGRAM_INTEGRATION_TOKEN;
+    const queue = new TelegramOutboxService();
+    const protectedConnector = new TelegramConnectorService(messenger as never, queue, privateBot);
+    const delivery = new TelegramConnectorController(protectedConnector, queue);
+    await protectedConnector.handleBotAuthRelay(startUpdate(), secret);
+    assert.equal(queue.list().length, 0);
+    process.env.TELEGRAM_INTEGRATION_TOKEN = 'fixture-delivery';
+    await protectedConnector.handleBotAuthRelay(startUpdate(), secret);
+    assert.deepEqual(queue.list()[0].payload, {});
+    assert.throws(() => delivery.pullOutbox('wrong'));
+    assert.equal(queue.pull().length, 0);
+    const leased = delivery.pullOutbox('fixture-delivery').commands[0];
+    assert.deepEqual(leased.payload.reply_markup, {
+      inline_keyboard: [[{ text: 'Войти в ПадлХАБ', url }]]
+    });
+    assert.equal(leased.payload.protect_content, true);
+    assert.deepEqual(queue.list()[0].payload, {});
+    assert.ok(!JSON.stringify(queue.fail(leased.id, url, true)).includes(url));
+    assert.equal(delivery.pullOutbox('fixture-delivery').commands[0].payload.text, 'private-proof');
+    assert.deepEqual(queue.ack(leased.id).payload, {});
+    assert.ok(!JSON.stringify(queue.list()).includes('private-proof'));
+
+    process.env.TELEGRAM_DELIVERY_MODE = 'direct';
+    process.env.TELEGRAM_BOT_TOKEN = 'fixture-bot';
+    const direct = new TelegramConnectorService(messenger as never, queue, privateBot);
+    await direct.handleBotAuthRelay(startUpdate(), secret);
+    global.fetch = async () => { throw new Error('synthetic timeout'); };
+    await direct.handleBotAuthRelay(startUpdate(), secret);
+    assert.equal(failures, 3); // unprotected queue, HTTP failure and timeout
+    let body: Record<string, unknown> = {};
+    global.fetch = (async (_input, init) => {
+      body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ ok: true }));
+    }) as typeof fetch;
+    await new TelegramConnectorService(messenger as never, queue, privateBot)
+      .handleBotAuthRelay(startUpdate(), secret);
+    assert.deepEqual(body, leased.payload);
 
     console.log('CUP Telegram bot-auth relay: handled/auth-only boundary PASS');
   } finally {

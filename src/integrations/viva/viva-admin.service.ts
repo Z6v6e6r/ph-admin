@@ -42,7 +42,6 @@ export interface VivaClientCabinetLookup {
   vivaCabinetUrl?: string;
   displayName?: string;
   avatarUrl?: string | null;
-  levelLabel?: string;
 }
 
 export interface VivaAdminClientProfile {
@@ -736,11 +735,6 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       const paid = ['PAID', 'COMPLETED'].includes(transactionStatus)
         || ['PAID', 'PAYED', 'SUCCESS', 'SUCCEEDED', 'COMPLETED'].includes(paymentStatus)
         || [record.paid, record.isPaid, record.paymentReceived, record.payment_received].includes(true);
-      const levelKeys = ['levelScore', 'level_score', 'levelNumeric', 'level_numeric', 'ratingNumeric',
-        'rating_numeric', 'ratingValue', 'rating_value', 'gameRating', 'game_rating', 'rating', 'level'];
-      const numericLevel = [client, record].flatMap(row => levelKeys.map(key => row[key]))
-        .map(value => this.pickString(value)?.replace(',', '.') ?? value)
-        .map(value => this.formatLevelScore(this.pickFiniteNumber(value) ?? Number.NaN)).find(Boolean);
       participants.set(clientId, {
         id: clientId,
         vivaBookingId: bookingId,
@@ -748,7 +742,6 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
           ?? this.pickString(record.client_name) ?? this.extractClientName(record) ?? `Участник №${participants.size + 1}`,
         ...(spot && Number.isSafeInteger(spot) && spot > 0 ? { spot } : {}),
         avatarUrl: this.extractClientAvatarUrl(client) ?? this.extractClientAvatarUrl(record),
-        levelLabel: numericLevel ?? this.extractClientLevelLabel(client) ?? this.extractClientLevelLabel(record),
         paymentStatus: paid ? 'PAID'
           : ['UNPAID', 'PENDING', 'NEW', 'CREATED', 'WAITING'].includes(paymentStatus) ? 'UNPAID' : undefined
       });
@@ -1413,15 +1406,15 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** The existing Viva admin transaction list, including open transactions on every scan. */
-  async scanResidencyTransactions(expectedStudios: number, studioId: string, deadline: number) {
-    const get = await this.residencyAdminReader(deadline, 'sync', true);
+  async scanResidencyTransactions(expectedStudios: number, studioId: string, deadline: number, signal?: AbortSignal) {
+    const get = await this.residencyAdminReader(deadline, 'sync', true, signal);
     const transient = (error: unknown) => error instanceof ServiceUnavailableException
       && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_SCAN_TRANSIENT';
     // Retry just the failed GET once. Never replay a mutation or accept incomplete pages.
     const read: ResidencyAdminReader = async path => {
       try { return await get(path); }
       catch (error) {
-        if (!transient(error) || deadline - Date.now() < 1500) throw error;
+        if (signal?.aborted || !transient(error) || deadline - Date.now() < 1500) throw error;
         await new Promise(resolve => setTimeout(resolve, 300));
         return get(path);
       }
@@ -1467,12 +1460,29 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       .map(([transactionId, { clientId }]) => ({ transactionId, clientId }));
   }
 
-  async readResidencyPaymentCandidate(input: { clientId: string; transactionId: string }, deadline: number, includeFree = false) {
-    const read = await this.residencyAdminReader(Math.min(deadline, Date.now() + 8000));
+  async readResidencyPaymentCandidate(input: { clientId: string; transactionId: string }, deadline: number,
+    includeFree = false, signal?: AbortSignal) {
+    const read = await this.residencyAdminReader(Math.min(deadline, Date.now() + 8000), 'sync', false, signal);
     const transaction = await read(`/api/v1/transactions/${encodeURIComponent(input.transactionId)}`);
     const tx = providerObject(transaction);
     exactProviderId([tx.id, tx.uuid, tx.transactionId], input.transactionId);
     exactProviderId(residencyClientAliases(tx), input.clientId);
+    return this.residencyCandidateFromTransaction(input, tx, read, deadline, includeFree);
+  }
+
+  // The durable checkout queue holds a scoped owner digest, never the buyer's credentials or profile.
+  async readWatchedResidencyPayment(transactionId: string, matchesOwner: (id: string) => boolean, deadline: number) {
+    const read = await this.residencyAdminReader(Math.min(deadline, Date.now() + 8000));
+    const tx = providerObject(await read('/api/v1/transactions/' + encodeURIComponent(transactionId)));
+    exactProviderId([tx.id, tx.uuid, tx.transactionId, tx.transactionUuid], transactionId);
+    const clientId = exactProviderId(residencyClientAliases(tx));
+    if (!matchesOwner(clientId)) residencyFailure('PROVIDER_IDENTITY');
+    return { clientId, candidate: await this.residencyCandidateFromTransaction(
+      { clientId, transactionId }, tx, read, deadline, false) };
+  }
+
+  private async residencyCandidateFromTransaction(input: { clientId: string; transactionId: string },
+    tx: ReturnType<typeof providerObject>, read: ResidencyAdminReader, deadline: number, includeFree: boolean) {
     const promoAmount = await this.paidResidencyPromo(tx, input.clientId, deadline);
     const payment = validateResidencyPublicPayment(tx, Date.now(), promoAmount);
     if (!payment && !(includeFree && confirmedFreeResidency(tx, Date.now()))) return null;
@@ -1484,7 +1494,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     if (!match) return { ...payment, clientSubscriptionId: null, eligible: false, reversed: false };
     const [clientSubscriptionId, subscription] = match;
     const facts = normalizeResidencyProviderFacts({ providerClientId: input.clientId, clientSubscriptionId,
-      subscription, transaction, observedAt: new Date().toISOString() });
+      subscription, transaction: tx, observedAt: new Date().toISOString() });
     return { ...payment, clientSubscriptionId, eligible: facts.eligible,
       ...(facts.providerStatus === 'EXPIRED' && facts.denialReason === 'NOT_ACTIVE'
         ? { expiredDigest: facts.sourceDigest } : {}),
@@ -1680,7 +1690,9 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return residencyFailure('PAGINATION_LIMIT');
   }
 
-  private async residencyAdminReader(deadline: number, purpose: 'sync' | 'quote' = 'sync', scan = false): Promise<ResidencyAdminReader> {
+  private async residencyAdminReader(deadline: number, purpose: 'sync' | 'quote' = 'sync', scan = false,
+    cancellation?: AbortSignal): Promise<ResidencyAdminReader> {
+    cancellation?.throwIfAborted();
     const fail = (): never => { throw new ServiceUnavailableException({ code: 'RESIDENCY_SYNC_PROVIDER_UNAVAILABLE' }); };
     this.assertResidencyReadEnabled(purpose);
     const bounded = async <T>(work: () => Promise<T>): Promise<T> => {
@@ -1692,43 +1704,61 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       })]); } finally { if (timer) clearTimeout(timer); }
     };
     const token = await bounded(() => this.requireAccessToken());
+    cancellation?.throwIfAborted();
     const resolved = await bounded(() => this.getResolvedSettings());
     try {
       const base = new URL(resolved.config.baseUrl);
       if (base.origin !== 'https://api.vivacrm.ru' || base.username || base.password) return fail();
     } catch { return fail(); }
     const read = async (path: string): Promise<Record<string, unknown>> => {
+      cancellation?.throwIfAborted();
       const remaining = deadline - Date.now();
       if (remaining <= 0) return fail();
       const url = new URL(path, 'https://api.vivacrm.ru').toString();
       const limit = scan && path.startsWith('/api/v1/transactions?') ? 16_000 : 8_000;
-      const signal = AbortSignal.timeout(Math.min(remaining, limit));
-      const response = await fetch(url, { method: 'GET', redirect: 'error',
-        headers: { Accept: 'application/json', Authorization: `Bearer ${token}` }, signal });
-      if (scan && !response.redirected && response.url === url && [502, 503, 504].includes(response.status)) {
-        await response.body?.cancel().catch(() => undefined);
-        residencyFailure('SCAN_TRANSIENT');
-      }
-      if (response.status !== 200 || response.redirected || response.url !== url) return fail();
-      const reader = response.body?.getReader();
-      if (!reader) return fail();
-      const chunks: Uint8Array[] = []; let bytes = 0;
-      try {
-        while (true) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          bytes += chunk.value.byteLength;
-          if (bytes > 1048576) { await reader.cancel(); return fail(); }
-          chunks.push(chunk.value);
+      // Some transports may not settle body reads/cancellation on abort. Keep a
+      // separate deadline for the caller, including a stalled response after headers.
+      const controller = new AbortController();
+      const signal = cancellation ? AbortSignal.any([cancellation, controller.signal]) : controller.signal;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const error = new DOMException('Residency read deadline', 'TimeoutError');
+          reject(error);
+          controller.abort(error);
+        }, Math.min(remaining, limit));
+      });
+      const receive = async () => {
+        const response = await fetch(url, { method: 'GET', redirect: 'error',
+          headers: { Accept: 'application/json', Authorization: `Bearer ${token}` }, signal });
+        if (scan && !response.redirected && response.url === url && [502, 503, 504].includes(response.status)) {
+          await response.body?.cancel().catch(() => undefined);
+          residencyFailure('SCAN_TRANSIENT');
         }
-        const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        if (!this.isRecord(parsed)) return fail();
-        return parsed;
-      } catch (error) {
-        // A body interrupted after headers may report AbortError instead of TimeoutError.
-        if (scan && signal.aborted && error instanceof Error && error.name === 'AbortError') throw signal.reason;
-        throw error;
-      } finally { reader.releaseLock(); }
+        if (response.status !== 200 || response.redirected || response.url !== url) return fail();
+        const reader = response.body?.getReader();
+        if (!reader) return fail();
+        const chunks: Uint8Array[] = []; let bytes = 0;
+        try {
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            bytes += chunk.value.byteLength;
+            if (bytes > 1048576) return fail();
+            chunks.push(chunk.value);
+          }
+          const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (!this.isRecord(parsed)) return fail();
+          return parsed;
+        } catch (error) {
+          // A body interrupted after headers may report AbortError instead of TimeoutError.
+          if (scan && signal.aborted && error instanceof Error && error.name === 'AbortError') throw signal.reason;
+          throw error;
+        } finally { reader.releaseLock(); }
+      };
+      try { return await Promise.race([receive(), timeout]); }
+      catch (error) { controller.abort(); throw error; }
+      finally { if (timer) clearTimeout(timer); }
     };
     if (!scan) return read;
     return async path => {
@@ -2334,71 +2364,14 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
     const displayName = client ? this.extractClientName(client) : undefined;
     const avatarUrl = client ? this.extractClientAvatarUrl(client) ?? null : null;
-    const adminLevelLabel = client ? this.extractClientLevelLabel(client) : undefined;
-    const profileLevelLabel =
-      adminLevelLabel ??
-      (await this.fetchEndUserProfileLevelLabel({
-        phone,
-        vivaClientId,
-        displayName,
-        token
-      }));
-
     return {
       phone,
       status: 'FOUND',
       vivaClientId,
       vivaCabinetUrl: `https://cabinet.vivacrm.ru/clients/${encodeURIComponent(vivaClientId)}`,
       displayName,
-      avatarUrl,
-      levelLabel: profileLevelLabel
+      avatarUrl
     };
-  }
-
-  private async fetchEndUserProfileLevelLabel(input: {
-    phone: string;
-    vivaClientId: string;
-    displayName?: string;
-    token: string;
-  }): Promise<string | undefined> {
-    const baseUrl =
-      this.normalizeBaseUrl(this.envEndUserBaseUrlRaw) ||
-      this.normalizeBaseUrl(this.envBaseUrlRaw) ||
-      'https://api.vivacrm.ru';
-    const widgetId = this.normalizeString(this.envEndUserWidgetId) || 'iSkq6G';
-    const url = new URL(
-      `/end-user/api/v1/${encodeURIComponent(widgetId)}/profile`,
-      `${baseUrl}/`
-    );
-    const headers: Record<string, string> = {
-      Accept: 'application/json',
-      Authorization: `Bearer ${input.token}`,
-      'x-user-id': input.vivaClientId,
-      'x-user-phone': input.phone
-    };
-    if (input.displayName) {
-      headers['x-user-name'] = input.displayName;
-    }
-
-    try {
-      const response = await fetch(url.toString(), {
-        headers,
-        signal: this.buildAbortSignal()
-      });
-      if (!response.ok) {
-        this.logger.warn(
-          `Viva end-user profile lookup failed for ${this.maskPhoneForLog(input.phone)}: ${response.status}`
-        );
-        return undefined;
-      }
-      const payload = await response.json().catch(() => null);
-      return this.extractProfileLevelLabel(payload);
-    } catch (error) {
-      this.logger.warn(
-        `Failed to load Viva end-user profile for ${this.maskPhoneForLog(input.phone)}: ${this.summarizeLogError(error)}`
-      );
-      return undefined;
-    }
   }
 
   private async resolveResidencyZeroBookingClient(input: VivaAdminBookingPaymentCheckoutInput,
@@ -3650,133 +3623,6 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       }
     }
     return { fieldId, values: [] };
-  }
-
-  private extractClientLevelLabel(candidate: Record<string, unknown>): string | undefined {
-    return (
-      this.extractProfileLevelLabel(candidate) ??
-      this.pickString(candidate.levelLabel) ??
-      this.pickString(candidate.level_label) ??
-      this.pickString(candidate.level) ??
-      this.pickString(candidate.grade) ??
-      this.pickString(candidate.ratingLabel) ??
-      this.pickString(candidate.rating_label) ??
-      this.pickString(candidate.rating) ??
-      this.pickString(candidate.gameRating) ??
-      this.pickString(candidate.game_rating)
-    );
-  }
-
-  private extractProfileLevelLabel(payload: unknown): string | undefined {
-    return this.extractNamedLevelField(payload, new Set(), 0) ?? this.extractDirectLevelValue(payload);
-  }
-
-  private extractNamedLevelField(
-    value: unknown,
-    visited: Set<Record<string, unknown>>,
-    depth: number
-  ): string | undefined {
-    if (depth > 5) {
-      return undefined;
-    }
-
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        const level = this.extractNamedLevelField(item, visited, depth + 1);
-        if (level) {
-          return level;
-        }
-      }
-      return undefined;
-    }
-
-    if (!this.isRecord(value) || visited.has(value)) {
-      return undefined;
-    }
-    visited.add(value);
-
-    const fieldName = [
-      this.pickString(value.name),
-      this.pickString(value.title),
-      this.pickString(value.label),
-      this.pickString(value.key),
-      this.pickString(value.code),
-      this.pickString(value.fieldName),
-      this.pickString(value.field_name)
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
-    if (fieldName && /(уровень\s*падел\s*числовой|padel\s*level|level|rating|рейтинг)/i.test(fieldName)) {
-      const direct = this.extractDirectLevelValue(value.value)
-        ?? this.extractDirectLevelValue(value.values)
-        ?? this.extractDirectLevelValue(value.answer)
-        ?? this.extractDirectLevelValue(value.content);
-      if (direct) {
-        return direct;
-      }
-    }
-
-    const nestedKeys = [
-      'fields',
-      'customFields',
-      'custom_fields',
-      'additionalFields',
-      'additional_fields',
-      'attributes',
-      'properties',
-      'parameters',
-      'profile',
-      'client',
-      'data',
-      'result',
-      'content'
-    ];
-    for (const key of nestedKeys) {
-      const level = this.extractNamedLevelField(value[key], visited, depth + 1);
-      if (level) {
-        return level;
-      }
-    }
-
-    return undefined;
-  }
-
-  private extractDirectLevelValue(value: unknown): string | undefined {
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        const level = this.extractDirectLevelValue(item);
-        if (level) {
-          return level;
-        }
-      }
-      return undefined;
-    }
-
-    if (typeof value === 'number') {
-      return this.formatLevelScore(value);
-    }
-
-    const raw = this.pickString(value);
-    if (!raw) {
-      return undefined;
-    }
-
-    const normalized = raw.replace(',', '.');
-    if (!/^\d+(?:\.\d+)?$/.test(normalized)) {
-      return raw;
-    }
-    return this.formatLevelScore(Number(normalized));
-  }
-
-  private formatLevelScore(value: number): string | undefined {
-    if (!Number.isFinite(value) || value <= 0 || value > 10) {
-      return undefined;
-    }
-    return value
-      .toFixed(5)
-      .replace(/0+$/, '')
-      .replace(/\.$/, '');
   }
 
   private findVivaCheckoutUrl(payload: unknown): string | undefined {

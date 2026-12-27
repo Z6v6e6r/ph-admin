@@ -1,4 +1,6 @@
 import 'reflect-metadata';
+import { matchesFreeMigration, legacyZeroBindingDigest } from '../src/subscriptions/residency-admission-control';
+import { checkScanRecovery } from './residency-scan-recovery';
 import { randomUUID } from 'node:crypto';
 import { directInvoice, InvoiceJournal, residencyPromoAmount } from '../src/subscriptions/direct-invoice';
 import * as assert from 'node:assert/strict';
@@ -18,6 +20,36 @@ import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscrip
 import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-public-payment.worker';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 
+function checkMigration() {
+  const binding = { policyVersion: 3, publicationId: 'v3', policyDigest: residencyDigest('v3'),
+    subscriptionTypeId: 'type', mappingId: 'mapping' };
+  const old = { ...binding, policyVersion: 2, publicationId: 'v2', policyDigest: residencyDigest('v2') };
+  const facts = { ...normalize(), activeFrom: new Date(Date.now() - 60000).toISOString(),
+    activeTo: new Date(Date.now() + 60000).toISOString(), purchaseAmountMinor: 0 };
+  const cases = Array.from({ length: 9 }, (_, i) => ({ ...actor, binding,
+    facts: { ...facts, transactionId: 'tx-' + i, clientSubscriptionId: 'gift-' + i } }));
+  const keys = (b: typeof binding) => cases.map(x => legacyZeroBindingDigest(x, x.facts, b));
+  const previous = keys(old), current = keys(binding);
+  const scope = { writable: false, from: Date.now() - 5000, purchases: previous.slice(0, 7) };
+  const receipt = { version: 1, publicationId: old.publicationId, policyDigest: old.policyDigest,
+    issued: current.slice(0, 7), legacy: current.slice(7) };
+  const check = (x: typeof cases[number], file = receipt) =>
+    matchesFreeMigration(JSON.stringify(file), x, scope, previous.slice(7));
+  for (const x of cases) assert.ok(check(x));
+  const x = cases[0];
+  for (const other of [{ ...x, tenantId: 'foreign' }, { ...x, providerClientId: 'foreign' },
+    { ...x, binding: { ...binding, publicationId: 'other' } },
+    ...[{ transactionId: 'changed' }, { activeTo: new Date().toISOString() }, { providerStatus: 'REFUNDED' },
+      { purchaseAmountMinor: 79000 }, { eligible: false }].map(change => ({ ...x, facts: { ...x.facts, ...change } }))]) {
+    assert.equal(check(other), false);
+  }
+  assert.equal(check(x, { ...receipt, publicationId: 'different' }), false);
+  assert.equal(check(x, { ...receipt, legacy: [current[0], current[8]] }), false);
+  assert.equal(check(x, { ...receipt, issued: [current[7], ...current.slice(1, 7)], legacy: [current[0], current[8]] }), false);
+  scope.purchases = [];
+  assert.equal(check(x), false);
+}
+
 async function checkPriorityScan() {
   const originalNow = Date.now;
   let time = originalNow();
@@ -33,7 +65,6 @@ async function checkPriorityScan() {
         return rows.slice();
       },
       async readResidencyPaymentCandidate({ transactionId }: { transactionId: string }) {
-        time += costs;
         reads.push(transactionId);
         return { paidAt: time, until: time + 86400000, eligible: true, clientSubscriptionId: transactionId };
       }
@@ -41,6 +72,7 @@ async function checkPriorityScan() {
     const owner = {
       async reconcilePublicPayment({ clientSubscriptionId }: { clientSubscriptionId: string }, activate: boolean) {
         assert.ok(activate);
+        time += costs;
         return { active: clientSubscriptionId !== 'b', activated: false };
       }
     };
@@ -179,6 +211,35 @@ async function testPaidDisplay() {
   const expected = { state: 'ACTIVE', productId: RESIDENCY_PRODUCT_ID, clientSubscriptionId: id,
     activeFrom: '2026-11-10T12:00:00.000Z', activeTo: '2026-12-10T12:00:00.000Z', checkedAt: NOW };
   assert.deepEqual(await read(), { state: 'UNCONFIRMED' });
+  const mode = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+  const checkout = process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+  let attempts = 0;
+  try {
+    process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = 'true';
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
+    const schedule = async (owner: string, transaction: string) => {
+      attempts++;
+      assert.equal(owner, actor.providerClientId);
+      assert.equal(transaction, source.transaction.id);
+    };
+    const recheck = () => service.recheckPaidDisplay('Bearer fixture', id, schedule);
+    await assert.rejects(service.recheckPaidDisplay(undefined, id, schedule));
+    assert.deepEqual(await read(), { state: 'UNCONFIRMED' });
+    assert.equal(attempts, 0);
+    assert.deepEqual(await recheck(), { state: 'UNCONFIRMED' }); // no durable readback
+    assert.equal(attempts, 1);
+    source.transaction.refundSum = 1;
+    assert.deepEqual(await recheck(), { state: 'UNCONFIRMED' });
+    delete source.transaction.refundSum;
+    process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'monitor';
+    assert.deepEqual(await recheck(), { state: 'UNCONFIRMED' });
+    assert.equal(attempts, 1);
+  } finally {
+    if (mode === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
+    else process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = mode;
+    if (checkout === undefined) delete process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+    else process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = checkout;
+  }
   const facts = normalizeResidencyProviderFacts({ ...source, providerClientId: actor.providerClientId,
     clientSubscriptionId: id, observedAt: NOW });
   const { binding } = (service as any).bindPurchase(snapshot, facts);
@@ -984,6 +1045,12 @@ async function testStorefrontPromo() {
     delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
     process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'monitor';
     assert.equal((await candidate()).eligible, true);
+    const watched = () => viva.readWatchedResidencyPayment(transactionId, (id: string) => id === clientId, Date.now() + 4000);
+    await assert.rejects(viva.readWatchedResidencyPayment(transactionId, () => false, Date.now() + 4000));
+    assert.equal((await watched()).candidate?.clientSubscriptionId, clientSubscriptionId);
+    tx.transactionUuid = clientId;
+    await assert.rejects(watched());
+    delete tx.transactionUuid;
     assert.equal((await sync.reconcilePublicPayment(ids, true)).active, false);
     assert.equal(writes, 0);
     process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'activate';
@@ -1238,7 +1305,10 @@ async function main() {
     repository.persist = async (_: any, o: any) => ({ ...o, facts: { ...o.facts, eligible: false } });
     await assert.rejects(service.refresh('Bearer test', 'test', { clientSubscriptionId: 'subscription:residency-test' })); cases += 1;
   } finally { env.forEach((k, i) => saved[i] === undefined ? delete process.env[k] : process.env[k] = saved[i]); }
+  checkMigration();
   await checkPriorityScan();
+  await checkScanRecovery();
+  console.log('residency scan recovery PASS');
   console.log(`residency provider normalization + JIT service: ${cases} cases and priority scan PASS`);
 }
 if (require.main === module) main().catch(e => { console.error(e); process.exitCode = 1; });

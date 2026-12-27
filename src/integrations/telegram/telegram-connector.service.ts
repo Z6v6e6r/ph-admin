@@ -199,7 +199,10 @@ export class TelegramConnectorService implements OnModuleInit {
     }
 
     const text = this.readMessageText(message);
-    if (await this.handleBotAuthMessage(clientChatId, message, text)) {
+    if (!this.webhookSecret && this.botAuthService.isEnabled()) {
+      // A contact delivered by an unauthenticated webhook cannot prove ownership.
+      if (message.contact || /^\/start(?:@\w+)?\s+auth_/i.test(text) || /^\d{6}$/.test(text)) return;
+    } else if (await this.handleBotAuthMessage(clientChatId, message, text)) {
       return;
     }
 
@@ -277,7 +280,11 @@ export class TelegramConnectorService implements OnModuleInit {
     if (!outcome?.handled) return false;
     for (const reply of outcome.replies) {
       const payload: Record<string, unknown> = { text: reply.text };
-      if (reply.requestContact) {
+      if (reply.returnUrl) {
+        payload.reply_markup = {
+          inline_keyboard: [[{ text: 'Войти в ПадлХАБ', url: reply.returnUrl }]]
+        };
+      } else if (reply.requestContact) {
         payload.reply_markup = {
           keyboard: [
             [{ text: 'Поделиться номером', request_contact: true }]
@@ -288,9 +295,51 @@ export class TelegramConnectorService implements OnModuleInit {
       } else if (reply.removeKeyboard) {
         payload.reply_markup = { remove_keyboard: true };
       }
-      await this.sendTelegramMessage(String(clientChatId), payload);
+      if (reply.privateProof) {
+        payload.protect_content = true;
+        const command = { chat_id: String(clientChatId), ...payload };
+        if (this.deliveryMode === 'outbox') {
+          if (!process.env.TELEGRAM_INTEGRATION_TOKEN?.trim()) {
+            reply.onDeliveryFailure?.();
+            this.logger.warn('Telegram bot login requires authenticated outbox delivery');
+            continue;
+          }
+          try {
+            this.outboxService.enqueuePrivateLogin(command, reply.onDeliveryFailure);
+          } catch {
+            reply.onDeliveryFailure?.();
+            this.logger.warn('Telegram bot login enqueue failed');
+          }
+        } else {
+          if (!await this.sendPrivateLogin(command)) reply.onDeliveryFailure?.();
+        }
+      } else {
+        await this.sendTelegramMessage(String(clientChatId), payload);
+      }
     }
     return true;
+  }
+
+  private async sendPrivateLogin(payload: Record<string, unknown>): Promise<boolean> {
+    if (!this.botToken) {
+      this.logger.warn('Telegram bot login delivery is not configured');
+      return false;
+    }
+    try {
+      const response = await fetch(`https://api.telegram.org/bot${this.botToken}/sendMessage`, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(5000),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const result = await response.json() as { ok?: boolean };
+      if (response.ok && result?.ok === true) return true;
+      this.logger.warn('Telegram bot login rejected');
+    } catch {
+      this.logger.warn('Telegram bot login delivery failed');
+    }
+    return false;
   }
 
   private async handleStationGroupMessage(

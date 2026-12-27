@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import runpy
+import stat
+import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -63,6 +65,30 @@ def stage(root, source, digest, incumbent, expected, output, rotation=None):
     return {"source": source, "manifest": digest, "renewer": sha(script), "auditor": sha(auditor)}
 
 
+def verify_reader(source, digest):
+    # After enrollment, validate before staging. Only execute the verified artifact.
+    installed = Path("/opt/ph-level/select-release.py")
+    dropin = Path("/etc/systemd/system/ph-level-read@.service.d/zz-cup-level-reader.conf")
+    if not any(os.path.lexists(path) for path in (installed, dropin)):
+        return
+    package = HERE.parent / "level-reader"
+    for path, mode in ((installed, 0o444), (dropin, 0o600)):
+        for directory in reversed(path.parents):
+            info = directory.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                    "READER_UNTRUSTED_PATH")
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == mode,
+                "READER_UNTRUSTED_FILE")
+        data = path.read_bytes()
+        require(data == (package / path.name).read_bytes(), "READER_INSTALLATION_DRIFT")
+        if path == installed:
+            selector = data
+    subprocess.run(["/usr/bin/python3", "-IB", "-", "--verify-release", source, digest],
+                   input=selector, check=True, timeout=30)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "manifest-sha", "incumbent-sha"):
@@ -77,6 +103,7 @@ if __name__ == "__main__":
         info = directory.stat()
         require(directory.resolve() == directory and info.st_uid == 0 and not info.st_mode & 0o022,
                 "DIRECTORY_UNTRUSTED")
+    verify_reader(args.source, args.manifest_sha)
     previous = guard["read_managed"](base / TEMPLATE.name, 65536)
     rotation = None
     if args.exception_rotation_sha is not None:

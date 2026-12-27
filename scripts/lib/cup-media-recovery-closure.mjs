@@ -10,6 +10,7 @@ export const MEDIA_RECOVERY_TS = Object.freeze([
   ...['support-media-auth', 'support-media.controller', 'support-media-download', 'support-media.interceptor',
     'support-media.service', 'support-media-store'].map(n => `src/support/${n}.ts`),
   'src/support/dto/confirm-max-station-contact.dto.ts',
+  'src/support/lk2-station.ts', 'src/support/dto/station-event.dto.ts',
   'src/support/support.controller.ts', 'src/support/support.module.ts',
   'src/messenger/messenger.controller.ts', 'src/messenger/messenger.service.ts',
   'src/common/messages/message-attachment.types.ts',
@@ -62,7 +63,7 @@ export const MEDIA_CUSTOMER_PREVIEW_CANDIDATE_SDK_SHA256 = 'e262b7740bf84961433c
 // CL-01/02 scoped customer console. The historical recovery SDK remains pinned.
 // Pass only the pilot mode and expiry to the customer panel. Keep recovery pinned.
 // Monthly tournament export changes the candidate only. Keep the historical recovery panel pinned.
-export const MEDIA_COMMUNITY_POINTS_CANDIDATE_SDK_SHA256 = '54897049a2b1d2a2456f0454937bf38888ae1bc305d2e150d03cc898505e8b70';
+export const MEDIA_COMMUNITY_POINTS_CANDIDATE_SDK_SHA256 = 'f66747cd95a6b3220f1dba77bebbc6928c97464fd17acd6916808a1a72b27932';
 export const MEDIA_CUSTOMER_SHIFT_CANDIDATE_SDK_SHA256 = '8d38f83308dd9926a8e5a9bb8cb01b2bfd11941988827f5fd8a9ed51f3c41d81';
 export const MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256 = 'bbfb97c0bae72d4efddc32854eea330c4ded313d2ebbbcc9b4a93e64abb636ef';
 export const MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256 = '53550580f0eab565216d10ab4dfd71013c7f4f4ddc2cf0de92e090a017fd59f9';
@@ -70,6 +71,11 @@ export const MEDIA_CUSTOMER_TEAM_CANDIDATE_SDK_SHA256 = '87dc3706ac4292b5d5523fa
 export const MEDIA_CUSTOMER_JOURNEY_CANDIDATE_SDK_SHA256 = 'e044553481dbe408bfdf0d59efe43b6b3f777939cdb0320279d283a0b89ca989';
 export const MEDIA_CUSTOMER_OVERVIEW_CANDIDATE_SDK_SHA256 = '7f7c1d48100ee6d565beb5c15f55d6fea070d541a8484a3e32cff6a587840f34';
 export const MEDIA_CUSTOMER_CONSOLE_CANDIDATE_SDK_SHA256 = 'd02e19caffa677ee8a616fd8929817fd188dc2d439fcc8172366bc971abe7493';
+// The station-aware candidate sends reply keys. Recovery keeps the historical UI with LK2 disabled.
+export const MEDIA_STATION_DIALOGS_CANDIDATE_SDK_SHA256 = '413817d664be6190de94848e348c13d00e96e6130bf05f86b0a7d91e3b67e517';
+// Same organizer-only changes on the repository and server 147 panels. Recovery stays historical.
+export const MEDIA_ORGANIZER_CANDIDATE_SDK_SHA256 = 'dd14eb0c1f112c167bfbba236121d12b5e777069b9de97bc3f260f49f71ac8c8';
+export const MEDIA_ORGANIZER_147_SDK_SHA256 = '2b815a09461b99661b78133bdebe590edbcfc6a2631ba0ee7dca9ad2b289775d';
 const digest = body => createHash('sha256').update(body).digest('hex');
 
 export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recoverySha256) {
@@ -77,6 +83,9 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
     assert.equal(recoverySha256, MEDIA_RECOVERY_SDK_SHA256, 'Media recovery SDK drift');
     assert.ok([
       MEDIA_RECOVERY_SDK_SHA256,
+      MEDIA_STATION_DIALOGS_CANDIDATE_SDK_SHA256,
+      MEDIA_ORGANIZER_CANDIDATE_SDK_SHA256,
+      MEDIA_ORGANIZER_147_SDK_SHA256,
       MEDIA_FPR_CANDIDATE_SDK_SHA256,
       MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256,
       MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256,

@@ -29,7 +29,7 @@ export enum SupportDialogStatus {
 /**
  * The dialog identity an ingest event belongs to. `CLIENT` is the legacy shape: one open dialog per
  * client and connector whose station moves. `STATION` reserves a dialog per station for the LK2
- * station tab. This slice only stores the value; nothing resolves on it yet.
+ * station tab. Its history and station stay separate from the legacy thread.
  */
 export enum SupportDialogScope {
   CLIENT = 'CLIENT',

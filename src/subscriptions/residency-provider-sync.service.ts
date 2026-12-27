@@ -4,7 +4,7 @@ import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
-import { freeResidencyAdmitted, approvedLegacyZeroBindings, legacyZeroBindingDigest, residencyLegacyZeroReplacementAdmitted,
+import { migratedFreeRead, freeResidencyAdmitted, approvedLegacyZeroBindings, legacyZeroBindingDigest, residencyLegacyZeroReplacementAdmitted,
   residencyPaidRecoveryFingerprint, residencyPublicPaymentAdmitted } from './residency-admission-control';
 import { RESIDENCY_FPR_EVENT_TYPES, RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, SubscriptionRuntimeIdentity } from './subscription-runtime-context.service';
@@ -106,6 +106,16 @@ export class ResidencyProviderSyncService {
 
   /** Presentation only. Never return an authority usable for checkout. */
   async readPaidDisplay(authorization: string | undefined, clientSubscriptionId: string) {
+    return this.paidDisplay(authorization, clientSubscriptionId);
+  }
+
+  async recheckPaidDisplay(authorization: string | undefined, clientSubscriptionId: string,
+    schedule: (clientId: string, transactionId: string) => Promise<void>) {
+    return this.paidDisplay(authorization, clientSubscriptionId, schedule);
+  }
+
+  private async paidDisplay(authorization: string | undefined, clientSubscriptionId: string,
+    schedule?: (clientId: string, transactionId: string) => Promise<void>) {
     if (this.displayReads >= 8) throw new ServiceUnavailableException();
     this.displayReads++;
     let authorized = false;
@@ -119,7 +129,7 @@ export class ResidencyProviderSyncService {
       if (!facts.eligible || !facts.activeFrom || !facts.activeTo || source.subscription.isFrozen === true
         || source.subscription.frozen === true) return { state: 'UNCONFIRMED' as const };
 
-      // Display is strictly read-only. Payment alone is not proof of a usable booking right.
+      // The display route stays read-only. Recovery can only reconcile a verified paid purchase.
       if (facts.purchaseAmountMinor === 0) {
         await this.readLegacyZeroProof(actor, evidence, deadline);
         if (await withinResidencyDeadline(() => this.identity.residencyWorkerProjectionExists(
@@ -130,6 +140,13 @@ export class ResidencyProviderSyncService {
         const projected = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, clientSubscriptionId);
         if (!await this.readBoundObservation(actor, clientSubscriptionId, projected,
           { providerTransactionId: facts.transactionId }, { evidence, deadline })) {
+          if (schedule && process.env.SUBSCRIPTION_CHECKOUT_RECOVERY === 'true'
+            && process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE === 'activate' && Date.now() < deadline
+            && !await withinResidencyDeadline(() => this.repository.read(actor.tenantId, clientSubscriptionId, deadline), deadline)) {
+            // Queue acknowledgement is never a right. Only the next verified display read may show ACTIVE.
+            await withinResidencyDeadline(() => schedule(actor.providerClientId, facts.transactionId), deadline)
+              .catch(() => undefined);
+          }
           return { state: 'UNCONFIRMED' as const };
         }
       }
@@ -242,10 +259,12 @@ export class ResidencyProviderSyncService {
       || !confirmedFreeResidency(source.transaction, Date.now())) residencyFailure('FREE_ISSUE_UNVERIFIED');
     const snapshot = await this.repository.binding(actor.tenantId, deadline);
     const { binding } = this.bindPurchase(snapshot, facts);
-    if (!await freeResidencyAdmitted({ ...actor, facts, binding }, false)) return 'OUT_OF_SCOPE';
+    const ordinary = await freeResidencyAdmitted({ ...actor, facts, binding }, false);
+    if (!ordinary && !await withinResidencyDeadline(() => migratedFreeRead({ ...actor, facts, binding }), deadline)) return 'OUT_OF_SCOPE';
     const projected = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, clientSubscriptionId);
     if (await withinResidencyDeadline(projected, deadline)) residencyFailure('PUBLIC_PROJECTED_INSTANCE');
     const existing = await this.repository.read(actor.tenantId, clientSubscriptionId, deadline);
+    if (!existing && !ordinary) residencyFailure('FREE_ISSUE_UNVERIFIED');
     if (!existing) {
       const observation = this.buildObservation(actor, evidence, snapshot, binding);
       try { await this.repository.persist(snapshot, observation, deadline, false, 'issued-free'); }
@@ -571,8 +590,16 @@ export class ResidencyProviderSyncService {
     const { tenantId, providerClientId, clientRefHash } = actor;
     const { clientSubscriptionId } = facts;
     const legacy = allowed.includes(legacyZeroBindingDigest(actor, facts, binding));
-    if (!legacy && (!confirmedFreeResidency(source.transaction, Date.now())
-      || !await freeResidencyAdmitted({ ...actor, facts, binding }, false))) throw reject();
+    if (!legacy) {
+      const issue = { ...actor, facts, binding };
+      if (!confirmedFreeResidency(source.transaction, Date.now())) throw reject();
+      if (!await freeResidencyAdmitted(issue, false)) {
+        if (source.subscription.isFrozen === true || source.subscription.frozen === true
+          || !await withinResidencyDeadline(() => migratedFreeRead(issue), deadline)
+          || await withinResidencyDeadline(() => this.identity.residencyWorkerProjectionExists(tenantId, clientSubscriptionId), deadline)
+          || !await this.repository.uniquePayment(tenantId, clientSubscriptionId, facts.transactionId, deadline)) throw reject();
+      }
+    }
 
     const readStored = () => this.repository.read(tenantId, clientSubscriptionId, deadline);
     let stored = await withinResidencyDeadline(readStored, deadline);

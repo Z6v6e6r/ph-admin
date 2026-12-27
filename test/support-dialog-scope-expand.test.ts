@@ -11,10 +11,13 @@ import {
   SupportPersistedState,
   SupportPersistenceService
 } from '../src/support/support-persistence.service';
+import { SupportController } from '../src/support/support.controller';
+import { StationEventDto } from '../src/support/dto/station-event.dto';
 import { SupportService } from '../src/support/support.service';
 import {
   SUPPORT_UNASSIGNED_STATION_NAME,
   SupportClientAuthStatus,
+  SupportClientProfile, SupportMessage,
   SupportConnectorRoute,
   SupportDialog,
   SupportDialogScope,
@@ -40,7 +43,42 @@ class InMemorySupportPersistence {
     return structuredClone(this.state);
   }
 
-  persistClient(): void {}
+  persistClient(client: SupportClientProfile): void {
+    this.state.clients = [...this.state.clients.filter(row => row.id !== client.id), structuredClone(client)];
+  }
+
+  async loadHistoryDialog(id: string) {
+    return this.dialogs().find(dialog => dialog.id === id) ?? null;
+  }
+
+  async listStationDialogs(prefix: string) {
+    return this.dialogs().filter(dialog => dialog.id.startsWith(prefix));
+  }
+
+  async findHistoryMessages(dialog: SupportDialog) {
+    return structuredClone(this.state.messages.filter(message => message.dialogId === dialog.id));
+  }
+
+  async markHistoryRead() { return true; }
+
+  failAfterInsert = false;
+
+  async acceptStationMessage(client: SupportClientProfile, message: SupportMessage,
+    project: (stored: SupportDialog | null) => SupportDialog) {
+    const prior = this.state.messages.find(item => item.id === message.id);
+    const stored = this.dialogs().find(item => item.id === message.dialogId) ?? null;
+    if (prior) {
+      if (prior.meta?.stationCommand !== message.meta?.stationCommand) throw new Error('IDEMPOTENCY_KEY_REUSED');
+      return { dialog: stored, message: prior, replayed: true };
+    }
+    const dialog = project(stored);
+    const before = structuredClone(this.state);
+    this.persistClient(client);
+    this.persistMessage(message);
+    if (this.failAfterInsert) { this.state = before; throw new Error('aborted'); }
+    this.persistDialog(dialog);
+    return { dialog, message, replayed: false };
+  }
 
   persistDialog(dialog: SupportDialog): void {
     const dialogs = this.state.dialogs.filter((item) => item.id !== dialog.id);
@@ -48,7 +86,7 @@ class InMemorySupportPersistence {
     this.state = { ...this.state, dialogs };
   }
 
-  persistMessage(): void {}
+  persistMessage(message: SupportMessage): void { this.state.messages.push(structuredClone(message)); }
 
   persistServiceMessage(): void {}
 
@@ -287,7 +325,7 @@ async function verifyScopeIsStored(): Promise<void> {
   );
 }
 
-async function verifyStationScopeIsAlsoInert(): Promise<void> {
+async function verifySeparateStations(): Promise<void> {
   const persistence = new InMemorySupportPersistence(emptyState());
   const service = createService(persistence);
   await service.hydrateFromPersistence();
@@ -311,17 +349,90 @@ async function verifyStationScopeIsAlsoInert(): Promise<void> {
       text: 'И ещё'
     })
   );
-  assert.equal(
-    second.dialog.id,
-    first.dialog.id,
-    'a station-scoped event still resolves to the one dialog of this slice'
-  );
-  assert.equal(persistence.dialogs().length, 1);
-  assert.equal(
-    second.dialog.stationId,
-    'Nagatinskaya',
-    'an explicit selection still moves the station'
-  );
+  assert.notEqual(second.dialog.id, first.dialog.id);
+  assert.equal(persistence.dialogs().length, 2);
+  assert.equal(first.dialog.stationId, 'Yasenevo');
+  assert.equal(second.dialog.stationId, 'Nagatinskaya');
+  assert.equal(first.client.currentStationId, undefined);
+  const third = await service.ingestEvent(event({ dialogScope: SupportDialogScope.STATION }));
+  assert.equal(third.dialog.id, first.dialog.id);
+  await assert.rejects(service.ingestEvent(event({ dialogScope: SupportDialogScope.STATION, stationId: undefined })));
+}
+
+async function verifyBridge() {
+  const persistence = new InMemorySupportPersistence(emptyState());
+  const service = createService(persistence);
+  const controller = new SupportController(service);
+  const viewer = 'a'.repeat(64), other = 'b'.repeat(64);
+  const token = 's'.repeat(32);
+  const dto = (stationId: string, key: string, text: string): StationEventDto => ({
+    dialogScope: 'STATION', phone: '79990000001', stationId, stationName: stationId, text,
+    externalMessageId: 'phub:' + key.repeat(48)
+  });
+  const a = dto('Yasenevo', '1', 'A');
+  const b = dto('Nagatinskaya', '2', 'B');
+  const before = process.env.SUPPORT_STATIONS_TOKEN;
+  try {
+    delete process.env.SUPPORT_STATIONS_TOKEN;
+    assert.throws(() => controller.stationDialogs(token, viewer));
+    process.env.SUPPORT_STATIONS_TOKEN = token;
+    assert.throws(() => controller.stationDialogs('wrong', viewer));
+    assert.throws(() => controller.stationDialogs(token, '.*'));
+    assert.equal((await validate(plainToInstance(StationEventDto, a), { whitelist: true, forbidNonWhitelisted: true })).length, 0);
+    assert.ok((await validate(plainToInstance(StationEventDto, { ...a, connector: 'MAX_BOT' }),
+      { whitelist: true, forbidNonWhitelisted: true })).length);
+    const legacy = await service.ingestEvent(event({selectedStationId: 'Piter', stationId: 'Piter', text: 'legacy'}));
+    const notifications: string[] = [];
+    service.registerMessageObserver(dialog => { notifications.push(dialog.id); });
+    await assert.rejects(service.stationEvent(viewer, {...a, stationId:'yas'}));
+    persistence.failAfterInsert = true;
+    await assert.rejects(service.stationEvent(viewer, a), /aborted/);
+    assert.deepEqual((await service.stationDialogs(viewer)).dialogs, []);
+    persistence.failAfterInsert = false;
+    const [first, second] = await Promise.all([controller.stationEvent(a, token, viewer),
+      controller.stationEvent(b, token, viewer)]);
+    assert.notEqual(first.dialog.id, second.dialog.id);
+    assert.equal((await controller.stationEvent(a, token, viewer)).dialog.id, first.dialog.id);
+    await assert.rejects(controller.stationEvent({...a, text:'changed'}, token, viewer), /Conflict|IDEMPOTENCY/);
+    const race = await Promise.allSettled(['one','two'].map(text =>
+      controller.stationEvent(dto('Yasenevo', '3', text), token, viewer)));
+    assert.equal(race.filter(row => row.status === 'fulfilled').length, 1);
+    assert.equal((await service.stationDialogs(viewer)).dialogs.length, 2);
+    assert.equal((await service.stationDialogs(other)).dialogs.length, 0);
+    await assert.rejects(service.stationMessages(other, first.dialog.id, 50, Date.now()+1000));
+    const otherA = await service.stationEvent(other, a);
+    assert.notEqual(otherA.dialog.id, first.dialog.id);
+    const staff = {id:'staff',roles:[Role.SUPER_ADMIN],stationIds:[],connectorRoutes:[]};
+    const limited = {...staff, roles:[Role.STATION_ADMIN],stationIds:['Yasenevo'],
+      connectorRoutes:[SupportConnectorRoute.LK_WEB_MESSENGER]};
+    await assert.rejects(service.replyToDialog(second.dialog.id,{text:'forbidden'},limited));
+    const key = 'synthetic-reply-command';
+    const send = (text = 'answer A') => service.replyToDialog(first.dialog.id, {text}, staff, key);
+    await assert.rejects(service.replyToDialog(first.dialog.id,{text:'no key'},staff));
+    persistence.failAfterInsert = true;
+    await assert.rejects(send(), /aborted/);
+    assert.equal((await service.stationMessages(viewer, first.dialog.id, 50, Date.now()+1000)).messages.length, 2);
+    persistence.failAfterInsert = false;
+    const [reply, retry] = await Promise.all([send(), send()]);
+    assert.deepEqual(retry.message, reply.message);
+    await assert.rejects(send('changed'), /IDEMPOTENCY/);
+    assert.equal(reply.outbox, undefined);
+    assert.deepEqual(notifications, [], 'no station content reaches the shared client push observer');
+    assert.equal((await service.resolveClient({phone:a.phone})).client?.currentStationId, 'Piter');
+    const restarted = createService(persistence);
+    await restarted.hydrateFromPersistence();
+    (restarted as unknown as { reconcileState(): void }).reconcileState();
+    assert.equal((await restarted.stationDialogs(viewer)).dialogs.length, 2);
+    const page = await restarted.stationMessages(viewer, first.dialog.id, 50, Date.now()+1000);
+    assert.deepEqual(page.messages.map(item => item.text), ['A', 'one', 'answer A']);
+    assert.deepEqual((await restarted.listMessages(second.dialog.id,staff)).map(item => item.text), ['B']);
+    assert.deepEqual((await restarted.listMessages(legacy.dialog.id,staff)).map(item => item.text), ['legacy']);
+    assert.equal((await restarted.stationEvent(viewer, a)).dialog.id, first.dialog.id);
+    assert.equal((await restarted.stationMessages(viewer, first.dialog.id, 50, Date.now()+1000)).messages.length, 3);
+  } finally {
+    if (before === undefined) delete process.env.SUPPORT_STATIONS_TOKEN;
+    else process.env.SUPPORT_STATIONS_TOKEN = before;
+  }
 }
 
 async function verifySummaryDefaults(): Promise<void> {
@@ -353,8 +464,9 @@ async function main(): Promise<void> {
   await verifyContract();
   await verifyResolutionIsUnchanged();
   await verifyScopeIsStored();
-  await verifyStationScopeIsAlsoInert();
+  await verifySeparateStations();
   await verifySummaryDefaults();
+  await verifyBridge();
   console.log('Support dialog scope expand test passed');
 }
 

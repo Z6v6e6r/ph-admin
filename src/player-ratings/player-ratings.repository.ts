@@ -90,6 +90,13 @@ export class PlayerRatingRepository {
     }, { projection: { _id: 0 }, maxTimeMS: 5000 }).limit(2).toArray();
   }
 
+  async rosterLevels(clientIds: string[]) {
+    return this.states().find({ clientId: { $in: clientIds } }, { maxTimeMS: 5000 })
+      .project<Pick<PlayerRatingStateDocument, 'clientId' | 'ownership' | 'ratingNumeric' | 'rating'>>({
+        _id: 0, clientId: 1, ownership: 1, ratingNumeric: 1, rating: 1
+      }).toArray();
+  }
+
   async statesByIdentity(input: {
     clientId?: string;
     phoneNorm?: string;
