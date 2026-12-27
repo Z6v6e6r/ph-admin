@@ -41,3 +41,8 @@ it differs from the bridge. Verify both private media stores and the four-image 
 A retry reuses the same command-scoped key and content hash. A permanent abort after upload
 may leave an unreferenced private object. Reconcile against stored references before any
 separate retention action. No cleanup is performed on this request path.
+
+The media-aware recovery patch carries the same station-aware backend, including its two
+new modules, with the historical SDK pinned. Disable LK2 before recovery. That SDK cannot
+supply station reply keys. Resume only after the current panel is restored and tested.
+The narrower historical MAX-only recovery is unsuitable once station rows exist.
