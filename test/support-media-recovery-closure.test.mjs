@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { MEDIA_STATION_DIALOGS_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_SHIFT_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_TEAM_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_JOURNEY_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_OVERVIEW_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_CONSOLE_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_PREVIEW_CANDIDATE_SDK_SHA256, MEDIA_RECOVERY_SOURCES, verifyMediaRecoverySources, verifyMediaRecoveryCompilation, restoreEquivalentRecoveryDeclarations, verifyMediaRecoveryCandidateHash, MEDIA_RECOVERY_SDK_SHA256, MEDIA_FPR_CANDIDATE_SDK_SHA256, MEDIA_FPR_V5_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_STATION_CANDIDATE_SDK_SHA256, MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256, MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256, MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256, MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256, MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256, MEDIA_SCHEDULE_MARKETING_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
+import { MEDIA_ORGANIZER_CANDIDATE_SDK_SHA256, MEDIA_ORGANIZER_147_SDK_SHA256,
+  MEDIA_STATION_DIALOGS_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_SHIFT_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_TEAM_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_JOURNEY_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_OVERVIEW_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_CONSOLE_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_PREVIEW_CANDIDATE_SDK_SHA256, MEDIA_RECOVERY_SOURCES, verifyMediaRecoverySources, verifyMediaRecoveryCompilation, restoreEquivalentRecoveryDeclarations, verifyMediaRecoveryCandidateHash, MEDIA_RECOVERY_SDK_SHA256, MEDIA_FPR_CANDIDATE_SDK_SHA256, MEDIA_FPR_V5_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_STATION_CANDIDATE_SDK_SHA256, MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256, MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256, MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256, MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256, MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256, MEDIA_SCHEDULE_MARKETING_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
 test('actual recovery patch derives 24 reviewed sources with the pinned historical photo SDK', t => {
   assert.equal(MEDIA_RECOVERY_SOURCES.length, 24);
   const root = path.resolve(import.meta.dirname, '..'), derived = fs.mkdtempSync(path.join(os.tmpdir(), 'media-recovery-source-'));
@@ -30,6 +31,17 @@ test('actual recovery patch derives 24 reviewed sources with the pinned historic
     fs.writeFileSync(target, original);
   }
 });
+test('organizer candidate panels preserve the exact historical media rollback', () => {
+  for (const name of ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js']) {
+    for (const hash of [MEDIA_ORGANIZER_CANDIDATE_SDK_SHA256, MEDIA_ORGANIZER_147_SDK_SHA256]) {
+      verifyMediaRecoveryCandidateHash(name, hash, MEDIA_RECOVERY_SDK_SHA256);
+      assert.throws(() => verifyMediaRecoveryCandidateHash(name, hash, hash), /recovery SDK drift/);
+      const drift = (hash.startsWith('0') ? '1' : '0') + hash.slice(1);
+      assert.throws(() => verifyMediaRecoveryCandidateHash(name, drift, MEDIA_RECOVERY_SDK_SHA256), /candidate SDK drift/);
+    }
+  }
+});
+
 test('SDK compatibility permits only the exact historical, FPR, CUP level and rating journal candidates; backend parity remains exact', () => {
   for (const name of ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js']) {
     verifyMediaRecoveryCandidateHash(name, MEDIA_STATION_DIALOGS_CANDIDATE_SDK_SHA256, MEDIA_RECOVERY_SDK_SHA256);
