@@ -74,9 +74,11 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     }
     const scan = async () => {
       let delay = mode === 'activate' ? 30_000 : 120_000;
+      const publishBefore = Date.now() + SCAN_BUDGET_MS;
       try {
-        const metrics = await this.runCycle({ studios, studioId, graceMinutes, activate: mode === 'activate' });
+        const result = await this.runCycle({ studios, studioId, graceMinutes, activate: mode === 'activate' });
         if (this.stopped) return;
+        const metrics = Date.now() >= publishBefore ? this.interruptScan(true) : result;
         const log = JSON.stringify({ type: 'residency_public_viva', mode, ...metrics });
         if (metrics.state === 'CLEAR') this.logger.log(log);
         else this.logger.warn(log);
@@ -101,12 +103,24 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     this.reading?.abort();
   }
 
+  // Promise continuations can run before an overdue timer callback.
+  private requireTime(until: number) {
+    if (this.stalled || this.stopped || Date.now() >= until) throw new ScanInterrupted();
+  }
+
+  private interruptScan(stalled: boolean): ScanResult {
+    this.pendingScan = undefined;
+    return { ...emptyMetrics(), state: 'INCOMPLETE_SCAN', unverified: 1, sliceFailed: true,
+      stage: this.stage, reason: stalled ? 'SCAN_STALLED' : 'READ_INTERRUPTED' };
+  }
+
   // Only side-effect-free reads may lose this race. Detached results never enter the scan.
-  private async readOnly<T>(stage: 'discovery' | 'refresh' | 'candidate' | 'scope' | 'expired',
+  private async readOnly<T>(stage: Exclude<ScanStage, 'free'>,
     deadline: number, read: (signal: AbortSignal) => Promise<T>): Promise<T> {
     this.stage = stage;
     // Bound even a broken transport that ignores abort. Permit one replacement read.
-    if (this.stopped || this.stalled || this.outstandingReads >= 2) throw new ScanInterrupted();
+    this.requireTime(deadline);
+    if (this.outstandingReads >= 2) throw new ScanInterrupted();
     const controller = new AbortController();
     this.reading = controller;
     const timeout = setTimeout(() => controller.abort(), Math.max(1, deadline - Date.now()));
@@ -115,8 +129,16 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     });
     this.outstandingReads++;
     try {
-      const task = Promise.resolve().then(() => read(controller.signal)).finally(() => this.outstandingReads--);
-      return await Promise.race([task, cancelled]);
+      const task = Promise.resolve().then(() => {
+        this.requireTime(deadline);
+        return read(controller.signal);
+      }).finally(() => this.outstandingReads--);
+      const result = await Promise.race([task, cancelled]);
+      this.requireTime(deadline);
+      return result;
+    } catch (error) {
+      this.requireTime(deadline);
+      throw error;
     } finally {
       clearTimeout(timeout);
       this.reading = undefined;
@@ -138,13 +160,13 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     }, SCAN_BUDGET_MS);
     try {
       const metrics = await this.scanSlice(settings, started);
-      if (this.stalled || this.stopped) throw new ScanInterrupted();
+      this.requireTime(started + SCAN_BUDGET_MS);
       return metrics;
     } catch (error) {
+      const stalled = this.stalled || Date.now() >= started + SCAN_BUDGET_MS;
+      if (stalled || error instanceof ScanInterrupted) return this.interruptScan(stalled);
       this.pendingScan = undefined;
-      if (!(error instanceof ScanInterrupted)) throw error;
-      return { ...emptyMetrics(), state: 'INCOMPLETE_SCAN', unverified: 1, sliceFailed: true,
-        stage: this.stage, reason: this.stalled ? 'SCAN_STALLED' : 'READ_INTERRUPTED' };
+      throw error;
     } finally {
       clearTimeout(watchdog);
       this.running = false;
@@ -230,7 +252,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         const readUntil = Math.min(deadline, Date.now() + 30_000);
         const candidate = await this.readOnly('candidate', readUntil, signal =>
           this.viva.readResidencyPaymentCandidate(reference, readUntil, includeFree, signal));
-        if (this.stalled || this.stopped) throw new ScanInterrupted();
+        this.requireTime(readUntil);
         // Gifts are not sales. Errors still invalidate the completed coverage check.
         if (candidate?.freeIssue) {
           if (includeFree && !this.stopped) {
@@ -238,14 +260,18 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
             try {
               if (!candidate.clientSubscriptionId) throw Error('FREE_INSTANCE_MISSING');
               this.stage = 'free';
+              this.requireTime(readUntil);
               const state = await this.owner.reconcileFreeIssue({ providerClientId: reference.clientId,
                 providerTransactionId: reference.transactionId, clientSubscriptionId: candidate.clientSubscriptionId });
+              this.requireTime(deadline);
               if (state === 'OUT_OF_SCOPE' || state === 'INELIGIBLE') metrics.freeExcluded += 1;
               else {
                 metrics.freeVerified += 1;
                 if (state === 'BOUND') metrics.freeBound += 1;
               }
             } catch (error) {
+              if (error instanceof ScanInterrupted) throw error;
+              this.requireTime(deadline);
               this.reportFailure('free', error);
               metrics.freeUnverified += 1;
               metrics.unverified += 1;
@@ -264,10 +290,17 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         if (candidate.eligible && candidate.clientSubscriptionId) {
           stage = 'binding';
           this.stage = stage;
-          const result = await this.owner.reconcilePublicPayment({
+          const binding = {
             providerClientId: reference.clientId, providerTransactionId: reference.transactionId,
             clientSubscriptionId: candidate.clientSubscriptionId
-          }, settings.activate && !this.stopped);
+          };
+          this.requireTime(readUntil);
+          // Only monitor is read-only. Never race an activation against a timeout.
+          const result = settings.activate
+            ? await this.owner.reconcilePublicPayment(binding, true)
+            : await this.readOnly('binding', Math.min(deadline, Date.now() + 32_000),
+              () => this.owner.reconcilePublicPayment(binding, false));
+          this.requireTime(deadline);
           active = result.active;
           if (result.activated && active) metrics.activated += 1;
         }
@@ -289,6 +322,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         else metrics.withinGrace += 1;
       } catch (error) {
         if (error instanceof ScanInterrupted) throw error;
+        this.requireTime(deadline);
         this.reportFailure(stage, error);
         metrics.unverified += 1;
       }
@@ -297,8 +331,6 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       this.pendingScan = undefined;
       return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: metrics.unverified + 1, sliceFailed: true };
     }
-    this.previousTransactions = scan.verified;
-    this.pendingScan = undefined;
     metrics.competingClients = [...windows.values()].filter(own => {
       own.sort((a, b) => a.paidAt - b.paidAt);
       return own.some((window, index) => index > 0 && own[index - 1].until > window.paidAt);
@@ -306,7 +338,11 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     if (scan.refreshPending) metrics.unverified += 1;
     if (metrics.unverified) metrics.state = 'INCOMPLETE';
     else if (metrics.paidWithoutRights || metrics.competingClients) metrics.state = 'ALERT';
+    const expiredSet = residencyDigest(scan.expired.sort());
+    this.requireTime(deadline);
+    this.previousTransactions = scan.verified;
+    this.pendingScan = undefined;
     return { ...metrics, expiredCandidates: scan.expired.length,
-      expiredSet: residencyDigest(scan.expired.sort()), sliceFailed: metrics.unverified > previousErrors };
+      expiredSet, sliceFailed: metrics.unverified > previousErrors };
   }
 }

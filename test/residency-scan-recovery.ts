@@ -26,6 +26,8 @@ export async function checkScanRecovery() {
   };
   const saved = Object.keys(env).map(key => [key, process.env[key]] as const);
   Object.assign(process.env, env);
+  // An unresolved fixture promise alone would let Node exit successfully before assertions.
+  const watchdog = setTimeout(() => assert.fail('scan recovery fixture stalled'), 15_000);
   mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   try {
     // A GET that ignores cancellation must not be able to submit a late purchase.
@@ -52,6 +54,67 @@ export async function checkScanRecovery() {
     late.resolve(candidate);
     await tick(0);
     assert.equal(writes, 0);
+
+    // setTime advances the clock without delivering timer callbacks.
+    for (const delay of [30_000, 181_000]) {
+      const visited: string[] = [];
+      const slow = new ResidencyPublicPaymentWorker({
+        scanResidencyTransactions: async () => [row, { ...row, transactionId: 'second' }],
+        readResidencyPaymentCandidate: async (item: typeof row) => {
+          visited.push(item.transactionId);
+          if (visited.length !== 1) return null;
+          mock.timers.setTime(Date.now() + delay);
+          return candidate;
+        },
+      } as never, { reconcilePublicPayment: async () => { writes++; } } as never);
+      const result = await slow.runCycle(settings);
+      assert.equal(result.state, 'INCOMPLETE_SCAN');
+      assert.equal(result.reason, delay === 30_000 ? 'READ_INTERRUPTED' : 'SCAN_STALLED');
+      assert.equal(result.stage, 'candidate');
+      assert.equal(writes, 0);
+      assert.equal((await slow.runCycle(settings)).state, 'CLEAR');
+      assert.deepEqual(visited, [row.transactionId, row.transactionId, 'second']);
+    }
+
+    for (const reject of [false, true]) {
+      const delayed = new ResidencyPublicPaymentWorker({
+        scanResidencyTransactions: async () => [row],
+        readResidencyPaymentCandidate: async () => candidate,
+      } as never, { reconcilePublicPayment: async () => {
+        mock.timers.setTime(Date.now() + 181_000);
+        if (reject) throw Error('late failure');
+        return { active: true, activated: true };
+      } } as never);
+      const result = await delayed.runCycle(settings);
+      assert.equal(result.state, 'INCOMPLETE_SCAN');
+      assert.equal(result.reason, 'SCAN_STALLED');
+      assert.equal(result.stage, 'binding');
+      assert.equal(result.unverified, 1);
+      assert.equal(result.sliceFailed, true);
+      assert.equal(result.activated, 0);
+    }
+
+    const monitoring = deferred<{ active: boolean; activated: boolean }>();
+    const modes: boolean[] = [];
+    const monitor = new ResidencyPublicPaymentWorker({
+      scanResidencyTransactions: async () => [row],
+      readResidencyPaymentCandidate: async () => candidate,
+    } as never, { reconcilePublicPayment: async (_dto: unknown, activate: boolean) => {
+      modes.push(activate);
+      return modes.length === 1 ? monitoring.promise : { active: true, activated: false };
+    } } as never);
+    const check = () => monitor.runCycle({ ...settings, activate: false });
+    const waiting = check();
+    await tick(0);
+    await tick(32_001);
+    const timeout = await waiting;
+    assert.equal(timeout.stage, 'binding');
+    assert.equal(timeout.reason, 'READ_INTERRUPTED');
+    assert.equal(timeout.state, 'INCOMPLETE_SCAN');
+    assert.equal((await check()).state, 'CLEAR');
+    monitoring.resolve({ active: false, activated: false });
+    await tick(0);
+    assert.deepEqual(modes, [false, false]);
 
     // A transport ignoring abort cannot accumulate an unlimited queue of orphan reads.
     const orphans = [deferred<typeof row[]>(), deferred<typeof row[]>()];
@@ -82,12 +145,18 @@ export async function checkScanRecovery() {
       scanResidencyTransactions: async () => ++lists === 2 ? refresh.promise : [row, { ...row, transactionId: 'second' }],
       readResidencyPaymentCandidate: async (item: typeof row) => {
         reads.push(item.transactionId);
-        if (reads.length === 1) mock.timers.setTime(Date.now() + 90_001);
-        return null;
+        return reads.length === 1 ? candidate : null;
       },
-    } as never, {} as never);
+    } as never, {
+      reconcilePublicPayment: async () => {
+        if (reads.length === 1) mock.timers.setTime(Date.now() + 90_001);
+        return { active: true, activated: false };
+      },
+    } as never);
     assert.equal((await scanner.runCycle(settings)).state, 'IN_PROGRESS');
     const stalled = scanner.runCycle(settings);
+    await tick(0);
+    assert.equal(lists, 2);
     await tick(60_001);
     assert.equal((await stalled).stage, 'refresh');
     assert.equal((await scanner.runCycle(settings)).state, 'CLEAR');
@@ -126,6 +195,18 @@ export async function checkScanRecovery() {
     assert.ok(!events.join('').includes('synthetic-'));
     writer.onModuleDestroy();
 
+    // Even a result held up between runCycle and the scheduler cannot publish CLEAR.
+    const publication = new ResidencyPublicPaymentWorker({} as never, {} as never);
+    Object.assign(publication, { logger: { error: log, warn: log, log }, runCycle: async () => {
+      mock.timers.setTime(Date.now() + 180_000);
+      return { state: 'CLEAR' };
+    } });
+    publication.onModuleInit();
+    await tick(0);
+    assert.equal(JSON.parse(events.at(-1)!).state, 'INCOMPLETE_SCAN');
+    assert.equal(JSON.parse(events.at(-1)!).reason, 'SCAN_STALLED');
+    publication.onModuleDestroy();
+
     // An unexpected rejection outside the item handlers must not orphan the scheduler.
     const restart = new ResidencyPublicPaymentWorker({} as never, {} as never);
     let cycles = 0;
@@ -155,6 +236,7 @@ export async function checkScanRecovery() {
     assert.equal(starts, 1);
   } finally {
     mock.timers.reset();
+    clearTimeout(watchdog);
     for (const [k, value] of saved) {
       if (value === undefined) delete process.env[k];
       else process.env[k] = value;

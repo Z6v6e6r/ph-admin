@@ -398,11 +398,13 @@ async function main() {
         reads: [] as string[],
         async scanResidencyTransactions() {
           this.scans += 1;
+          // Spend 160 s across discovery and the first GET, keeping each within its deadline.
+          clock += 140_000;
           return [{ clientId, transactionId }, { clientId, transactionId: secondTransaction }];
         },
         async readResidencyPaymentCandidate(reference: { transactionId: string }) {
           this.reads.push(reference.transactionId);
-          clock += 160_000;
+          clock += 20_000;
           return { paidAt: clock - 20 * 60_000, until: clock + 86400000, clientSubscriptionId: null,
             eligible: false, reversed: false };
         }

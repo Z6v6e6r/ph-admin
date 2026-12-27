@@ -34,7 +34,6 @@ async function checkPriorityScan() {
         return rows.slice();
       },
       async readResidencyPaymentCandidate({ transactionId }: { transactionId: string }) {
-        time += costs;
         reads.push(transactionId);
         return { paidAt: time, until: time + 86400000, eligible: true, clientSubscriptionId: transactionId };
       }
@@ -42,6 +41,7 @@ async function checkPriorityScan() {
     const owner = {
       async reconcilePublicPayment({ clientSubscriptionId }: { clientSubscriptionId: string }, activate: boolean) {
         assert.ok(activate);
+        time += costs;
         return { active: clientSubscriptionId !== 'b', activated: false };
       }
     };
