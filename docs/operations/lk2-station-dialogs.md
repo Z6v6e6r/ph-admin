@@ -11,7 +11,8 @@ Station replies are read through history. They bypass legacy web push and shared
 
 1. Keep LK2 station support disabled. Check the target web Mongo backend supports transactions
    and has the unique id indexes for clients, dialogs and messages. Standalone Mongo is unsupported.
-   Verify the published LK2 station keys match canonical CUP station IDs. No import or backfill is required.
+   Verify the dedicated LK2 directory against canonical CUP station IDs and check for historical
+   connector conflicts as described in [station routing](../STATION_CHAT_ROUTES.md). No automatic backfill runs.
 2. Apply the LK1 list, event, history and reply exclusions before accepting any LK2 messages.
    Check the active handlers, including the reserved lk2- prefix. Deploy the scope-aware CUP build
    across all writers and reconcilers before enabling the LK2 API for its target tenant.
