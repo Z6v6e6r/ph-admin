@@ -3,7 +3,7 @@ import { batch, prepareBreak } from '../viva-break-command';
 
 // No transport or receipt store in the observation path.
 export function rehearseVivaBreak(plan: Preview, now: number, evidence: Parameters<typeof prepareBreak>[2]) {
-  if ([plan.previous,plan.desired].some(s=>s && s.courtId!=='court-1') ||
+  if ([plan.previous,plan.desired].some(s=>s && (s.courtId!=='court-1' || s.startMinute%30!==0)) ||
       plan.dispatch!=='DISABLED' || plan.target!=='VIVA' || plan.adapter!=='VIVA_TECHNICAL' ||
       plan.key!=='Zavidovo/'+plan.origin+'/VIVA/'+plan.revision) return {state:'REVIEW'} as const;
   return prepareBreak(plan,now,evidence);

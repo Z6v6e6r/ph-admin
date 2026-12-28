@@ -26,12 +26,12 @@ export function eligible(slot: Slot, now: number) {
   const midnight = Date.parse(date+'T00:00:00+03:00');
   return /^court-[1-6]$/.test(courtId) && Number.isFinite(midnight) && operationalDay(midnight)===date &&
     date>=operationalDay(now) && date<=operationalDay(now,13) && midnight+startMinute*60000>now &&
-    Number.isInteger(startMinute) && startMinute%30===0 && startMinute>=660 &&
+    Number.isInteger(startMinute) && startMinute>=660 &&
     [60,90,120].includes(durationMinutes) && startMinute+durationMinutes<=1380;
 }
 
 function fields(slot: Slot, comment: string): Fields {
-  const time = (m: number) => slot.date+'T'+Math.floor(m/60)+(m%60 ? ':30' : ':00')+'+03:00';
+  const time = (m: number) => slot.date+'T'+Math.floor(m/60)+':'+String(m%60).padStart(2,'0')+'+03:00';
   return { title:'', comment, roomId:mirrorRoom(slot.courtId), timeFrom:time(slot.startMinute),
     timeTo:time(slot.startMinute+slot.durationMinutes) };
 }

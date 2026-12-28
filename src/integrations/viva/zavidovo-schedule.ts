@@ -260,8 +260,11 @@ export type ZavidovoSnapshot = {
 export function rentalStarts(raw: unknown, date: string, format: RentalFormat): RentalStart[] {
   valid(record(raw) && record(raw.byTrainer) && Object.keys(raw.byTrainer).length === 1);
   const group = raw.byTrainer.NO_TRAINER;
-  valid(record(group) && group.trainer == null && Array.isArray(group.slots) && group.slots.length <= 48);
+  valid(record(group) && group.trainer == null && Array.isArray(group.slots) && group.slots.length <= 48 * rooms.length);
   const entries = new Map<string, RentalStart>();
+  // Courts may resume at different minutes after a booking. Bound the total
+  // number of half-hours independently of their grouping into start rows.
+  let count = 0;
   let responseDate: string | undefined;
   const seen = new Set<string>();
   for (const line of group.slots) {
@@ -288,7 +291,7 @@ export function rentalStarts(raw: unknown, date: string, format: RentalFormat): 
         return minute(value, day);
       });
       const [startMinute, end] = times;
-      valid(startMinute % 30 === 0 && end === startMinute + 30);
+      valid(++count <= 48 * rooms.length && end === startMinute + 30);
       const key = courtId + '/' + startMinute;
       valid(!seen.has(key));
       seen.add(key);
@@ -343,7 +346,7 @@ export class ZavidovoSchedule {
     const limit = this.limits.get(actor) ?? { since: now, count: 0 };
     valid((this.limits.has(actor) || this.limits.size < 1000) && ++limit.count <= 30);
     this.limits.set(actor, limit);
-    const key = (publicOnly ? 'public:' : 'admin:') + date;
+    const key = (observations ? 'observed:' : publicOnly ? 'public:' : 'admin:') + date;
     const cached = this.cache.get(key);
     if (!fresh && cached && now - Date.parse(cached.checkedAt) < 5000) return cached;
     if (fresh) this.cache.delete(key);
@@ -427,7 +430,10 @@ export class ZavidovoSchedule {
                   bucket, key: bucket + (fresh ? ':check:' : ':day:') + date, timeoutMs: 2600,
                   execute: inner => this.admin.scheduleRentalTimes(date, format, AbortSignal.any([signal, inner]))
                 });
-                offers.push(...rentalStarts(raw, date, format));
+                const starts = rentalStarts(raw, date, format);
+                // Only the standalone readers consume off-grid starts. Keep
+                // the public and staff booking interfaces on their original grid.
+                offers.push(...(observations ? starts : starts.filter(o => o.startMinute % 30 === 0)));
               } catch (error) {
                 signal.throwIfAborted();
                 rentalFailures[format] = scheduleFailure(error);

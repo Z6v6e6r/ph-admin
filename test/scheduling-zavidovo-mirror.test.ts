@@ -16,7 +16,7 @@ const date='2030-12-24',courtId='court-1',courts=['first','second','third','four
 const stamp=()=>new Date(clock).toISOString();
 const writes:string[]=[];
 const settings=(file:string)=>({mode:'ZAVIDOVO_MIRROR' as const,file:join(dir,file),apiKey:'fixture-mirror',courts});
-let locked=false,competing=false,authorized=true;
+let locked=false,competing=false,authorized=true,shiftedOffers=false;
 const store=Object.assign(new MongoSchedulingStore(),{
   async withDayLocks<T>(keys:string[],fn:()=>Promise<T>){
     assert.deepEqual(keys,['Zavidovo:'+date]);locked=true;
@@ -108,7 +108,7 @@ const viva={async simulationDay(d:string){
   return {observations,
     snapshot:{slots:observations.flatMap(o=>o.slot?[o.slot]:[]),closures:closureSlots(breaks,d),
       checkedAt:new Date(clock-(stale?31000:0)).toISOString(),unverifiedCourts:unavailable?[courtId]:[],
-      offers:[720,840,930].flatMap(startMinute=>['court-1','court-5','court-6'].map(courtId=>({courtId,startMinute,durationMinutes:90})))}};
+      offers:(shiftedOffers?[820]:[720,840,930]).flatMap(startMinute=>['court-1','court-5','court-6'].map(courtId=>({courtId,startMinute,durationMinutes:90})))}};
 }};
 const attempts=new Set<string>();
 const http:typeof fetch=async(target,init)=>{
@@ -219,6 +219,91 @@ async function run(){
   competing=true;assert.equal(await worker.syncNext(date),'CONFLICT');competing=false;
   assert.equal(writes.length,6);
   worker.close();
+  // Court 2: a 50-minute shift overlaps the old owned block by ten minutes.
+  {
+    const saved=clock, before=writes.length;
+    record=undefined;others=[];breaks=[];
+    const second=(minute:number)=>({...game(minute),courtId:'court-2'});
+    exercise=second(810);
+    worker=create('slide');
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    exercise=second(760);
+    const foreign=booking('12:00');
+    foreign.slots[0].courtUid=courts[1];
+    others=[foreign];
+    assert.equal(await worker.syncNext(date),'CONFLICT','new leading edge occupied');
+    foreign.slots[0].begin=date+'T14:00:00';
+    assert.equal(await worker.syncNext(date),'CONFLICT','old trailing edge occupied');
+    foreign.slots[0].begin=date+'T12:00:00';
+    others=[];
+    const owned=record;
+    record={...owned,uid:'swapped'};
+    assert.equal(await worker.syncNext(date),'REVIEW');
+    record=owned;
+    assert.equal(writes.length,before+1);
+    clock=Date.parse(date+'T12:38:53+03:00');
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.equal(record.uid,owned.uid);
+    assert.deepEqual(record.slots,[{courtUid:courts[1],begin:date+'T12:40:00',duration:60}]);
+    worker.close();worker=open('slide');
+    assert.equal(await worker.syncNext(date),'CURRENT');
+    exercise=null;
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.deepEqual(writes.slice(before),['LUNDA create','LUNDA update','LUNDA cancel']);
+    worker.close();clock=saved;
+    exercise=second(810);
+    worker=create('active-slide');
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    exercise=second(760);
+    const count=writes.length;
+    clock=Date.parse(date+'T12:40:00+03:00');
+    assert.equal(await worker.syncNext(date),'ACTIVE_GAP');
+    others=[foreign];
+    assert.equal(await worker.syncNext(date),'CONFLICT');
+    others=[];
+    record.customer.name='changed';
+    assert.equal(await worker.syncNext(date),'REVIEW');
+    record.customer.name='sensitive-name';
+    worker.close();worker=open('active-slide');
+    for (const time of ['13:35','13:41','14:29']) {
+      clock=Date.parse(date+'T'+time+':00+03:00');
+      assert.equal(await worker.syncNext(date),'ACTIVE_GAP');
+    }
+    clock=Date.parse(date+'T14:30:00+03:00');
+    assert.equal(await worker.syncNext(date),'CURRENT');
+    assert.equal(worker.pendingDate(),undefined);
+    assert.equal(writes.length,count);
+    worker.close();clock=saved;exercise=undefined;record=undefined;
+  }
+  {
+    worker=create('minutes');
+    exercise=game(761);
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.equal(record.slots[0].begin,date+'T12:41:00');
+    assert.equal(await worker.syncNext(date),'CURRENT');
+    worker.close();record=undefined;exercise=undefined;
+    worker=create('exact-break');
+    record=booking('12:05');
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.equal(breaks[0].timeFrom,date+'T12:05+03:00');
+    assert.equal(breaks[0].timeTo,date+'T13:05+03:00');
+    assert.equal(await worker.syncNext(date),'CURRENT');
+    worker.close();record=undefined;breaks=[];
+    worker=create('shifted-offer');
+    shiftedOffers=true;record=booking('13:40');
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.equal(breaks[0].timeFrom,date+'T13:40+03:00');
+    assert.equal(breaks[0].timeTo,date+'T14:40+03:00');
+    worker.close();shiftedOffers=false;record=undefined;breaks=[];
+    worker=create('invalid-minutes');
+    record=booking('12:60');
+    assert.equal(await worker.syncNext(date),'UNAVAILABLE');
+    record=booking('12:40');
+    assert.equal(await worker.syncNext(date),'CONFLICT','no covering Viva offer');
+    record.slots[0].begin=date+'T12:20:01';
+    assert.equal(await worker.syncNext(date),'UNAVAILABLE','seconds are never rounded');
+    worker.close();record=undefined;
+  }
   for (const fault of ['empty','cancelled','partial','lost-cancel','lag','externalId','uid','listed',
     'more','duplicate','null','offline','missing-source','restored','overlap','revoked','denied','mismatch','paid','customer']) {
     record=removed=undefined;exercise=game(720);fail='';checks=[];

@@ -208,7 +208,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     }
     if (recoverOnly) return 'CURRENT';
     const frame=await read(date);
-    const {inputs,snapshot,lunda,occupied,started}=frame;
+    const {inputs,snapshot,lunda,occupied,started,bookings}=frame;
     const targets={VIVA:lunda,LUNDA:[...snapshot.slots,...snapshot.closures!]};
     let issue:State='CURRENT';
     const find=(a:Observation,b:Observation)=>a.source===b.source && a.key===b.key;
@@ -249,34 +249,61 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         if (issue==='CURRENT' || issue==='COVERED') issue='ACTIVE_GAP';
         continue;
       }
-      if (!(inProgress && unchanged) && ((previous && !eligible(previous,Date.now())) || (desired && !eligible(desired,Date.now())))) {
-        issue='REVIEW';continue;
-      }
       const conflicts=(s:Interval)=>occupied.some(o=>overlaps(o,s));
-      if (desired && (conflicts(desired) ||
-          (source==='VIVA' ? snapshot.slots : lunda).filter(s=>overlaps(s,desired)).length!==1 ||
-          (source==='VIVA' && snapshot.closures!.some(s=>overlaps(s,desired))))) return 'CONFLICT';
-      if (previous) {
-        const matches=targets[source].filter(s=>overlaps(s,previous));
-        if (matches.length!==1 || !same(matches[0],previous) ||
-            (source==='VIVA' ? !('technical' in matches[0] && matches[0].technical) :
-              !('kind' in matches[0] && matches[0].kind==='closure'))) return 'REVIEW';
-        if (unchanged) {
-          if (!await verify(old!,false)) return 'REVIEW';
-          if (old && source==='LUNDA' && (old.version!==input.version || old.listed!==input.listed)) {
-            // Metadata can advance without a move. Retain both high-water marks
-            // so that a later stale cancellation cannot pass the next poll.
-            seq=journal.append(seq,'OBSERVED',{...old,...input,attempt:randomUUID()});
-          }
+      // A Viva edit can slide across its own placeholder. Only a single,
+      // positively identified pair may overlap. Never subtract an entire court.
+      const slide=source==='VIVA' && old && previous && desired && !unchanged && overlaps(previous,desired);
+      if (slide && old && previous && desired) {
+        const midnight=Date.parse(date+'T00:00:00+03:00');
+        if (old.coverage || !old.proof || !old.remote ||
+            !eligible(desired,midnight) || !eligible(previous,midnight)) return 'REVIEW';
+        const touches=(s:Interval)=>overlaps(s,previous) || overlaps(s,desired);
+        const originals=snapshot.slots.filter(touches);
+        const holds=bookings.filter(b=>b.slots.some(touches));
+        if (occupied.some(touches) || snapshot.closures!.some(touches) ||
+            originals.length!==1 || !same(originals[0],desired) || holds.length>1) return 'CONFLICT';
+        if (holds.length!==1 || holds[0].cancelled || holds[0].slots.length!==1 ||
+            !holds[0].slots[0].technical || !same(holds[0].slots[0],previous) ||
+            holds[0].key!==createHmac('sha256',club.binding).update(old.remote).digest('hex') ||
+            !await verify(old,false)) return 'REVIEW';
+        fresh(started);
+        fresh(Date.parse(snapshot.checkedAt));
+        if (!eligible(desired,Date.now()) || !eligible(previous,Date.now())) {
+          // No change to either started interval. Keep the warning until
+          // alignment or expiry of BOTH sides, and process unrelated bookings.
+          if (issue==='CURRENT' || issue==='COVERED') issue='ACTIVE_GAP';
           continue;
         }
-        // Never release a former slot if another booking has appeared there.
-        if (conflicts(previous) || (source==='VIVA' ? [...snapshot.slots,...snapshot.closures!] : lunda)
-            .some(s=>overlaps(s,previous))) return 'CONFLICT';
+      } else {
+        if (!(inProgress && unchanged) && ((previous && !eligible(previous,Date.now())) || (desired && !eligible(desired,Date.now())))) {
+          issue='REVIEW';continue;
+        }
+        if (desired && (conflicts(desired) ||
+            (source==='VIVA' ? snapshot.slots : lunda).filter(s=>overlaps(s,desired)).length!==1 ||
+            (source==='VIVA' && snapshot.closures!.some(s=>overlaps(s,desired))))) return 'CONFLICT';
+        if (previous) {
+          const matches=targets[source].filter(s=>overlaps(s,previous));
+          if (matches.length!==1 || !same(matches[0],previous) ||
+              (source==='VIVA' ? !('technical' in matches[0] && matches[0].technical) :
+                !('kind' in matches[0] && matches[0].kind==='closure'))) return 'REVIEW';
+          if (unchanged) {
+            if (!await verify(old!,false)) return 'REVIEW';
+            if (old && source==='LUNDA' && (old.version!==input.version || old.listed!==input.listed)) {
+              // Metadata can advance without a move. Retain both high-water marks
+              // so that a later stale cancellation cannot pass the next poll.
+              seq=journal.append(seq,'OBSERVED',{...old,...input,attempt:randomUUID()});
+            }
+            continue;
+          }
+          // Never release a former slot if another booking has appeared there.
+          if (conflicts(previous) || (source==='VIVA' ? [...snapshot.slots,...snapshot.closures!] : lunda)
+              .some(s=>overlaps(s,previous))) return 'CONFLICT';
+        }
+        if (desired && (targets[source].some(s=>overlaps(s,desired)) ||
+            (source==='LUNDA' && !snapshot.offers.some(o=>o.courtId===desired.courtId &&
+              o.startMinute<=desired.startMinute && desired.startMinute<o.startMinute+30 &&
+              o.startMinute+o.durationMinutes>=desired.startMinute+desired.durationMinutes)))) return 'CONFLICT';
       }
-      if (desired && (targets[source].some(s=>overlaps(s,desired)) ||
-          (source==='LUNDA' && !snapshot.offers.some(o=>o.courtId===desired.courtId &&
-            o.startMinute===desired.startMinute && o.durationMinutes>=desired.durationMinutes)))) return 'CONFLICT';
       const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
         revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
       let position=seq,readbackOnly=false;
