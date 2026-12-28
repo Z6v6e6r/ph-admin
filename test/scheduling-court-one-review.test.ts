@@ -116,7 +116,9 @@ async function listDetailLag() {
     return Response.json({result:path==='/v1/courts' ? [active] : path.endsWith('/load') ? {...item,...patch} :
       {items:Array(size).fill(row),hasNext:more,nextCursor:boundary}});
   });
-  assert.equal((await club.observedDay(date))[0].updatedAt,item.updatedAt);
+  const trace:import('../src/scheduling/lunda').LundaDayTrace={phase:'COURTS'};
+  assert.equal((await club.observedDay(date,trace))[0].updatedAt,item.updatedAt);
+  assert.equal(trace.phase,'MAPPING');
   const event=await club.changes();
   assert.equal(event.bookings[0].updatedAt,item.updatedAt);
   assert.equal(event.next,row.updatedAt);

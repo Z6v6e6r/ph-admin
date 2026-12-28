@@ -59,9 +59,34 @@ export class LundaError extends Error {
 }
 
 class LundaTransportError extends LundaError {
-  constructor(readonly reason: 'TIMEOUT'|'TRANSPORT'|'JSON') { super(); }
+  constructor(readonly reason: 'TIMEOUT'|'TRANSPORT'|'JSON', readonly networkCode?:string) { super(); }
 }
 class LundaCooldown extends LundaError {}
+class LundaHttpError extends LundaError {
+  constructor(status:number,readonly retryAfter:boolean) {super(status);}
+}
+
+export type LundaDayTrace={phase:'COURTS'|'LIST'|'DETAIL'|'MAPPING'};
+const transientCodes=new Set(['ECONNRESET','ECONNREFUSED','ETIMEDOUT','EAI_AGAIN','EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','UND_ERR_SOCKET']);
+function transientNetwork(error:unknown) {
+  const e=error as {code?:unknown;cause?:{code?:unknown}}|undefined;
+  const code=e?.cause?.code ?? e?.code;
+  return typeof code==='string' && transientCodes.has(code) ? code : undefined;
+}
+
+// The simulation reader may repeat a complete day. Do not retry an
+// individual request here, or inherit the change feed's cooldown policy.
+export function classifyLundaDayError(error:unknown) {
+  const {reason}=classifyLundaFeedError(error);
+  if (error instanceof ServiceUnavailableException) return {reason:'LOCAL_UNAVAILABLE',retryable:false};
+  if (error instanceof LundaTransportError) {
+    if (error.reason==='TRANSPORT' && error.networkCode) return {reason:error.networkCode,retryable:true};
+    return {reason,retryable:error.reason==='TIMEOUT'};
+  }
+  return {reason,retryable:error instanceof LundaHttpError && !error.retryAfter &&
+    [408,500,502,503,504].includes(error.status)};
+}
 
 // This classification is only for the read-only changes loop. Never retry a command here.
 export function classifyLundaFeedError(error: unknown) {
@@ -257,7 +282,7 @@ export class LundaClub {
     return Object.freeze({
       observationBinding: club.observationBinding,
       changes: (cursor?: string) => club.changes(cursor),
-      observedDay: (date: string) => club.observedDay(date)
+      observedDay: (date: string, trace?: LundaDayTrace) => club.observedDay(date,trace)
     });
   }
   private next = 0;
@@ -308,6 +333,11 @@ export class LundaClub {
           this.pauseUntil = Date.now() + Math.max(1000, Number.isFinite(wait) ? wait : 60000);
           await this.govern?.(this.station, this.pauseUntil);
         }
+        if (this.mode==='observe') {
+          // A failure discarding an error body must not mask a denial or a server backoff.
+          await response.body?.cancel().catch(()=>undefined);
+          throw new LundaHttpError(response.status,response.headers.has('retry-after'));
+        }
         await response.body?.cancel();
         throw new LundaError(response.status);
       }
@@ -319,7 +349,7 @@ export class LundaClub {
     } catch (error) {
       const safe = error instanceof LundaError ? error :
         new LundaTransportError(error instanceof SyntaxError ? 'JSON' :
-          error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT' : 'TRANSPORT');
+          error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT' : 'TRANSPORT', this.mode==='observe'?transientNetwork(error):undefined);
       if (![404,409,400].includes(safe.status) && ++this.failures >= 3) {
         this.pauseUntil = Math.max(this.pauseUntil, Date.now() + 30000);
       }
@@ -441,7 +471,8 @@ export class LundaClub {
     }
   }
 
-  private async fetchDay(date: string, joint?: { fresh: boolean }, cancelled?: Reservation[]): Promise<Reservation[]> {
+  private async fetchDay(date: string, joint?: { fresh: boolean }, cancelled?: Reservation[],
+    trace?: LundaDayTrace): Promise<Reservation[]> {
     const deadline = Date.now() + 22000;
     await this.verifyCourts(!!joint);
     const day = Date.parse(date + 'T00:00:00Z');
@@ -451,6 +482,7 @@ export class LundaClub {
     const found = new Map<string, Reservation>();
     const listed = new Set<string>();
     for (let offset = 0; offset < 1000;) {
+      if (trace) trace.phase='LIST';
       ensure(Date.now() < deadline);
       const query = new URLSearchParams({ dateFrom: from, dateTo: to, offset: String(offset), limit: '100' });
       const page = await this.request('bookings?' + query);
@@ -463,7 +495,9 @@ export class LundaClub {
           // conceal a later move. Resolve every listed booking before trusting the day.
           ensure(!listed.has(row.uid));
           listed.add(row.uid);
-          const detail = await this.observedDetail(row);
+          if (trace) trace.phase='DETAIL';
+          const detail = await this.observedDetail(row,trace);
+          if (trace) trace.phase='LIST';
           if (detail.cancelled) cancelled.push(detail);
           else found.set(detail.uid, detail);
           continue;
@@ -531,7 +565,7 @@ export class LundaClub {
     return this.binding;
   }
 
-  private async observedDetail(row: any): Promise<Reservation> {
+  private async observedDetail(row: any,trace?:LundaDayTrace): Promise<Reservation> {
     ensure(identifier(row?.uid));
     const raw = await this.loadRaw('uid=' + row.uid);
     const current = raw === null ? null : this.decode(raw);
@@ -539,6 +573,7 @@ export class LundaClub {
       cursorValue(row.updatedAt);
       return reservation(row);
     }
+    if (trace && !current) throw new LundaError(404);
     ensure(current && current.uid === row.uid);
     if (this.singleCourtPilot || this.pinnedMirror || (row.updatedAt !== undefined && current.updatedAt !== undefined)) {
       const version = cursorValue(current.updatedAt);
@@ -586,10 +621,12 @@ export class LundaClub {
       ...(item.updatedAt !== undefined ? {updatedAt:item.updatedAt} : {})};
   }
 
-  async observedDay(date:string) {
+  async observedDay(date:string,trace?:LundaDayTrace) {
     ensure(this.observationBinding);
     const cancelled:Reservation[]=[];
-    const rows=await this.fetchDay(date,{fresh:true},cancelled);
+    if (trace) trace.phase='COURTS';
+    const rows=await this.fetchDay(date,{fresh:true},cancelled,trace);
+    if (trace) trace.phase='MAPPING';
     return [...rows,...cancelled].map(item=>this.observed(item))
       .filter(b=>b.cancelled || b.outsideCourt || b.slots.some(s=>s.date===date));
   }
