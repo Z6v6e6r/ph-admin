@@ -187,8 +187,18 @@ async function main() {
           body: { cancel: stall, getReader: () => ({ read: stall, releaseLock() {} }) } };
       }) as any;
       const started = Date.now();
-      await assert.rejects(service.scanResidencyTransactions(1, input.studioId, started + 80),
-        (e: any) => e.getResponse()?.code === 'RESIDENCY_SYNC_SCAN_TRANSIENT');
+      const warnings: string[] = [];
+      const warn = service.logger.warn;
+      service.logger.warn = (line: string) => warnings.push(line);
+      try {
+        await assert.rejects(service.scanResidencyTransactions(1, input.studioId, started + 80),
+          (e: any) => e.getResponse()?.code === 'RESIDENCY_SYNC_SCAN_TRANSIENT');
+      } finally { service.logger.warn = warn; }
+      assert.equal(warnings.length, 1);
+      const event = JSON.parse(warnings[0]);
+      assert.equal(event.reason, 'TIMEOUT');
+      assert.equal(typeof event.headersMs, phase === 'fetch' ? 'undefined' : 'number');
+      assert.ok(Object.keys(event).every(k => ['type', 'resource', 'reason', 'headersMs', 'elapsedMs'].includes(k)));
       assert.ok(signal?.aborted && Date.now() - started < 1500);
       cases++;
     }

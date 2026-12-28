@@ -1710,9 +1710,10 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       const base = new URL(resolved.config.baseUrl);
       if (base.origin !== 'https://api.vivacrm.ru' || base.username || base.password) return fail();
     } catch { return fail(); }
-    const read = async (path: string): Promise<Record<string, unknown>> => {
+    const read = async (path: string, timing?: { headersMs?: number }): Promise<Record<string, unknown>> => {
       cancellation?.throwIfAborted();
-      const remaining = deadline - Date.now();
+      const requestStart = Date.now();
+      const remaining = deadline - requestStart;
       if (remaining <= 0) return fail();
       const url = new URL(path, 'https://api.vivacrm.ru').toString();
       const limit = scan && path.startsWith('/api/v1/transactions?') ? 16_000 : 8_000;
@@ -1731,6 +1732,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       const receive = async () => {
         const response = await fetch(url, { method: 'GET', redirect: 'error',
           headers: { Accept: 'application/json', Authorization: `Bearer ${token}` }, signal });
+        if (timing) timing.headersMs = Date.now() - requestStart;
         if (scan && !response.redirected && response.url === url && [502, 503, 504].includes(response.status)) {
           await response.body?.cancel().catch(() => undefined);
           residencyFailure('SCAN_TRANSIENT');
@@ -1763,7 +1765,18 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     if (!scan) return read;
     return async path => {
       const started = Date.now();
-      try { return await read(path); }
+      // Only aggregate timings. Paths include account and product identifiers.
+      const timing: { headersMs?: number } = {};
+      const resource = path.startsWith('/api/v1/studios?') ? 'studios' : 'transactions';
+      try {
+        const result = await read(path, timing);
+        const elapsedMs = Date.now() - started;
+        if (elapsedMs >= 5000) {
+          this.logger.warn(JSON.stringify({ type: 'residency_scan_read', resource, reason: 'SLOW_SUCCESS',
+            elapsedMs, headersMs: timing.headersMs }));
+        }
+        return result;
+      }
       catch (error) {
         const cause = (error as { cause?: { code?: string } })?.cause?.code;
         const timeout = error instanceof Error && error.name === 'TimeoutError';
@@ -1771,8 +1784,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         const gateway = error instanceof ServiceUnavailableException
           && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_SCAN_TRANSIENT';
         if (timeout || transport || gateway) {
-          this.logger.warn(JSON.stringify({ type: 'residency_scan_read', resource: path.startsWith('/api/v1/studios?')
-            ? 'studios' : 'transactions', reason: timeout ? 'TIMEOUT' : transport ? 'TRANSPORT' : 'GATEWAY',
+          this.logger.warn(JSON.stringify({ type: 'residency_scan_read', resource, headersMs: timing.headersMs, reason: timeout ? 'TIMEOUT' : transport ? 'TRANSPORT' : 'GATEWAY',
             elapsedMs: Date.now() - started }));
           residencyFailure('SCAN_TRANSIENT');
         }

@@ -6,6 +6,9 @@ import { ResidencyProviderSyncService } from './residency-provider-sync.service'
 
 const SCAN_BUDGET_MS = 180_000;
 const ACTIVE_SLICE_MS = 90_000;
+// Leave 10s of the active slice for scope and at least one candidate start.
+// A slow page plus its single retry can consume 32.3s of the refresh.
+const REFRESH_BUDGET_MS = ACTIVE_SLICE_MS - 10_000;
 const MAX_ADDITIONS_PER_SCAN = 16;
 type ScanStage = 'discovery' | 'refresh' | 'scope' | 'candidate' | 'binding' | 'free' | 'expired';
 type ScanSettings = { studios: number; studioId: string; graceMinutes: number; activate: boolean };
@@ -198,8 +201,9 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       // Pick up purchases made during a long scan without restarting it or running a second writer.
       const pending = scan;
       try {
-        const fresh = await this.readOnly('refresh', started + 60_000, signal =>
-          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, started + 60_000, signal));
+        const refreshDeadline = started + REFRESH_BUDGET_MS;
+        const fresh = await this.readOnly('refresh', refreshDeadline, signal =>
+          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, refreshDeadline, signal));
         const known = new Map(pending.references.map(r => [r.transactionId, r.clientId]));
         if (fresh.some(r => known.has(r.transactionId) && known.get(r.transactionId) !== r.clientId)) {
           this.pendingScan = undefined;

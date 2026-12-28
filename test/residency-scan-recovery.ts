@@ -137,6 +137,34 @@ export async function checkScanRecovery() {
     orphans[1].resolve([]);
     await tick(0);
 
+    {
+      // A slow complete refresh must preserve the cursor and process a new purchase first.
+      let lists = 0;
+      const reads: string[] = [];
+      const refresh = deferred<typeof row[]>();
+      const scanner = new ResidencyPublicPaymentWorker({
+        scanResidencyTransactions: async () => ++lists === 2 ? refresh.promise : [row, { ...row, transactionId: 'second' }],
+        readResidencyPaymentCandidate: async (item: typeof row) => {
+          reads.push(item.transactionId);
+          return reads.length === 1 ? candidate : null;
+        },
+      } as never, {
+        reconcilePublicPayment: async () => {
+          if (reads.length === 1) mock.timers.setTime(Date.now() + 90_001);
+          return { active: true, activated: false };
+        },
+      } as never);
+      assert.equal((await scanner.runCycle(settings)).state, 'IN_PROGRESS');
+      const stalled = scanner.runCycle(settings);
+      await tick(0);
+      assert.equal(lists, 2);
+      await tick(67_000);
+      assert.deepEqual(reads, [row.transactionId]);
+      refresh.resolve([row, { ...row, transactionId: 'second' }, { ...row, transactionId: 'new' }]);
+      assert.equal((await stalled).state, 'CLEAR');
+      assert.deepEqual(reads, [row.transactionId, 'new', 'second']);
+    }
+
     // Lose the refresh of a partial scan. A clean discovery must revisit the first item.
     let lists = 0;
     const reads: string[] = [];
@@ -157,7 +185,7 @@ export async function checkScanRecovery() {
     const stalled = scanner.runCycle(settings);
     await tick(0);
     assert.equal(lists, 2);
-    await tick(60_001);
+    await tick(80_001);
     assert.equal((await stalled).stage, 'refresh');
     assert.equal((await scanner.runCycle(settings)).state, 'CLEAR');
     refresh.resolve([]);
