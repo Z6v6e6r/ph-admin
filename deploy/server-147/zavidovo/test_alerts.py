@@ -50,6 +50,12 @@ class AlertsTest(unittest.TestCase):
         self.assertIn('🟢', self.messages[-1])
         self.assertEqual(self.step(120, samples([event('CURRENT', 80, generation='c')], generation='c')), 'QUIET')
 
+    def test_verified_coverage_counts_as_reconciled(self):
+        self.step(0, samples([event('CONFLICT')], False))
+        self.step(30, samples([event('COVERED', 25, generation='c')], generation='c'))
+        self.assertIn('🟢', self.messages[-1])
+        self.assertEqual(json.loads(self.path.read_text())['active'], {})
+
     def test_all_states_and_redaction(self):
         for state in a.STOP | a.GOOD | {'UNAVAILABLE'}:
             msg = 'MIRROR ' + json.dumps(dict(event='state', date=DAY, state=state, customer='private'))

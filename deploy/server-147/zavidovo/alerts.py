@@ -12,9 +12,10 @@ from pathlib import Path
 MIRROR = 'phab-zavidovo-mirror.service'
 REVIEW = 'phab-schedule-review.service'
 MSK = dt.timezone(dt.timedelta(hours=3))
-GOOD = {'CURRENT', 'SYNCED', 'ACTIVE_GAP'}
+GOOD = {'CURRENT', 'COVERED', 'SYNCED', 'ACTIVE_GAP'}
 STOP = {'CONFLICT', 'UNKNOWN', 'REVIEW', 'BUSY'}
 LABELS = {
+    'COVERED': 'Занятость подтверждена прежними техническими блоками.',
     'CONFLICT': 'Конфликт бронирований. Сверьте занятость в обеих системах.',
     'UNKNOWN': 'Результат записи неизвестен. Проверьте обе сетки, не повторяйте запись.',
     'REVIEW': 'Нужна ручная проверка исходной брони и техблока.',
@@ -107,7 +108,7 @@ def assess(now, previous, mirror, review, observed):
         for stamp, source, code, detail in events:
             if stamp > now:
                 continue
-            if stamp > last and code not in {'CURRENT', 'SYNCED'}:
+            if stamp > last and code not in {'CURRENT', 'COVERED', 'SYNCED'}:
                 recent[key(code, detail)] = detail
             if running and source != invocation:
                 continue
@@ -133,7 +134,7 @@ def assess(now, previous, mirror, review, observed):
         for target, event in history.items():
             stamp, code = event[:2]
             detail = target if len(event) == 2 else event[2]
-            if code in {'CURRENT', 'SYNCED'}:
+            if code in {'CURRENT', 'COVERED', 'SYNCED'}:
                 continue
             if code == 'READ' and now - stamp > 120 and observed > stamp and running:
                 continue
@@ -151,7 +152,7 @@ def assess(now, previous, mirror, review, observed):
     for k, detail in previous.get('active', {}).items():
         if k.split(':')[0] in STOP | {'ACTIVE_GAP', 'UNAVAILABLE'} and k not in active:
             if detail >= dt.datetime.fromtimestamp(now, MSK).date().isoformat() and not any(
-                mirror[0] and source == mirror[1] and day == detail and code == 'CURRENT' and reported(k) < stamp <= now
+                mirror[0] and source == mirror[1] and day == detail and code in {'CURRENT', 'COVERED'} and reported(k) < stamp <= now
                 for stamp, source, code, day in mirror[2]):
                 active[k] = detail
     # A running PID alone is not proof of resumption.

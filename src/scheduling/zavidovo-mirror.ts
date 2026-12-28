@@ -3,7 +3,7 @@ import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
 import { closureSlots, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
 import { LundaClub } from './lunda';
-import { Link, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
+import { type Coverage, Link, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
 import { MongoSchedulingStore, type SchedulingStore } from './scheduling.store';
 import { cursorValue, operationalDay, type ChangePage, type ObservedBooking } from './simulation/observed';
 import { breakMarker, eligible, matchesBreak, MirrorSlot, prepareBreak, BreakChange } from './viva-break-command';
@@ -21,7 +21,7 @@ type Dependencies={
     previous?:Readonly<MirrorSlot>;desired?:Readonly<MirrorSlot>}>)=>boolean;
 };
 type Observation=Pick<Link,'source'|'key'|'slot'|'version'|'listed'>;
-type State='ACTIVE_GAP'|'CURRENT'|'SYNCED'|'CONFLICT'|'REVIEW'|'UNKNOWN'|'UNAVAILABLE'|'BUSY';
+type State='COVERED'|'ACTIVE_GAP'|'CURRENT'|'SYNCED'|'CONFLICT'|'REVIEW'|'UNKNOWN'|'UNAVAILABLE'|'BUSY';
 const same=(a:Interval,b:Interval)=>a.courtId===b.courtId && a.startMinute===b.startMinute && a.durationMinutes===b.durationMinutes;
 const mapped=(s:Interval)=>/^court-[1-6]$/.test(s.courtId);
 const slot=(s:Interval,date:string):MirrorSlot=>({date,courtId:s.courtId,startMinute:s.startMinute,durationMinutes:s.durationMinutes});
@@ -104,7 +104,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     }
     check(new Set(inputs.map(o=>o.source+o.key)).size===inputs.length);
     fresh(started);
-    return {started,inputs,snapshot,occupied,lunda:bookings.flatMap(b=>b.slots)};
+    return {started,inputs,snapshot,occupied,bookings,lunda:bookings.flatMap(b=>b.slots)};
   }
 
   // No day lock or write capability is needed for independent observations.
@@ -136,6 +136,60 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return 'UNKNOWN';
   }
 
+  // Some Viva edits replace an exercise or extend it over a cancelled
+  // neighbour. Keep the existing Lunda owners; never infer a transfer.
+  async function coveredReplacements(date:string,links:Link[],frame:Awaited<ReturnType<typeof read>>,
+    elapsed:(s:MirrorSlot)=>boolean) {
+    const {inputs,bookings,snapshot,occupied}=frame;
+    const sources=inputs.filter(i=>i.source==='VIVA');
+    // A replacement may have no link under its own key. If the destination
+    // date is polled first, it must not be treated as a fresh booking.
+    for (const {key,slot:current} of sources) {
+      if (links.some(l=>l.coverage?.key===key && (l.coverage.slot.date!==date ||
+          (current && !same(current,l.coverage.slot))))) return;
+    }
+    const originals=links.filter(l=>l.source==='VIVA' && l.slot?.date===date);
+    const covered=new Set<string>();
+    const pins:{link:Link;coverage:Coverage}[]=[];
+    for (const {key,slot:desired} of sources) {
+      if (!desired || elapsed(desired)) continue;
+      const group=originals.filter(l=>overlaps(l.slot!,desired)).sort((a,b)=>a.slot!.startMinute-b.slot!.startMinute);
+      if (!group.length || (group.length===1 && group[0].key===key && same(group[0].slot!,desired))) continue;
+      // Leave real conflicts to the normal path. Only an exact replacement
+      // or a pair of adjacent hours can qualify, independent of input order.
+      if (group.length>2 || group[0].slot!.startMinute!==desired.startMinute ||
+          group.some((l,i)=>l.slot!.startMinute+l.slot!.durationMinutes!==
+            (group[i+1]?.slot?.startMinute ?? desired.startMinute+desired.durationMinutes))) continue;
+      // Only check the supported shape here, including ongoing intervals.
+      // Actual commands always check eligibility against the current clock.
+      if (!/^[a-f0-9]{64}$/.test(key) || !eligible(desired,Date.parse(date+'T00:00:00+03:00')) ||
+          links.some(l=>l.source==='VIVA' && l.key===key && !group.includes(l)) ||
+          snapshot.slots.filter(s=>overlaps(s,desired)).length!==1 ||
+          !snapshot.slots.some(s=>same(s,desired)) ||
+          [...snapshot.closures!,...occupied].some(s=>overlaps(s,desired))) return;
+      const coverage={key,slot:desired};
+      for (const link of group) {
+        const original=sources.find(i=>i.key===link.key);
+        if (!original || (link.key!==key && original.slot) || !link.remote ||
+            (link.coverage && (link.coverage.key!==key || !same(link.coverage.slot,desired)))) return;
+        const matching=bookings.filter(b=>b.slots.some(s=>overlaps(s,link.slot!)));
+        const expected=createHmac('sha256',club.binding).update(link.remote).digest('hex');
+        if (matching.length!==1 || matching[0].cancelled || matching[0].key!==expected ||
+            !matching[0].slots[0].technical || !same(matching[0].slots[0],link.slot!) ||
+            !await verify(link,false)) return;
+        if (!link.coverage) pins.push({link,coverage});
+        covered.add(link.key);
+      }
+      covered.add(key);
+    }
+    // A missing, moved or cancelled successor is not authority to free
+    // either piece. This also applies while only the second hour is active.
+    for (const link of originals) {
+      if (link.coverage && !elapsed(link.coverage.slot) && !covered.has(link.key)) return;
+    }
+    return {covered,pins};
+  }
+
   async function step(date:string,recoverOnly:boolean):Promise<State> {
     let {seq,links,pending}=journal.snapshot();
     if (pending) {
@@ -162,9 +216,19 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     for (const link of links) {
       if (link.slot?.date===date && !elapsed(link.slot) && !inputs.some(o=>find(o,link))) return 'REVIEW';
     }
+    const replacements=await coveredReplacements(date,links,frame,elapsed);
+    if (!replacements) return 'REVIEW';
+    const {covered,pins}=replacements;
+    if (covered.size) {
+      fresh(started);
+      fresh(Date.parse(snapshot.checkedAt));
+      if (pins.length) seq=journal.pinCoverage(seq,pins);
+      issue='COVERED';
+    }
     for (const input of inputs) {
       const {source,key,slot:desired}=input;
       check(/^[a-f0-9]{64}$/.test(key));
+      if (source==='VIVA' && covered.has(key)) continue;
       const old=links.find(l=>find(input,l));
       if (!desired && !old?.slot) continue;
       const previous=old?.slot;
@@ -182,7 +246,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       // below, and expose an uncovered running slot without blocking future ones.
       const inProgress=desired && Date.parse(date+'T00:00:00+03:00')+desired.startMinute*60000<=Date.now();
       if (inProgress && !previous) {
-        if (issue==='CURRENT') issue='ACTIVE_GAP';
+        if (issue==='CURRENT' || issue==='COVERED') issue='ACTIVE_GAP';
         continue;
       }
       if (!(inProgress && unchanged) && ((previous && !eligible(previous,Date.now())) || (desired && !eligible(desired,Date.now())))) {
@@ -333,7 +397,7 @@ export function runZavidovoMirror(worker:ReturnType<typeof openZavidovoMirror>, 
       if (stopped || ['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)) return;
       failures=state==='UNAVAILABLE' ? failures+1 : 0;
       if (failures>=3) return;
-      if (!failures && (state==='CURRENT' || state==='ACTIVE_GAP')) index=(index+1)%days.length;
+      if (!failures && (state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP')) index=(index+1)%days.length;
     }
     timer=setTimeout(run,15000*(2**failures));
   };
@@ -435,7 +499,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           return;
         }
         failures=0;
-        if(state==='CURRENT' || state==='ACTIVE_GAP') pending.shift();
+        if(state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP') pending.shift();
       }
       if(stopped)return;
       if(!pending.length) {
@@ -458,7 +522,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           return;
         }
         failures=0;
-        if(state==='CURRENT' || state==='ACTIVE_GAP') index=(index+1)%days.length;
+        if(state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP') index=(index+1)%days.length;
       }
       timer=setTimeout(run,Math.max(0,pollMs-(Date.now()-started)));
     } catch(error) {

@@ -30,6 +30,7 @@ const provider=(result:unknown,status=200)=>Response.json({result},{status});
 const vivaKey='b'.repeat(64), appId=randomUUID();
 let removed:any,checks:string[]=[];
 let exercise:VivaSlot|null|undefined;
+let replacements:{key:string;slot:VivaSlot|null}[]|undefined;
 let record:any, others:any[]=[], breaks:any[]=[], fail='',wrong=false,stale=false,unavailable=false;
 const booking=(time:string)=>({uid:'foreign-booking',updatedAt:stamp(),status:'NOT_PAID',placeholder:false,
   customer:{name:'sensitive-name',phone:'sensitive-phone'},payedSum:0,payments:[],forSplitGame:false,
@@ -50,9 +51,11 @@ const transport:typeof fetch=async (target,init)=>{
       if (field==='uid' && fail==='null') return provider(null);
       if (field==='uid' && fail==='offline') throw Error('private');
     }
+    if (op==='bookings' && fail==='list-price') return provider({items:others.map(r=>({...r,totalPrice:1})),hasNext:false});
     if (op==='bookings') return provider({items:[...others,...(record?[record]:[])],hasNext:false});
     assert.equal(op,'load');
-    const other=others.find(r=>u.searchParams.get('uid')===r.uid);
+    const other=others.find(r=>u.searchParams.get('uid')===r.uid ||
+      (r.externalId && u.searchParams.get('externalId')===r.externalId));
     if(other)return provider(other);
     if (!record || (u.searchParams.get('uid')!==record.uid &&
         u.searchParams.get('externalId')!==record.externalId)) return provider({},404);
@@ -63,7 +66,7 @@ const transport:typeof fetch=async (target,init)=>{
   writes.push('LUNDA '+op);
   if (op==='create') {
     assert(!record && p.placeholder && !p.payments.length && !p.extraServices.length);
-    record={...booking('12:00'),...p,uid:'own',totalPrice:0,slotsPriceAdjustment:0};
+    record={...booking('12:00'),...p,uid:replacements?'own-'+writes.length:'own',totalPrice:0,slotsPriceAdjustment:0};
     if (fail==='price') record={...record,customer:null,totalPrice:100};
     if (fail==='lost-create') throw Error('private');
   } else {
@@ -100,9 +103,10 @@ const transport:typeof fetch=async (target,init)=>{
   return provider(record);
 };
 const viva={async simulationDay(d:string){
-  assert.equal(d,date);
-  return {observations:exercise===undefined?[]:[{key:vivaKey,slot:exercise}],
-    snapshot:{slots:exercise?[exercise]:[],closures:closureSlots(breaks,date),
+  if (!replacements) assert.equal(d,date);
+  const observations=replacements ?? (exercise===undefined?[]:[{key:vivaKey,slot:exercise}]);
+  return {observations,
+    snapshot:{slots:observations.flatMap(o=>o.slot?[o.slot]:[]),closures:closureSlots(breaks,d),
       checkedAt:new Date(clock-(stale?31000:0)).toISOString(),unverifiedCourts:unavailable?[courtId]:[],
       offers:[720,840,930].flatMap(startMinute=>['court-1','court-5','court-6'].map(courtId=>({courtId,startMinute,durationMinutes:90})))}};
 }};
@@ -341,6 +345,97 @@ async function run(){
   assert.deepEqual(reports,[date+' CURRENT']);
   assert.equal(writes.length,start+3);
   joint.close();
+  // Replacement and consolidation on one court. Populate the real v1
+  // journal via normal creates, then reopen across the first coverage pin.
+  {
+    breaks=[];record=undefined;others=[];exercise=undefined;
+    const name='replaced', key=(n:number)=>String(n).repeat(64);
+    const row=(n:number,start:number,durationMinutes=60)=>({key:key(n),
+      slot:start?{...game(start),durationMinutes}:null});
+    replacements=[];
+    const before=writes.length;
+    worker=create(name);
+    for (const n of [1,2,3]) {
+      replacements.push(row(n,600+n*60));
+      assert.equal(await worker.syncNext(date),'SYNCED');
+      others.push(record);record=undefined;
+    }
+    worker.close();
+    worker=open(name);
+    const db=new (require('node:sqlite').DatabaseSync)(settings(name).file);
+    const binding=db.prepare('SELECT binding FROM owner').get().binding;
+    const legacyOwner=()=>db.prepare('SELECT 1 FROM owner WHERE binding=?').get(binding);
+    const version=()=>db.prepare('PRAGMA user_version').get().user_version;
+    const observations=()=>db.prepare("SELECT count(*) AS n FROM transitions WHERE phase='OBSERVED'").get().n;
+    const next=[row(4,660),row(3,0),row(2,720,120),row(1,0)];
+    replacements=next.slice(0,3);
+    assert.equal(await worker.syncNext(date),'REVIEW','missing cancellation');
+    replacements=[...next,row(6,780)];
+    assert.equal(await worker.syncNext(date),'REVIEW','overlapping source');
+    replacements=next;
+    fail='list-price';
+    assert.equal(await worker.syncNext(date),'UNAVAILABLE','list and card disagree on price');
+    fail='';
+    others[1].customer.name='changed';
+    assert.equal(await worker.syncNext(date),'REVIEW','customer drift');
+    others[1].customer.name='sensitive-name';
+    const originalUid=others[0].uid;
+    others[0].uid='substituted';
+    assert.equal(await worker.syncNext(date),'REVIEW','foreign placeholder');
+    others[0].uid=originalUid;
+    others.push(booking('13:00'));
+    assert.equal(await worker.syncNext(date),'REVIEW','double booking');
+    others.pop();
+    const last=others.pop();
+    assert.equal(await worker.syncNext(date),'REVIEW','incomplete coverage');
+    others.push(last);
+    assert.equal(version(),1);
+    assert.equal(observations(),0);
+    db.exec(`CREATE TRIGGER abort_group BEFORE INSERT ON transitions
+      WHEN NEW.phase='OBSERVED' AND (SELECT count(*) FROM transitions WHERE phase='OBSERVED')=1
+      BEGIN SELECT RAISE(ABORT,'synthetic'); END`);
+    assert.equal(await worker.syncNext(date),'UNAVAILABLE');
+    assert.equal(version(),1);
+    assert.equal(observations(),0);
+    assert(legacyOwner());
+    db.exec('DROP TRIGGER abort_group');
+    assert.equal(await worker.syncNext(date),'COVERED');
+    assert.equal(version(),2);
+    assert.equal(legacyOwner(),undefined);
+    assert.equal(observations(),3);
+    worker.close();worker=open(name);
+    replacements=next.slice().reverse();
+    assert.equal(await worker.syncNext(date),'COVERED');
+    const held=others;
+    others=[];replacements=[row(4,660)];
+    assert.equal(await worker.syncNext('2030-12-25'),'REVIEW','moved to next day, destination read first');
+    others=held;
+    replacements=next.slice(1);
+    assert.equal(await worker.syncNext(date),'REVIEW','successor disappeared');
+    replacements=[row(4,0),...next.slice(1)];
+    assert.equal(await worker.syncNext(date),'REVIEW','successor cancelled');
+    replacements=[row(4,900),...next.slice(1)];
+    assert.equal(await worker.syncNext(date),'REVIEW','successor moved');
+    replacements=[next[0],next[1],row(2,720,90),next[3]];
+    assert.equal(await worker.syncNext(date),'REVIEW','partial coverage');
+    assert.equal(writes.length,before+3);
+    replacements=[...next,row(5,1080)];
+    assert.equal(await worker.syncNext(date),'SYNCED','protect independent booking');
+    assert.equal(record.slots[0].begin,date+'T18:00:00');
+    assert.equal(await worker.syncNext(date),'COVERED');
+    const saved=clock;
+    clock=Date.parse(date+'T13:15:00+03:00');
+    assert.equal(await worker.syncNext(date),'COVERED','first part elapsed');
+    clock=Date.parse(date+'T14:01:00+03:00');
+    assert.equal(await worker.syncNext(date),'CURRENT');
+    replacements=[row(4,1140),...next.slice(1),row(5,1080)];
+    assert.equal(await worker.syncNext(date),'REVIEW','moved after original ended');
+    clock=saved;
+    assert.equal(observations(),3);
+    assert.deepEqual(writes.slice(before),Array(4).fill('LUNDA create'));
+    db.close();worker.close();
+    replacements=undefined;others=[];record=undefined;
+  }
   // After the owner adds court 5 and Single, a Lunda booking on court-6 must use
   // the six-court map and the sixth Viva room.
   breaks=[];exercise=undefined;others=[];record=booking('14:00');
@@ -459,6 +554,7 @@ async function run(){
   }
   await feedOrchestratorTest();
   await feedPaginationTest();
+  await feedCoverageTest();
   await feedRolloverTest();
   await rollingRecoveryTest();
   await rolloverDuringReadTest();
@@ -506,6 +602,24 @@ async function feedOrchestratorTest() {
   assert.equal(seenCursors[0],'start-cursor');
   assert(cursors.includes('2030-12-22T09:00:01.000Z'));
   assert(reports.includes(date+' CURRENT'));
+}
+
+async function feedCoverageTest() {
+  const calls:string[]=[], days=mirrorDays(clock);
+  const worker:any={
+    async changes(){return {next:'same',more:false,bookings:[]};},
+    changeDates(){return [days[0]];},
+    async syncNext(d:string){
+      calls.push(d);
+      if (calls.length>16) return 'REVIEW';
+      return d===days[0]?'COVERED':'CURRENT';
+    },
+  };
+  const stop=runZavidovoMirrorFeed(worker,days,()=>{}, {rolling14:true,pollMs:100});
+  try {
+    for(let i=0;i<650 && calls.length<15;i++) await new Promise(resolve=>setTimeout(resolve,5));
+    assert.deepEqual(calls.slice(0,15),[days[0],...days]);
+  } finally {await stop();}
 }
 
 async function feedPaginationTest() {
@@ -659,12 +773,12 @@ async function mirrorChangesBoundaryTest() {
 
   const technical={...detail,placeholder:true,externalId:'mirror-copy',customer:null};
   const later='2030-12-24T06:00:00.008Z';
-  let changed=false, external=0;
-  const crossCheck=LundaClub.zavidovoMirror('fixture-mirror',courts,async()=>{},async target=>{
+  let changed=false, external=0, price=0, listedAt=later;
+  const crossCheck=LundaClub.zavidovoMirror('fixture-mirror',courts,store.governLunda,async target=>{
     const url=new URL(String(target));
     if(url.pathname==='/v1/courts')return provider(named);
     if(url.pathname==='/v1/bookings/changes')return provider({items:[{
-      ...row,externalId:technical.externalId,totalPrice:0,placeholder:true,updatedAt:later
+      ...row,externalId:technical.externalId,totalPrice:price,placeholder:true,updatedAt:listedAt
     }],hasNext:false,nextCursor:later});
     assert.equal(url.pathname,'/v1/bookings/load');
     if(url.searchParams.get('uid')===technical.uid)return provider(technical);
@@ -678,6 +792,10 @@ async function mirrorChangesBoundaryTest() {
   changed=true;
   await assert.rejects(crossCheck.changes(later));
   assert.equal(external,2);
+  changed=false;price=1;listedAt='2030-12-24T06:00:00.003Z';
+  await assert.rejects(crossCheck.changes(),'contradictory price on a 3ms newer list');
+  price=0;
+  assert.equal((await crossCheck.changes()).bookings[0].listedAt,listedAt);
 }
 
 async function feedRepeatBoundaryTest() {
