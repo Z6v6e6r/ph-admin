@@ -58,7 +58,25 @@ export class LundaError extends Error {
   constructor(readonly status = 0) { super('LUNDA_UNAVAILABLE'); }
 }
 
-class LundaTransportError extends LundaError {}
+class LundaTransportError extends LundaError {
+  constructor(readonly reason: 'TIMEOUT'|'TRANSPORT'|'JSON') { super(); }
+}
+class LundaCooldown extends LundaError {}
+
+// This classification is only for the read-only changes loop. Never retry a command here.
+export function classifyLundaFeedError(error: unknown) {
+  if (error instanceof LundaTransportError)
+    return {reason: error.reason, retryable: error.reason !== 'JSON'};
+  if (error instanceof LundaCooldown) return {reason: 'COOLDOWN', retryable: true};
+  if (error instanceof ChangeReadError) return {reason: error.reason === 'CURSOR' ? 'CURSOR' : 'DETAIL', retryable: false};
+  if (error instanceof LundaError) {
+    const status = error.status;
+    if (Number.isInteger(status) && status >= 400 && status < 600)
+      return {reason: 'HTTP_' + status, retryable: status === 408 || status === 429 || status >= 500};
+    return {reason: 'RESPONSE', retryable: false};
+  }
+  return {reason: 'INTERNAL', retryable: false};
+}
 
 function ensure(condition: unknown): asserts condition {
   if (!condition) throw new LundaError();
@@ -262,10 +280,11 @@ export class LundaClub {
     if (parameters && this.mode !== 'mirror') blocked();
     const now = Date.now();
     const start = Math.max(now, this.next);
-    if (this.pauseUntil > now || start - now > 1500) throw new LundaError();
+    if (this.pauseUntil > now) throw new LundaCooldown();
+    if (start - now > 1500) throw new LundaError();
     this.next = start + 125;
     if (start > now) await new Promise(resolve => setTimeout(resolve, start - now));
-    if (Date.now() < this.pauseUntil) throw new LundaError();
+    if (Date.now() < this.pauseUntil) throw new LundaCooldown();
     await this.govern?.(this.station);
     if (parameters && this.pinnedMirror) {
       ensure(this.authorizeSend);
@@ -293,11 +312,13 @@ export class LundaClub {
       }
       const payload = await boundedJson(response, path === 'courts' ? 1048576 : 262144);
       if (this.pinnedMirror && path==='bookings/cancel' && payload?.errorType) throw new LundaError(400);
-      ensure(payload && !payload.errorType);
+      ensure(payload && typeof payload === 'object' && !payload.errorType);
       this.failures = 0;
       return 'result' in payload ? payload.result : payload;
     } catch (error) {
-      const safe = error instanceof LundaError ? error : new LundaTransportError();
+      const safe = error instanceof LundaError ? error :
+        new LundaTransportError(error instanceof SyntaxError ? 'JSON' :
+          error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT' : 'TRANSPORT');
       if (![404,409,400].includes(safe.status) && ++this.failures >= 3) {
         this.pauseUntil = Math.max(this.pauseUntil, Date.now() + 30000);
       }
