@@ -351,10 +351,16 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         if (detail<prior || listed<high || (!unchanged && (detail===prior || listed===high))) return 'REVIEW';
       }
       if ((!desired || elapsed(desired)) && (!previous || elapsed(previous))) continue;
-      // A running booking is never writeable. Still verify an existing copy
-      // below, and expose an uncovered running slot without blocking future ones.
-      const inProgress=desired && Date.parse(date+'T00:00:00+03:00')+desired.startMinute*60000<=Date.now();
-      if (inProgress && !previous) {
+      // A new Viva booking may arrive after its start. Only its first Lunda
+      // placeholder can use the original running slot. Never adopt another hold.
+      const midnight=Date.parse(date+'T00:00:00+03:00');
+      const inProgress=desired && midnight+desired.startMinute*60000<=Date.now();
+      const createHold=source==='VIVA' && !old && !!desired;
+      const allowedTarget=(s:MirrorSlot,now:number)=>eligible(s,now) ||
+        (createHold && operationalDay(now)===s.date && eligible(s,midnight) &&
+          midnight+(s.startMinute+s.durationMinutes)*60000>now);
+      if (inProgress && !previous && (!createHold || !eligible(desired,midnight) ||
+          lunda.some(s=>s.technical && same(s,desired)))) {
         if (issue==='CURRENT' || issue==='COVERED') issue='ACTIVE_GAP';
         continue;
       }
@@ -363,7 +369,6 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       // positively identified pair may overlap. Never subtract an entire court.
       const slide=source==='VIVA' && old && previous && desired && !unchanged && overlaps(previous,desired);
       if (slide && old && previous && desired) {
-        const midnight=Date.parse(date+'T00:00:00+03:00');
         if (old.coverage || !old.proof || !old.remote ||
             !eligible(desired,midnight) || !eligible(previous,midnight)) return 'REVIEW';
         const touches=(s:Interval)=>overlaps(s,previous) || overlaps(s,desired);
@@ -384,9 +389,10 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           continue;
         }
       } else {
-        if (!(inProgress && unchanged) && ((previous && !eligible(previous,Date.now())) || (desired && !eligible(desired,Date.now())))) {
+        if (!(inProgress && unchanged) && ((previous && !eligible(previous,Date.now())) || (desired && !allowedTarget(desired,Date.now())))) {
           issue='REVIEW';continue;
         }
+        if (createHold && desired && !snapshot.slots.some(s=>same(s,desired))) return 'REVIEW';
         if (desired && (conflicts(desired) ||
             (source==='VIVA' ? snapshot.slots : lunda).filter(s=>overlaps(s,desired)).length!==1 ||
             (source==='VIVA' && snapshot.closures!.some(s=>overlaps(s,desired))))) return 'CONFLICT';
@@ -422,7 +428,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       }
       const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
         revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
-      let position=seq,readbackOnly=false;
+      let position=seq,readbackOnly=false,expiredBeforeSend=false;
       const lockStart=Date.now();
       const blocked=await store.withDayLocks<State|undefined>(['Zavidovo:'+date],async()=>{
         const latest=await store.listByDay('Zavidovo',date);
@@ -434,12 +440,22 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         const sent=()=>{
           fresh(started);
           if (checkedCancel) sameWindow(checkedCancel.start);
-          check(!closed && position===seq && Date.now()>=lockStart && Date.now()-lockStart<7500 &&
-            (!previous || eligible(previous,Date.now())) && (!desired || eligible(desired,Date.now())));
+          const now=Date.now();
+          const checkExpiry=()=>{
+            if (createHold && desired && elapsed(desired)) {
+              expiredBeforeSend=true;
+              throw Error('MIRROR_EXPIRED');
+            }
+          };
+          checkExpiry();
+          check(!closed && position===seq && now>=lockStart && now-lockStart<7500 &&
+            (!previous || eligible(previous,now)) && (!desired || allowedTarget(desired,now)));
           check(deps.authorize(Object.freeze({target:source==='VIVA'?'LUNDA':'VIVA',action:change(link).action,
             previous:previous && Object.freeze({...previous}),desired:desired && Object.freeze({...desired})}))===true);
+          checkExpiry();
           position=journal.append(position,'SENT',link);
-          check(Date.now()-lockStart<9000);
+          // After SENT even an overrun during SQLite commit needs review.
+          check(Date.now()-lockStart<9000 && !(createHold && desired && elapsed(desired)));
         };
         if (source==='LUNDA') {
           const list=await readBreaks(date);
@@ -463,6 +479,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           }
         } else {
           const result=await club.apply(link,sent);
+          if (expiredBeforeSend && position===seq) return;
           if (result.state!=='SYNCED' || !result.uid || !result.placeholderProof || (old && result.uid!==old.remote))
             return position===seq?'REVIEW':'UNKNOWN';
           link.remote=result.uid;
@@ -473,6 +490,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         return undefined;
       });
       if (blocked) return blocked;
+      if (expiredBeforeSend) continue;
       if (source==='VIVA' && previous && !desired) return settleRemoval(position,link,!readbackOnly);
       if (!await verify(link)) return 'UNKNOWN';
       journal.append(position,'SYNCED',link);

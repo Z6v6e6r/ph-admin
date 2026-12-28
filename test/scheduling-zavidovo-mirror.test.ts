@@ -55,6 +55,7 @@ const transport:typeof fetch=async (target,init)=>{
     if (op==='bookings' && fail==='list-price') return provider({items:others.map(r=>({...r,totalPrice:1})),hasNext:false});
     if (op==='bookings') return provider({items:[...others,...(record?[record]:[])],hasNext:false});
     assert.equal(op,'load');
+    if (fail==='late-uid' && record && u.searchParams.has('uid')) throw Error('offline');
     const other=others.find(r=>u.searchParams.get('uid')===r.uid ||
       (r.externalId && u.searchParams.get('externalId')===r.externalId));
     if(other)return provider(other);
@@ -796,6 +797,106 @@ async function run(){
     assert.equal(await edgeWorker.syncNext(edge),'SYNCED');
     assert.equal(writes.length,beforeEdge+1);
     edgeWorker.close();clock=saved;
+  }
+  {
+    const saved=clock;
+    const at=(time:string)=>Date.parse(date+'T'+time+'+03:00');
+    const before=writes.length;
+    record=undefined;others=[];breaks=[];
+    exercise={courtId:'court-2',startMinute:760,durationMinutes:90,kind:'busy'};
+    clock=at('13:17:00');
+    let active=create('late-viva');
+    assert.equal(await active.syncNext(date),'SYNCED');
+    assert.deepEqual(record.slots,[{courtUid:courts[1],begin:date+'T12:40:00',duration:90}]);
+    assert.equal(record.placeholder,true);
+    active.close();active=open('late-viva');
+    assert.equal(await active.syncNext(date),'CURRENT');
+    exercise=null;
+    assert.equal(await active.syncNext(date),'REVIEW');
+    active.close();
+    assert.deepEqual(writes.slice(before),['LUNDA create']);
+
+    record=undefined;
+    exercise={courtId,startMinute:840,durationMinutes:60,kind:'rental'};
+    clock=at('14:00:00');
+    const exact=create('late-exact');
+    competing=true;
+    assert.equal(await exact.syncNext(date),'CONFLICT','local booking committed under the lock');
+    competing=false;
+    others=[booking('14:30')];
+    assert.equal(await exact.syncNext(date),'CONFLICT');
+    others=[];
+    authorized=false;
+    assert.equal(await exact.syncNext(date),'REVIEW');
+    assert.equal(exact.pendingDate(),undefined);
+    authorized=true;
+    assert.equal(writes.length,before+1);
+    assert.equal(await exact.syncNext(date),'SYNCED');
+    assert.equal(record.slots[0].begin,date+'T14:00:00');
+    exact.close();
+
+    record=undefined;clock=at('15:00:00');
+    const ended=create('late-expired');
+    assert.equal(await ended.syncNext(date),'CURRENT');
+    ended.close();
+    const expiring=Object.assign(new MongoSchedulingStore(),{listByDay:store.listByDay,withDayLocks:store.withDayLocks,
+      async governLunda(){if(locked)clock=at('15:00:00');else clock+=160;}});
+    clock=at('14:59:55');
+    prepareZavidovoMirror(settings('late-expiring'));
+    const edge=openZavidovoMirror(settings('late-expiring'),{store:expiring,admin,transport,viva,authorize:()=>true});
+    assert.equal(await edge.syncNext(date),'CURRENT');
+    assert.equal(clock,at('15:00:00'));
+    assert.equal(edge.pendingDate(),undefined);
+    edge.close();
+
+    for (const stage of ['authorization','commit']) {
+      const file='late-'+stage;
+      clock=at('14:59:55');
+      prepareZavidovoMirror(settings(file));
+      let committing=false;
+      const boundary=openZavidovoMirror(settings(file),{store,admin,transport,viva,
+        authorize:()=>{if(stage==='authorization')clock=at('15:00:00');else committing=true;return true;}});
+      const proto=require('node:sqlite').DatabaseSync.prototype;
+      const exec=proto.exec;
+      if (stage==='commit') proto.exec=function(sql:string) {
+        const value=exec.call(this,sql);
+        if (committing && sql==='COMMIT') {committing=false;clock=at('15:00:00');}
+        return value;
+      };
+      try {
+        assert.equal(await boundary.syncNext(date),stage==='commit'?'UNKNOWN':'CURRENT');
+        assert.equal(clock,at('15:00:00'));
+        assert(!committing);
+        assert.equal(boundary.pendingDate(),stage==='commit'?date:undefined);
+      } finally {proto.exec=exec;boundary.close();}
+    }
+
+    exercise=undefined;clock=at('14:25:00');record=booking('14:00');
+    const reverse=create('late-from-lunda');
+    assert.equal(await reverse.syncNext(date),'ACTIVE_GAP');
+    reverse.close();
+    assert.equal(writes.length,before+2);
+
+    record=undefined;exercise={courtId,startMinute:840,durationMinutes:60,kind:'rental'};
+    fail='lost-create';
+    const lost=create('late-lost');
+    assert.equal(await lost.syncNext(date),'UNKNOWN');
+    assert.equal(lost.pendingDate(),date);
+    lost.close();fail='';
+    const restart=open('late-lost');
+    assert.equal(await restart.syncNext(date,true),'UNKNOWN');
+    restart.close();
+    assert.deepEqual(writes.slice(before),['LUNDA create','LUNDA create','LUNDA create']);
+    record=undefined;fail='late-uid';
+    const ack=create('late-ack');
+    assert.equal(await ack.syncNext(date),'UNKNOWN');
+    ack.close();fail='';clock=at('15:01:00');
+    const readback=open('late-ack');
+    assert.equal(await readback.syncNext(date,true),'SYNCED');
+    assert.equal(readback.pendingDate(),undefined);
+    readback.close();
+    assert.deepEqual(writes.slice(before+3),['LUNDA create']);
+    record=undefined;exercise=undefined;clock=saved;
   }
   await feedOrchestratorTest();
   await feedPaginationTest();
