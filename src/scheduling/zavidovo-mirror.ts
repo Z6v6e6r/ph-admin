@@ -49,7 +49,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
   const club=LundaClub.zavidovoMirror(settings.apiKey,settings.courts,store.governLunda.bind(store),deps.transport);
   const journal=openMirrorJournal(settings.file,club.binding);
   const governor=new VivaRequestGovernorService();
-  let running=false,closed=false;
+  let running=false,closed=false,transientRead=false;
   async function readBreaks(date:string) {
     const prior=new Date(Date.parse(date)-86400000).toISOString().slice(0,10);
     const checkedAt=Date.now();
@@ -482,6 +482,8 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return issue;
   }
   return Object.freeze({
+    readPauseUntil:club.pauseUntil,
+    transientRead:()=>transientRead,
     pendingDate() {
       const link=journal.snapshot().pending?.link;
       return link && (link.slot ?? link.previous)!.date;
@@ -490,9 +492,17 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       if (closed) return 'UNAVAILABLE';
       if (running) return 'BUSY';
       running=true;
+      transientRead=false;
       try {return await step(date,recoverOnly);}
-      catch {
-        try {return journal.snapshot().pending?'UNKNOWN':'UNAVAILABLE';}
+      catch (error) {
+        try {
+          if (journal.snapshot().pending) return 'UNKNOWN';
+          const {reason,retryable}=classifyLundaFeedError(error);
+          transientRead=retryable;
+          if (retryable) console.warn('MIRROR_DAY '+JSON.stringify({date,reason,
+            waitMs:Math.max(0,club.pauseUntil()-Date.now())}));
+          return 'UNAVAILABLE';
+        }
         catch {return 'UNKNOWN';}
       } finally {running=false;}
     },
@@ -563,14 +573,14 @@ export type MirrorFeedOptions = {
   pollMs?:number;
   cursor?:string;
   onCursor?:(cursor:string)=>void;
-  onFeedError?:(error:unknown,willStop:boolean)=>void;
+  onFeedError?:(error:unknown,willStop:boolean,transient?:boolean)=>void;
 };
 
 // Event-driven companion for the same worker. /bookings/changes names the changed
 // booking; a fresh sync then reconciles only that date. The ordinary approved-day
 // sweep remains the fallback. A change-feed failure never authorizes a write.
 export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirror>,approvedDays:readonly string[],
-  report:(date:string,state:State)=>void,options:MirrorFeedOptions={}) {
+  report:(date:string,state:State,transient?:boolean)=>void,options:MirrorFeedOptions={}) {
   const days=[...new Set(approvedDays)];
   const now=Date.now();
   check(days.length>0 && days.length<=14 && days.every(day=>/^\d{4}-\d\d-\d\d$/.test(day) &&
@@ -596,10 +606,15 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
     for(const day of days) allowed.add(day);
     index=0;
   };
+  // A shared provider pause is one incident, not a series of failed polls.
+  // Never run a reconciliation, consume a retry or advance the cursor inside it.
+  const delay=(ms:number)=>Math.min(2147483647,Math.max(ms,(worker.readPauseUntil?.()??0)-Date.now()));
   const tick=async()=>{
     if(stopped)return;
     const started=Date.now();
     try {
+      const wait=delay(0);
+      if (wait>0) {timer=setTimeout(run,wait);return;}
       refreshWindow(started);
       const recovery=worker.pendingDate?.();
       if(recovery) {
@@ -621,10 +636,10 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           const {reason,retryable}=classifyLundaFeedError(error);
           transientOnly=transientOnly && retryable;
           const willStop=feedFailures>=(transientOnly?12:3);
-          const retryMs=willStop?0:Math.min(60000,pollMs*2**feedFailures);
+          const retryMs=willStop?0:delay(Math.min(60000,pollMs*2**feedFailures));
           console.warn('MIRROR_READ '+JSON.stringify({reason,attempt:feedFailures,
             elapsedMs:Math.max(0,Date.now()-readStarted),retryMs}));
-          options.onFeedError?.(error,willStop);
+          options.onFeedError?.(error,willStop,transientOnly && !willStop);
           if(willStop){stop();return;}
           timer=setTimeout(run,retryMs);
           return;
@@ -643,13 +658,13 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         refreshWindow(at);
         if(!allowed.has(date)||date<operationalDay(at)){pending.shift();continue;}
         const state=await worker.syncNext(date);
-        report(date,state);
+        report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
         if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}
         if(state==='UNAVAILABLE') {
           failures++;
           if(failures>=3){stop();return;}
-          timer=setTimeout(run,15000*(2**failures));
+          timer=setTimeout(run,delay(15000*(2**failures)));
           return;
         }
         failures=0;
@@ -666,13 +681,13 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         }
         const date=days[index];
         const state=await worker.syncNext(date);
-        report(date,state);
+        report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
         if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}
         if(state==='UNAVAILABLE') {
           failures++;
           if(failures>=3){stop();return;}
-          timer=setTimeout(run,15000*(2**failures));
+          timer=setTimeout(run,delay(15000*(2**failures)));
           return;
         }
         failures=0;

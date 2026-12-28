@@ -40,6 +40,7 @@ const transport:typeof fetch=async (target,init)=>{
   assert.equal(u.origin,'https://partner-api.lundapadel.app');
   assert.equal(init?.redirect,'error');
   if (init?.method==='GET') {
+    if (locked && fail==='pre-limit') return new Response(null,{status:429,headers:{'retry-after':'90'}});
     if (op==='courts') return provider(courts.map((uid,i)=>({uid,number:i+1,name:i===5?'Сингл корт №1':'Корт №'+(i+1),active:!wrong||i!==2})));
     if (removed) {
       const field=op==='bookings'?'list':u.searchParams.has('uid')?'uid':'externalId';
@@ -99,6 +100,7 @@ const transport:typeof fetch=async (target,init)=>{
     }
     assert.equal(op,'update');
     if (fail==='move-400') return provider({message:'private'},400);
+    if (fail==='move-429') return provider({},429);
     if (fail==='move-401') return provider({message:'private'},401);
     if (fail==='move-timeout') throw new DOMException('private','TimeoutError');
     if (fail==='move-business') return Response.json({errorType:'private'});
@@ -319,8 +321,21 @@ async function run(){
     assert.deepEqual(writes.slice(before+3),['LUNDA update','LUNDA update','LUNDA cancel']);
     worker.close();record=undefined;clock=saved;
   }
+  {
+    const saved=clock,before=writes.length;
+    record=undefined;others=[];breaks=[];exercise=game(930);
+    worker=create('pre-limit');fail='pre-limit';
+    assert.equal(await worker.syncNext(date),'UNAVAILABLE');
+    assert(worker.transientRead() && !worker.pendingDate());
+    assert(worker.readPauseUntil()-clock>89000);
+    assert.equal(writes.length,before);
+    clock=worker.readPauseUntil();fail='';
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.deepEqual(writes.slice(before),['LUNDA create']);
+    worker.close();clock=saved;exercise=undefined;record=undefined;
+  }
   // A move with no confirmation must remain fenced, even after restart.
-  for (const [mode,reason] of [['move-400','HTTP_400'],['move-401','HTTP_401'],
+  for (const [mode,reason] of [['move-400','HTTP_400'],['move-401','HTTP_401'],['move-429','HTTP_429'],
     ['move-business','PROVIDER_ERROR'],['move-timeout','TIMEOUT'],['move-unchanged','RESPONSE_OK']]) {
     const saved=clock,info=console.info,logs:string[]=[];
     record=undefined;others=[];breaks=[];exercise=game(930);
@@ -1031,6 +1046,28 @@ async function transientFeedTest() {
       assert(!tick && writes.length===0 && delays.every(ms=>ms<=60000));
       await stop();
     }
+    // One long Retry-After consumes one attempt. Do not retry early or write.
+    stops.length=delays.length=writes.length=calls.length=0;
+    let pause=0;
+    worker.readPauseUntil=()=>pause;
+    worker.changes=async(cursor:string)=>{
+      calls.push(cursor);
+      if (calls.length===1) {pause=clock+90000;throw new LundaError(429,pause);}
+      return {more:false,next:cursor,bookings:[]};
+    };
+    stop=runZavidovoMirrorFeed(worker,[date],()=>{},options);
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.deepEqual(delays,[90000]);assert.deepEqual(stops,[false]);assert.deepEqual(writes,[]);
+    await drive();
+    assert.deepEqual(calls,['before','before']);assert.deepEqual(writes,['reconcile']);
+    await stop();tick=undefined;
+    const flags:boolean[]=[];
+    worker.transientRead=()=>true;
+    worker.syncNext=async()=> 'UNAVAILABLE';
+    stop=runZavidovoMirrorFeed(worker,[date],(_d,_state,temporary)=>flags.push(!!temporary),options);
+    await drive();await drive();
+    assert.deepEqual(flags,[true,true,false]);assert(!tick);
+    await stop();writes.length=0;
     // A failed second page must retain the first page's priority date and cursor.
     const pages:string[]=[], reconciled:string[]=[];
     worker.changes=async(cursor:string)=>{
