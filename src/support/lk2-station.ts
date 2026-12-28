@@ -28,9 +28,32 @@ export function stationDialogId(viewer: string, stationId: string): string {
   return stationPrefix(viewer) + createHash('sha256').update(stationId).digest('hex').slice(0, 32);
 }
 
+// Only the authenticated LK2 station bridge uses this exact, server-owned partition.
+// Neither the submitted display name nor the client's current station selects a channel.
+const academyStations = new Map([
+  ['bratislavskaya', 'Братиславская'],
+  ['kantemirovskaya', 'Кантемировская'],
+  ['novatorskaya', 'Новаторская'],
+  ['sevastopolskaya', 'Севастопольская']
+]);
+
+export function stationConnector(stationId: string): SupportConnectorRoute {
+  return academyStations.has(stationId)
+    ? SupportConnectorRoute.LK_ACADEMY_WEB_MESSENGER
+    : SupportConnectorRoute.LK_WEB_MESSENGER;
+}
+
+export function academyStationName(stationId: string): string | undefined {
+  return academyStations.get(stationId);
+}
+
+export function hasStationConnector(dialog: SupportDialog): boolean {
+  return dialog.connectors.length === 1 && dialog.connectors[0] === stationConnector(dialog.stationId);
+}
+
 export function ownsStationDialog(viewer: string, dialog: SupportDialog): boolean {
   return dialog.dialogScope === SupportDialogScope.STATION &&
-    dialog.connectors.length === 1 && dialog.connectors[0] === SupportConnectorRoute.LK_WEB_MESSENGER &&
+    hasStationConnector(dialog) &&
     (dialog as SupportDialog & { archived?: boolean }).archived !== true &&
     dialog.id === stationDialogId(viewer, dialog.stationId);
 }

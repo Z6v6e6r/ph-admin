@@ -460,6 +460,54 @@ async function verifySummaryDefaults(): Promise<void> {
   );
 }
 
+async function verifyAcademyRoutes(): Promise<void> {
+  const academy = SupportConnectorRoute.LK_ACADEMY_WEB_MESSENGER;
+  const web = SupportConnectorRoute.LK_WEB_MESSENGER;
+  const ids = ['bratislavskaya', 'kantemirovskaya', 'novatorskaya', 'sevastopolskaya',
+    'Yasenevo', 'Nagatinskaya', 'NagatinskayaP', 'Piter', 'Terehovo', 'Skolkovo', 'seleger', 'lub', 'fixture-resort'];
+  const viewer = 'd'.repeat(64);
+  const persistence = new InMemorySupportPersistence(emptyState());
+  const service = createService(persistence);
+  const send = (stationId: string, n: number) => service.stationEvent(viewer, {
+    stationId, stationName: n < 4 ? 'Нагатинская' : stationId, dialogScope: 'STATION', phone: '79990000001',
+    text: 'question ' + n, externalMessageId: 'phub:' + n.toString(16).padStart(48, '0')
+  });
+  const staff = (i: number, route = i < 4 ? academy : web): RequestUser => ({
+    id: 'staff-' + i, login: 'private-login', roles: [Role.STATION_ADMIN], connectorRoutes: [route], stationIds: [ids[i]]
+  });
+  await assert.rejects(send('Novatorskaya', 100));
+  const threads: string[] = [];
+  for (const [i, id] of ids.entries()) threads.push((await send(id, i)).dialog.id);
+  assert.equal(new Set(threads).size, ids.length);
+  for (const [i, id] of [...ids.entries()].reverse()) {
+    const thread = threads[i];
+    assert.equal((await send(id, i)).dialog.id, thread);
+    const reply = (user: RequestUser) => service.replyToDialog(thread, {text:'answer ' + i}, user, 'synthetic-response-' + i);
+    await assert.rejects(reply(staff(i, i < 4 ? web : academy)));
+    for (let j = 0; j < ids.length; j++) if (i !== j) await assert.rejects(reply(staff(j)));
+    const sent = await reply(staff(i));
+    assert.equal(sent.message.senderName, 'Администратор станции');
+    assert.equal(sent.message.connector, i < 4 ? academy : web);
+    assert.equal(sent.outbox, undefined);
+    assert.equal((await reply(staff(i))).message.id, sent.message.id);
+  }
+  const reloaded = createService(persistence);
+  await reloaded.hydrateFromPersistence();
+  (reloaded as unknown as { reconcileState(): void }).reconcileState();
+  assert.equal((await reloaded.stationDialogs(viewer)).dialogs.length, 13);
+  for (const [i, thread] of threads.entries()) {
+    const page = await reloaded.stationMessages(viewer, thread, 50, Date.now()+1000);
+    assert.equal(page.messages[1].senderName, 'Администратор станции');
+    assert.deepEqual(page.messages.map(m => m.text), ['question ' + i, 'answer ' + i]);
+    await assert.rejects(reloaded.stationMessages('f'.repeat(64), thread, 50, Date.now()+1000));
+  }
+  const first = persistence.dialogs().find(d => d.id === threads[0])!;
+  persistence.persistDialog({...first, connectors:[web]});
+  await assert.rejects(reloaded.stationMessages(viewer, first.id, 50, Date.now()+1000));
+  await assert.rejects(send(ids[0], 101));
+  assert.equal((await reloaded.stationDialogs(viewer)).dialogs.length, 12);
+}
+
 async function main(): Promise<void> {
   await verifyContract();
   await verifyResolutionIsUnchanged();
@@ -467,6 +515,7 @@ async function main(): Promise<void> {
   await verifySeparateStations();
   await verifySummaryDefaults();
   await verifyBridge();
+  await verifyAcademyRoutes();
   console.log('Support dialog scope expand test passed');
 }
 

@@ -8276,3 +8276,102 @@ index e13ef9df..7ff9ecf2 100644
 +            if (candidate && candidate.dialogScope !== SupportDialogScope.STATION && this.canAccessDialog(candidate, user)) {
 @@ -5818,0 +6026 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
 +          candidate.dialogScope !== SupportDialogScope.STATION &&
+diff --git a/src/support/lk2-station.ts b/src/support/lk2-station.ts
+index 861bcb8740670e170b951c4008bb40c85f6e708b..7ef330974bf75811165bf8f77dfee68da49fa1a9 100644
+--- a/src/support/lk2-station.ts
++++ b/src/support/lk2-station.ts
+@@ -30,0 +31,23 @@ export function stationDialogId(viewer: string, stationId: string): string {
++// Only the authenticated LK2 station bridge uses this exact, server-owned partition.
++// Neither the submitted display name nor the client's current station selects a channel.
++const academyStations = new Map([
++  ['bratislavskaya', 'Братиславская'],
++  ['kantemirovskaya', 'Кантемировская'],
++  ['novatorskaya', 'Новаторская'],
++  ['sevastopolskaya', 'Севастопольская']
++]);
++
++export function stationConnector(stationId: string): SupportConnectorRoute {
++  return academyStations.has(stationId)
++    ? SupportConnectorRoute.LK_ACADEMY_WEB_MESSENGER
++    : SupportConnectorRoute.LK_WEB_MESSENGER;
++}
++
++export function academyStationName(stationId: string): string | undefined {
++  return academyStations.get(stationId);
++}
++
++export function hasStationConnector(dialog: SupportDialog): boolean {
++  return dialog.connectors.length === 1 && dialog.connectors[0] === stationConnector(dialog.stationId);
++}
++
+@@ -33 +56 @@ export function ownsStationDialog(viewer: string, dialog: SupportDialog): boolea
+-    dialog.connectors.length === 1 && dialog.connectors[0] === SupportConnectorRoute.LK_WEB_MESSENGER &&
++    hasStationConnector(dialog) &&
+diff --git a/src/support/support-persistence.service.ts b/src/support/support-persistence.service.ts
+index 4d99f9d06cba2ea918409c1fd2aa6f6e82f8fad6..198ec2ab89f3f0df9dd6a2e37d6fa3fc192852b8 100644
+--- a/src/support/support-persistence.service.ts
++++ b/src/support/support-persistence.service.ts
+@@ -545 +545 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+-  async stationMediaReceipt(id: string, dialogId: string, command: string): Promise<SupportMessage | null> {
++  async stationMediaReceipt(id: string, dialogId: string, command: string, connector: SupportConnectorRoute): Promise<SupportMessage | null> {
+@@ -547 +547 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+-    const target = this.resolveTargetBackendForConnector(SupportConnectorRoute.LK_WEB_MESSENGER);
++    const target = this.resolveTargetBackendForConnector(connector);
+@@ -551 +551 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+-    if (prior && (prior.dialogId !== dialogId || prior.meta?.stationCommand !== command)) {
++    if (prior && (prior.connector !== connector || prior.dialogId !== dialogId || prior.meta?.stationCommand !== command)) {
+@@ -575 +575 @@ export class SupportPersistenceService implements OnModuleInit, OnModuleDestroy
+-          if (prior.dialogId !== message.dialogId || prior.clientId !== client.id ||
++          if (prior.connector !== message.connector || prior.dialogId !== message.dialogId || prior.clientId !== client.id ||
+diff --git a/src/support/support.service.ts b/src/support/support.service.ts
+index 7ff9ecf22f8f73e9fef2d880d6c5dc7381e035b2..9ff510e91039d832008287f5da01f75b31c15be1 100644
+--- a/src/support/support.service.ts
++++ b/src/support/support.service.ts
+@@ -2 +2 @@ import { StationEventDto } from './dto/station-event.dto';
+-import { ownsStationDialog, stationDialogId, stationPrefix } from './lk2-station';
++import { academyStationName, hasStationConnector, ownsStationDialog, stationConnector, stationDialogId, stationPrefix } from './lk2-station';
+@@ -605,0 +606 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    const connector = stationConnector(dialog.stationId);
+@@ -607 +608 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      connectors: [SupportConnectorRoute.LK_WEB_MESSENGER], limit,
++      connectors: [connector], limit,
+@@ -615 +616 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-        message.connector === SupportConnectorRoute.LK_WEB_MESSENGER &&
++        message.connector === connector &&
+@@ -629 +630,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-    if (dto.stationId !== this.normalizeStationId(dto.stationId)) {
++    if (dto.stationId !== this.normalizeStationId(dto.stationId) ||
++        (academyStationName(dto.stationId.toLowerCase()) && !academyStationName(dto.stationId))) {
+@@ -635 +637 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      connector: SupportConnectorRoute.LK_WEB_MESSENGER, dialogScope: SupportDialogScope.STATION,
++      connector: stationConnector(dto.stationId), dialogScope: SupportDialogScope.STATION,
+@@ -637 +639,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      phone: dto.phone, stationId: dto.stationId, stationName: dto.stationName, text: dto.text,
++      phone: dto.phone, stationId: dto.stationId,
++      stationName: academyStationName(dto.stationId) ?? dto.stationName, text: dto.text,
+@@ -669 +672 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-          normalizedDto.connector !== SupportConnectorRoute.LK_WEB_MESSENGER ||
++          normalizedDto.connector !== (stationViewer ? stationConnector(station) : SupportConnectorRoute.LK_WEB_MESSENGER) ||
+@@ -693 +696 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-        String(dto.meta?.stationCommand)) : null;
++        String(dto.meta?.stationCommand), normalizedDto.connector) : null;
+@@ -877 +880,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      if (!ownsStationDialog(stationViewer, result.dialog)) throw new ServiceUnavailableException();
++      if (!ownsStationDialog(stationViewer, result.dialog) || result.message.connector !== normalizedDto.connector ||
++          result.dialog.id !== dialog.id) throw new ServiceUnavailableException();
+@@ -1431,0 +1436,4 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
++    if (stationReply && dialog.id.startsWith('lk2-') &&
++        (!hasStationConnector(dialog) || connector !== stationConnector(dialog.stationId))) {
++      throw new ConflictException({ code: 'SUPPORT_REPLY_CONTEXT_CONFLICT' });
++    }
+@@ -1449 +1457 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      ? await this.persistence.stationMediaReceipt(replyId, dialog.id, stationCommand) : null;
++      ? await this.persistence.stationMediaReceipt(replyId, dialog.id, stationCommand, connector) : null;
+@@ -1485 +1493,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      senderName: this.buildStaffSenderName(user, senderRole),
++      senderName: stationReply ? (user.title?.trim() || this.buildStaffLabel(senderRole))
++        : this.buildStaffSenderName(user, senderRole),
+@@ -1512 +1521,2 @@ export class SupportService implements OnModuleInit, OnApplicationBootstrap, OnM
+-      if (result.dialog.dialogScope !== SupportDialogScope.STATION ||
++      if (result.dialog.dialogScope !== SupportDialogScope.STATION || result.message.connector !== connector ||
++          result.dialog.id !== dialog.id || (dialog.id.startsWith('lk2-') && !hasStationConnector(result.dialog)) ||
