@@ -1,8 +1,15 @@
 import 'reflect-metadata';
+import { mock } from 'node:test';
+import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-public-payment.worker';
 import * as assert from 'node:assert/strict';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { actor, providerFixture } from './residency-provider-sync.test';
+
+async function advance(ms: number) {
+  mock.timers.tick(ms);
+  await new Promise<void>(resolve => setImmediate(resolve));
+}
 
 async function main() {
   const oldFetch = globalThis.fetch, oldFlag = process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED;
@@ -87,7 +94,108 @@ async function main() {
       assert.equal(requests, 1);
       cases++;
     }
-    // Two streams at most, stop after the failed pair and await its other request.
+    // A slow studio must not idle the other slot or reorder the worker's candidates.
+    for (const conflict of [false, true]) {
+      const studios = [input.studioId, 'studio:two', 'studio:three', 'studio:four'].map(id => ({ id }));
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const started: string[] = [];
+      let active = 0, peak = 0;
+      globalThis.fetch = (async (url: string, init: RequestInit) => {
+        assert.equal(init.method, 'GET');
+        const id = new URL(url).searchParams.get('studioId');
+        if (id) {
+          started.push(id);
+          peak = Math.max(peak, ++active);
+          if (id === input.studioId) await gate;
+          active--;
+        }
+        const body = id ? [{ id: conflict ? 'shared' : 'tx-' + id, clientId: id, status: 'PAID',
+          products: [{ id: RESIDENCY_PRODUCT_ID }] }] : studios;
+        const response = new Response(JSON.stringify(page(body)));
+        Object.defineProperty(response, 'url', { value: url });
+        return response;
+      }) as any;
+      const discovery = service.scanResidencyTransactions(studios.length, input.studioId, Date.now() + 5000);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const concurrent = started.slice();
+      release();
+      if (conflict) {
+        await assert.rejects(discovery, error =>
+          (error as any).getResponse()?.code === 'RESIDENCY_SYNC_TRANSACTION_LIST_DRIFT');
+        assert.equal(started.length, 3);
+      } else {
+        assert.deepEqual(await discovery, studios.map(({ id }) => ({ transactionId: 'tx-' + id, clientId: id })));
+        assert.deepEqual(concurrent, studios.map(({ id }) => id));
+      }
+      assert.deepEqual([peak, active], [2, 0]);
+      cases++;
+    }
+    // The old pair barrier spends 14 * 4.4s per refresh on these skewed lists.
+    // Exercise the real paginator and worker together; all GETs and bindings are synthetic.
+    {
+      const studios = Array.from({ length: 28 }, (_, i) => ({ id: 'studio:' + i }));
+      const cohort = Array.from({ length: 459 }, (_, i) => ({ id: 'tx:' + i, status: 'PAID',
+        clientId: 'owner:' + i, products: [{ id: RESIDENCY_PRODUCT_ID }] }));
+      const order: string[] = [];
+      const reads = new Set<string>();
+      globalThis.fetch = (async (url: string, init: RequestInit) => {
+        assert.equal(init.method, 'GET');
+        const id = new URL(url).searchParams.get('studioId');
+        const index = studios.findIndex(s => s.id === id);
+        if (id) {
+          assert.ok(index >= 0);
+          await new Promise(resolve => setTimeout(resolve, index % 2 ? 400 : 4400));
+        }
+        const body = id ? cohort.filter((_, n) => n % studios.length === index) : studios;
+        const response = new Response(JSON.stringify(page(body)));
+        Object.defineProperty(response, 'url', { value: url });
+        return response;
+      }) as any;
+      const worker = new ResidencyPublicPaymentWorker({
+        scanResidencyTransactions: service.scanResidencyTransactions.bind(service),
+        readResidencyPaymentCandidate: async ({ transactionId }: { transactionId: string }) => {
+          assert.ok(!reads.has(transactionId));
+          reads.add(transactionId);
+          mock.timers.setTime(Date.now() + 200);
+          return { eligible: true, clientSubscriptionId: 'sub:' + transactionId,
+            paidAt: Date.now() - 600000, until: Date.now() + 86400000 };
+        },
+      } as never, {
+        reconcilePublicPayment: async ({ providerTransactionId }: { providerTransactionId: string }) => {
+          order.push(providerTransactionId);
+          mock.timers.setTime(Date.now() + 300);
+          return { active: true, activated: false };
+        }
+      } as never);
+      mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+      try {
+        for (let cycle = 0; cycle < 2; cycle++) {
+          const start = Date.now();
+          reads.clear();
+          order.length = 0;
+          if (cycle) await advance(30000);
+          for (;;) {
+            let finished = false;
+            const result = worker.runCycle({ studios: studios.length, studioId: studios[0].id,
+              graceMinutes: 5, activate: true }).finally(() => { finished = true; });
+            while (!finished && Date.now() - start < 480000) await advance(200);
+            assert.ok(finished, 'missing full report within the eight-minute window');
+            const scan = await result;
+            if (scan.state === 'IN_PROGRESS') { await advance(5000); continue; }
+            assert.equal(scan.state, 'CLEAR');
+            assert.deepEqual([scan.confirmedPayments, scan.activeRights, scan.activated, scan.unverified],
+              [cohort.length, cohort.length, 0, 0]);
+            assert.deepEqual(order, studios.flatMap((_, i) =>
+              cohort.filter((_, n) => n % studios.length === i).map(t => t.id)));
+            assert.ok(Date.now() - start < 480000);
+            break;
+          }
+        }
+        cases++;
+      } finally { mock.timers.reset(); }
+    }
+    // Both streams drain after a failure, without starting more studios.
     for (const reject of [true, false]) {
       let active = 0, max = 0, requests = 0;
       const studios = [input.studioId, 'studio:two', 'studio:three'].map(id => ({ id }));
@@ -187,8 +295,18 @@ async function main() {
           body: { cancel: stall, getReader: () => ({ read: stall, releaseLock() {} }) } };
       }) as any;
       const started = Date.now();
-      await assert.rejects(service.scanResidencyTransactions(1, input.studioId, started + 80),
-        (e: any) => e.getResponse()?.code === 'RESIDENCY_SYNC_SCAN_TRANSIENT');
+      const warnings: string[] = [];
+      const warn = service.logger.warn;
+      service.logger.warn = (line: string) => warnings.push(line);
+      try {
+        await assert.rejects(service.scanResidencyTransactions(1, input.studioId, started + 80),
+          (e: any) => e.getResponse()?.code === 'RESIDENCY_SYNC_SCAN_TRANSIENT');
+      } finally { service.logger.warn = warn; }
+      assert.equal(warnings.length, 1);
+      const event = JSON.parse(warnings[0]);
+      assert.equal(event.reason, 'TIMEOUT');
+      assert.equal(typeof event.headersMs, phase === 'fetch' ? 'undefined' : 'number');
+      assert.ok(Object.keys(event).every(k => ['type', 'resource', 'reason', 'headersMs', 'elapsedMs'].includes(k)));
       assert.ok(signal?.aborted && Date.now() - started < 1500);
       cases++;
     }
