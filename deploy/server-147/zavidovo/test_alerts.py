@@ -214,6 +214,20 @@ class AlertsTest(unittest.TestCase):
         self.assertEqual(self.step(30, samples(running=False)), 'BACKOFF')
         self.assertEqual(len(self.messages), 1)
 
+    def test_daily_read_retry_is_diagnostic_only(self):
+        for outcome in ('RETRY', 'RECOVERED', 'FAILED'):
+            msg = json.dumps(dict(event='SCHEDULE_LUNDA_DAY', monitor='simulation', date=DAY,
+                                  phase='DETAIL', reason='HTTP_503', attempt=2, outcome=outcome))
+            self.assertIsNone(a.parse(a.REVIEW, msg))
+        self.assertEqual(self.step(0, samples()), 'QUIET')
+        failure = a.parse(a.REVIEW, '{"event":"SCHEDULE_RECHECK_FAILURE","reason":"LUNDA_READ"}')
+        self.assertEqual(failure, ('READ', 'LUNDA_READ'))
+        data = samples(errors=[(NOW + 20, 'b', *failure)])
+        self.assertEqual(self.step(30, data), 'ACCEPTED')
+        self.assertEqual(self.step(60, data), 'QUIET')
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn('LUNDA_READ', self.messages[0])
+
     def test_contract(self):
         self.assertEqual(a.parse(a.MIRROR, 'MIRROR {"event":"state","date":"2026-12-27","state":"CONFLICT"}'),
                          ('CONFLICT', DAY))

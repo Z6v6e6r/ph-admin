@@ -1,4 +1,4 @@
-import { LundaClub, LundaError, ChangeReadError } from '../lunda';
+import { LundaClub, LundaError, ChangeReadError, classifyLundaDayError, type LundaDayTrace } from '../lunda';
 import { ConflictException } from '@nestjs/common';
 import { reportRecheck, RecheckReason } from '../recheck-diagnostics';
 import { scheduleFailure, VivaClosureReadError, ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule';
@@ -89,6 +89,39 @@ export class SimulationMonitor {
     }
   }
 
+  private async readObservedDay(date:string,started:number) {
+    if (!this.club) return;
+    // The full-day reader already has a 22s budget. Leave room for a
+    // complete second snapshot and the downstream checks within 60s.
+    const withinBudget=()=>{
+      const now=Date.now();
+      return !this.stopped && now>=started && now-started<12000 && operationalDay(now)===operationalDay(started);
+    };
+    for (const attempt of [1,2]) {
+      const trace:LundaDayTrace={phase:'COURTS'};
+      const log=(outcome:'RETRY'|'FAILED'|'RECOVERED',reason?:string)=>{
+        process.stderr.write(JSON.stringify({event:'SCHEDULE_LUNDA_DAY',monitor:'simulation',date,
+          outcome,attempt,elapsedMs:Math.max(0,Date.now()-started),
+          ...(reason ? {phase:trace.phase,reason} : {})})+'\n');
+      };
+      try {
+        const observed=await this.club.observedDay(date,trace);
+        if (attempt===2 && !this.stopped) log('RECOVERED');
+        return observed;
+      } catch (error) {
+        const {reason,retryable}=classifyLundaDayError(error);
+        if (attempt===1 && retryable && withinBudget()) {
+          log('RETRY',reason);
+          await new Promise(resolve=>setTimeout(resolve,500));
+          if (withinBudget()) continue;
+        }
+        if (!this.stopped) log('FAILED',reason);
+        throw error;
+      }
+    }
+    throw Error('LUNDA_READ');
+  }
+
   async refresh(date:string) {
     simulationDate(date);
     const now=Date.now();
@@ -105,7 +138,8 @@ export class SimulationMonitor {
       let stage: 'CUP_READ'|'REGISTRY'|'LUNDA_READ'|undefined;
       try {
         stage=this.club ? 'LUNDA_READ' : undefined;
-        const observed=await this.club?.observedDay(date);
+        const observed=await this.readObservedDay(date,started);
+        if (this.stopped) return;
         stage=undefined;
         const frame=await this.viva.simulationDay(date);
         stage='CUP_READ';
