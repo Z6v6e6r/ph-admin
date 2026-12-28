@@ -520,6 +520,8 @@ export class LundaClub {
     if (this.singleCourtPilot || this.pinnedMirror || (row.updatedAt !== undefined && current.updatedAt !== undefined)) {
       const version = cursorValue(current.updatedAt);
       const listed = cursorValue(row.updatedAt);
+      if (this.pinnedMirror && current.placeholder && !current.cancelled && version <= listed &&
+          row.totalPrice !== undefined) ensure(row.totalPrice === raw.totalPrice);
       ensure(version >= listed || await this.matchesListLag(row, current, raw));
       if (version < listed) current.listedAt = row.updatedAt;
       if (version === listed) {

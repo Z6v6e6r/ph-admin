@@ -5,7 +5,9 @@ import { dirname, isAbsolute } from 'node:path';
 import { cursorValue } from './simulation/observed';
 import type { MirrorSlot } from './viva-break-command';
 
+export type Coverage = {key:string;slot:MirrorSlot};
 export type Link = {
+  coverage?:Coverage;
   source:'LUNDA'|'VIVA'; key:string; origin:string; revision:number;
   slot?:MirrorSlot; previous?:MirrorSlot; remote?:string; proof?:string;
   version?:string; listed?:string; attempt:string;
@@ -19,6 +21,13 @@ function decode(row:Row):Link {
     (link.slot || link.previous) && ['SENT','ACK','SYNCED','OBSERVED'].includes(row.phase));
   if (row.phase!=='SENT' || link.previous) check(link.remote &&
     (link.source==='LUNDA' || (link.proof && /^[a-f0-9]{64}$/.test(link.proof))));
+  if (row.phase==='OBSERVED' && link.source==='VIVA') check(link.coverage);
+  if (link.coverage!==undefined) {
+    const c=link.coverage, s=link.slot;
+    check(row.phase==='OBSERVED' && link.source==='VIVA' && s && c && /^[a-f0-9]{64}$/.test(c.key) &&
+      c.slot.date===s.date && c.slot.courtId===s.courtId && c.slot.startMinute<=s.startMinute &&
+      c.slot.startMinute+c.slot.durationMinutes>=s.startMinute+s.durationMinutes);
+  }
   return link;
 }
 type Database={
@@ -76,12 +85,13 @@ export function openMirrorJournal(file:string,binding:string) {
   const guard=()=>{
     const stat=lstatSync(file,{bigint:true});
     check(stat.ino===original.ino && stat.dev===original.dev && stat.nlink===1n &&
-      (stat.mode&0o777n)===0o600n && db.prepare('SELECT 1 FROM owner WHERE binding=?').get(binding));
+      (stat.mode&0o777n)===0o600n && db.prepare(`SELECT 1 FROM owner, pragma_user_version
+        WHERE (user_version=1 AND binding=?) OR (user_version=2 AND binding=?)`).get(binding,'v2:'+binding));
   };
   try {
     guard();
     check(db.prepare('SELECT 1 FROM pragma_application_id WHERE application_id=1515408693').get() &&
-      db.prepare('SELECT 1 FROM pragma_user_version WHERE user_version=1').get() &&
+      db.prepare('SELECT 1 FROM pragma_user_version WHERE user_version IN (1,2)').get() &&
       db.prepare("SELECT 1 FROM pragma_quick_check WHERE quick_check='ok'").get());
   } catch (e) {db.close();throw e;}
   const last=()=>db.prepare('SELECT * FROM transitions ORDER BY seq DESC LIMIT 1').get();
@@ -91,7 +101,7 @@ export function openMirrorJournal(file:string,binding:string) {
     try {const value=fn();db.exec('COMMIT');return value;}
     catch (e) {db.exec('ROLLBACK');throw e;}
   };
-  // The v1 journal is append-only. A sidecar records eligibility for read-only
+  // The journal is append-only. A sidecar records eligibility for read-only
   // recovery, never a receipt. A stale copy cannot authorize a different SENT.
   const marker=file+'.remove-check';
   const removal=(seq:number,link:Link)=>{
@@ -141,11 +151,38 @@ export function openMirrorJournal(file:string,binding:string) {
       return {seq:tail?.seq ?? 0,links,
         pending:tail && tail.phase!=='SYNCED' && tail.phase!=='OBSERVED' ? {phase:tail.phase,link:decode(tail)} : undefined};
     }),
+    // Pin the entire verified group atomically. A v1-only worker must refuse
+    // this file: it could otherwise treat a superseded cancellation as REMOVE.
+    pinCoverage:(seq:number,pins:ReadonlyArray<{link:Link;coverage:Coverage}>)=>transaction(()=>{
+      const tail=last();
+      check(tail && tail.seq===seq && (tail.phase==='SYNCED' || tail.phase==='OBSERVED') && pins.length);
+      for (const {link,coverage} of pins) {
+        const prior=db.prepare(`SELECT * FROM transitions WHERE source='VIVA' AND identity=?
+          ORDER BY seq DESC LIMIT 1`).get(link.key);
+        check(prior && prior.phase==='SYNCED' && isDeepStrictEqual(decode(prior),link));
+        const attempt=randomUUID(), data=JSON.stringify({...link,attempt,coverage});
+        decode({seq:++seq,source:'VIVA',identity:link.key,phase:'OBSERVED',attempt,data});
+        db.prepare("INSERT INTO transitions(at,attempt,source,identity,phase,data) VALUES(?,?,'VIVA',?,'OBSERVED',?)")
+          .run(Date.now(),attempt,link.key,data);
+      }
+      // Also fence an already-open older worker at its next owner check.
+      db.prepare('UPDATE owner SET binding=? WHERE binding=?').run('v2:'+binding,binding);
+      db.exec('PRAGMA user_version=2');
+      guard();
+      return seq;
+    }),
     append:(seq:number,phase:Phase,link:Link)=>transaction(()=>{
       const tail=last();
       check((tail?.seq ?? 0)===seq);
       if (phase==='SENT' || phase==='OBSERVED') {
         check(!tail || tail.phase==='SYNCED' || tail.phase==='OBSERVED');
+        if (phase==='SENT' && link.source==='VIVA') {
+          const prior=db.prepare(`SELECT * FROM transitions WHERE source='VIVA' AND identity=?
+            ORDER BY seq DESC LIMIT 1`).get(link.key);
+          check(!link.coverage && (!prior || !decode(prior).coverage) &&
+            !db.prepare(`SELECT 1 FROM transitions WHERE source='VIVA' AND phase='OBSERVED'
+              AND json_extract(data,'$.coverage.key')=? LIMIT 1`).get(link.key));
+        }
         if (phase==='OBSERVED') {
           const prior=db.prepare(`SELECT * FROM transitions WHERE source=? AND identity=?
             AND phase IN ('SYNCED','OBSERVED') ORDER BY seq DESC LIMIT 1`).get(link.source,link.key);
