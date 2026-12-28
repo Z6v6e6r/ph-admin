@@ -7,7 +7,7 @@ import { MongoSchedulingStore,MemorySchedulingStore } from '../src/scheduling/sc
 import { Logger } from '@nestjs/common';
 import { VivaAdminService,ZAVIDOVO_STUDIO_ID as studioId } from '../src/integrations/viva/viva-admin.service';
 import { closureSlots,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
-import { LundaClub } from '../src/scheduling/lunda';
+import { ChangeReadError, classifyLundaFeedError, LundaClub, LundaError } from '../src/scheduling/lunda';
 import { mirrorDays,openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror,runZavidovoMirrorFeed } from '../src/scheduling/zavidovo-mirror';
 
 const original=global.fetch,realNow=Date.now,dir=mkdtempSync(join(realpathSync(tmpdir()),'mirror-'));
@@ -559,6 +559,7 @@ async function run(){
   await rollingRecoveryTest();
   await rolloverDuringReadTest();
   await feedErrorTest();
+  await transientFeedTest();
   await feedRepeatBoundaryTest();
   await mirrorChangesBoundaryTest();
   console.log('Mirror: both directions, create/move/remove, restart, ownership, lost ack, collision, stale and redaction OK');
@@ -732,6 +733,97 @@ async function rolloverDuringReadTest() {
       }
     } finally {await stop();clock=saved;}
   }
+}
+
+async function transientFeedTest() {
+  const saved=clock, warn=console.warn, schedule=global.setTimeout;
+  const logs:string[]=[],delays:number[]=[],calls:string[]=[],writes:string[]=[],stops:boolean[]=[];
+  let tick:(()=>void)|undefined;
+  const drive=async()=>{
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    const next=tick;tick=undefined;
+    assert(next);clock+=delays.at(-1)!;next();
+    await new Promise<void>(resolve=>setImmediate(resolve));
+  };
+  const errorOf=async(transport:typeof fetch)=>{
+    const club=LundaClub.zavidovoMirror('fixture-mirror',courts,async()=>{},transport);
+    try {await club.changes();} catch (error) {return error;}
+    assert.fail('failure expected');
+  };
+  const timeout=await errorOf(async()=>{throw new DOMException('private-test','TimeoutError');});
+  const transport=await errorOf(async()=>{throw new TypeError('private-test');});
+  const primitive=await errorOf(async()=>Response.json(true));
+  const malformed=await errorOf(async()=>new Response('private-test',{headers:{'content-type':'application/json'}}));
+  for (const [err,reason,retryable] of [
+    [timeout,'TIMEOUT',true],[transport,'TRANSPORT',true],[malformed,'JSON',false],[primitive,'RESPONSE',false],
+    [new LundaError(429),'HTTP_429',true],[new LundaError(503),'HTTP_503',true],
+    [new LundaError(401),'HTTP_401',false],[new ChangeReadError('DETAIL'),'DETAIL',false],
+    [new ChangeReadError('CURSOR'),'CURSOR',false],[new LundaError(),'RESPONSE',false],
+    [Error('private-test'),'INTERNAL',false]
+  ] as const) assert.deepEqual(classifyLundaFeedError(err),{reason,retryable});
+  let stop:(()=>Promise<void>)|undefined;
+  try {
+    console.warn=(s:string)=>{logs.push(s);};
+    global.setTimeout=((fn:()=>void,ms:number)=>{
+      assert(!tick);tick=fn;delays.push(ms);return 1;
+    }) as unknown as typeof setTimeout;
+    const queue=[timeout,transport,new LundaError(503),timeout,undefined,timeout];
+    const worker:any={
+      async changes(cursor:string) {
+        calls.push(cursor);
+        const err=queue.shift();
+        if (err) throw err;
+        return {more:false,next:'after',bookings:[]};
+      },
+      changeDates(){return [];},
+      async syncNext(){writes.push('reconcile');return 'CURRENT';}
+    };
+    const options={cursor:'before',onCursor:(v:string)=>writes.push(v),
+      onFeedError:(_e:unknown,s:boolean)=>stops.push(s)};
+    stop=runZavidovoMirrorFeed(worker,[date],()=>{},options);
+    for(let i=0;i<3;i++)await drive();
+    assert.deepEqual(writes,[]);
+    assert.deepEqual(stops,[false,false,false,false]);
+    assert.deepEqual(delays,[10000,20000,40000,60000]);
+    await drive();assert.deepEqual(writes,['after','reconcile']);
+    await drive();assert.equal(delays.at(-1),10000);
+    assert.deepEqual(calls,['before','before','before','before','before','after']);
+    assert(logs[0].includes('TIMEOUT') && !logs.join('').includes('private-test'));
+    await stop();tick=undefined;
+    for(const permanent of [false,true]) {
+      stops.length=delays.length=writes.length=0;
+      worker.changes=async()=>{throw permanent && !stops.length?new ChangeReadError('CURSOR'):timeout;};
+      stop=runZavidovoMirrorFeed(worker,[date],()=>{},options);
+      const limit=permanent?3:12;
+      for(let i=1;i<limit;i++)await drive();
+      assert.equal(stops.length,limit);
+      assert.equal(stops.at(-1),true);
+      assert(!tick && writes.length===0 && delays.every(ms=>ms<=60000));
+      await stop();
+    }
+    // A failed second page must retain the first page's priority date and cursor.
+    const pages:string[]=[], reconciled:string[]=[];
+    worker.changes=async(cursor:string)=>{
+      pages.push(cursor);
+      if(pages.length===2)throw transport;
+      return pages.length===1?{next:'p2',more:true,bookings:[{}]}:{next:'end',more:false,bookings:[]};
+    };
+    worker.changeDates=(b:unknown[])=>b.length?['2030-12-25']:[];
+    worker.syncNext=async(d:string)=>{reconciled.push(d);return 'CURRENT';};
+    stop=runZavidovoMirrorFeed(worker,[date,'2030-12-25'],()=>{},options);
+    await drive();
+    assert.deepEqual(pages,['before','p2','p2']);
+    assert.deepEqual(writes,['p2','end']);
+    assert.deepEqual(reconciled,['2030-12-25',date]);
+    await stop();tick=undefined;
+    // Shutdown while a successful read is in flight must not checkpoint that page.
+    let finish!:()=>void;
+    worker.changes=()=>new Promise(resolve=>{finish=()=>resolve({next:'late',more:false,bookings:[]});});
+    stop=runZavidovoMirrorFeed(worker,[date],()=>{},options);
+    const closing=stop();finish();await closing;
+    assert.deepEqual(writes,['p2','end']);
+    assert.deepEqual(reconciled,['2030-12-25',date]);
+  } finally {await stop?.();global.setTimeout=schedule;console.warn=warn;clock=saved;}
 }
 
 async function feedErrorTest() {

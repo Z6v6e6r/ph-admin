@@ -2,7 +2,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
 import { closureSlots, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
-import { LundaClub } from './lunda';
+import { classifyLundaFeedError, LundaClub } from './lunda';
 import { type Coverage, Link, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
 import { MongoSchedulingStore, type SchedulingStore } from './scheduling.store';
 import { cursorValue, operationalDay, type ChangePage, type ObservedBooking } from './simulation/observed';
@@ -437,7 +437,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   const pollMs=Math.max(100,Math.floor(options.pollMs??5000));
   const allowed=new Set(days);
   const pending:string[]=[];
-  let stopped=false,cursor=options.cursor,index=0,failures=0,feedFailures=0,pageSignature='';
+  let stopped=false,cursor=options.cursor,index=0,failures=0,feedFailures=0,transientOnly=true,pageSignature='';
   let timer:ReturnType<typeof setTimeout>|undefined;
   let running:Promise<void>|undefined;
   const stop=()=>{if(stopped)return;stopped=true;if(timer)clearTimeout(timer);};
@@ -467,16 +467,26 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
       for(;;) {
         if(stopped)return;
         let page;
+        const readStarted=Date.now();
         try { page=await worker.changes(cursor); }
         catch(error) {
           if(stopped)return;
           feedFailures++;
-          options.onFeedError?.(error,feedFailures>=3);
-          if(feedFailures>=3){stop();return;}
-          timer=setTimeout(run,Math.min(300000,pollMs*2**feedFailures));
+          // Only repeat the GET from the last accepted cursor. No day sync or command
+          // while the feed is unavailable. Keep the existing supervisor as a final bound.
+          const {reason,retryable}=classifyLundaFeedError(error);
+          transientOnly=transientOnly && retryable;
+          const willStop=feedFailures>=(transientOnly?12:3);
+          const retryMs=willStop?0:Math.min(60000,pollMs*2**feedFailures);
+          console.warn('MIRROR_READ '+JSON.stringify({reason,attempt:feedFailures,
+            elapsedMs:Math.max(0,Date.now()-readStarted),retryMs}));
+          options.onFeedError?.(error,willStop);
+          if(willStop){stop();return;}
+          timer=setTimeout(run,retryMs);
           return;
         }
-        feedFailures=0;
+        if(stopped)return;
+        feedFailures=0;transientOnly=true;
         refreshWindow(Date.now());
         const signature=JSON.stringify([page.next,page.more,page.bookings.map(b=>[
           b.key,b.updatedAt??null,b.listedAt??null,b.cancelled,b.outsideCourt??false,b.slots])]);
