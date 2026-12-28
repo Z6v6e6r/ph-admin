@@ -329,7 +329,7 @@ export class ResidencyProviderSyncService {
   }
 
 
-  async reconcilePublicPayment(dto: ResidencyWorkerActivationDto, activate: boolean, immediate = false) {
+  private async publicPaymentScope(dto: ResidencyWorkerActivationDto) {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     if (![dto.clientSubscriptionId, dto.providerTransactionId, dto.providerClientId].every(value => uuid.test(value))) {
       residencyFailure('ACTIVATION_ID_INVALID');
@@ -337,6 +337,29 @@ export class ResidencyProviderSyncService {
     const actor = this.identity.residencyBackgroundIdentity(dto.providerClientId);
     const projected = () => this.identity.residencyWorkerProjectionExists(actor.tenantId, dto.clientSubscriptionId);
     if (await withinResidencyDeadline(projected, Date.now() + 3000)) residencyFailure('PUBLIC_PROJECTED_INSTANCE');
+    return { actor, projected };
+  }
+
+  // A prior binding only locates the instance. Never authorize a write from a scan hint.
+  async recheckPublicPayment(dto: ResidencyWorkerActivationDto) {
+    const { actor, projected } = await this.publicPaymentScope(dto);
+    const deadline = Date.now() + 6000;
+    const evidence = await this.readEvidence(actor, dto.clientSubscriptionId, this.readConfig().studioId,
+      deadline, false, true);
+    const { facts, source } = evidence;
+    if (!facts.eligible || facts.transactionId !== dto.providerTransactionId
+      || facts.purchaseAmountMinor !== PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+      || !hasConfirmedResidencyCard(source.transaction) || hasResidencyDepositFunding(source.transaction)) return null;
+    const payment = validateResidencyPublicPayment(source.transaction, this.now().getTime());
+    if (!payment) return null;
+    // The same fresh, uniquely linked Viva evidence must also pass the full stored-right check.
+    const existing = await this.readBoundObservation(actor, dto.clientSubscriptionId, projected,
+      { providerTransactionId: dto.providerTransactionId, publicPayment: true }, { evidence, deadline });
+    return existing ? payment : null;
+  }
+
+  async reconcilePublicPayment(dto: ResidencyWorkerActivationDto, activate: boolean, immediate = false) {
+    const { actor, projected } = await this.publicPaymentScope(dto);
     const readback = () => this.readBoundObservation(actor, dto.clientSubscriptionId, projected,
       { providerTransactionId: dto.providerTransactionId, publicPayment: true });
     const existing = await readback();

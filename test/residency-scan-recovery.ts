@@ -30,6 +30,61 @@ export async function checkScanRecovery() {
   const watchdog = setTimeout(() => assert.fail('scan recovery fixture stalled'), 15_000);
   mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   try {
+    // A prior success locates a right, never substitutes for the current owner's check.
+    for (const change of ['same', 'removed', 'reissued', 'foreign', 'expired', 'error', 'monitor', 'promo', 'stalled']) {
+      let discoveries = 0, checks = 0, activations = 0;
+      const lateCheck = deferred<{ paidAt: number; until: number }>();
+      const current = { ...candidate, paidAt: Date.now() - 600000, until: Date.now() + 50000 };
+      const group = [{ ...row }];
+      const service = new ResidencyPublicPaymentWorker({
+        scanResidencyTransactions: async () => group.map(r => ({ ...r })),
+        readResidencyPaymentCandidate: async () => {
+          discoveries++;
+          if (discoveries > 1 && change === 'removed') {
+            return { ...current, eligible: false, clientSubscriptionId: null };
+          }
+          return { ...current, standardCard: change !== 'promo',
+            clientSubscriptionId: discoveries > 1 && change === 'reissued' ? 'replacement' : candidate.clientSubscriptionId };
+        }
+      } as never, {
+        reconcilePublicPayment: async (binding: any) => {
+          activations++;
+          if (change === 'reissued' && discoveries > 1) assert.equal(binding.clientSubscriptionId, 'replacement');
+          return { active: true, activated: false };
+        },
+        recheckPublicPayment: async (binding: any) => {
+          checks++;
+          assert.equal(binding.providerClientId, row.clientId);
+          assert.equal(binding.providerTransactionId, row.transactionId);
+          assert.equal(binding.clientSubscriptionId, candidate.clientSubscriptionId);
+          if (change === 'error') throw Error('unavailable');
+          if (change === 'stalled') return lateCheck.promise;
+          return change === 'same' ? { paidAt: current.paidAt, until: current.until } : null;
+        }
+      } as never);
+      assert.equal((await service.runCycle(settings)).state, 'CLEAR');
+      if (change === 'foreign') group[0].clientId = 'other-owner';
+      if (change === 'expired') await tick(50001);
+      const next = service.runCycle({ ...settings, activate: change !== 'monitor' });
+      if (change === 'stalled') {
+        await tick(0);
+        await tick(30001);
+        assert.equal((await next).state, 'INCOMPLETE_SCAN');
+        lateCheck.resolve(current);
+        await tick(0);
+        assert.deepEqual([discoveries, checks, activations], [1, 1, 1]);
+        continue;
+      }
+      const result = await next;
+      assert.equal(result.confirmedPayments, 1);
+      assert.equal(result.activeRights, change === 'removed' ? 0 : 1);
+      assert.equal(result.noIssuedInstance, change === 'removed' ? 1 : 0);
+      assert.equal(result.state, change === 'error' ? 'INCOMPLETE' : change === 'removed' ? 'ALERT' : 'CLEAR');
+      assert.equal(checks, ['same', 'removed', 'reissued', 'error'].includes(change) ? 1 : 0);
+      assert.equal(discoveries, change === 'same' ? 1 : 2);
+      assert.equal(activations, ['same', 'removed'].includes(change) ? 1 : 2);
+    }
+
     // A GET that ignores cancellation must not be able to submit a late purchase.
     const late = deferred<typeof candidate>();
     let attempts = 0, writes = 0;

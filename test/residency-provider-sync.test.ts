@@ -939,7 +939,7 @@ async function testExpiredEvidence() {
 }
 
 
-async function testStorefrontPromo() {
+async function testStorefrontPromo(fullPrice = false) {
   const clientId = randomUUID(), transactionId = randomUUID(), clientSubscriptionId = randomUUID();
   const customer = { ...actor, providerClientId: clientId };
   const ids = { providerClientId: clientId, providerTransactionId: transactionId, clientSubscriptionId };
@@ -1032,8 +1032,8 @@ async function testStorefrontPromo() {
     read: async () => structuredClone(stored),
     persist: async (_: unknown, row: StoredResidencyObservation, __: number, paid: boolean, admission: unknown) => {
       assert.equal(paid, true);
-      assert.deepEqual(admission, { funding: 'promo-card' });
-      assert.equal(row.facts.purchaseAmountMinor, input.amountMinor);
+      assert.deepEqual(admission, { funding: fullPrice ? 'card' : 'promo-card' });
+      assert.equal(row.facts.purchaseAmountMinor, fullPrice ? 79000 : input.amountMinor);
       writes++;
       return stored = row;
     }
@@ -1072,8 +1072,58 @@ async function testStorefrontPromo() {
     await assert.rejects(sync.reconcilePublicPayment(ids, true));
     assert.equal(writes, 0);
     journalRow = saved;
+    if (fullPrice) {
+      // The regular card path uses the same provider fixture without the storefront discount.
+      journalRow = undefined;
+      Object.assign(tx, { discount: 0, toPay: 79000, paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79000 }] });
+      tx.products[0].discount = 0;
+      source.subscription.cost = 79000;
+      let transactionReads = 0, ownedReads = 0, productReads = 0;
+      const previous = viva.residencyAdminReader;
+      const subscriptions = viva.residencyOwnedSubscriptions;
+      viva.residencyAdminReader = async () => {
+        const get = await previous();
+        return async (url: string) => {
+          if (url.startsWith('/api/v1/transactions/')) transactionReads++;
+          else productReads++;
+          return get(url);
+        };
+      };
+      viva.residencyOwnedSubscriptions = async () => { ownedReads++; return subscriptions(); };
+      viva.scanResidencyTransactions = async () => [{ clientId, transactionId }];
+      const worker = new ResidencyPublicPaymentWorker(viva, sync);
+      const run = (scanner = worker) => scanner.runCycle({
+        studios: 1, studioId: 'studio:test', graceMinutes: 5, activate: true
+      });
+      const first = await run();
+      assert.equal(first.activeRights, 1);
+      assert.equal(first.activated, 1);
+      assert.equal(writes, 1);
+      transactionReads = ownedReads = productReads = 0;
+      const cold = await run(new ResidencyPublicPaymentWorker(viva, sync));
+      assert.equal(cold.activeRights, 1);
+      assert.deepEqual([transactionReads, ownedReads, productReads, writes], [2, 2, 1, 1]);
+      transactionReads = ownedReads = productReads = 0;
+      const again = await run();
+      assert.deepEqual(again, cold);
+      assert.equal(again.activeRights, 1);
+      assert.equal(again.confirmedPayments, 1);
+      assert.equal(again.activated, 0);
+      assert.deepEqual([transactionReads, ownedReads, productReads, writes], [1, 1, 1, 1]);
+      source.subscription.frozen = true;
+      await assert.rejects(sync.recheckPublicPayment(ids));
+      delete source.subscription.frozen;
+      tx.refunded = true;
+      const reversed = await run();
+      assert.equal(reversed.activeRights, 0);
+      assert.equal(reversed.confirmedPayments, 0);
+      assert.equal(writes, 1);
+      return;
+    }
     assert.deepEqual(await sync.reconcilePublicPayment(ids, true), { active: true, activated: true });
     assert.deepEqual(await sync.reconcilePublicPayment(ids, true), { active: true, activated: false });
+    assert.equal(await sync.recheckPublicPayment(ids), null); // Promo evidence uses ordinary discovery.
+    assert.equal(writes, 1);
     assert.equal((await sync.readPaidDisplay('Bearer fixture', clientSubscriptionId)).state, 'ACTIVE');
     source.subscription.frozen = true;
     await assert.rejects(sync.reconcilePublicPayment(ids, true));
@@ -1215,6 +1265,7 @@ async function main() {
     process.env.SUBSCRIPTIONS_RUNTIME_HASH_PEPPER = 'synthetic-client-hash-pepper-'.repeat(2);
     process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID = actor.tenantId;
     await testStorefrontPromo();
+    await testStorefrontPromo(true);
     await testImmediateFprDiscount();
     await testPaidDisplay();
     await testFirstPaidActivation();

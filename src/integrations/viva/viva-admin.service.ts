@@ -16,7 +16,7 @@ import { DEFAULT_DIALOGS_MONGODB_DB } from '../../common/constants/dialogs-mongo
 import { ensureMongoIndex, isMongoIndexReadinessError } from '../../common/mongo-index.guard';
 import { RESIDENCY_PRODUCT_ID } from '../../subscriptions/residency-booking-policy';
 import { residencyPromoAmount, type InvoiceJournal } from '../../subscriptions/direct-invoice';
-import { PAID_RESIDENCY_ORDER_AMOUNT_MINOR, confirmedFreeResidency, exactProviderId, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
+import { PAID_RESIDENCY_ORDER_AMOUNT_MINOR, confirmedFreeResidency, exactProviderId, hasConfirmedResidencyCard, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
   residencyFailure, residencyTransactionAliases, validateResidencyPublicPayment } from '../../subscriptions/residency-provider-observation';
 import type { TournamentMechanicsParticipant } from '../../tournaments/tournaments.types';
 import { VIVA_RESIDENT_DAY_SERVICE } from '../../tournaments/residency-7291-viva-evidence';
@@ -1467,7 +1467,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const tx = providerObject(transaction);
     exactProviderId([tx.id, tx.uuid, tx.transactionId], input.transactionId);
     exactProviderId(residencyClientAliases(tx), input.clientId);
-    return this.residencyCandidateFromTransaction(input, tx, read, deadline, includeFree);
+    const candidate = await this.residencyCandidateFromTransaction(input, tx, read, deadline, includeFree);
+    return candidate && hasConfirmedResidencyCard(tx) ? { ...candidate, standardCard: true as const } : candidate;
   }
 
   // The durable checkout queue holds a scoped owner digest, never the buyer's credentials or profile.
