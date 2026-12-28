@@ -11,6 +11,7 @@ import { Interval, overlaps } from './viva-grid';
 
 type Settings={mode:'ZAVIDOVO_MIRROR';file:string; apiKey:string; courts:readonly string[]};
 type Dependencies={
+  rollingDateMoves?:boolean;
   viva:Pick<ZavidovoSchedule,'simulationDay'>;
   admin:ReturnType<typeof VivaAdminService.zavidovoBreakWorker>;
   store:Required<Pick<SchedulingStore,'governLunda'|'listByDay'|'withDayLocks'>>;
@@ -104,7 +105,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     }
     check(new Set(inputs.map(o=>o.source+o.key)).size===inputs.length);
     fresh(started);
-    return {started,inputs,snapshot,occupied,bookings,lunda:bookings.flatMap(b=>b.slots)};
+    return {started,inputs,observations,snapshot,occupied,bookings,lunda:bookings.flatMap(b=>b.slots)};
   }
 
   // No day lock or write capability is needed for independent observations.
@@ -190,10 +191,108 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return {covered,pins};
   }
 
-  async function step(date:string,recoverOnly:boolean):Promise<State> {
+  // Only the standalone rolling host opts in. A missing source is never
+  // cancellation proof. Discovery identifies a candidate, not permission to write.
+  function sameWindow(start:number) {
+    const now=Date.now();
+    check(now>=start && now-start<90000 && operationalDay(start)===operationalDay(now));
+  }
+  async function discover(old:Link,start:number) {
+    const previous=old.slot!;
+    if (!deps.rollingDateMoves || old.source!=='VIVA' || old.coverage ||
+        !old.remote || !old.proof || !eligible(previous,Date.now())) return;
+    let desired:MirrorSlot|undefined;
+    for (const date of mirrorDays(start)) {
+      if (date===previous.date) continue;
+      const {observations}=await viva.simulationDay(date);
+      sameWindow(start);
+      for (const item of observations) {
+        if (item.key!==old.key) continue;
+        if (desired || !item.slot || item.slot.kind==='closure' || item.slot.courtId!==previous.courtId) return;
+        desired=slot(item.slot,date);
+      }
+    }
+    return desired ?? null;
+  }
+
+  async function inspectMove(link:Link,after:boolean) {
+    const {previous,slot:desired}=link;
+    check(previous && desired && link.remote && link.proof && !link.coverage && link.source==='VIVA' &&
+      previous.date!==desired.date && previous.courtId===desired.courtId);
+    const from=await read(previous.date);
+    const to=await read(desired.date);
+    const key=createHmac('sha256',club.binding).update(link.remote).digest('hex');
+    const original=to.inputs.find(i=>i.source==='VIVA' && i.key===link.key);
+    if (from.observations.some(i=>i.key===link.key) ||
+        !original?.slot || !same(original.slot,desired)) return 'REVIEW';
+    for (const [frame,s,owned] of [[from,previous,!after],[to,desired,after]] as const) {
+      const touches=(i:Interval)=>overlaps(i,s);
+      const sources=frame.snapshot.slots.filter(touches);
+      const holds=frame.bookings.filter(b=>b.slots.some(touches));
+      if (frame.occupied.some(touches) || frame.snapshot.closures!.some(touches) ||
+          (frame===from ? sources.length!==0 : sources.length!==1 || !same(sources[0],s)) ||
+          holds.length>(owned?1:0)) return 'CONFLICT';
+      if (owned ? holds.length!==1 || holds[0].key!==key || holds[0].cancelled ||
+          !holds[0].slots[0].technical || !same(holds[0].slots[0],s) :
+          frame.bookings.some(b=>b.key===key)) return 'REVIEW';
+    }
+    if (!await verify(after?link:{...link,slot:previous},false)) return 'REVIEW';
+    const current=()=>{
+      fresh(from.started);fresh(to.started);
+      fresh(Date.parse(from.snapshot.checkedAt));fresh(Date.parse(to.snapshot.checkedAt));
+    };
+    current();
+    return current;
+  }
+
+  async function settleMove(seq:number,link:Link,sent:boolean):Promise<State> {
+    if (!deps.rollingDateMoves || typeof await inspectMove(link,true)!=='function') return 'UNKNOWN';
+    if (sent) seq=journal.append(seq,'ACK',link);
+    journal.append(seq,'SYNCED',link);
+    return 'SYNCED';
+  }
+
+  async function moveDate(seq:number,old:Link,expected?:MirrorSlot):Promise<State> {
+    const previous=old.slot!;
+    const start=Date.now();
+    const desired=await discover(old,start);
+    if (!desired || (expected && (expected.date!==desired.date || !same(expected,desired))) ||
+        !eligible(previous,Date.now()) || !eligible(desired,Date.now())) return 'REVIEW';
+    const link:Link={...old,slot:desired,previous,attempt:randomUUID(),revision:old.revision+1};
+    const current=await inspectMove(link,false);
+    if (typeof current!=='function') return current;
+    const lockStart=Date.now();
+    const days=[previous,desired].sort((a,b)=>a.date.localeCompare(b.date));
+    let position=seq;
+    const blocked=await store.withDayLocks<State|undefined>(days.map(s=>'Zavidovo:'+s.date),async()=>{
+      for (const s of days) {
+        for (const row of await store.listByDay('Zavidovo',s.date)) {
+          check(row.stationId==='Zavidovo' && row.date===s.date && ['CONFIRMED','CANCELLED'].includes(row.status));
+          if (row.status==='CONFIRMED' && overlaps(row,s)) return 'CONFLICT';
+        }
+      }
+      const result=await club.apply(link,()=>{
+        current();sameWindow(start);
+        check(!closed && position===seq && Date.now()>=lockStart && Date.now()-lockStart<7500 &&
+          eligible(previous,Date.now()) && eligible(desired,Date.now()) &&
+          deps.authorize(Object.freeze({target:'LUNDA',action:'MOVE',previous:Object.freeze({...previous}),
+            desired:Object.freeze({...desired})}))===true);
+        position=journal.append(position,'SENT',link);
+        check(Date.now()-lockStart<9000);
+      });
+      if (position!==seq+1) return 'REVIEW';
+      if (result.state!=='SYNCED' || result.uid!==old.remote || result.placeholderProof!==old.proof) return 'UNKNOWN';
+      position=journal.append(position,'ACK',link);
+    });
+    return blocked ?? settleMove(position,link,false);
+  }
+
+  async function step(date:string,recoverOnly:boolean,checkedCancel?:{key:string;start:number}):Promise<State> {
     let {seq,links,pending}=journal.snapshot();
     if (pending) {
       if ((pending.link.slot ?? pending.link.previous)?.date!==date) return 'UNKNOWN';
+      if (pending.link.previous && pending.link.slot && pending.link.previous.date!==pending.link.slot.date)
+        return settleMove(seq,pending.link,pending.phase==='SENT');
       if (pending.link.source==='VIVA' && pending.link.previous && !pending.link.slot)
         return settleRemoval(seq,pending.link,pending.phase==='ACK');
       // A move already has a verified owner. Creation without a receipt
@@ -214,7 +313,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     const find=(a:Observation,b:Observation)=>a.source===b.source && a.key===b.key;
     const elapsed=(s:MirrorSlot)=>Date.parse(s.date+'T00:00:00+03:00')+(s.startMinute+s.durationMinutes)*60000<=Date.now();
     for (const link of links) {
-      if (link.slot?.date===date && !elapsed(link.slot) && !inputs.some(o=>find(o,link))) return 'REVIEW';
+      if (link.slot?.date===date && !elapsed(link.slot) && !inputs.some(o=>find(o,link))) return moveDate(seq,link);
     }
     const replacements=await coveredReplacements(date,links,frame,elapsed);
     if (!replacements) return 'REVIEW';
@@ -234,6 +333,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       const previous=old?.slot;
       // A cancellation from Lunda's padded query belongs only to its linked day.
       if (!desired && source==='LUNDA' && previous && previous.date!==date) continue;
+      if (previous && desired && previous.date!==date) return moveDate(seq,old!,desired);
       if (old && (!previous || previous.date!==date)) return 'REVIEW';
       const unchanged=!!(desired && previous && same(desired,previous));
       if (old && source==='LUNDA') {
@@ -304,6 +404,13 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
               o.startMinute<=desired.startMinute && desired.startMinute<o.startMinute+30 &&
               o.startMinute+o.durationMinutes>=desired.startMinute+desired.durationMinutes)))) return 'CONFLICT';
       }
+      // If the old day reports cancellation, a second appearance of the
+      // same key must block removal too. Re-read the day after discovery.
+      if (deps.rollingDateMoves && source==='VIVA' && !desired && old && checkedCancel?.key!==key) {
+        const start=Date.now();
+        if (checkedCancel || await discover(old,start)!==null) return 'REVIEW';
+        return step(date,false,{key,start});
+      }
       const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
         revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
       let position=seq,readbackOnly=false;
@@ -317,6 +424,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         }
         const sent=()=>{
           fresh(started);
+          if (checkedCancel) sameWindow(checkedCancel.start);
           check(!closed && position===seq && Date.now()>=lockStart && Date.now()-lockStart<7500 &&
             (!previous || eligible(previous,Date.now())) && (!desired || eligible(desired,Date.now())));
           check(deps.authorize(Object.freeze({target:source==='VIVA'?'LUNDA':'VIVA',action:change(link).action,
