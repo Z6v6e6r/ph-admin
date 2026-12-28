@@ -98,6 +98,11 @@ const transport:typeof fetch=async (target,init)=>{
       return provider({});
     }
     assert.equal(op,'update');
+    if (fail==='move-400') return provider({message:'private'},400);
+    if (fail==='move-401') return provider({message:'private'},401);
+    if (fail==='move-timeout') throw new DOMException('private','TimeoutError');
+    if (fail==='move-business') return Response.json({errorType:'private'});
+    if (fail==='move-unchanged') return provider(record);
     record={...record,slots:p.slots,updatedAt:stamp()};
   }
   return provider(record);
@@ -313,6 +318,37 @@ async function run(){
     assert.equal(await worker.syncNext(date),'SYNCED','confirmed cancellation still works');
     assert.deepEqual(writes.slice(before+3),['LUNDA update','LUNDA update','LUNDA cancel']);
     worker.close();record=undefined;clock=saved;
+  }
+  // A move with no confirmation must remain fenced, even after restart.
+  for (const [mode,reason] of [['move-400','HTTP_400'],['move-401','HTTP_401'],
+    ['move-business','PROVIDER_ERROR'],['move-timeout','TIMEOUT'],['move-unchanged','RESPONSE_OK']]) {
+    const saved=clock,info=console.info,logs:string[]=[];
+    record=undefined;others=[];breaks=[];exercise=game(930);
+    worker=create(mode);
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    const before:number=writes.length;
+    try {
+      console.info=(line:string)=>{logs.push(line);};
+      fail=mode;exercise=game(890);
+      assert.equal(await worker.syncNext(date),'UNKNOWN');
+      worker.close();worker=open(mode);
+      assert.equal(await worker.syncNext(date,true),'UNKNOWN');
+      assert.equal(worker.pendingDate(),date);
+      assert.deepEqual(writes.slice(before),['LUNDA update']);
+      const events=logs.filter(l=>l.startsWith('MIRROR_MOVE ')).map(l=>JSON.parse(l.slice(12)));
+      assert.equal(events.filter(e=>e.phase==='UPDATE').length,1);
+      assert.equal(events.find(e=>e.phase==='UPDATE').reason,reason);
+      if (mode==='move-unchanged' || mode==='move-timeout')
+        assert(events.some(e=>e.phase==='READBACK' && e.reason==='MISMATCH'));
+      assert(events.some(e=>e.phase==='VERIFY' && e.reason==='MISMATCH'));
+      for(const e of events) {
+        assert.deepEqual(Object.keys(e).sort(),['elapsedMs','phase','reason']);
+        assert(Number.isSafeInteger(e.elapsedMs) && e.elapsedMs>=0);
+      }
+      assert(!logs.some(l=>/private|sensitive|own|synthetic/.test(l)||l.includes(record.externalId)));
+    } finally {
+      console.info=info;worker.close();clock=saved;exercise=undefined;record=undefined;fail='';
+    }
   }
   // Court 2: a 50-minute shift overlaps the old owned block by ten minutes.
   {
