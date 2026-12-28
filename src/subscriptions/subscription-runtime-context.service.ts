@@ -171,6 +171,11 @@ export class SubscriptionRuntimeContextService {
     return this.repository.runtimeInstanceExistsForSubscription(tenantId, clientSubscriptionId);
   }
 
+  async residencyWorkerProjections(tenantId: string, ids: string[], deadline: number) {
+    await this.repository.connectReadOnly();
+    return this.repository.runtimeProjectedSubscriptions(tenantId, ids, Math.max(1, deadline - Date.now()));
+  }
+
   async resolveResidency(
     authorizationHeader: string | undefined, integrationToken: string | undefined, dto: SubscriptionRuntimeContextDto,
     readPilotObservation?: (actor: SubscriptionRuntimeIdentity, projectionExists: () => Promise<boolean>) =>

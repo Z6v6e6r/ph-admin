@@ -1,4 +1,4 @@
-import { residencyClientAliases, residencyTransactionAliases } from './residency-provider-observation';
+import { hasReversal, residencyClientAliases, residencyTransactionAliases } from './residency-provider-observation';
 
 export const products = Object.freeze({
   residency: '4037a3a3-e551-4f9a-a9db-1410e46b8635',
@@ -27,14 +27,6 @@ export type Lookup = {
   resume: boolean;
 };
 type RecordData = Record<string, any>;
-function hasReversal(row: RecordData) {
-  return (row.refundStatus != null && row.refundStatus !== 'NONE') ||
-    (row.refunded != null && row.refunded !== false) || row.refundedAt || row.refundDate ||
-    row.refundSum || row.refundedAmount || row.cancelledAt || row.canceledAt || row.cancellationDate ||
-    row.cancelled || row.canceled ||
-    [row.refunds, row.transactionRefunds].some(value => value != null && (!Array.isArray(value) || value.length)) ||
-    [row.status, row.state, row.processingStatus].some(value => /CANCEL|VOID|REVOK|REFUND/i.test(String(value ?? '')));
-}
 export function counter(offer: Lookup['offer']) {
   return offer === 'friendship-two-hours' ? 'friendship_two_hours' : offer === 'ra-boost' ? 'ra_boost' : offer;
 }

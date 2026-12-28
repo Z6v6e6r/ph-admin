@@ -4,7 +4,8 @@ import { MongoClient } from 'mongodb';
 import { ResidencyObservationRepository, ResidencyBindingSnapshot } from '../src/subscriptions/residency-observation.repository';
 import { RESIDENCY_OBSERVATION_COLLECTION, RESIDENCY_OBSERVATION_INDEXES,
   normalizeResidencyProviderFacts, residencyDigest, residencyInstanceId, StoredResidencyObservation } from '../src/subscriptions/residency-provider-observation';
-import { SUBSCRIPTION_RUNTIME_REQUIRED_INDEXES } from '../src/subscriptions/subscriptions.repository';
+import { CheckoutRecovery } from '../src/subscriptions/checkout-recovery';
+import { SubscriptionsRepository, SUBSCRIPTION_RUNTIME_REQUIRED_INDEXES } from '../src/subscriptions/subscriptions.repository';
 import { bindingFixture, providerFixture, actor } from './residency-provider-sync.test';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
@@ -206,6 +207,7 @@ async function main() {
     await assert.rejects(repo.persist(b, o)); assert.equal(await mappingRevision(), 1); cases++;
     await seed();
     const keys = {
+      SUBSCRIPTIONS_RUNTIME_CONTRACTS_ENABLED: 'true',
       SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED: 'true',
       SUBSCRIPTIONS_RESIDENCY_BOOKING_CONTEXT_ENABLED: 'true',
       SUBSCRIPTIONS_RUNTIME_CONTEXT_ENABLED: 'true',
@@ -229,7 +231,7 @@ async function main() {
       const secondTransaction = 'dddddddd-1111-4111-8111-dddddddddddd';
       const fixture = providerFixture();
       const tx = { ...fixture.transaction, id: transactionId, client: { id: clientId }, paymentMethod: 'SMS',
-        deposit: 0, paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79_000 }],
+        deposit: 0, possibleDoublePayment: false, transactionRefunds: [], paymentLegs: [{ source: 'CARD_ONLINE', amountKopecks: 79_000 }],
         cardPaymentInfo: { status: 'CONFIRMED' },
         products: [{ ...fixture.transaction.products[0], type: 'SUBSCRIPTION' }],
         createDate: new Date(Date.now() - 60 * 86400000).toISOString() };
@@ -263,7 +265,9 @@ async function main() {
         return response;
       }) as typeof fetch;
 
-      const identity = new SubscriptionRuntimeContextService({} as never, {} as never);
+      const runtime = new SubscriptionsRepository();
+      Object.assign(runtime, { db, connectReadOnly: async () => undefined });
+      const identity = new SubscriptionRuntimeContextService({} as never, runtime);
       identity.residencyWorkerProjectionExists = async () => false;
       const newOwner = () => new ResidencyProviderSyncService(identity, repo, viva);
       const newWorker = () => new ResidencyPublicPaymentWorker(viva, newOwner());
@@ -336,7 +340,21 @@ async function main() {
 
       await repo.onModuleDestroy();
       repo = new ResidencyObservationRepository();
-      const restarted = await scan();
+      // Use the isolated test DB for both the durable watch queue and the ordinary projection.
+      const checkout = new CheckoutRecovery(viva, {} as never);
+      Object.assign(checkout, { db: () => db });
+      const resume = () => scan(new ResidencyPublicPaymentWorker(viva, newOwner(), checkout));
+      const restarted = await resume();
+      assert.equal(restarted.settledPayments, 1);
+      const queue = db.collection<{ _id: string; offer: string; state: string; open: boolean }>('lk_checkout_review_v1');
+      await queue.insertOne({ _id: transactionId, offer: 'residency', state: 'paid-review', open: true });
+      assert.equal((await resume()).settledPayments, 0);
+      await queue.updateOne({ _id: transactionId }, { $set: { state: 'paid', open: false } });
+      assert.equal((await resume()).settledPayments, 1);
+      const instance = { tenantId: actor.tenantId, clientSubscriptionId };
+      await db.collection('subscription_instances').insertOne({ ...instance });
+      assert.equal((await resume()).settledPayments, 0);
+      await db.collection('subscription_instances').deleteOne(instance);
       assert.equal(restarted.activeRights, 1);
       assert.equal(restarted.activated, 0);
       assert.equal(await mappingRevision(), 2);
@@ -344,7 +362,8 @@ async function main() {
       assert.equal(await db.collection('subscription_instances').countDocuments(), 0); cases++;
 
       includeSecond = true;
-      const competing = await scan();
+      const competing = await resume();
+      assert.equal(competing.settledPayments, 1);
       assert.equal(competing.activeRights, 1);
       assert.equal(competing.paidWithoutRights, 1);
       assert.equal(competing.competingClients, 1); cases++;
@@ -352,7 +371,7 @@ async function main() {
       includeSecond = false;
       for (const reversal of [{ processingStatus: 'CANCELLED' }, { transactionRefunds: [{ status: 'PENDING' }] }]) {
         Object.assign(tx, reversal);
-        assert.equal((await scan()).confirmedPayments, 0);
+        assert.equal((await resume()).confirmedPayments, 0);
         Object.keys(reversal).forEach(key => delete tx[key]);
       }
       assert.equal(await mappingRevision(), 2); cases++;

@@ -1991,6 +1991,15 @@ export class SubscriptionsRepository {
     return row !== null;
   }
 
+  async runtimeProjectedSubscriptions(tenantId: string, ids: string[], timeoutMS: number) {
+    this.assertRuntimeContractsEnabled();
+    const projected = await this.runtimeInstances().distinct('clientSubscriptionId',
+      { tenantId, clientSubscriptionId: { $in: ids } }, {
+        readConcern: { level: 'majority' }, readPreference: 'primary', timeoutMS
+      });
+    return new Set(projected);
+  }
+
   async runtimePendingActivationInstances(
     afterId: string | null,
     limit: number

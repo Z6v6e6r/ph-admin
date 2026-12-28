@@ -53,17 +53,42 @@ function sharedStorefrontJournal() {
     && (process.env.VIVA_END_USER_WIDGET_ID || tenant) === tenant;
 }
 
+const residencyJournalId = (clientId: string) => sha(JSON.stringify(['subhab/v1', tenant, clientId, products.residency]));
+
+export async function confirmedResidencyPromos(journal: Collection<InvoiceJournal>,
+  payments: { clientId: string; transactionId: string; amount: number }[], deadline: number) {
+  const confirmed = new Set<string>();
+  const timeoutMS = Math.min(read.maxTimeMS, Math.floor(deadline - Date.now()));
+  if (!sharedStorefrontJournal() || !payments.length || timeoutMS <= 0) return confirmed;
+  const ids = [...new Set(payments.map(p => residencyJournalId(p.clientId)))];
+  const rows = await journal.find({ _id: { $in: ids }, tenant_id: tenant, offer: 'residency' },
+    { ...read, timeoutMS, readPreference: 'primary' }).toArray();
+  const byId = new Map(rows.map(row => [row._id, row]));
+  for (const { clientId, transactionId, amount } of payments) {
+    const id = residencyJournalId(clientId);
+    if (uuid(clientId) && uuid(transactionId) && Number.isSafeInteger(amount)
+      && amount > 0 && amount < PAID_RESIDENCY_ORDER_AMOUNT_MINOR
+      && verifiedPromoAmount(byId.get(id), id, transactionId, amount, deadline) === amount) confirmed.add(transactionId);
+  }
+  return confirmed;
+}
+
 /** Trusted lookup by actor and exact transaction, independent of the current browser ref. */
 export async function residencyPromoAmount(journal: Collection<InvoiceJournal>, clientId: string,
   transactionId: string, amount: number, deadline: number) {
   if (!uuid(clientId) || !uuid(transactionId) || !Number.isSafeInteger(amount)
     || amount <= 0 || amount >= PAID_RESIDENCY_ORDER_AMOUNT_MINOR || !sharedStorefrontJournal()) return;
-  const _id = sha(JSON.stringify(['subhab/v1', tenant, clientId, products.residency]));
+  const _id = residencyJournalId(clientId);
   const scope = { _id, tenant_id: tenant, offer: 'residency' as const };
   const maxTimeMS = Math.min(read.maxTimeMS, Math.floor(deadline - Date.now()));
   if (!(maxTimeMS > 0)) return;
   const row = await journal.findOne(scope, { ...read, maxTimeMS, timeoutMS: maxTimeMS });
-  if (!row || row._id !== _id || row.tenant_id !== tenant || row.offer !== scope.offer
+  return verifiedPromoAmount(row, _id, transactionId, amount, deadline);
+}
+
+function verifiedPromoAmount(row: InvoiceJournal | null | undefined, _id: string,
+  transactionId: string, amount: number, deadline: number) {
+  if (!row || row._id !== _id || row.tenant_id !== tenant || row.offer !== 'residency'
     || !Array.isArray(row.attempts) || row.attempts.length > 512 || Date.now() >= deadline) return;
   // An unrelated subsequent claim may still be pending. Only trust the committed prefix.
   const complete = row.attempts.length * 2;

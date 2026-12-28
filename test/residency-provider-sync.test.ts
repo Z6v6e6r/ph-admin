@@ -7,7 +7,7 @@ import * as assert from 'node:assert/strict';
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { validateResidencyPublicPayment, normalizeResidencyProviderFacts, providerInstant, residencyDigest, residencyInstanceId, StoredResidencyObservation, withinResidencyDeadline } from '../src/subscriptions/residency-provider-observation';
+import { listedResidencyPayment, validateResidencyPublicPayment, normalizeResidencyProviderFacts, providerInstant, residencyDigest, residencyInstanceId, StoredResidencyObservation, withinResidencyDeadline } from '../src/subscriptions/residency-provider-observation';
 import { RESIDENCY_PRODUCT_ID, buildResidencyPolicyCandidate, RESIDENCY_BOOKING_COMPATIBILITY, RESIDENCY_TOURNAMENT_COMPATIBILITY } from '../src/subscriptions/residency-booking-policy';
 import { compileSubscriptionRuntimeProjection } from '../src/subscriptions/subscription-runtime-projection';
 import { SubscriptionsService } from '../src/subscriptions/subscriptions.service';
@@ -976,6 +976,8 @@ async function testStorefrontPromo(fullPrice = false) {
   const buyer = { id: clientId, phone: 'synthetic' };
   let journalRow: InvoiceJournal | undefined, posts = 0;
   const journal: any = {
+    find: (filter: any) => ({ toArray: async () => journalRow && filter._id.$in.includes(journalRow._id)
+      ? [structuredClone(journalRow)] : [] }),
     findOne: async (filter: any) => filter._id === journalRow?._id ? structuredClone(journalRow) : null,
     insertOne: async (value: InvoiceJournal) => {
       assert.equal(journalRow, undefined);
@@ -1043,12 +1045,16 @@ async function testStorefrontPromo(fullPrice = false) {
   const candidate = () => viva.readResidencyPaymentCandidate({ clientId, transactionId }, Date.now() + 4000);
   const mode = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
   const gate = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+  let disputed = false, projected = false;
+  const checkout = { residencyDisputes: async () => new Set(disputed ? [transactionId] : []) };
   const sync = new ResidencyProviderSyncService({
     residencyBackgroundIdentity: () => customer, residencyWorkerProjectionExists: async () => false,
+    residencyWorkerProjections: async () => new Set(projected ? [clientSubscriptionId] : []),
     authorizeResidencyActivationReadback: async () => ({ actor: customer, projectionExists: async () => false }),
     authorizeResidencyDisplay: async () => customer, authorizeResidencyTournamentRead: async () => customer
   } as any, {
     binding: async () => { const b = bindingFixture(); b.mapping.revision = stored ? 2 : 1; return b; },
+    publicPaymentObservations: async () => stored ? [structuredClone(stored)] : [],
     read: async () => structuredClone(stored),
     persist: async (_: unknown, row: StoredResidencyObservation, __: number, paid: boolean, admission: unknown) => {
       assert.equal(paid, true);
@@ -1110,26 +1116,62 @@ async function testStorefrontPromo(fullPrice = false) {
         };
       };
       viva.residencyOwnedSubscriptions = async () => { ownedReads++; return subscriptions(); };
-      viva.scanResidencyTransactions = async () => [{ clientId, transactionId }];
-      const worker = new ResidencyPublicPaymentWorker(viva, sync);
+      viva.scanResidencyTransactions = async () => [{ clientId, transactionId, listed: listedResidencyPayment(tx, Date.now()) }];
+      const worker = new ResidencyPublicPaymentWorker(viva, sync, checkout as never);
       const run = (scanner = worker) => scanner.runCycle({
         studios: 1, studioId: 'studio:test', graceMinutes: 5, activate: true
       });
+      for (const change of [{ refundDate: instant }, { refundedAmount: 1 }, { refunds: [{}] },
+        { possibleDoublePayment: undefined }, { possibleDoublePayment: 'false' }, { transactionRefunds: undefined },
+        { transactionStatus: 'REFUNDED' }, { transactionUuid: randomUUID() }, { subscription: { status: 'HOLD' } },
+        { currency: 'USD' }, { frozen: true }, { processingStatus: 'REVIEW' }, { chargeback: true },
+        { paymentLegs: [{ ...tx.paymentLegs[0], chargeback: true }] }, { productsCount: 2 },
+        { cardPaymentInfo: { ...tx.cardPaymentInfo, refundedAmount: 1 } },
+        { cardPaymentInfo: { ...tx.cardPaymentInfo, amount: 1 } }]) {
+        assert.equal(listedResidencyPayment({ ...tx, ...change }, Date.now()), undefined);
+      }
+      for (const change of [{ canceledAt: instant }, { disputed: true }, { chargeback: true }, { refundDate: instant }]) {
+        assert.equal(listedResidencyPayment({ ...tx, products: [{ ...tx.products[0], ...change }] }, Date.now()), undefined);
+      }
       const first = await run();
       assert.equal(first.activeRights, 1);
       assert.equal(first.activated, 1);
       assert.equal(writes, 1);
       transactionReads = ownedReads = productReads = 0;
-      const cold = await run(new ResidencyPublicPaymentWorker(viva, sync));
+      const cold = await run(new ResidencyPublicPaymentWorker(viva, sync, checkout as never));
       assert.equal(cold.activeRights, 1);
-      assert.deepEqual([transactionReads, ownedReads, productReads, writes], [2, 2, 1, 1]);
+      assert.equal(cold.settledPayments, 1);
+      assert.deepEqual([transactionReads, ownedReads, productReads, writes], [0, 0, 0, 1]);
       transactionReads = ownedReads = productReads = 0;
       const again = await run();
       assert.deepEqual(again, cold);
       assert.equal(again.activeRights, 1);
       assert.equal(again.confirmedPayments, 1);
       assert.equal(again.activated, 0);
-      assert.deepEqual([transactionReads, ownedReads, productReads, writes], [1, 1, 1, 1]);
+      assert.deepEqual([transactionReads, ownedReads, productReads, writes], [0, 0, 0, 1]);
+      const reference = { clientId, transactionId, listed: listedResidencyPayment(tx, Date.now())! };
+      const settled = () => sync.settledPublicPayments([reference], Date.now() + 2000);
+      assert.equal((await settled()).size, 1);
+      const issued = structuredClone(stored!);
+      for (const corrupt of [
+        { tenantId: 'other' }, { providerClientId: randomUUID() }, { clientRefHash: 'invalid' },
+        { subscriptionInstanceId: 'invalid' }, { refreshId: 'invalid' },
+        { binding: { ...issued.binding, policyVersion: 9999 } },
+        ...[{ paymentStatus: 'REFUNDED' }, { providerStatus: 'HOLD' }, { eligible: false },
+          { denialReason: 'FROZEN' }, { activeTo: instant }, { acquisitionInstantNs: '1' },
+          { transactionId: randomUUID() }, { purchaseAmountMinor: 0 }].map(change => ({ facts: { ...issued.facts, ...change } }))
+      ]) {
+        stored = Object.assign(structuredClone(issued), corrupt);
+        assert.equal((await settled()).size, 0);
+      }
+      stored = issued;
+      projected = true;
+      assert.equal((await settled()).size, 0);
+      projected = false;
+      disputed = true;
+      assert.equal((await run()).settledPayments, 0);
+      assert.deepEqual([transactionReads, ownedReads, productReads, writes], [2, 2, 1, 1]);
+      disputed = false;
       source.subscription.frozen = true;
       await assert.rejects(sync.recheckPublicPayment(ids));
       delete source.subscription.frozen;
@@ -1142,7 +1184,12 @@ async function testStorefrontPromo(fullPrice = false) {
     }
     assert.deepEqual(await sync.reconcilePublicPayment(ids, true), { active: true, activated: true });
     assert.deepEqual(await sync.reconcilePublicPayment(ids, true), { active: true, activated: false });
-    assert.equal(await sync.recheckPublicPayment(ids), null); // Promo evidence uses ordinary discovery.
+    assert.equal(await sync.recheckPublicPayment(ids), null); // The card hint never certifies promo evidence.
+    const promoRef = { transactionId, clientId, listed: listedResidencyPayment(tx, Date.now())! };
+    assert.equal((await sync.settledPublicPayments([promoRef], Date.now() + 2000)).size, 1);
+    journalRow = undefined;
+    assert.equal((await sync.settledPublicPayments([promoRef], Date.now() + 2000)).size, 0);
+    journalRow = saved;
     assert.equal(writes, 1);
     assert.equal((await sync.readPaidDisplay('Bearer fixture', clientSubscriptionId)).state, 'ACTIVE');
     source.subscription.frozen = true;

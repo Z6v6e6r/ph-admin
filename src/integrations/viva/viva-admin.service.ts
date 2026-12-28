@@ -15,9 +15,9 @@ import { Collection, Db, MongoClient } from 'mongodb';
 import { DEFAULT_DIALOGS_MONGODB_DB } from '../../common/constants/dialogs-mongo.constants';
 import { ensureMongoIndex, isMongoIndexReadinessError } from '../../common/mongo-index.guard';
 import { RESIDENCY_PRODUCT_ID } from '../../subscriptions/residency-booking-policy';
-import { residencyPromoAmount, type InvoiceJournal } from '../../subscriptions/direct-invoice';
+import { confirmedResidencyPromos, residencyPromoAmount, type InvoiceJournal } from '../../subscriptions/direct-invoice';
 import { PAID_RESIDENCY_ORDER_AMOUNT_MINOR, confirmedFreeResidency, exactProviderId, hasConfirmedResidencyCard, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
-  residencyFailure, residencyTransactionAliases, validateResidencyPublicPayment } from '../../subscriptions/residency-provider-observation';
+  listedResidencyPayment, ResidencyPaymentReference, residencyFailure, residencyTransactionAliases, validateResidencyPublicPayment } from '../../subscriptions/residency-provider-observation';
 import type { TournamentMechanicsParticipant } from '../../tournaments/tournaments.types';
 import { VIVA_RESIDENT_DAY_SERVICE } from '../../tournaments/residency-7291-viva-evidence';
 
@@ -1361,6 +1361,11 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return residencyPromoAmount(journal, clientId, id, tx.toPay, deadline);
   }
 
+  async verifiedResidencyPromos(payments: { clientId: string; transactionId: string; amount: number }[], deadline: number) {
+    const journal = this.requireDb().client.db('games').collection<InvoiceJournal>('lk_storefront_invoice_v1');
+    return confirmedResidencyPromos(journal, payments, deadline);
+  }
+
   /** GET-only, exact owned-client coverage. Never exports an admin token or unrelated subscriptions. */
   private async readResidencyEvidence(input: ResidencyEvidenceReadInput, purpose: 'sync' | 'quote'): Promise<{
     subscription: Record<string, unknown>; transaction: Record<string, unknown>;
@@ -1406,7 +1411,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** The existing Viva admin transaction list, including open transactions on every scan. */
-  async scanResidencyTransactions(expectedStudios: number, studioId: string, deadline: number, signal?: AbortSignal) {
+  async scanResidencyTransactions(expectedStudios: number, studioId: string, deadline: number, signal?: AbortSignal,
+    includeSettlement = false): Promise<ResidencyPaymentReference[]> {
     const get = await this.residencyAdminReader(deadline, 'sync', true, signal);
     const transient = (error: unknown) => error instanceof ServiceUnavailableException
       && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_SCAN_TRANSIENT';
@@ -1425,7 +1431,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     // Two GET streams share the next studio. Never block a free slot on a slow sibling.
     // Keep pagination sequential and restore source order regardless of completion order.
     const ids = [...studios.keys()];
-    const transactions = new Map<string, { clientId: string; status: string }>();
+    const transactions = new Map<string, { clientId: string; status: string; listed?: ResidencyPaymentReference['listed'] }>();
     const orderedIds: string[][] = [];
     let next = 0;
     let failed = false;
@@ -1444,11 +1450,14 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
               return [line.id, line.uuid, line.productId, line.product?.id].includes(RESIDENCY_PRODUCT_ID);
             })) residencyFailure('PRODUCT_FILTER_MISMATCH');
             const entry = { clientId: exactProviderId(residencyClientAliases(row)),
-              status: exactProviderId([row.status, row.state, row.paymentStatus]) };
+              status: exactProviderId([row.status, row.state, row.paymentStatus]),
+              listed: includeSettlement ? listedResidencyPayment(row, Date.now()) : undefined };
             const previous = transactions.get(transactionId);
             if (previous && (previous.clientId !== entry.clientId || previous.status !== entry.status)) {
               residencyFailure('TRANSACTION_LIST_DRIFT');
             }
+            // Multiple studios may list the same purchase. Never choose between conflicting receipts.
+            if (previous && JSON.stringify(previous.listed) !== JSON.stringify(entry.listed)) entry.listed = undefined;
             transactions.set(transactionId, entry);
           }
         }
@@ -1466,7 +1475,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     signal?.throwIfAborted();
     return [...new Set(orderedIds.flat())].flatMap(transactionId => {
       const row = transactions.get(transactionId)!;
-      return ['PAID', 'COMPLETED'].includes(row.status) ? [{ transactionId, clientId: row.clientId }] : [];
+      return ['PAID', 'COMPLETED'].includes(row.status) ? [{ transactionId, clientId: row.clientId,
+        ...(row.listed && { listed: row.listed }) }] : [];
     });
   }
 
