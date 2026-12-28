@@ -301,7 +301,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         }
         if (desired && (targets[source].some(s=>overlaps(s,desired)) ||
             (source==='LUNDA' && !snapshot.offers.some(o=>o.courtId===desired.courtId &&
-              o.startMinute===desired.startMinute-desired.startMinute%30 &&
+              o.startMinute<=desired.startMinute && desired.startMinute<o.startMinute+30 &&
               o.startMinute+o.durationMinutes>=desired.startMinute+desired.durationMinutes)))) return 'CONFLICT';
       }
       const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),

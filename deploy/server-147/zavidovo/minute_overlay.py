@@ -37,19 +37,26 @@ def compose(role, previous):
     modules = ['lunda.js']
     if mirror:
         modules.append('zavidovo-mirror.js')
-        name = 'viva-break-command.js'
-        files[name] = (Path('dist/scheduling') / name).read_bytes()
-        anchor = '        path=runtime/name'
-        if not files[name] or text.count(anchor) != 1:
-            raise ValueError('Unexpected mirror layout')
+    anchor = '        path=runtime/name' if mirror else '        path = root / name'
+    field = 'value' if mirror else 'digest'
+    root = RUNTIME.removesuffix('/scheduling') if mirror else '/opt/phab-schedule-023bba27-lunda-read/runtime/dist'
+    additions = {'integrations/viva/zavidovo-schedule.js':
+                 'c99a8484e6082e3913588142844b059e9581ab087467b8759777ed5fdac95f9c'}
+    if mirror:
+        additions['scheduling/viva-break-command.js'] = 'c452e34d119a35e1fa65b0dafcd1d3f75b826d2c5a5a4333b87941c72923295a'
+    for relative, original in additions.items():
+        name = Path(relative).name
+        files[name] = (Path('dist') / relative).read_bytes()
+        if not files[name] or text.count(anchor) != 1 or service.count('[Service]\n') != 1:
+            raise ValueError('Unexpected runtime layout')
         text = text.replace(anchor, anchor + f"""
-        if name == 'dist/scheduling/{name}':
-            require(value == 'c452e34d119a35e1fa65b0dafcd1d3f75b826d2c5a5a4333b87941c72923295a')
+        if name == 'dist/{relative}':
+            require({field} == '{original}')
             source = trusted(Path('{new}'), True) / '{name}'
             require(trusted(source).samefile(path))
-            value = '{digest(files[name])}'
-            require(checksum(source) == value)""")
-        service = service.replace('[Service]\n', f'[Service]\nBindReadOnlyPaths={new}/{name}:{RUNTIME}/{name}\n')
+            {field} = '{digest(files[name])}'
+            require(checksum(source) == {field})""")
+        service = service.replace('[Service]\n', f'[Service]\nBindReadOnlyPaths={new}/{name}:{root}/{relative}\n')
     for name in modules:
         raw = (Path('dist/scheduling') / name).read_bytes()
         if not raw or service.count(f'BindReadOnlyPaths={new}/{name}:') != 1 or text.count(pins[name]) != 1:

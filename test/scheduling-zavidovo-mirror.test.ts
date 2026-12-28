@@ -16,7 +16,7 @@ const date='2030-12-24',courtId='court-1',courts=['first','second','third','four
 const stamp=()=>new Date(clock).toISOString();
 const writes:string[]=[];
 const settings=(file:string)=>({mode:'ZAVIDOVO_MIRROR' as const,file:join(dir,file),apiKey:'fixture-mirror',courts});
-let locked=false,competing=false,authorized=true;
+let locked=false,competing=false,authorized=true,shiftedOffers=false;
 const store=Object.assign(new MongoSchedulingStore(),{
   async withDayLocks<T>(keys:string[],fn:()=>Promise<T>){
     assert.deepEqual(keys,['Zavidovo:'+date]);locked=true;
@@ -108,7 +108,7 @@ const viva={async simulationDay(d:string){
   return {observations,
     snapshot:{slots:observations.flatMap(o=>o.slot?[o.slot]:[]),closures:closureSlots(breaks,d),
       checkedAt:new Date(clock-(stale?31000:0)).toISOString(),unverifiedCourts:unavailable?[courtId]:[],
-      offers:[720,840,930].flatMap(startMinute=>['court-1','court-5','court-6'].map(courtId=>({courtId,startMinute,durationMinutes:90})))}};
+      offers:(shiftedOffers?[820]:[720,840,930]).flatMap(startMinute=>['court-1','court-5','court-6'].map(courtId=>({courtId,startMinute,durationMinutes:90})))}};
 }};
 const attempts=new Set<string>();
 const http:typeof fetch=async(target,init)=>{
@@ -289,6 +289,12 @@ async function run(){
     assert.equal(breaks[0].timeTo,date+'T13:05+03:00');
     assert.equal(await worker.syncNext(date),'CURRENT');
     worker.close();record=undefined;breaks=[];
+    worker=create('shifted-offer');
+    shiftedOffers=true;record=booking('13:40');
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.equal(breaks[0].timeFrom,date+'T13:40+03:00');
+    assert.equal(breaks[0].timeTo,date+'T14:40+03:00');
+    worker.close();shiftedOffers=false;record=undefined;breaks=[];
     worker=create('invalid-minutes');
     record=booking('12:60');
     assert.equal(await worker.syncNext(date),'UNAVAILABLE');

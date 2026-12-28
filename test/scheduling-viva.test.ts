@@ -45,6 +45,17 @@ async function main() {
   assert.equal(search(packed(rental))[0].durationMinutes,30);
   assert.equal(search(packed({...rental,availableDuration:'PT30M'},next))[0].durationMinutes,30);
   assert.equal(search(packed(rental,{...next,available:false}))[0].durationMinutes,30);
+  const offset={...rental,timeFrom:date+'T13:40:00+03:00',timeTo:date+'T14:10:00+03:00'};
+  const following={...next,timeFrom:offset.timeTo,timeTo:date+'T14:40:00+03:00'};
+  assert.deepEqual(search(packed(offset,following)),[
+    {courtId:'court-1',startMinute:820,durationMinutes:60},
+    {courtId:'court-1',startMinute:850,durationMinutes:30}
+  ]);
+  assert.equal(search(packed(offset,{...following,timeFrom:date+'T14:11:00+03:00',
+    timeTo:date+'T14:41:00+03:00'}))[0].durationMinutes,30);
+  assert.throws(()=>search(packed({...offset,timeTo:date+'T14:09:00+03:00'})),/INCOMPLETE/);
+  assert.throws(()=>search(packed({...offset,timeFrom:date+'T13:40:01+03:00'})),/INCOMPLETE/);
+  assert.throws(()=>search(packed(offset,offset)),/INCOMPLETE/);
   assert.deepEqual(search(packed()),[]);
   const later = new Date(Date.parse(date)+86400000).toISOString().slice(0,10);
   const shifted = {...rental,date:later,timeFrom:later+'T13:00:00+03:00',timeTo:later+'T13:30:00+03:00'};
