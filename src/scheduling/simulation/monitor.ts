@@ -30,7 +30,10 @@ export class SimulationMonitor {
     const feed=classifyLundaFeedError(error);
     const paused=error instanceof LundaError && error.retryAt>Date.now();
     if (paused) this.pauseUntil=Math.max(this.pauseUntil,error.retryAt);
-    const transient=reason==='LUNDA_READ' ? classifyLundaDayError(error).retryable || paused : feed.retryable;
+    // The shared pause may expire between receiving the error and logging
+    // it. Keep the bounded priority retry without retrying inside the pause.
+    const transient=reason==='LUNDA_READ' ? classifyLundaDayError(error).retryable || paused ||
+      feed.reason==='COOLDOWN' : feed.retryable;
     if (!transient) {
       reportRecheck('simulation',reason,started);
       return false;

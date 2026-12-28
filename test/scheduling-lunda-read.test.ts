@@ -2,6 +2,7 @@ import * as assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { ServiceUnavailableException } from '@nestjs/common';
 import { LundaClub } from '../src/scheduling/lunda';
 import { SimulationMonitor } from '../src/scheduling/simulation/monitor';
 import { allowsLundaRead } from '../src/scheduling/simulation/observation-gate';
@@ -18,11 +19,11 @@ const reply=(result:unknown)=>Response.json({result});
 const rows=(uid:string)=>({uid,status:'PAID'});
 type Fault=()=>Response|never;
 
-async function scenario(endpoint:string,fault:Fault,options:{persistent?:boolean;stop?:boolean;stale?:boolean}={}) {
+async function scenario(endpoint:string,fault:Fault,options:{gate?:()=>void;persistent?:boolean;stop?:boolean;stale?:boolean}={}) {
   logs=[];
   let vivaReads=0,localReads=0,governed=0,hits=0;
   const calls:string[]=[];
-  const club=new LundaClub('observe','private-key',mapping,'Zavidovo',async(_,pause)=>{if (!pause) governed++;},async(target,init)=>{
+  const club=new LundaClub('observe','private-key',mapping,'Zavidovo',async(_,pause)=>{if (!pause) {options.gate?.();governed++;}},async(target,init)=>{
     assert(init && allowsLundaRead(target,init));
     now+=200;
     const url=new URL(String(target)),path=url.pathname.split('/').pop()!;
@@ -156,6 +157,21 @@ async function run(){
       assert(!registry.feedState()?.failed);
     } finally {await monitor.close();}
   }
+  // Local contention can retry one full GET snapshot. An elapsed shared
+  // pause stays transient even if its deadline passed before classification.
+  let seen=0;
+  const busy=()=>{throw Object.assign(new ServiceUnavailableException(),{lundaQueueBusy:true});};
+  const recovered=await scenario('none',server,{gate:()=>{if(!seen++) busy();}});
+  assert(recovered.ok);
+  assert.equal(recovered.events[0].reason,'QUOTA_WAIT');
+  assert.deepEqual(recovered.calls,['courts','bookings','load']);
+  const saturated=await scenario('none',server,{gate:busy});
+  assert(!saturated.ok && saturated.temporary && !saturated.calls.length);
+  const cooldown=await scenario('none',server,{gate:()=>{
+    throw Object.assign(new ServiceUnavailableException(),{lundaPauseUntil:now-1});
+  }});
+  assert(!cooldown.ok && cooldown.temporary && !cooldown.calls.length);
+  assert.equal(cooldown.events.length,1);
   const stopped=await scenario('courts',server,{stop:true});
   assert.deepEqual(stopped.calls,['courts']);
 }

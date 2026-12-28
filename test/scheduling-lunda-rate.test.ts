@@ -5,23 +5,44 @@ import { MongoSchedulingStore } from '../src/scheduling/scheduling.store';
 import { LundaClub, classifyLundaFeedError } from '../src/scheduling/lunda';
 
 async function run() {
-  const locks=new Map<string,number>(),granted:number[]=[];
-  let offline=false,network=0;
-  // Atomic in-memory simulation of the unique _id and $max used by both processes.
+  type Row={expiresAt:Date;lundaRevision?:string;lundaQueue?:{id:string;until:Date}[]};
+  const locks=new Map<string,Row>(),granted:number[]=[];
+  const key='lunda-rate/Zavidovo';
+  const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
+  let offline=false,network=0,delayAck=false,extend=0;
+  // Simulate unique _id, CAS, and legacy updates which know only expiresAt.
   const collection={
     async findOneAndUpdate(filter:any,patch:any) {
-      if (offline) throw Error('unavailable');
       const now=+filter.expiresAt.$lte;
-      if ((locks.get(filter._id)??0)>now) throw new MongoServerError({code:11000,message:'busy'});
-      const expiry=+patch.$set.expiresAt;
-      locks.set(filter._id,expiry);
-      if (filter._id==='lunda-rate/Zavidovo') granted.push(now);
-      return {expiresAt:new Date(expiry)};
+      if (+(locks.get(filter._id)?.expiresAt??0)>now) throw new MongoServerError({code:11000,message:'busy'});
+      locks.set(filter._id,patch.$set);
+      return patch.$set;
     },
-    async updateOne(filter:any,patch:any) {
-      locks.set(filter._id,Math.max(locks.get(filter._id)??0,+patch.$max.expiresAt));
+    async updateOne(filter:any,patch:any,opts:any) {
+      const prior=locks.get(filter._id);
+      if (patch.$max) {
+        locks.set(filter._id,{...prior,expiresAt:new Date(Math.max(+(prior?.expiresAt??0),+patch.$max.expiresAt))});
+        return;
+      }
+      if (extend && prior) {
+        prior.expiresAt=new Date(extend);
+        extend=0;
+      }
+      if (prior && opts.upsert) throw new MongoServerError({code:11000,message:'busy'});
+      if (!opts.upsert && (!prior || +filter.expiresAt!==+prior.expiresAt ||
+          filter.lundaRevision!==(prior.lundaRevision??null))) return {matchedCount:0};
+      const next=patch.$set;
+      locks.set(filter._id,next);
+      if (!prior || +next.expiresAt!==+prior.expiresAt) {
+        granted.push(+next.expiresAt-175);
+        if (delayAck) { delayAck=false;await sleep(65); }
+      }
+      return prior ? {matchedCount:1} : {upsertedCount:1};
     },
-    async findOne(filter:any) {return {expiresAt:new Date(locks.get(filter._id)!)};}
+    async findOne(filter:any) {
+      if (offline) throw Error('unavailable');
+      return structuredClone(locks.get(filter._id)??null);
+    }
   };
   const instance=()=>{
     const store=new MongoSchedulingStore();
@@ -31,11 +52,44 @@ async function run() {
   const one=instance(),two=instance();
   await Promise.all([one('Zavidovo'),two('Zavidovo'),one('Zavidovo'),two('Zavidovo')]);
   assert.equal(granted.length,4);
-  assert(granted.slice(1).every((t,i)=>t-granted[i]>=200));
+  const order:number[]=[];
+  const stream=async(govern:typeof one,n:number)=>{
+    for(let i=0;i<5;i++){
+      await govern('Zavidovo');
+      order.push(n);
+    }
+  };
+  await Promise.all([stream(one,1),stream(two,2)]);
+  assert.deepEqual(order,[1,2,1,2,1,2,1,2,1,2]);
+  assert(granted.slice(1).every((t,i)=>t-granted[i]>=175));
+  assert(granted.every(t=>granted.filter(a=>a>=t && a<t+1000).length<=6));
+  assert.deepEqual(locks.get(key)?.lundaQueue,[]);
+  // An abandoned ticket cannot strand the live worker.
+  locks.set(key,{expiresAt:new Date(0),lundaQueue:[{id:'gone',until:new Date(Date.now()+60)}]});
+  const until=+locks.get(key)!.lundaQueue![0].until;
+  await one('Zavidovo');
+  assert(granted.at(-1)!>=until);
+  delayAck=true;
+  const count=granted.length;
+  await one('Zavidovo');
+  assert.equal(granted.length,count+2,'discard late grant');
+  const held=two('Zavidovo');
+  await sleep(20);
+  assert.equal(locks.get(key)?.lundaQueue?.length,1);
+  const pause=Date.now()+10000;
+  await one('Zavidovo',pause);
+  await assert.rejects(held,(e:any)=>e.lundaPauseUntil===pause);
+  assert.equal(granted.length,count+2);
+  // A legacy writer extends the gate after findOne, before updateOne.
+  locks.set(key,{expiresAt:new Date(0)});
+  extend=pause;
+  await assert.rejects(one('Zavidovo'),(e:any)=>e.lundaPauseUntil===pause);
+  assert.equal(granted.length,count+2);
+  locks.clear();
   const other=Date.now();
   await two('Lyubertsy');
-  assert(locks.get('lunda-rate/Lyubertsy')!>=other+125);
-  assert(locks.get('lunda-rate/Lyubertsy')!<=Date.now()+125);
+  assert(+locks.get('lunda-rate/Lyubertsy')!.expiresAt>=other+125);
+  assert(+locks.get('lunda-rate/Lyubertsy')!.expiresAt<=Date.now()+125);
 
   const courts=['a','b','c','d','e','f'];
   const club=(govern:typeof one, retry:string, status=429)=>LundaClub.zavidovoMirror('fixture',courts,
@@ -44,6 +98,11 @@ async function run() {
       network++;
       return new Response(null,{status,headers:{'retry-after':retry}});
     });
+  locks.set(key,{expiresAt:new Date(0),lundaQueue:Array.from({length:8},(_,i)=>
+    ({id:String(i),until:new Date(Date.now()+1200)}))});
+  await assert.rejects(club(two,'90').changes(),e=>classifyLundaFeedError(e).reason==='QUOTA_WAIT');
+  assert.equal(network,0);
+  locks.clear();
   const reader=club(one,'90'),peer=club(two,'90');
   const start=Date.now();
   await assert.rejects(reader.changes(),e=>classifyLundaFeedError(e).reason==='HTTP_429');
@@ -64,7 +123,7 @@ async function run() {
     const local=club(one,retry,status),before=Date.now();
     await assert.rejects(local.changes(),e=>classifyLundaFeedError(e).reason==='HTTP_'+status);
     assert(local.pauseUntil()>=before+min);
-    assert.equal(locks.get('lunda-rate/Zavidovo'),local.pauseUntil());
+    assert.equal(+locks.get(key)!.expiresAt,local.pauseUntil());
   }
 }
 run().then(()=>console.log('Shared quota, concurrent grants, cooldown, Retry-After and storage failure OK'))

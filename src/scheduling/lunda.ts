@@ -62,6 +62,7 @@ class LundaTransportError extends LundaError {
   constructor(readonly reason: 'TIMEOUT'|'TRANSPORT'|'JSON', readonly networkCode?:string) { super(); }
 }
 class LundaCooldown extends LundaError {}
+class LundaQueueBusy extends LundaError {}
 class LundaHttpError extends LundaError {
   constructor(status:number,readonly retryAfter:boolean,until=0) {super(status,until);}
 }
@@ -79,6 +80,7 @@ function transientNetwork(error:unknown) {
 // individual request here, or inherit the change feed's cooldown policy.
 export function classifyLundaDayError(error:unknown) {
   const {reason}=classifyLundaFeedError(error);
+  if (error instanceof LundaQueueBusy) return {reason,retryable:true};
   if (error instanceof ServiceUnavailableException) return {reason:'LOCAL_UNAVAILABLE',retryable:false};
   if (error instanceof LundaTransportError) {
     if (error.reason==='TRANSPORT' && error.networkCode) return {reason:error.networkCode,retryable:true};
@@ -92,6 +94,7 @@ export function classifyLundaDayError(error:unknown) {
 export function classifyLundaFeedError(error: unknown) {
   if (error instanceof LundaTransportError)
     return {reason: error.reason, retryable: error.reason !== 'JSON'};
+  if (error instanceof LundaQueueBusy) return {reason: 'QUOTA_WAIT', retryable: true};
   if (error instanceof LundaCooldown) return {reason: 'COOLDOWN', retryable: true};
   if (error instanceof ChangeReadError) return {reason: error.reason === 'CURSOR' ? 'CURSOR' : 'DETAIL', retryable: false};
   if (error instanceof LundaError) {
@@ -332,6 +335,8 @@ export class LundaClub {
     try {
       await this.govern?.(this.station);
     } catch (error) {
+      if (error instanceof ServiceUnavailableException && 'lundaQueueBusy' in error &&
+          error.lundaQueueBusy===true) throw new LundaQueueBusy();
       // Only a positively identified shared pause is transient. A Mongo
       // outage is not an invitation to bypass the governor.
       if (error instanceof ServiceUnavailableException && 'lundaPauseUntil' in error &&
@@ -709,7 +714,7 @@ export class LundaClub {
       try {
         bookings.push(this.observed(await this.observedDetail(row)));
       } catch (error) {
-        if (error instanceof LundaTransportError || error instanceof LundaCooldown || (error instanceof LundaError && error.status)) throw error;
+        if (error instanceof LundaTransportError || error instanceof LundaCooldown || error instanceof LundaQueueBusy || (error instanceof LundaError && error.status)) throw error;
         throw new ChangeReadError('DETAIL');
       }
     }
