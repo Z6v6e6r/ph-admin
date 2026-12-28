@@ -34,6 +34,7 @@ LABELS = {
 }
 REASON = re.compile(r'(?:(?:VIVA|CLOSURES|PANORAMIC|SINGLE)_(?:TIMEOUT|BACKOFF|BUSY|NETWORK|INVALID|LIMIT|ACCESS|SERVER|FAILED)|LUNDA_READ|LUNDA_CHANGES|STALE|CUP_READ|DESK|REGISTRY)')
 REMIND = 1800
+READ_GRACE = 120
 
 
 def command(*args):
@@ -67,21 +68,89 @@ def parse(unit, msg):
         if unit == MIRROR and msg.startswith('MIRROR {'):
             data = json.loads(msg[7:])
             if data.get('event') == 'feed-error':
+                if data.get('transient') is True and data.get('willStop') is False:
+                    return 'WAIT_FEED', ''
                 return 'FEED', ''
             if data.get('event') == 'state':
                 code = data['state']
                 if code not in GOOD | STOP | {'UNAVAILABLE'}:
                     return 'CHECK', ''
+                if code == 'UNAVAILABLE' and data.get('transient') is True:
+                    code = 'WAIT_DAY'
                 return code, dt.date.fromisoformat(data['date']).isoformat()
         elif unit == REVIEW and msg.startswith('{'):
             data = json.loads(msg)
+            if data.get('event') == 'SCHEDULE_LUNDA_OK' and data.get('monitor') == 'simulation':
+                return 'READ_OK', dt.date.fromisoformat(data['date']).isoformat() if 'date' in data else ''
             if data.get('event') == 'SCHEDULE_RECHECK_FAILURE':
                 reason = data.get('reason')
+                if data.get('transient') is True and data.get('monitor') == 'simulation':
+                    if reason == 'LUNDA_READ':
+                        return 'WAIT_READ', dt.date.fromisoformat(data['date']).isoformat()
+                    if reason == 'LUNDA_CHANGES' and 'date' not in data:
+                        return 'WAIT_READ', ''
                 return 'READ', reason if isinstance(reason, str) and REASON.fullmatch(reason) else ''
         elif unit == REVIEW and 'SCHEDULE_DESK_OFFLINE' in msg:
             return 'READ', 'DESK'
     except (ValueError, KeyError, TypeError, AttributeError):
         return 'CHECK', ''
+
+
+def read_incidents(events, invocation, now, last, active, recent, previous):
+    """Replay the bounded journal. A successful other date or a DB mtime is not recovery."""
+    pending = {}
+
+    def signal(pair, stamp, resolved=False):
+        code, day = pair
+        if day:
+            if day < dt.datetime.fromtimestamp(stamp, MSK).date().isoformat():
+                return
+            resolved = resolved or day < dt.datetime.fromtimestamp(now, MSK).date().isoformat()
+        if code == 'WAIT_READ':
+            k, detail = 'READ', 'LUNDA_READ' if day else 'LUNDA_CHANGES'
+        elif code == 'WAIT_DAY':
+            k, detail = key('UNAVAILABLE', day), day
+        else:
+            k, detail = 'FEED', ''
+        if not resolved:
+            active.setdefault(k, detail)
+        if stamp > last:
+            recent.setdefault(k, detail)
+
+    def complete(pair, stamp):
+        incident = pending.pop(pair, None)
+        if incident:
+            first, second = incident
+            due = min(first + READ_GRACE, second)
+            if due <= stamp:
+                signal(pair, due, True)
+
+    # Carry over already reported incidents until their matching positive
+    # read, including the first one from the new process after a restart.
+    reported = {**previous.get('active', {}), **previous.get('pending', {})}
+    for stamp, source, code, detail in events:
+        if stamp > now:
+            continue
+        if code in ('WAIT_FEED', 'WAIT_DAY', 'WAIT_READ'):
+            if source != invocation:
+                if code == 'WAIT_DAY' or (code == 'WAIT_FEED' and 'FEED' not in reported):
+                    continue
+                if code == 'WAIT_READ' and 'READ' not in reported:
+                    continue
+            pair = code, detail
+            first, second = pending.get(pair, (stamp, float('inf')))
+            if pair in pending:
+                second = min(stamp, second)
+            pending[pair] = first, second
+        elif code == 'READ_OK':
+            complete(('WAIT_READ', detail), stamp)
+        elif code in GOOD:
+            complete(('WAIT_FEED', ''), stamp)
+            complete(('WAIT_DAY', detail), stamp)
+    for pair, (first, second) in pending.items():
+        due = min(first + READ_GRACE, second)
+        if due <= now:
+            signal(pair, due)
 
 
 def assess(now, previous, mirror, review, observed):
@@ -105,8 +174,9 @@ def assess(now, previous, mirror, review, observed):
         ids[role + '_since'] = started
         history = {}
         heartbeat = 0
+        read_incidents(events, invocation, now, last, active, recent, previous)
         for stamp, source, code, detail in events:
-            if stamp > now:
+            if stamp > now or code in ('WAIT_FEED', 'WAIT_DAY', 'WAIT_READ', 'READ_OK'):
                 continue
             if stamp > last and code not in {'CURRENT', 'COVERED', 'SYNCED'}:
                 recent[key(code, detail)] = detail
@@ -155,6 +225,24 @@ def assess(now, previous, mirror, review, observed):
                 mirror[0] and source == mirror[1] and day == detail and code in {'CURRENT', 'COVERED'} and reported(k) < stamp <= now
                 for stamp, source, code, day in mirror[2]):
                 active[k] = detail
+    # Journal rotation may have removed the failed date. Keep the prior
+    # alert and require a matching kind of successful read after restart.
+    reason = previous.get('active', {}).get('READ')
+    if reason in ('LUNDA_READ', 'LUNDA_CHANGES') and 'READ' not in active:
+        day = reason == 'LUNDA_READ'
+        evidence = any(review[0] and source == review[1] and code == 'READ_OK'
+                       and bool(detail) == day and reported('READ') < stamp <= now
+                       for stamp, source, code, detail in review[2])
+        known = any(stamp <= reported('READ') and (
+            (code == 'WAIT_READ' and bool(detail) == day) or (code == 'READ' and detail == reason))
+            for stamp, _, code, detail in review[2])
+        if not evidence and (not known or 'CHECK' in previous['active']):
+            active['READ'] = reason
+            active['CHECK'] = ''
+    if 'FEED' in previous.get('active', {}) and not any(
+            mirror[0] and source == mirror[1] and code in GOOD and reported('FEED') < stamp <= now
+            for stamp, source, code, _ in mirror[2]):
+        active['FEED'] = ''
     # A running PID alone is not proof of resumption.
     for role, healthy in [('MIRROR', any(reported('MIRROR_DOWN') < t <= now and src == mirror[1] and c in GOOD
                                           for t, src, c, _ in mirror[2])),
@@ -183,9 +271,16 @@ def line(k, detail):
 
 def notification(now, state, active, recent):
     sent = state.get('sent', {})
-    due = {k: v for k, v in active.items() if k not in sent or now - sent[k] >= REMIND}
+    prior = state.get('active', {})
+    due = {k: v for k, v in active.items() if k not in sent or now - sent[k] >= REMIND
+           or (k == 'READ' and prior.get(k) != v)}
     closed = {k: v for k, v in state.get('active', {}).items() if k in sent and k not in active}
     brief = {k: v for k, v in recent.items() if k not in active and k not in sent}
+    # A pending, more urgent read failure must survive a change of reason
+    # during Telegram backoff, even if another READ was already delivered.
+    pending = state.get('pending', {})
+    if 'READ' in pending and pending['READ'] not in (prior.get('READ'), active.get('READ')):
+        brief['READ'] = pending['READ']
     if not (due or closed or brief):
         return ''
     recovered = closed and all(k.startswith('RESTART:') for k in brief)
@@ -301,6 +396,8 @@ def process(path, now, samples, send):
     if message:
         # Keep a sanitized event until accepted, even when it clears during backoff.
         state['pending'] = {**recent, **active}
+        if 'READ' in recent and active.get('READ') in ('LUNDA_READ', 'LUNDA_CHANGES'):
+            state['pending']['READ'] = recent['READ']
         if now < state.get('retry', 0):
             save(path, state)
             return 'BACKOFF'

@@ -508,21 +508,36 @@ export class MongoSchedulingStore implements SchedulingStore {
         await locks.updateOne({ _id }, { $max: { expiresAt: new Date(pauseUntil) } }, { upsert: true });
         return;
       }
+      // Both standalone processes contend for this station key. Reserve the
+      // next slot atomically. A waiter still has to win the lock after waking.
+      const interval = station === 'Zavidovo' ? 200 : 125;
       const deadline = Date.now() + 1500;
+      let quotaUntil = 0;
       do {
         const now = new Date();
         try {
           const slot = await locks.findOneAndUpdate(
             { _id, expiresAt: { $lte: now } },
-            { $set: { expiresAt: new Date(now.getTime() + 125) } },
+            { $set: { expiresAt: new Date(now.getTime() + interval) } },
             { upsert: true, returnDocument: 'after' }
           );
           if (slot) return;
         } catch (e) {
           if (!(e instanceof MongoServerError) || e.code !== 11000) throw e;
         }
-        await new Promise(resolve => setTimeout(resolve, 65));
+        let wait = 65;
+        if (station === 'Zavidovo') {
+          const busy = await locks.findOne({ _id }, { projection: { expiresAt: 1 } });
+          if (busy?.expiresAt instanceof Date) {
+            const until = busy.expiresAt.getTime();
+            quotaUntil = until;
+            if (until >= deadline) break;
+            wait = Math.max(5, Math.min(interval, until - Date.now()));
+          }
+        }
+        await new Promise(resolve => setTimeout(resolve, wait));
       } while (Date.now() < deadline);
+      if (quotaUntil > 0) throw Object.assign(this.storageError(), { lundaPauseUntil: quotaUntil });
       throw this.storageError();
     });
   }

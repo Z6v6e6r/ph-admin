@@ -55,7 +55,7 @@ export class ChangeReadError extends Error {
 }
 
 export class LundaError extends Error {
-  constructor(readonly status = 0) { super('LUNDA_UNAVAILABLE'); }
+  constructor(readonly status = 0, readonly retryAt = 0) { super('LUNDA_UNAVAILABLE'); }
 }
 
 class LundaTransportError extends LundaError {
@@ -63,7 +63,7 @@ class LundaTransportError extends LundaError {
 }
 class LundaCooldown extends LundaError {}
 class LundaHttpError extends LundaError {
-  constructor(status:number,readonly retryAfter:boolean) {super(status);}
+  constructor(status:number,readonly retryAfter:boolean,until=0) {super(status,until);}
 }
 
 export type LundaDayTrace={phase:'COURTS'|'LIST'|'DETAIL'|'MAPPING'};
@@ -217,6 +217,7 @@ export class LundaClub {
     const target=(s:NonNullable<Link['slot']>)=>club.target(s);
     return Object.freeze({
       binding:club.observationBinding,
+      pauseUntil:()=>club.readPauseUntil,
       read:(date:string)=>club.observedDay(date),
       changes:(cursor?:string)=>club.changes(cursor),
       async remove(link:Link, sent:()=>void) {
@@ -300,6 +301,8 @@ export class LundaClub {
       observedDay: (date: string, trace?: LundaDayTrace) => club.observedDay(date,trace)
     });
   }
+  get readPauseUntil() { return this.pauseUntil; }
+
   private next = 0;
   private pauseUntil = 0;
   private failures = 0;
@@ -321,12 +324,23 @@ export class LundaClub {
     if (parameters && this.mode !== 'mirror') blocked();
     const now = Date.now();
     const start = Math.max(now, this.next);
-    if (this.pauseUntil > now) throw new LundaCooldown();
+    if (this.pauseUntil > now) throw new LundaCooldown(0,this.pauseUntil);
     if (start - now > 1500) throw new LundaError();
     this.next = start + 125;
     if (start > now) await new Promise(resolve => setTimeout(resolve, start - now));
-    if (Date.now() < this.pauseUntil) throw new LundaCooldown();
-    await this.govern?.(this.station);
+    if (Date.now() < this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
+    try {
+      await this.govern?.(this.station);
+    } catch (error) {
+      // Only a positively identified shared pause is transient. A Mongo
+      // outage is not an invitation to bypass the governor.
+      if (error instanceof ServiceUnavailableException && 'lundaPauseUntil' in error &&
+          typeof error.lundaPauseUntil==='number' && Number.isSafeInteger(error.lundaPauseUntil)) {
+        this.pauseUntil=Math.max(this.pauseUntil,error.lundaPauseUntil);
+        throw new LundaCooldown(0,this.pauseUntil);
+      }
+      throw error;
+    }
     if (parameters && this.pinnedMirror) {
       ensure(this.authorizeSend);
       this.authorizeSend();
@@ -345,19 +359,22 @@ export class LundaClub {
       if (this.pinnedMirror && path==='bookings/cancel')
         console.info('MIRROR_REMOVE '+JSON.stringify({event:'response',status:response.status}));
       if (!response.ok || response.status !== 200) {
-        if (response.status === 429) {
+        if (response.status === 429 || (this.station==='Zavidovo' && !parameters &&
+            response.status===503 && response.headers.has('retry-after'))) {
           const value = response.headers.get('retry-after') || '60';
           const wait = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
-          this.pauseUntil = Date.now() + Math.max(1000, Number.isFinite(wait) ? wait : 60000);
+          const until = Date.now() + Math.max(1000,wait);
+          this.pauseUntil = Math.max(this.pauseUntil,Number.isSafeInteger(until) &&
+            until<=8640000000000000 ? until : Date.now()+60000);
           await this.govern?.(this.station, this.pauseUntil);
         }
         if (this.mode==='observe') {
           // A failure discarding an error body must not mask a denial or a server backoff.
           await response.body?.cancel().catch(()=>undefined);
-          throw new LundaHttpError(response.status,response.headers.has('retry-after'));
+          throw new LundaHttpError(response.status,response.headers.has('retry-after'),this.pauseUntil);
         }
         await response.body?.cancel();
-        throw new LundaError(response.status);
+        throw new LundaError(response.status,this.pauseUntil);
       }
       const payload = await boundedJson(response, path === 'courts' ? 1048576 : 262144);
       if (this.pinnedMirror && path==='bookings/cancel' && payload?.errorType) throw new LundaError(400);
@@ -692,7 +709,7 @@ export class LundaClub {
       try {
         bookings.push(this.observed(await this.observedDetail(row)));
       } catch (error) {
-        if (error instanceof LundaTransportError || (error instanceof LundaError && error.status)) throw error;
+        if (error instanceof LundaTransportError || error instanceof LundaCooldown || (error instanceof LundaError && error.status)) throw error;
         throw new ChangeReadError('DETAIL');
       }
     }
@@ -871,6 +888,7 @@ export class LundaClub {
           }
         }
       } catch (e) {
+        if (this.pinnedMirror && this.authorizeSend && classifyLundaFeedError(e).retryable) throw e;
         if (requireCreateUid) return review;
         if (e instanceof LundaError && e.status === 409) {
           const latest = await afterCommand();
@@ -885,7 +903,12 @@ export class LundaClub {
           await this.absentFromDay(job.previous, before.uid, externalId)) return success(before);
       if (createdUid) return { ...(after ? review : retry()), ...identity(createdUid) };
       return retry();
-    } catch { return createdUid ? { ...retry(), ...identity(createdUid) } : retry(); }
+    } catch (error) {
+      // authorizeSend is consumed before SENT. Only a pre-dispatch failure
+      // may return to the outer scheduler for a fresh read of both grids.
+      if (this.pinnedMirror && this.authorizeSend && classifyLundaFeedError(error).retryable) throw error;
+      return createdUid ? { ...retry(), ...identity(createdUid) } : retry();
+    }
   }
 }
 

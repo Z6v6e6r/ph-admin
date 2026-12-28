@@ -1,4 +1,4 @@
-import { LundaClub, LundaError, ChangeReadError, classifyLundaDayError, type LundaDayTrace } from '../lunda';
+import { LundaClub, LundaError, ChangeReadError, classifyLundaFeedError, classifyLundaDayError, type LundaDayTrace } from '../lunda';
 import { ConflictException } from '@nestjs/common';
 import { reportRecheck, RecheckReason } from '../recheck-diagnostics';
 import { scheduleFailure, VivaClosureReadError, ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule';
@@ -21,6 +21,35 @@ export class SimulationMonitor {
   private priority=true;
   private failures=0;
   private next=0;
+  private pauseUntil=0;
+  private retryDate?:string;
+  private verified=new Set<string>();
+
+  private readFailure(reason:'LUNDA_READ'|'LUNDA_CHANGES',started:number,error:unknown,date?:string) {
+    this.verified.delete(date??'feed');
+    const feed=classifyLundaFeedError(error);
+    const paused=error instanceof LundaError && error.retryAt>Date.now();
+    if (paused) this.pauseUntil=Math.max(this.pauseUntil,error.retryAt);
+    const transient=reason==='LUNDA_READ' ? classifyLundaDayError(error).retryable || paused : feed.retryable;
+    if (!transient) {
+      reportRecheck('simulation',reason,started);
+      return false;
+    }
+    process.stderr.write(JSON.stringify({event:'SCHEDULE_RECHECK_FAILURE',monitor:'simulation',reason,
+      elapsedMs:Math.max(0,Date.now()-started),transient:true,date,
+      cause:feed.reason,waitMs:Math.max(0,this.pauseUntil-Date.now())})+'\n');
+    return true;
+  }
+
+  private recovered(date?:string) {
+    const key=date??'feed';
+    if (!this.club || this.verified.has(key)) return;
+    const today=operationalDay(Date.now());
+    for (const old of this.verified) if (old!=='feed' && old<today) this.verified.delete(old);
+    // Also emit the first proof after restart. A running PID is insufficient.
+    this.verified.add(key);
+    process.stderr.write(JSON.stringify({event:'SCHEDULE_LUNDA_OK',monitor:'simulation',date})+'\n');
+  }
 
   constructor(readonly registry:SimulationRegistry,private readonly viva:Pick<ZavidovoSchedule,'simulationDay'>,
     private readonly local:(date:string)=>Promise<ScheduleOccurrence[]>,
@@ -46,13 +75,20 @@ export class SimulationMonitor {
     if (this.stopped) return;
     this.registry.retryRemovals();
     if (this.running) return;
+    if (Date.now()<this.pauseUntil) throw new ConflictException({code:'SIMULATION_RETRY'});
     if (this.club && Date.now()>=this.nextChanges) {
       this.running=this.advance().finally(()=>{ this.running=undefined; });
       await this.running;
     }
-    if (this.stopped || this.running || Date.now()<this.next) return;
+    if (this.stopped || this.running) return;
+    if (Date.now()<this.pauseUntil) throw new ConflictException({code:'SIMULATION_UNAVAILABLE'});
+    if (Date.now()<this.next) return;
     const now=Date.now();
     const day=(offset:number)=>operationalDay(now,offset);
+    // Give an incomplete snapshot one priority turn, then resume fair rotation.
+    const retryDate=this.retryDate;
+    this.retryDate=undefined;
+    if (retryDate && retryDate>=day(0)) {await this.refresh(retryDate,false);return;}
     // Keep at least every other turn for normal coverage, even under failures.
     const retry=this.recoveryTurn && this.registry.dueRecovery(day(0));
     this.recoveryTurn=!retry;
@@ -78,6 +114,7 @@ export class SimulationMonitor {
       const page=await this.club!.changes(feed.cursor);
       if (this.stopped) return;
       this.registry.applyChanges(page);
+      this.recovered();
       this.changeFailures=0;
       this.nextChanges=page.more ? 0 : Date.now()+30000;
     } catch (error) {
@@ -85,7 +122,7 @@ export class SimulationMonitor {
       this.nextChanges=Date.now()+Math.min(300000,10000*2**Math.min(5,this.changeFailures++));
       this.registry.feedFailure(error instanceof ChangeReadError ? error.reason :
         error instanceof LundaError && error.status===429 ? 'LIMIT' : 'PROVIDER');
-      reportRecheck('simulation','LUNDA_CHANGES',started);
+      this.readFailure('LUNDA_CHANGES',started,error);
     }
   }
 
@@ -122,12 +159,12 @@ export class SimulationMonitor {
     throw Error('LUNDA_READ');
   }
 
-  async refresh(date:string) {
+  async refresh(date:string,allowPriority=true) {
     simulationDate(date);
     const now=Date.now();
     if (date<operationalDay(now) || date>=operationalDay(now,this.registry.horizon))
       throw new ConflictException({code:'SIMULATION_DATE'});
-    if (this.stopped || Date.now()<this.next) throw new ConflictException({code:'SIMULATION_RETRY'});
+    if (this.stopped || Date.now()<Math.max(this.next,this.pauseUntil)) throw new ConflictException({code:'SIMULATION_RETRY'});
     if (this.running) {
       if (this.reading===date) return this.running;
       throw new ConflictException({code:'SIMULATION_BUSY_READING'});
@@ -148,6 +185,7 @@ export class SimulationMonitor {
         if (!this.stopped) {
           if (this.club && Date.now()-started>60000) throw Error('STALE');
           if (!this.registry.ingest(date,frame,local,observed) && this.club) throw Error('STALE');
+          this.recovered(date);
           const failures=frame.snapshot.rentalFailures;
           if (failures?.panoramic) reportRecheck('simulation',`PANORAMIC_${failures.panoramic}`,started);
           if (failures?.single) reportRecheck('simulation',`SINGLE_${failures.single}`,started);
@@ -157,7 +195,9 @@ export class SimulationMonitor {
         const reason: RecheckReason = stage ?? (error instanceof VivaClosureReadError
           ? `CLOSURES_${error.failure}` : `VIVA_${scheduleFailure(error)}`);
         if (!this.stopped) {
-          reportRecheck('simulation',reason,started);
+          if (reason==='LUNDA_READ') {
+            if (this.readFailure(reason,started,error,date) && allowPriority) this.retryDate=date;
+          } else reportRecheck('simulation',reason,started);
           this.registry.unavailable(date,started);
         }
         this.next=Date.now()+Math.min(60000,5000*2**Math.min(4,this.failures++));

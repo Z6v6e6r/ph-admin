@@ -72,7 +72,7 @@ async function scenario(endpoint:string,fault:Fault,options:{persistent?:boolean
     const warnings=events.filter(e=>e.event==='SCHEDULE_RECHECK_FAILURE');
     assert.equal(warnings.length,ok || options.stop?0:1);
     if (warnings.length) assert.equal(warnings[0].reason,'LUNDA_READ');
-    return {calls,ok,events:events.filter(e=>e.event==='SCHEDULE_LUNDA_DAY')};
+    return {calls,ok,temporary:warnings[0]?.transient,events:events.filter(e=>e.event==='SCHEDULE_LUNDA_DAY')};
   } finally {if (!options.stop) await monitor.close();}
 }
 
@@ -111,6 +111,51 @@ async function run(){
   assert(!missing.ok);assert.equal(missing.calls.length,3);assert.equal(missing.events[0].reason,'HTTP_404');
   const late=await scenario('courts',server,{stale:true});
   assert(!late.ok);assert.equal(late.calls.length,1);
+  assert(!((await scenario('courts',()=>{throw Error('private');})).temporary));
+  assert(!((await scenario('courts',()=>new Response(null,{status:401}))).temporary));
+  // Pause the entire observer, including the other type of read, on Retry-After.
+  for (const source of ['changes','day']) {
+    logs=[];
+    const calls:string[]=[];
+    let failed=false;
+    const club=new LundaClub('observe','fixture',mapping,'Zavidovo',async()=>{},async(target,init)=>{
+      assert.equal(init?.method,'GET');
+      const op=new URL(String(target)).pathname.split('/').pop()!;
+      calls.push(op);now+=200;
+      if (!failed && op===(source==='day'?'bookings':'changes')) {
+        failed=true;
+        return new Response(null,{status:429,headers:{'retry-after':'90'}});
+      }
+      if (op==='courts') return reply(courts);
+      return reply({items:[],hasNext:false,nextCursor:cursor});
+    });
+    const file=join(root,String(++test));
+    prepareSimulation(file,club.observationBinding);
+    const registry=new SimulationRegistry(file,club.observationBinding);
+    const viva={simulationDay:async()=>({observations:[],snapshot:{checkedAt:new Date(++now).toISOString(),
+      slots:[],closures:[],offers:[],unverifiedCourts:[]}})} as unknown as ZavidovoSchedule;
+    const monitor=new SimulationMonitor(registry,viva,async()=>[],club);
+    try {
+      if (source==='day') await assert.rejects(monitor.refresh(date));
+      else await assert.rejects(monitor.poll());
+      const until=club.readPauseUntil;
+      assert(until>=now+90000);
+      const count=calls.length;
+      now=until-1;
+      await assert.rejects(monitor.poll());await assert.rejects(monitor.refresh(date));
+      assert.equal(calls.length,count);
+      now=until;
+      await monitor.poll();
+      const events=logs.filter(l=>l.startsWith('{')).map(l=>JSON.parse(l));
+      const warning=events.filter(e=>e.event==='SCHEDULE_RECHECK_FAILURE');
+      assert.equal(warning.length,1);assert.equal(warning[0].transient,true);
+      assert.equal(warning[0].cause,'HTTP_429');
+      assert.equal(warning[0].waitMs,90000);
+      assert.equal(warning[0].reason,source==='day'?'LUNDA_READ':'LUNDA_CHANGES');
+      assert(events.some(e=>e.event==='SCHEDULE_LUNDA_OK' && e.date===(source==='day'?date:undefined)));
+      assert(!registry.feedState()?.failed);
+    } finally {await monitor.close();}
+  }
   const stopped=await scenario('courts',server,{stop:true});
   assert.deepEqual(stopped.calls,['courts']);
 }

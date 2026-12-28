@@ -228,6 +228,99 @@ class AlertsTest(unittest.TestCase):
         self.assertEqual(len(self.messages), 1)
         self.assertIn('LUNDA_READ', self.messages[0])
 
+    def test_isolated_reads_across_checkpoints_and_between_polls(self):
+        for state, data, parsed in [
+                (a.MIRROR, dict(event='feed-error', willStop=False), ('WAIT_FEED', '')),
+                (a.MIRROR, dict(event='state', date=DAY, state='UNAVAILABLE'), ('WAIT_DAY', DAY)),
+                (a.REVIEW, dict(event='SCHEDULE_RECHECK_FAILURE', monitor='simulation',
+                                reason='LUNDA_READ', date=DAY), ('WAIT_READ', DAY)),
+                (a.REVIEW, dict(event='SCHEDULE_RECHECK_FAILURE', monitor='simulation',
+                                reason='LUNDA_CHANGES'), ('WAIT_READ', ''))]:
+            msg = ('MIRROR ' if state == a.MIRROR else '') + json.dumps(dict(data, transient=True))
+            self.assertEqual(a.parse(state, msg), parsed)
+        self.assertEqual(a.parse(a.MIRROR, 'MIRROR {"event":"feed-error","willStop":true,"transient":true}'),
+                         ('FEED', ''))
+        m = [event('WAIT_FEED', 0, ''), event('WAIT_DAY')]
+        r = [event('WAIT_READ', 1, DAY, 'b'), event('WAIT_READ', 1, '', 'b')]
+        self.assertEqual(self.step(10, samples(m, errors=r)), 'QUIET')
+        m.append(event('CURRENT', 85))
+        r.extend([event('READ_OK', 80, DAY, 'b'), event('READ_OK', 88, '', 'b')])
+        self.assertEqual(self.step(100, samples(m, errors=r)), 'QUIET')
+        m.extend([event('WAIT_FEED', 101, ''), event('COVERED', 110)])
+        self.assertEqual(self.step(130, samples(m, errors=r, observed=NOW+125)), 'QUIET')
+        self.assertFalse(self.messages)
+
+    def test_wait_for_matching_day_and_real_recovery(self):
+        r = [event('WAIT_READ', 0, DAY, 'b'), event('READ_OK', 10, '2026-12-28', 'b')]
+        m = [event('WAIT_DAY'), event('CURRENT', 20, '2026-12-28')]
+        self.assertEqual(self.step(119, samples(m, errors=r, observed=NOW+115)), 'QUIET')
+        self.assertEqual(self.step(120, samples(m, errors=r, observed=NOW+118)), 'ACCEPTED')
+        self.assertIn('LUNDA_READ', self.messages[-1])
+        self.assertIn('UNAVAILABLE', self.messages[-1])
+        r.append(event('READ_OK', 121, DAY, 'b'))
+        m.append(event('CURRENT', 125))
+        self.assertEqual(self.step(140, samples(m, errors=r, observed=NOW+138)), 'ACCEPTED')
+        self.assertIn('🟢', self.messages[-1])
+
+    def test_second_failure_promotes_and_new_read_reason_is_visible(self):
+        r = [event('WAIT_READ', 0, DAY, 'b'), event('WAIT_READ', 12, DAY, 'b')]
+        self.assertEqual(self.step(15, samples(errors=r)), 'ACCEPTED')
+        r.append(event('READ', 20, 'REGISTRY', 'b'))
+        self.assertEqual(self.step(30, samples(errors=r), 150), 'UNKNOWN')
+        self.assertIn('REGISTRY', self.messages[-1])
+        self.assertEqual(self.step(60, samples(errors=r)), 'BACKOFF')
+        self.assertEqual(self.step(180, samples([event('CURRENT', 176)], errors=r, observed=NOW+174)), 'ACCEPTED')
+        self.assertIn('REGISTRY', self.messages[-1])
+
+    def test_no_silencing_critical_or_delayed_recovery(self):
+        m = [event('WAIT_FEED', 0, ''), event('WAIT_FEED', 10, ''), event('CURRENT', 12)]
+        self.assertEqual(self.step(15, samples(m)), 'ACCEPTED')
+        self.assertIn('FEED', self.messages[-1])
+        m.extend([event('WAIT_DAY', 17), event('UNKNOWN', 19)])
+        self.assertEqual(self.step(20, samples(m, False)), 'ACCEPTED')
+        self.assertIn('UNKNOWN', self.messages[-1])
+        self.assertIn('MIRROR_DOWN', self.messages[-1])
+        self.assertNotIn('UNAVAILABLE', self.messages[-1])
+
+    def test_midnight_and_restart(self):
+        end = NOW + 11*3600
+        m = [(end-50, 'a', 'WAIT_DAY', DAY), (end-20, 'old', 'WAIT_FEED', '')]
+        r = [(end-50, 'b', 'WAIT_READ', DAY)]
+        active, recent, _ = a.assess(end+90, {'checked':end+50}, *samples(m, errors=r, observed=end+85))
+        self.assertFalse(active or recent)
+        r.insert(0, (end-200, 'b', 'WAIT_READ', DAY))
+        active, recent, _ = a.assess(end+20, {'checked':end-100}, *samples(m, errors=r, observed=end+15))
+        self.assertFalse(active)
+        self.assertEqual(recent, {'READ':'LUNDA_READ'})
+
+    def test_restart_after_escalation_is_not_read_proof(self):
+        r = [event('WAIT_READ', t, DAY, 'b') for t in (0, 10)]
+        m = [event('WAIT_FEED', t, '') for t in (0, 10)]
+        self.assertEqual(self.step(15, samples(m, errors=r)), 'ACCEPTED')
+        for t in (30, 60):
+            self.step(t, ((True, 'new', m), (True, 'new-r', r), NOW+t))
+            self.assertIn('LUNDA_READ', self.messages[-1])
+            self.assertIn('FEED', self.messages[-1])
+            self.assertNotIn('🟢', self.messages[-1])
+        m.append(event('CURRENT', 70, generation='new'))
+        r.append(event('READ_OK', 74, DAY, 'new-r'))
+        self.step(90, ((True, 'new', m), (True, 'new-r', r), NOW+85))
+        self.assertIn('🟢', self.messages[-1])
+
+    def test_rotation_during_restart_requires_fresh_read(self):
+        r = [event('WAIT_READ', t, DAY, 'b') for t in (0, 10)]
+        self.step(15, samples(errors=r))
+        self.step(30, ((True, 'a', []), (True, 'new', []), NOW+28))
+        self.assertIn('CHECK', self.messages[-1])
+        self.assertIn('LUNDA_READ', self.messages[-1])
+        self.assertNotIn('🟢', self.messages[-1])
+        r = [event('READ_OK', 40, '', 'new'), event('WAIT_READ', 45, DAY, 'new')]
+        self.step(60, ((True, 'a', []), (True, 'new', r), NOW+58))
+        self.assertIn('CHECK', self.messages[-1])
+        r.append(event('READ_OK', 65, DAY, 'new'))
+        self.step(90, ((True, 'a', []), (True, 'new', r), NOW+88))
+        self.assertIn('🟢', self.messages[-1])
+
     def test_contract(self):
         self.assertEqual(a.parse(a.MIRROR, 'MIRROR {"event":"state","date":"2026-12-27","state":"CONFLICT"}'),
                          ('CONFLICT', DAY))
