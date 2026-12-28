@@ -28,6 +28,19 @@ const mapped=(s:Interval)=>/^court-[1-6]$/.test(s.courtId);
 const slot=(s:Interval,date:string):MirrorSlot=>({date,courtId:s.courtId,startMinute:s.startMinute,durationMinutes:s.durationMinutes});
 function check(ok:unknown):asserts ok {if(!ok) throw Error('MIRROR_REVIEW');}
 function fresh(at:number) {const age=Date.now()-at;check(age>=0 && age<30000);}
+// The exception belongs only to Lunda placeholders. Viva break commands
+// retain their future-only eligibility check.
+function runningSlot(s:MirrorSlot,now:number) {
+  const midnight=Date.parse(s.date+'T00:00:00+03:00');
+  const start=midnight+s.startMinute*60000;
+  return operationalDay(now)===s.date && eligible(s,midnight) &&
+    start<=now && now<start+s.durationMinutes*60000;
+}
+function canMoveHold(previous:MirrorSlot,desired:MirrorSlot,now:number) {
+  if (eligible(desired,now)) return eligible(previous,now);
+  return runningSlot(desired,now) && (previous.date===desired.date
+    ? eligible(previous,Date.parse(previous.date+'T00:00:00+03:00')) : eligible(previous,now));
+}
 function change(link:Link):BreakChange {
   const {origin,revision,previous,slot:desired}=link;
   return {origin,revision,previous,desired,action:!desired?'REMOVE':previous?'MOVE':'BLOCK'};
@@ -266,10 +279,11 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     const start=Date.now();
     const desired=await discover(old,start);
     if (!desired || (expected && (expected.date!==desired.date || !same(expected,desired))) ||
-        !eligible(previous,Date.now()) || !eligible(desired,Date.now())) return 'REVIEW';
+        !eligible(previous,Date.now()) || !eligible(desired,Date.parse(desired.date+'T00:00:00+03:00'))) return 'REVIEW';
     const link:Link={...old,slot:desired,previous,attempt:randomUUID(),revision:old.revision+1};
     const current=await inspectMove(link,false);
     if (typeof current!=='function') return current;
+    if (!canMoveHold(previous,desired,Date.now())) return 'ACTIVE_GAP';
     const lockStart=Date.now();
     const days=[previous,desired].sort((a,b)=>a.date.localeCompare(b.date));
     let position=seq;
@@ -280,15 +294,24 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           if (row.status==='CONFIRMED' && overlaps(row,s)) return 'CONFLICT';
         }
       }
+      let expired=false;
+      const checkWindow=()=>{
+        if (!canMoveHold(previous,desired,Date.now())) {
+          expired=true;
+          throw Error('MIRROR_EXPIRED');
+        }
+      };
       const result=await club.apply(link,()=>{
         current();sameWindow(start);
+        checkWindow();
         check(!closed && position===seq && Date.now()>=lockStart && Date.now()-lockStart<7500 &&
-          eligible(previous,Date.now()) && eligible(desired,Date.now()) &&
           deps.authorize(Object.freeze({target:'LUNDA',action:'MOVE',previous:Object.freeze({...previous}),
             desired:Object.freeze({...desired})}))===true);
+        checkWindow();
         position=journal.append(position,'SENT',link);
-        check(Date.now()-lockStart<9000);
+        check(Date.now()-lockStart<9000 && canMoveHold(previous,desired,Date.now()));
       });
+      if (expired && position===seq) return 'ACTIVE_GAP';
       if (position!==seq+1) return 'REVIEW';
       if (result.state!=='SYNCED' || result.uid!==old.remote || result.placeholderProof!==old.proof) return 'UNKNOWN';
       position=journal.append(position,'ACK',link);
@@ -351,24 +374,22 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         if (detail<prior || listed<high || (!unchanged && (detail===prior || listed===high))) return 'REVIEW';
       }
       if ((!desired || elapsed(desired)) && (!previous || elapsed(previous))) continue;
-      // A new Viva booking may arrive after its start. Only its first Lunda
-      // placeholder can use the original running slot. Never adopt another hold.
+      // A late creation must never adopt an existing unlinked hold.
       const midnight=Date.parse(date+'T00:00:00+03:00');
       const inProgress=desired && midnight+desired.startMinute*60000<=Date.now();
       const createHold=source==='VIVA' && !old && !!desired;
       const allowedTarget=(s:MirrorSlot,now:number)=>eligible(s,now) ||
-        (createHold && operationalDay(now)===s.date && eligible(s,midnight) &&
-          midnight+(s.startMinute+s.durationMinutes)*60000>now);
+        (createHold && runningSlot(s,now));
       if (inProgress && !previous && (!createHold || !eligible(desired,midnight) ||
           lunda.some(s=>s.technical && same(s,desired)))) {
         if (issue==='CURRENT' || issue==='COVERED') issue='ACTIVE_GAP';
         continue;
       }
       const conflicts=(s:Interval)=>occupied.some(o=>overlaps(o,s));
-      // A Viva edit can slide across its own placeholder. Only a single,
-      // positively identified pair may overlap. Never subtract an entire court.
-      const slide=source==='VIVA' && old && previous && desired && !unchanged && overlaps(previous,desired);
-      if (slide && old && previous && desired) {
+      // Inspect the union, even for disjoint times or a change of court.
+      // Only the exact owned placeholder may occupy either interval.
+      const moveHold=source==='VIVA' && !!previous && !!desired && !unchanged;
+      if (moveHold && old && previous && desired) {
         if (old.coverage || !old.proof || !old.remote ||
             !eligible(desired,midnight) || !eligible(previous,midnight)) return 'REVIEW';
         const touches=(s:Interval)=>overlaps(s,previous) || overlaps(s,desired);
@@ -382,9 +403,9 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
             !await verify(old,false)) return 'REVIEW';
         fresh(started);
         fresh(Date.parse(snapshot.checkedAt));
-        if (!eligible(desired,Date.now()) || !eligible(previous,Date.now())) {
-          // No change to either started interval. Keep the warning until
-          // alignment or expiry of BOTH sides, and process unrelated bookings.
+        if (!canMoveHold(previous,desired,Date.now())) {
+          // Never move into an elapsed slot or from a running slot into
+          // the future. Keep the gap visible without starving other days.
           if (issue==='CURRENT' || issue==='COVERED') issue='ACTIVE_GAP';
           continue;
         }
@@ -428,6 +449,8 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       }
       const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
         revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
+      const windowClosed=()=>moveHold && previous && desired ? !canMoveHold(previous,desired,Date.now()) :
+        createHold && desired && elapsed(desired);
       let position=seq,readbackOnly=false,expiredBeforeSend=false;
       const lockStart=Date.now();
       const blocked=await store.withDayLocks<State|undefined>(['Zavidovo:'+date],async()=>{
@@ -442,20 +465,20 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           if (checkedCancel) sameWindow(checkedCancel.start);
           const now=Date.now();
           const checkExpiry=()=>{
-            if (createHold && desired && elapsed(desired)) {
+            if (windowClosed()) {
               expiredBeforeSend=true;
               throw Error('MIRROR_EXPIRED');
             }
           };
           checkExpiry();
           check(!closed && position===seq && now>=lockStart && now-lockStart<7500 &&
-            (!previous || eligible(previous,now)) && (!desired || allowedTarget(desired,now)));
+            (moveHold || ((!previous || eligible(previous,now)) && (!desired || allowedTarget(desired,now)))));
           check(deps.authorize(Object.freeze({target:source==='VIVA'?'LUNDA':'VIVA',action:change(link).action,
             previous:previous && Object.freeze({...previous}),desired:desired && Object.freeze({...desired})}))===true);
           checkExpiry();
           position=journal.append(position,'SENT',link);
           // After SENT even an overrun during SQLite commit needs review.
-          check(Date.now()-lockStart<9000 && !(createHold && desired && elapsed(desired)));
+          check(Date.now()-lockStart<9000 && !windowClosed());
         };
         if (source==='LUNDA') {
           const list=await readBreaks(date);
@@ -490,7 +513,11 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         return undefined;
       });
       if (blocked) return blocked;
-      if (expiredBeforeSend) continue;
+      if (expiredBeforeSend) {
+        if (previous && (!elapsed(previous) || (desired && !elapsed(desired))) &&
+            (issue==='CURRENT' || issue==='COVERED')) issue='ACTIVE_GAP';
+        continue;
+      }
       if (source==='VIVA' && previous && !desired) return settleRemoval(position,link,!readbackOnly);
       if (!await verify(link)) return 'UNKNOWN';
       journal.append(position,'SYNCED',link);
