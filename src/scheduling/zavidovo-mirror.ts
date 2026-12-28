@@ -146,8 +146,17 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     // A replacement may have no link under its own key. If the destination
     // date is polled first, it must not be treated as a fresh booking.
     for (const {key,slot:current} of sources) {
-      if (links.some(l=>l.coverage?.key===key && (l.coverage.slot.date!==date ||
-          (current && !same(current,l.coverage.slot))))) return;
+      for (const {coverage} of links) {
+        if (coverage?.key!==key) continue;
+        const pinned=coverage.slot;
+        if (pinned.date!==date) return;
+        if (!current || same(current,pinned)) continue;
+        // A consolidated booking may shrink back to its first hour. Once
+        // both have ended, retain the original pins without blocking the day.
+        if (current.courtId!==pinned.courtId || current.startMinute!==pinned.startMinute ||
+            current.durationMinutes!==60 || pinned.durationMinutes!==120 ||
+            !elapsed(pinned) || !elapsed(current)) return;
+      }
     }
     const originals=links.filter(l=>l.source==='VIVA' && l.slot?.date===date);
     const covered=new Set<string>();

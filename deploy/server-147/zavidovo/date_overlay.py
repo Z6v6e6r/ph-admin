@@ -6,7 +6,7 @@ from pathlib import Path
 from coverage_overlay import RUNTIME, SCRIPT, UNIT, digest
 
 OLD = '/opt/phab-zavidovo-mirror-minutes-1228'
-NEW = '/opt/phab-zavidovo-mirror-dates-1228'
+NEW = '/opt/phab-zavidovo-mirror-expiry-1228'
 ENTRY = 'mirror.cjs'
 MODULE = 'zavidovo-mirror.js'
 PINS = {
