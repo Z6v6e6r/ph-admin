@@ -86,9 +86,10 @@ function identifier(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 }
 
-function slot(raw: any): Slot {
+function slot(raw: any, exactMinute=false): Slot {
   ensure(identifier(raw?.courtUid) && typeof raw.begin === 'string' &&
-    /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):(?:00|30)(?::00(?:\.0+)?)?$/.test(raw.begin) &&
+    /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d(?::00(?:\.0+)?)?$/.test(raw.begin) &&
+    (exactMinute || ['00','30'].includes(raw.begin.slice(14,16))) &&
     Number.isInteger(raw.duration) && raw.duration > 0 && raw.duration <= 1440 && raw.duration % 30 === 0);
   const begin = raw.begin.slice(0, 16) + ':00';
   const instant = Date.parse(begin + 'Z');
@@ -96,7 +97,7 @@ function slot(raw: any): Slot {
   return { courtUid: raw.courtUid, begin, duration: raw.duration };
 }
 
-function reservation(raw: any): Reservation {
+function reservation(raw: any, exactMinute=false): Reservation {
   ensure(identifier(raw?.uid) && ['NOT_PAID','PAID','DEPOSIT','OVERPAYMENT','CANCELLED'].includes(raw.status));
   const cancelled = raw.status === 'CANCELLED';
   ensure(cancelled || (Array.isArray(raw.slots) && raw.slots.length));
@@ -112,7 +113,7 @@ function reservation(raw: any): Reservation {
     technical: raw.placeholder === true && raw.customer === null && raw.forSplitGame === false &&
       (cancelled || (raw.status === 'NOT_PAID' && raw.cancellation === null)) && raw.payedSum === 0 &&
       [raw.payments, raw.extraServices].every(x => Array.isArray(x) && !x.length),
-    cancelled, slots: cancelled ? [] : raw.slots.map(slot)
+    cancelled, slots: cancelled ? [] : raw.slots.map((s:unknown)=>slot(s,exactMinute))
   };
 }
 
@@ -347,7 +348,8 @@ export class LundaClub {
   // Zavidovo can attach its own customer to an empty placeholder. Only an
   // acknowledged create may establish the proof. A lookup alone cannot adopt it.
   private decode(raw: any): Reservation {
-    const item = reservation(raw);
+    // A technical block may follow a Viva booking starting between grid ticks.
+    const item = reservation(raw,this.station==='Zavidovo');
     const customer = raw.customer;
     if (this.station === 'Zavidovo' && item.placeholder === true && identifier(item.externalId) &&
         item.status === 'NOT_PAID' && item.slots.length === 1 && raw.totalPrice === 0 &&
@@ -410,7 +412,7 @@ export class LundaClub {
     if (raw.slots!==undefined) {
       if (!Array.isArray(raw.slots) || raw.slots.length>1) return false;
       if (raw.slots.length) {
-        try { if (!isDeepStrictEqual(slot(raw.slots[0]),previous)) return false; }
+        try { if (!isDeepStrictEqual(slot(raw.slots[0],this.pinnedMirror),previous)) return false; }
         catch {return false;}
       }
     }
@@ -644,7 +646,7 @@ export class LundaClub {
     ensure(courtUid);
     const minute = item.startMinute;
     const time = [Math.floor(minute / 60), minute % 60].map(n => String(n).padStart(2, '0')).join(':');
-    return slot({ courtUid, begin: item.date + 'T' + time + ':00', duration: item.durationMinutes });
+    return slot({ courtUid, begin: item.date + 'T' + time + ':00', duration: item.durationMinutes },this.pinnedMirror);
   }
 
   async day(date: string, local: ScheduleOccurrence[], start: number, end: number,
