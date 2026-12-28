@@ -30,6 +30,61 @@ export async function checkScanRecovery() {
   const watchdog = setTimeout(() => assert.fail('scan recovery fixture stalled'), 15_000);
   mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   try {
+    // A prior success locates a right, never substitutes for the current owner's check.
+    for (const change of ['same', 'removed', 'reissued', 'foreign', 'expired', 'error', 'monitor', 'promo', 'stalled']) {
+      let discoveries = 0, checks = 0, activations = 0;
+      const lateCheck = deferred<{ paidAt: number; until: number }>();
+      const current = { ...candidate, paidAt: Date.now() - 600000, until: Date.now() + 50000 };
+      const group = [{ ...row }];
+      const service = new ResidencyPublicPaymentWorker({
+        scanResidencyTransactions: async () => group.map(r => ({ ...r })),
+        readResidencyPaymentCandidate: async () => {
+          discoveries++;
+          if (discoveries > 1 && change === 'removed') {
+            return { ...current, eligible: false, clientSubscriptionId: null };
+          }
+          return { ...current, standardCard: change !== 'promo',
+            clientSubscriptionId: discoveries > 1 && change === 'reissued' ? 'replacement' : candidate.clientSubscriptionId };
+        }
+      } as never, {
+        reconcilePublicPayment: async (binding: any) => {
+          activations++;
+          if (change === 'reissued' && discoveries > 1) assert.equal(binding.clientSubscriptionId, 'replacement');
+          return { active: true, activated: false };
+        },
+        recheckPublicPayment: async (binding: any) => {
+          checks++;
+          assert.equal(binding.providerClientId, row.clientId);
+          assert.equal(binding.providerTransactionId, row.transactionId);
+          assert.equal(binding.clientSubscriptionId, candidate.clientSubscriptionId);
+          if (change === 'error') throw Error('unavailable');
+          if (change === 'stalled') return lateCheck.promise;
+          return change === 'same' ? { paidAt: current.paidAt, until: current.until } : null;
+        }
+      } as never);
+      assert.equal((await service.runCycle(settings)).state, 'CLEAR');
+      if (change === 'foreign') group[0].clientId = 'other-owner';
+      if (change === 'expired') await tick(50001);
+      const next = service.runCycle({ ...settings, activate: change !== 'monitor' });
+      if (change === 'stalled') {
+        await tick(0);
+        await tick(30001);
+        assert.equal((await next).state, 'INCOMPLETE_SCAN');
+        lateCheck.resolve(current);
+        await tick(0);
+        assert.deepEqual([discoveries, checks, activations], [1, 1, 1]);
+        continue;
+      }
+      const result = await next;
+      assert.equal(result.confirmedPayments, 1);
+      assert.equal(result.activeRights, change === 'removed' ? 0 : 1);
+      assert.equal(result.noIssuedInstance, change === 'removed' ? 1 : 0);
+      assert.equal(result.state, change === 'error' ? 'INCOMPLETE' : change === 'removed' ? 'ALERT' : 'CLEAR');
+      assert.equal(checks, ['same', 'removed', 'reissued', 'error'].includes(change) ? 1 : 0);
+      assert.equal(discoveries, change === 'same' ? 1 : 2);
+      assert.equal(activations, ['same', 'removed'].includes(change) ? 1 : 2);
+    }
+
     // A GET that ignores cancellation must not be able to submit a late purchase.
     const late = deferred<typeof candidate>();
     let attempts = 0, writes = 0;
@@ -165,12 +220,18 @@ export async function checkScanRecovery() {
       assert.deepEqual(reads, [row.transactionId, 'new', 'second']);
     }
 
-    // Lose the refresh of a partial scan. A clean discovery must revisit the first item.
+    // A single missed refresh suspends all work until a new full list arrives.
+    // The failed transport may still complete, but its result must never change the cursor.
     let lists = 0;
     const reads: string[] = [];
     const refresh = deferred<typeof row[]>();
     const scanner = new ResidencyPublicPaymentWorker({
-      scanResidencyTransactions: async () => ++lists === 2 ? refresh.promise : [row, { ...row, transactionId: 'second' }],
+      scanResidencyTransactions: async () => {
+        if (++lists === 2) return refresh.promise;
+        const batch = [row, { ...row, transactionId: 'second' }];
+        if (lists === 3) batch.push({ ...row, transactionId: 'late-purchase' });
+        return batch;
+      },
       readResidencyPaymentCandidate: async (item: typeof row) => {
         reads.push(item.transactionId);
         return reads.length === 1 ? candidate : null;
@@ -186,11 +247,57 @@ export async function checkScanRecovery() {
     await tick(0);
     assert.equal(lists, 2);
     await tick(80_001);
-    assert.equal((await stalled).stage, 'refresh');
+    const paused = await stalled;
+    assert.equal(paused.stage, 'refresh');
+    assert.equal(paused.state, 'IN_PROGRESS');
+    assert.equal(paused.remainingPayments, 1);
+    assert.equal(paused.confirmedPayments, 1);
+    assert.equal(paused.unverified, 1);
+    assert.equal(paused.sliceFailed, true);
+    assert.deepEqual(reads, [row.transactionId]);
     assert.equal((await scanner.runCycle(settings)).state, 'CLEAR');
     refresh.resolve([]);
     await tick(0);
-    assert.deepEqual(reads, [row.transactionId, row.transactionId, 'second']);
+    assert.deepEqual(reads, [row.transactionId, 'late-purchase', 'second']);
+
+    // The retry allowance is per traversal. Two consecutive deadlines force discovery.
+    const orphan = deferred<typeof row[]>();
+    const later = deferred<typeof row[]>();
+    let retryLookups = 0;
+    const visited: string[] = [];
+    const repeated = new ResidencyPublicPaymentWorker({
+      scanResidencyTransactions: async () => {
+        retryLookups++;
+        if (retryLookups === 2) return orphan.promise;
+        if (retryLookups === 3) return later.promise;
+        return [row, { ...row, transactionId: 'other' }];
+      },
+      readResidencyPaymentCandidate: async (item: typeof row) => {
+        visited.push(item.transactionId);
+        return candidate;
+      },
+    } as never, {
+      reconcilePublicPayment: async () => {
+        if (visited.length === 1) mock.timers.setTime(Date.now() + 90_001);
+        return { active: true, activated: false };
+      },
+    } as never);
+    assert.equal((await repeated.runCycle(settings)).state, 'IN_PROGRESS');
+    for (const expected of ['IN_PROGRESS', 'INCOMPLETE_SCAN']) {
+      const cycle = repeated.runCycle(settings);
+      await tick(0);
+      await tick(80_001);
+      assert.equal((await cycle).state, expected);
+      assert.deepEqual(visited, [row.transactionId]);
+    }
+    orphan.resolve([]);
+    later.resolve([]);
+    await tick(0);
+    const recovered = await repeated.runCycle(settings);
+    assert.equal(recovered.state, 'ALERT');
+    assert.equal(recovered.competingClients, 1);
+    assert.equal(recovered.unverified, 0);
+    assert.deepEqual(visited, [row.transactionId, row.transactionId, 'other']);
 
     // Stall a write for half an hour. Only its settlement may release the slot.
     const pending = deferred<{ active: boolean; activated: boolean }>();
