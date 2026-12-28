@@ -11,7 +11,7 @@ import { ResidencyBookingContextResult, SubscriptionRuntimeContextService, Subsc
 import { ResidencyActivationReadbackDto, ResidencyWorkerActivationDto, SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import { ResidencyBindingSnapshot, ResidencyObservationRepository } from './residency-observation.repository';
 import { hasConfirmedResidencyCard, confirmedFreeResidency, hasResidencyDepositFunding, normalizeResidencyProviderFacts, residencyDigest, residencyFailure, residencyInstanceId, withinResidencyDeadline,
-  PAID_RESIDENCY_ORDER_AMOUNT_MINOR, ResidencyProviderFacts, StoredResidencyObservation, validateResidencyPublicPayment } from './residency-provider-observation';
+  PAID_RESIDENCY_ORDER_AMOUNT_MINOR, ResidencyPaymentReference, ResidencyProviderFacts, StoredResidencyObservation, validateResidencyPublicPayment } from './residency-provider-observation';
 import { resolveSubscriptionSalePeriod } from './subscription-sale-period-resolver';
 import { subscriptionProjectionFenceBinding, subscriptionProjectionFenceBindingDigest,
   subscriptionProjectionFenceId } from './subscription-projection-fence';
@@ -329,9 +329,58 @@ export class ResidencyProviderSyncService {
   }
 
 
-  private async publicPaymentScope(dto: ResidencyWorkerActivationDto) {
+  private validPaymentIds(dto: ResidencyWorkerActivationDto) {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-    if (![dto.clientSubscriptionId, dto.providerTransactionId, dto.providerClientId].every(value => uuid.test(value))) {
+    return [dto.clientSubscriptionId, dto.providerTransactionId, dto.providerClientId].every(value => uuid.test(value));
+  }
+
+  // This is coverage for the activation sweep only, never booking, admission or issuance authority.
+  async settledPublicPayments(references: ResidencyPaymentReference[], deadline: number) {
+    const settled = new Map<string, string>();
+    if (!references.length) return settled;
+    this.readConfig();
+    const { tenantId } = this.identity.residencyBackgroundIdentity(references[0].clientId);
+    const byId = new Map(references.map(r => [r.transactionId, r]));
+    const rows = await this.repository.publicPaymentObservations(tenantId, [...byId.keys()], deadline);
+    if (!rows.length) return settled;
+    const snapshot = await this.repository.binding(tenantId, deadline);
+    const seen = new Set<string>();
+    const promos: { clientId: string; transactionId: string; amount: number }[] = [];
+    for (const saved of rows) {
+      const { facts, clientSubscriptionId } = saved;
+      const id = facts?.transactionId;
+      if (seen.has(id)) residencyFailure('OBSERVATION_NOT_UNIQUE');
+      seen.add(id);
+      const ref = byId.get(id);
+      if (!ref?.listed || !this.validPaymentIds({ providerTransactionId: id, providerClientId: ref.clientId,
+        clientSubscriptionId })) continue;
+      const actor = this.identity.residencyBackgroundIdentity(ref.clientId);
+      const { listed } = ref;
+      if (actor.tenantId !== tenantId || !this.matchesStoredRight(saved, actor, clientSubscriptionId, id)
+        || facts.paymentStatus !== 'PAID' || !['NEW', 'ACTIVE'].includes(facts.providerStatus)
+        || facts.windowOrigin !== 'VIVA_PAID_TRANSACTION_PAYMENT_DATE'
+        || facts.purchaseAmountMinor !== listed.amountMinor || facts.acquisitionInstantNs !== listed.exactNs
+        || facts.purchasedAt !== new Date(listed.paidAt).toISOString() || facts.paymentDate !== facts.purchasedAt
+        || facts.activeFrom !== facts.purchasedAt || facts.activeTo !== new Date(listed.until).toISOString()
+        || listed.until <= Date.now() || !this.hasValidStoredEvidence(saved, actor)) continue;
+      const { binding } = this.bindPurchase(snapshot, facts);
+      if (!isDeepStrictEqual(saved.binding, binding) || saved.evidence.mappingRevision > snapshot.mapping.revision) continue;
+      if (listed.amountMinor < PAID_RESIDENCY_ORDER_AMOUNT_MINOR) {
+        promos.push({ clientId: ref.clientId, transactionId: id, amount: listed.amountMinor });
+      }
+      settled.set(id, residencyDigest(saved));
+    }
+    if (promos.length) {
+      const confirmed = await this.viva.verifiedResidencyPromos(promos, deadline);
+      for (const promo of promos) if (!confirmed.has(promo.transactionId)) settled.delete(promo.transactionId);
+    }
+    const projected = await this.identity.residencyWorkerProjections(tenantId, rows.map(r => r.clientSubscriptionId), deadline);
+    for (const row of rows) if (projected.has(row.clientSubscriptionId)) settled.delete(row.facts.transactionId);
+    return settled;
+  }
+
+  private async publicPaymentScope(dto: ResidencyWorkerActivationDto) {
+    if (!this.validPaymentIds(dto)) {
       residencyFailure('ACTIVATION_ID_INVALID');
     }
     const actor = this.identity.residencyBackgroundIdentity(dto.providerClientId);
@@ -430,6 +479,19 @@ export class ResidencyProviderSyncService {
     return this.toActivationProof(result, clientSubscriptionId, providerTransactionId);
   }
 
+  private matchesStoredRight(saved: StoredResidencyObservation, actor: SubscriptionRuntimeIdentity,
+    clientSubscriptionId: string, transactionId?: string) {
+    if (saved.schemaVersion !== 1 || saved.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
+      || saved.tenantId !== actor.tenantId || saved.providerClientId !== actor.providerClientId
+      || saved.clientSubscriptionId !== clientSubscriptionId || saved.clientRefHash !== actor.clientRefHash
+      || saved.subscriptionInstanceId !== residencyInstanceId(actor.tenantId, clientSubscriptionId)
+      || !saved.facts || saved.facts.providerClientId !== actor.providerClientId
+      || saved.facts.clientSubscriptionId !== clientSubscriptionId || saved.facts.providerProductId !== RESIDENCY_PRODUCT_ID
+      || saved.facts.eligible !== true || saved.facts.denialReason !== null
+      || (transactionId !== undefined && saved.facts.transactionId !== transactionId)) return false;
+    return true;
+  }
+
   private async readBoundObservation(
     actor: SubscriptionRuntimeIdentity, clientSubscriptionId: string, projectionExists: () => Promise<boolean>,
     proof: { pilotAllowed: () => Promise<boolean>; providerTransactionId?: never }
@@ -441,14 +503,7 @@ export class ResidencyProviderSyncService {
     const deadline = verified?.deadline ?? Date.now() + 6000;
     const readStored = () => this.repository.read(actor.tenantId, clientSubscriptionId, deadline);
     const saved = await withinResidencyDeadline(readStored, deadline);
-    if (!saved || saved.schemaVersion !== 1 || saved.sourceKind !== 'VIVA_OWNED_SUBSCRIPTION_READ'
-      || saved.tenantId !== actor.tenantId || saved.providerClientId !== actor.providerClientId
-      || saved.clientSubscriptionId !== clientSubscriptionId || saved.clientRefHash !== actor.clientRefHash
-      || saved.subscriptionInstanceId !== observationId
-      || !saved.facts || saved.facts.providerClientId !== actor.providerClientId
-      || saved.facts.clientSubscriptionId !== clientSubscriptionId || saved.facts.providerProductId !== RESIDENCY_PRODUCT_ID
-      || saved.facts.eligible !== true || saved.facts.denialReason !== null
-      || (proof.providerTransactionId !== undefined && saved.facts.transactionId !== proof.providerTransactionId)) return null;
+    if (!saved || !this.matchesStoredRight(saved, actor, clientSubscriptionId, proof.providerTransactionId)) return null;
 
     const partial = saved.facts.purchaseAmountMinor > 0 && saved.facts.purchaseAmountMinor < PAID_RESIDENCY_ORDER_AMOUNT_MINOR;
     if (proof.providerTransactionId !== undefined && !partial

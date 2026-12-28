@@ -4,7 +4,7 @@ import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-pub
 import * as assert from 'node:assert/strict';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
-import { actor, providerFixture } from './residency-provider-sync.test';
+import { actor, newTournamentPurchase, providerFixture } from './residency-provider-sync.test';
 
 async function advance(ms: number) {
   mock.timers.tick(ms);
@@ -194,6 +194,66 @@ async function main() {
         }
         cases++;
       } finally { mock.timers.reset(); }
+    }
+    // A cold sweep over 459 receipts must only open the new and disputed purchases.
+    {
+      const studios = Array.from({ length: 28 }, (_, i) => ({ id: 'studio:' + i }));
+      const base = newTournamentPurchase().transaction;
+      const instant = new Date(Date.now() - 600000).toISOString();
+      const cohort = Array.from({ length: 459 }, (_, i) => ({ ...base, id: 'tx:' + i, possibleDoublePayment: false, transactionRefunds: [],
+        createDate: instant, paymentDate: instant, client: { id: 'owner:' + i } }));
+      globalThis.fetch = (async (url: string, init: RequestInit) => {
+        assert.equal(init.method, 'GET');
+        const id = new URL(url).searchParams.get('studioId');
+        const index = studios.findIndex(s => s.id === id);
+        const body = id ? cohort.filter((_, n) => n % studios.length === index) : studios;
+        const response = new Response(JSON.stringify(page(body)));
+        Object.defineProperty(response, 'url', { value: url });
+        return response;
+      }) as any;
+      const settings = { studios: studios.length, studioId: studios[0].id, graceMinutes: 5, activate: true };
+      const opened: string[] = [];
+      const disputes = new Set(['tx:457']);
+      let reopen = false, batch = 0, queueError = false;
+      const worker = new ResidencyPublicPaymentWorker({
+        scanResidencyTransactions: service.scanResidencyTransactions.bind(service),
+        readResidencyPaymentCandidate: async ({ transactionId }: { transactionId: string }) => {
+          opened.push(transactionId);
+          return { eligible: true, clientSubscriptionId: 'sub:' + transactionId,
+            paidAt: Date.parse(instant), until: Date.now() + 86400000 };
+        }
+      } as never, {
+        settledPublicPayments: async (refs: { transactionId: string }[]) => {
+          // A dispute arrives during the final local read, after the last detail was checked.
+          if (reopen && ++batch === 2) disputes.add('tx:3');
+          return new Map(refs.filter(r => r.transactionId !== 'tx:458').map(r => [r.transactionId, 'stable']));
+        },
+        reconcilePublicPayment: async () => ({ active: true, activated: false })
+      } as never, { residencyDisputes: async () => {
+        if (queueError) throw Error('unavailable');
+        return new Set(disputes);
+      } } as never);
+      const first = await worker.runCycle(settings);
+      assert.deepEqual(opened.sort(), ['tx:457', 'tx:458']);
+      assert.deepEqual([first.state, first.confirmedPayments, first.activeRights, first.settledPayments,
+        first.activated, first.unverified], ['CLEAR', 459, 459, 457, 0, 0]);
+      cohort[0].transactionRefunds = [{ status: 'PENDING' }];
+      cohort[1].possibleDoublePayment = true;
+      cohort[2].cardPaymentInfo = { status: 'NEW' };
+      opened.length = 0;
+      reopen = true;
+      assert.equal((await worker.runCycle(settings)).state, 'INCOMPLETE_SCAN');
+      assert.deepEqual(opened.sort(), ['tx:0', 'tx:1', 'tx:2', 'tx:457', 'tx:458']);
+      opened.length = 0;
+      assert.equal((await worker.runCycle(settings)).settledPayments, 453);
+      assert.ok(opened.includes('tx:3'));
+      opened.length = 0;
+      queueError = true;
+      assert.equal((await worker.runCycle(settings)).state, 'INCOMPLETE_SCAN');
+      assert.equal(opened.length, 0);
+      assert.equal((await worker.runCycle({ ...settings, activate: false })).settledPayments, 0);
+      assert.equal(opened.length, 459);
+      cases++;
     }
     // Both streams drain after a failure, without starting more studios.
     for (const reject of [true, false]) {

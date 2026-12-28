@@ -136,6 +136,16 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     return this.db().collection<Check>('lk_checkout_review_v1');
   }
 
+  // A watch or unsettled receipt vetoes reuse, including a reopened paid-review.
+  async residencyDisputes(ids: string[], deadline: number) {
+    const rows = await this.queue().find({ _id: { $in: ids },
+      $or: [{ offer: { $ne: 'residency' } }, { open: { $ne: false } }, { state: { $ne: 'paid' } },
+        { residencyWatch: { $exists: true } }] }, {
+      ...readOptions, readPreference: 'primary', projection: { _id: 1 }, timeoutMS: Math.max(1, deadline - Date.now())
+    }).toArray();
+    return new Set(rows.map(row => row._id));
+  }
+
   private async profile(authorization: string) {
     const url = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/profile';
     const response = await fetch(url, {

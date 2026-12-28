@@ -1,3 +1,5 @@
+import { CheckoutRecovery } from './checkout-recovery';
+import { isDeepStrictEqual } from 'node:util';
 import { residencyDigest } from './residency-provider-observation';
 import { freeResidencyScope } from './residency-admission-control';
 import { Injectable, Logger, ServiceUnavailableException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
@@ -14,7 +16,7 @@ type ScanStage = 'discovery' | 'refresh' | 'scope' | 'candidate' | 'binding' | '
 type ScanSettings = { studios: number; studioId: string; graceMinutes: number; activate: boolean };
 class ScanInterrupted extends Error {}
 
-const emptyMetrics = () => ({ state: 'CLEAR', confirmedPayments: 0, activeRights: 0, activated: 0,
+const emptyMetrics = () => ({ state: 'CLEAR', confirmedPayments: 0, settledPayments: 0, activeRights: 0, activated: 0,
   freeEnabled: false, freeCandidates: 0, freeVerified: 0, freeBound: 0, freeExcluded: 0, freeUnverified: 0,
   paidWithoutRights: 0, withinGrace: 0, noIssuedInstance: 0, unverified: 0, competingClients: 0, remainingPayments: 0 });
 
@@ -54,7 +56,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   private previousTransactions = new Set<string>();
   private previousBindings = new Map<string, BindingHint>();
 
-  constructor(private readonly viva: VivaAdminService, private readonly owner: ResidencyProviderSyncService) {}
+  constructor(private readonly viva: VivaAdminService, private readonly owner: ResidencyProviderSyncService,
+    private readonly checkout?: CheckoutRecovery) {}
 
   private reportFailure(stage: ScanStage, error: unknown) {
     // Whitelist internal categories only. Provider exceptions can contain personal data.
@@ -179,6 +182,28 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     }
   }
 
+  private async settled(references: PaymentScan['references'], deadline: number) {
+    const listed = references.filter(r => r.listed && r.listed.until > Date.now());
+    const checkout = this.checkout;
+    if (!listed.length || !checkout) return new Map<string, string>();
+    const until = Math.min(deadline, Date.now() + 6000);
+    try {
+      return await this.readOnly('binding', until, async () => {
+        const receipts = await this.owner.settledPublicPayments(listed, until);
+        this.requireTime(until);
+        // Read the dispute veto last. A reopened review during the local checks must win.
+        if (receipts.size) {
+          const disputes = await checkout.residencyDisputes([...receipts.keys()], until);
+          for (const id of disputes) receipts.delete(id);
+        }
+        return receipts;
+      });
+    } catch (error) {
+      this.reportFailure('binding', error);
+      throw new ScanInterrupted();
+    }
+  }
+
   private async scanSlice(settings: ScanSettings, started: number): Promise<ScanResult> {
     const deadline = started + SCAN_BUDGET_MS;
     let scan = this.pendingScan;
@@ -187,8 +212,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       const metrics = emptyMetrics();
       try {
         const references = await this.readOnly('discovery', deadline, signal =>
-          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, deadline, signal));
-        // Prioritize new payments. A known binding still requires fresh provider and ownership checks.
+          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, deadline, signal, settings.activate));
+        // Prioritize new payments. The local batch below moves already settled payments behind all unresolved ones.
         if (settings.activate) {
           references.sort((a, b) => Number(this.previousTransactions.has(a.transactionId))
             - Number(this.previousTransactions.has(b.transactionId)));
@@ -206,9 +231,9 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       const refreshDeadline = started + REFRESH_BUDGET_MS;
       try {
         const fresh = await this.readOnly('refresh', refreshDeadline, signal =>
-          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, refreshDeadline, signal));
-        const known = new Map(pending.references.map(r => [r.transactionId, r.clientId]));
-        if (fresh.some(r => known.has(r.transactionId) && known.get(r.transactionId) !== r.clientId)) {
+          this.viva.scanResidencyTransactions(settings.studios, settings.studioId, refreshDeadline, signal, true));
+        const known = new Map(pending.references.map(r => [r.transactionId, r]));
+        if (fresh.some(r => known.has(r.transactionId) && !isDeepStrictEqual(known.get(r.transactionId), r))) {
           this.pendingScan = undefined;
           return { ...emptyMetrics(), state: 'INCOMPLETE_SCAN', unverified: 1, sliceFailed: true };
         }
@@ -264,14 +289,22 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       own.push({ paidAt: payment.paidAt, until: payment.until });
       windows.set(clientId, own);
     };
-    while (scan.next < references.length) {
+    // Keep settled receipts at the tail until every outstanding detail has been processed.
+    // On a slice refresh reclassify the tail from scratch, including any newly opened disputes.
+    const settled = settings.activate ? await this.settled(references.slice(scan.next), deadline) : new Map<string, string>();
+    const deferred = references.slice(scan.next).filter(r => settled.has(r.transactionId));
+    if (deferred.length) {
+      const urgent = references.slice(scan.next).filter(r => !settled.has(r.transactionId));
+      scan.references = references.slice(0, scan.next).concat(urgent, deferred);
+    }
+    while (scan.next < references.length - deferred.length) {
       if (this.stopped || Date.now() + 32_000 > deadline
         || (settings.activate && Date.now() >= started + ACTIVE_SLICE_MS)) {
         return { ...metrics, state: 'IN_PROGRESS', remainingPayments: references.length - scan.next,
           unverified: metrics.unverified,
           sliceFailed: metrics.unverified > previousErrors };
       }
-      const reference = references[scan.next++];
+      const reference = scan.references[scan.next++];
       let stage: 'candidate' | 'binding' | 'expired' = 'candidate';
       try {
         const readUntil = Math.min(deadline, Date.now() + 30_000);
@@ -387,6 +420,19 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     if (settings.activate && residencyDigest(await readScope()) !== scopeDigest) {
       this.pendingScan = undefined;
       return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: metrics.unverified + 1, sliceFailed: true };
+    }
+    // A changed right, new dispute or expiry during processing invalidates this snapshot.
+    if (deferred.length && !isDeepStrictEqual(settled, await this.settled(deferred, deadline))) {
+      this.pendingScan = undefined;
+      return { ...metrics, state: 'INCOMPLETE_SCAN', stage: 'binding', unverified: metrics.unverified + 1, sliceFailed: true };
+    }
+    for (const reference of deferred) {
+      if (!reference.listed || reference.listed.until <= Date.now()) throw new ScanInterrupted();
+      metrics.settledPayments++;
+      metrics.confirmedPayments++;
+      metrics.activeRights++;
+      recordPayment(reference.clientId, reference.listed);
+      scan.verified.add(reference.transactionId);
     }
     metrics.competingClients = [...windows.values()].filter(own => {
       own.sort((a, b) => a.paidAt - b.paidAt);

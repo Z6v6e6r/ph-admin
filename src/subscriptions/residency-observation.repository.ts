@@ -75,6 +75,17 @@ export class ResidencyObservationRepository implements OnModuleDestroy {
     }), deadline);
   }
 
+  // One bounded, tenant-scoped batch. Keep duplicates visible to the caller.
+  async publicPaymentObservations(tenantId: string, transactionIds: string[], deadline: number) {
+    await this.connect(true, deadline);
+    const rows = await this.database().collection<StoredResidencyObservation>(RESIDENCY_OBSERVATION_COLLECTION)
+      .find({ tenantId, 'facts.transactionId': { $in: transactionIds } },
+        { readConcern: { level: 'majority' }, readPreference: 'primary', timeoutMS: residencyRemainingMS(deadline),
+          projection: { _id: 0 } }).limit(transactionIds.length + 1).toArray();
+    if (rows.length > transactionIds.length) residencyFailure('OBSERVATION_NOT_UNIQUE');
+    return rows;
+  }
+
   async uniquePayment(tenantId: string, id: string, transactionId: string, deadline: number) {
     await this.connect(true, deadline);
     const rows = await withinResidencyDeadline(() => this.database().collection<StoredResidencyObservation>(

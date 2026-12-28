@@ -239,6 +239,55 @@ export function validateResidencyPublicPayment(transaction: ProviderObject, now:
   return now < until ? { paidAt: paid.floorMs, until } : null;
 }
 
+export function hasReversal(row: ProviderObject) {
+  return (row.refundStatus != null && row.refundStatus !== 'NONE') ||
+    (row.refunded != null && row.refunded !== false) || row.refundedAt || row.refundDate ||
+    row.refundSum || row.refundedAmount || row.cancelledAt || row.canceledAt || row.cancellationDate ||
+    row.cancelled || row.canceled ||
+    [row.refunds, row.transactionRefunds].some(value => value != null && (!Array.isArray(value) || value.length)) ||
+    [row.status, row.state, row.processingStatus].some(value => /CANCEL|VOID|REVOK|REFUND/i.test(String(value ?? '')));
+}
+
+function settlementDisputed(row: ProviderObject) {
+  return hasReversal(row) || row.disputed || row.chargeback || row.frozen || row.isFrozen
+    || row.holdUntil != null || row.frozenAt != null || row.frozenUntil != null
+    || row.processingStatus != null || (row.possibleDoublePayment != null && row.possibleDoublePayment !== false)
+    || (row.promoUsageOverLimit != null && row.promoUsageOverLimit !== false);
+}
+
+// A list row can disqualify an existing right from the fast path. It can never create one.
+export function listedResidencyPayment(row: ProviderObject, now: number) {
+  try {
+    if (row.status !== 'PAID' || row.possibleDoublePayment !== false || !Array.isArray(row.transactionRefunds)
+      || (row.transactionStatus != null && row.transactionStatus !== 'PAID')
+      || (row.transactionFormat != null && row.transactionFormat !== 'SUBSCRIPTION')
+      || (row.productsCount != null && row.productsCount !== 1)
+      || !Array.isArray(row.products) || row.products.length !== 1 || settlementDisputed(row)
+      || settlementDisputed(providerObject(row.products[0]))
+      || !Array.isArray(row.paymentLegs) || row.paymentLegs.some(leg => settlementDisputed(providerObject(leg)))
+      || (row.cardPaymentInfo != null && (settlementDisputed(providerObject(row.cardPaymentInfo))
+        || (row.cardPaymentInfo.amount != null && row.cardPaymentInfo.amount !== row.toPay)))) return;
+    exactProviderId([row.id, row.uuid, row.transactionId, row.transactionUuid]);
+    // Embedded subscription changes need the ordinary owner/instance check.
+    if ([row, row.products[0]].some(r => r.subscription != null || r.clientSubscription != null
+      || r.subscriptions != null || r.clientSubscriptions != null)) return;
+    const deposit = hasResidencyDepositFunding(row);
+    const amountMinor = deposit ? PAID_RESIDENCY_ORDER_AMOUNT_MINOR : row.toPay;
+    if (!deposit && !hasConfirmedResidencyCard(row, amountMinor)) return;
+    const promo = amountMinor < PAID_RESIDENCY_ORDER_AMOUNT_MINOR ? amountMinor : undefined;
+    const window = validateResidencyPublicPayment(row, now, promo);
+    if (!window) return;
+    return { ...window, amountMinor: Number(amountMinor), exactNs: providerPaymentInstant(row.paymentDate).exactNs };
+  } catch {
+    // Sparse or ambiguous rows require ordinary detail discovery.
+    return;
+  }
+}
+
+export type ResidencyPaymentReference = {
+  transactionId: string; clientId: string; listed?: ReturnType<typeof listedResidencyPayment>;
+};
+
 export interface ResidencyProviderFacts {
   providerClientId: string;
   clientSubscriptionId: string;
