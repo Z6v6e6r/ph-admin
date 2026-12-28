@@ -9,10 +9,10 @@ const context = vm.createContext({ Set, JSON, Number, Error });vm.runInContext(c
 const tenantId=randomUUID(),tournamentId=randomUUID(),selected=randomUUID();
 const current=(revision=0,selectedUserId=null)=>({contractVersion:1,tenantId,tournamentId,current:{revision,selectedUserId}});
 const confirmed=(command,revision=1)=>({...current(revision,command.selectedUserId),status:'CONFIRMED',operation:{operationId:command.operationId,action:command.action,expectedRevision:command.expectedRevision,requestedSelectedUserId:command.selectedUserId,outcome:command.action==='ASSIGN'?'ASSIGNED':'REVOKED',reason:command.action==='ASSIGN'?'ASSIGNED':'REVOKED',resultingRevision:revision,resultingSelectedUserId:command.selectedUserId,committedAt:new Date().toISOString()}});
-function fixture(storage=new Map(),key='synthetic-actor/tournament',isCurrent=()=>true){
+function fixture(storage=new Map(),key='synthetic-actor/tournament',isCurrent=()=>true,mode='manage'){
  const calls=[];let view;let commandHandler=async()=>{throw Error('lost ACK');},statusHandler=async()=>({...current(),status:'UNKNOWN'});
  const api={read:async()=>{calls.push(['GET']);return current();},preview:async c=>{calls.push(['PREVIEW',c]);return{contractVersion:1,tournamentId,revision:0,profile:{userId:c.selectedUserId,displayName:'Synthetic'}};},command:async c=>{calls.push(['POST',c]);return commandHandler(c);},status:async id=>{calls.push(['STATUS',id]);return statusHandler(id);}};
- const model=context.createTournamentOrganizerCustody({api,isCurrent,storage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},key,uuid:randomUUID,changed:v=>view=v});
+ const model=context.createTournamentOrganizerCustody({api,mode,isCurrent,storage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},key,uuid:randomUUID,changed:v=>view=v});
  return {model,calls,storage,get view(){return view;},set commandHandler(v){commandHandler=v;},set statusHandler(v){statusHandler=v;}};
 }
 test('actual editor model retains original unknown command; reopen is GET only and edits never replace pending',async()=>{
@@ -51,7 +51,7 @@ test('same-key receipt for changed revision/profile or foreign target never clea
 
 test('loading blocks another command until preview resolves',async()=>{
  let view,resolve;const storage=new Map();const api={read:()=>Promise.resolve(current()),preview:c=>new Promise(r=>{resolve=()=>r({contractVersion:1,tournamentId,revision:0,profile:{userId:c.selectedUserId,displayName:'Synthetic'}});}),command:()=>{throw Error('must not dispatch');}};
- const model=context.createTournamentOrganizerCustody({api,isCurrent:()=>true,storage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},key:'loading',uuid:randomUUID,changed:v=>view=v});
+ const model=context.createTournamentOrganizerCustody({api,mode:'manage',isCurrent:()=>true,storage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},key:'loading',uuid:randomUUID,changed:v=>view=v});
  await model.load();const loading=model.preview(selected);assert.equal(view.busy,true);await model.assign();assert.equal(view.pending,null);resolve();await loading;assert.equal(view.busy,false);assert.equal(view.preview.command.selectedUserId,selected);
 });
 
@@ -91,7 +91,7 @@ function deferred(){let resolve;const promise=new Promise(r=>resolve=r);return{p
 function editorFixture(stage='custom'){
  const entered=deferred(),gate=deferred(),logoutGate=deferred(),calls=[],mounts=[];
  function element(){return{children:[],style:{},events:{},classList:{add(){},remove(){}},appendChild(child){this.children.push(child);return child;},setAttribute(){},addEventListener(name,fn){this.events[name]=fn;}};}
- const model={id:'A',source:'CUSTOM',name:'Synthetic',sourceTournamentId:'legacy-source'};
+ const model={id:'A',source:'CUSTOM',name:'Synthetic',sourceTournamentId:'legacy-source',organizerEditorMode:'manage'};
  const delay=async(name,value,id)=>{calls.push([name,id]);if(name===stage&&id!=='B'){entered.resolve();return gate.promise;}return value;};
  const storage=new Map();const ctx=vm.createContext({Set,JSON,Number,Error,Promise,String,Math,
   state:{},cfg:{userId:'synthetic-staff',authToken:'synthetic-session',apiBaseUrl:'synthetic-api'},
@@ -107,7 +107,7 @@ function editorFixture(stage='custom'){
  });
  vm.runInContext(code+editorCode+closeCode+openCode+logoutCode,ctx);
  const actual=ctx.createTournamentOrganizerEditor;ctx.createTournamentOrganizerEditor=options=>{const panel=actual(options);mounts.push({options,panel});return panel;};
- return{ctx,entered,gate,logoutGate,calls,mounts,model};
+ return{ctx,entered,gate,logoutGate,calls,mounts,model,storage};
 }
 for(const stage of ['custom','source','publication'])for(const close of ['close','logout'])test(`actual pending editor ${stage} load cannot revive organizer after ${close}`,async()=>{
  const f=editorFixture(stage);const opening=f.ctx.openTournamentEditor(f.model);await f.entered.promise;
@@ -120,4 +120,54 @@ test('actual newer editor B survives late A, and closed current model cannot cal
  await f.ctx.openTournamentEditor({...f.model,id:'B',sourceTournamentId:''});assert.equal(f.mounts.length,1);assert.equal(f.calls.filter(x=>x[0]==='organizer').length,1);const b=f.ctx.state.tournamentOrganizerPanel;
  f.gate.resolve(f.model);await a;assert.equal(f.ctx.state.tournamentOrganizerPanel,b);assert.equal(f.mounts.length,1);
  f.ctx.closeTournamentEditorModal();await assert.rejects(f.mounts[0].options.api.command({}));assert.equal(f.calls.filter(x=>x[0]==='organizer').length,1);
+});
+
+test('actual editor omits automatic organizer reads on linked, disabled, unavailable and old responses',async()=>{
+ for(const mode of ['hidden','unavailable',undefined,'bad',true]){
+  const f=editorFixture('none');
+  f.model.organizerEditorMode=mode;
+  await f.ctx.openTournamentEditor(f.model);
+  assert.equal(f.calls.some(x=>x[0]==='organizer'),false);
+  assert.equal(f.mounts[0].panel.root.hidden,mode!=='unavailable');
+  assert.equal(f.ctx.state.tournamentOrganizerPanel,f.mounts[0].panel);
+ }
+ const denied=editorFixture('none');
+ denied.ctx.hasPermission=()=>false;
+ await denied.ctx.openTournamentEditor(denied.model);
+ assert.equal(denied.mounts.length,0);
+ assert.equal(denied.calls.some(x=>x[0]==='organizer'),false);
+});
+
+test('hidden editor still recovers the exact pending operation and never posts a replacement',async()=>{
+ const f=editorFixture('none');
+ const key=JSON.stringify([f.ctx.cfg.apiBaseUrl,f.ctx.cfg.userId,f.model.id]);
+ const before=fixture(f.storage,key);
+ await before.model.load();await before.model.preview(selected);await before.model.assign();
+ const original=before.view.pending;
+ f.model.organizerEditorMode='hidden';
+ const actions=[];
+ f.ctx.api.organizerRequest=async(id,action,value)=>{
+  actions.push([id,action,value]);return confirmed(original);
+ };
+ await f.ctx.openTournamentEditor(f.model);
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(actions,[[f.model.id,'status',original.operationId]]);
+ assert.deepEqual(JSON.parse(f.storage.get('phab-tournament-organizer-v1')),[]);
+ assert.equal(f.mounts[0].panel.root.hidden,false);
+});
+
+test('status failure in hidden mode retains original and does not unlock any action',async()=>{
+ const a=fixture();await a.model.load();await a.model.preview(selected);await a.model.assign();
+ const id=a.view.pending.operationId;
+ const b=fixture(a.storage,undefined,undefined,'hidden');
+ b.statusHandler=async()=>{throw Object.assign(Error('offline'),{status:503});};
+ await b.model.load();await b.model.preview(selected);await b.model.assign();await b.model.revoke();
+ assert.deepEqual(b.calls,[['STATUS',id]]);assert.equal(b.view.pending.operationId,id);
+ assert.equal(JSON.parse(b.storage.get('phab-tournament-organizer-v1'))[0].command.operationId,id);
+});
+
+test('revocation-only mode reads current state but cannot start assignment',async()=>{
+ const f=fixture(undefined,undefined,undefined,'revoke');
+ await f.model.load();await f.model.preview(selected);await f.model.assign();
+ assert.deepEqual(f.calls,[['GET']]);assert.equal(f.view.preview,null);
 });

@@ -7,17 +7,46 @@ import { TournamentOrganizerLookupClient } from './tournament-organizer-lookup.c
 import { TournamentsPersistenceService } from './tournaments-persistence.service';
 import { TournamentsService } from './tournaments.service';
 
+export type OrganizerEditorMode = 'hidden' | 'unavailable' | 'manage' | 'revoke';
+
 @Injectable()
 export class TournamentOrganizerService {
   constructor(private readonly persistence: TournamentsPersistenceService, private readonly tournaments: TournamentsService,
     private readonly lookupClient: TournamentOrganizerLookupClient) {}
+  private hasNamespace(): boolean {
+    const c = this.lookupClient.config;
+    return /^[A-Za-z0-9_-]{1,200}$/.test(c.expectedOwnerTenantKey) && uuid(c.tenantId)
+      && /^[a-z0-9][a-z0-9_-]{0,62}$/.test(c.tenantKey);
+  }
+
+  // A hint for the staff editor only. Each organizer request still checks its own raw target.
+  async editorMode(id: string, user?: RequestUser): Promise<OrganizerEditorMode> {
+    if (!this.hasNamespace() || user?.authSource !== 'token') return 'hidden';
+    try {
+      const { row, state } = await this.target(id, user);
+      const fallback = state.selectedUserId ? 'revoke' : 'hidden';
+      if (!this.lookupClient.config.enabled) return fallback;
+      try {
+        assertLocalOnly(row);
+        return 'manage';
+      } catch (error) {
+        if (error instanceof ConflictException) return fallback;
+        throw error;
+      }
+    } catch (error) {
+      // An unavailable optional panel must not interrupt ordinary tournament editing.
+      if (error instanceof ForbiddenException || error instanceof NotFoundException) return 'hidden';
+      return 'unavailable';
+    }
+  }
+
   private async target(id: string, user: RequestUser | undefined) {
     if (typeof id !== 'string' || id.length > 200 || !id) throw new BadRequestException({ code: 'TOURNAMENT_ORGANIZER_INPUT_INVALID' });
     const row = await this.persistence.readOrganizerTarget(id);
     if (!row) throw new NotFoundException({ code: 'TOURNAMENT_ORGANIZER_NOT_FOUND' });
     this.tournaments.assertOrganizerTargetAccess(row, user);
     const c = this.lookupClient.config;
-    if (!/^[A-Za-z0-9_-]{1,200}$/.test(c.expectedOwnerTenantKey) || !uuid(c.tenantId) || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(c.tenantKey)) throw new ServiceUnavailableException({ code: 'TOURNAMENT_ORGANIZER_DISABLED' });
+    if (!this.hasNamespace()) throw new ServiceUnavailableException({ code: 'TOURNAMENT_ORGANIZER_DISABLED' });
     const state = organizerState(row, c.tenantId, c.tenantKey);
     if ((state.ownerTenantKey !== null && state.ownerTenantKey !== c.expectedOwnerTenantKey)
       || (Object.prototype.hasOwnProperty.call(row, 'localParticipationTenantKey') && row.localParticipationTenantKey !== c.expectedOwnerTenantKey)) {

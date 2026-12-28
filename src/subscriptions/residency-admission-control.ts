@@ -173,6 +173,42 @@ export async function freeResidencyScope(tenantId: string) {
   } catch { return null; }
 }
 
+type FreeObservation = Pick<StoredResidencyObservation, 'tenantId' | 'providerClientId' | 'facts' | 'binding'>;
+
+// A migration receipt is never an issue or replacement permit. The original approval
+// must still exist and the caller must independently verify the stored v3 observation.
+export function matchesFreeMigration(raw: string, observation: FreeObservation,
+  scope: NonNullable<Awaited<ReturnType<typeof freeResidencyScope>>>, legacy: string[]): boolean {
+  const { facts, binding } = observation;
+  if (binding.policyVersion !== 3 || facts.purchaseAmountMinor !== 0 || !facts.eligible
+    || facts.denialReason !== null || facts.paymentStatus !== 'PAID' || !['NEW', 'ACTIVE'].includes(facts.providerStatus)
+    || !(utcTimestamp(facts.activeFrom) < scope.from && scope.from <= Date.now() && Date.now() < utcTimestamp(facts.activeTo))) return false;
+  try {
+    const receipt = JSON.parse(raw);
+    if (receipt?.version !== 1 || Object.keys(receipt).length !== 5
+      || typeof receipt.policyDigest !== 'string' || !fingerprintPattern.test(receipt.policyDigest)
+      || typeof receipt.publicationId !== 'string' || !receipt.publicationId
+      || !Array.isArray(receipt.issued) || receipt.issued.length !== 7
+      || !Array.isArray(receipt.legacy) || receipt.legacy.length !== 2) return false;
+    const set = [...receipt.issued, ...receipt.legacy];
+    if (new Set(set).size !== 9 || !set.every(x => typeof x === 'string' && fingerprintPattern.test(x))) return false;
+    const current = legacyZeroBindingDigest(observation, facts, binding);
+    const original = legacyZeroBindingDigest(observation, facts, { ...binding, policyVersion: 2,
+      policyDigest: receipt.policyDigest, publicationId: receipt.publicationId });
+    return (receipt.issued.includes(current) && scope.purchases.includes(original))
+      || (receipt.legacy.includes(current) && legacy.includes(original));
+  } catch { return false; }
+}
+
+export async function migratedFreeRead(observation: FreeObservation): Promise<boolean> {
+  const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+  if (!filename || observation.binding.policyVersion !== 3) return false;
+  const scope = await freeResidencyScope(observation.tenantId);
+  if (!scope) return false;
+  const receipt = await readTrustedControl(filename + '.issued-free-v3');
+  return !!receipt?.rootOnly && matchesFreeMigration(receipt.contents, observation, scope, approvedLegacyZeroBindings());
+}
+
 export async function freeResidencyAdmitted(
   observation: Pick<StoredResidencyObservation, 'tenantId' | 'providerClientId' | 'facts' | 'binding'>,
   write: boolean
