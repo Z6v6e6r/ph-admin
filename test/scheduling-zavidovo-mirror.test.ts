@@ -321,6 +321,39 @@ async function run(){
     assert.equal(await worker.syncNext(date),'SYNCED','confirmed cancellation still works');
     assert.deepEqual(writes.slice(before+3),['LUNDA update','LUNDA update','LUNDA cancel']);
     worker.close();record=undefined;clock=saved;
+    // A future reservation on the next day moved back into today's running time.
+    destination=date;cancelled=false;desired=later;
+    prepareZavidovoMirror(settings('running-dates'));
+    const activeDates=openZavidovoMirror(settings('running-dates'),{store:crossStore,admin,
+      viva:dates,transport:wrapper,rollingDateMoves:true,authorize:()=>true});
+    assert.equal(await activeDates.syncNext(date),'SYNCED');
+    destination=next;
+    assert.equal(await activeDates.syncNext(next),'SYNCED');
+    destination=date;desired={...later,startMinute:1130};
+    clock=Date.parse(date+'T19:07:00+03:00');
+    const index=writes.length;
+    assert.equal(await activeDates.syncNext(next),'SYNCED');
+    assert.equal(await activeDates.syncNext(date),'CURRENT');
+    assert.equal(record.slots[0].begin,date+'T18:50:00');
+    assert.deepEqual(writes.slice(index),['LUNDA update']);
+    activeDates.close();record=undefined;clock=saved;
+    desired=later;
+    prepareZavidovoMirror(settings('expired-dates'));
+    const expiredDates=openZavidovoMirror(settings('expired-dates'),{store:crossStore,admin,
+      viva:dates,transport:wrapper,rollingDateMoves:true,authorize:op=>{
+        if (op.action==='MOVE' && op.desired?.date===date) clock=Date.parse(date+'T21:00:00+03:00');
+        return true;
+      }});
+    assert.equal(await expiredDates.syncNext(date),'SYNCED');
+    destination=next;
+    assert.equal(await expiredDates.syncNext(next),'SYNCED');
+    destination=date;
+    clock=Date.parse(date+'T20:59:55+03:00');
+    const sentCount=writes.length;
+    for (const day of [date,next,date]) assert.equal(await expiredDates.syncNext(day),'ACTIVE_GAP');
+    assert.equal(expiredDates.pendingDate(),undefined);
+    assert.equal(writes.length,sentCount);
+    expiredDates.close();record=undefined;clock=saved;
   }
   {
     const saved=clock,before=writes.length;
@@ -404,7 +437,6 @@ async function run(){
     exercise=second(760);
     const count=writes.length;
     clock=Date.parse(date+'T12:40:00+03:00');
-    assert.equal(await worker.syncNext(date),'ACTIVE_GAP');
     others=[foreign];
     assert.equal(await worker.syncNext(date),'CONFLICT');
     others=[];
@@ -412,15 +444,106 @@ async function run(){
     assert.equal(await worker.syncNext(date),'REVIEW');
     record.customer.name='sensitive-name';
     worker.close();worker=open('active-slide');
+    const originalUid=record.uid;
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.equal(record.uid,originalUid);
+    assert.deepEqual(record.slots,[{courtUid:courts[1],begin:date+'T12:40:00',duration:60}]);
     for (const time of ['13:35','13:41','14:29']) {
       clock=Date.parse(date+'T'+time+':00+03:00');
-      assert.equal(await worker.syncNext(date),'ACTIVE_GAP');
+      assert.equal(await worker.syncNext(date),'CURRENT');
     }
-    clock=Date.parse(date+'T14:30:00+03:00');
-    assert.equal(await worker.syncNext(date),'CURRENT');
     assert.equal(worker.pendingDate(),undefined);
-    assert.equal(writes.length,count);
+    assert.deepEqual(writes.slice(count),['LUNDA update']);
     worker.close();clock=saved;exercise=undefined;record=undefined;
+  }
+  {
+    const saved=clock;
+    const at=(time:string)=>Date.parse(date+'T'+time+':00+03:00');
+    const second=(minute:number)=>({...game(minute),courtId:'court-2'});
+    // Regression: the same Viva key moved from 20:00 to 17:30 at 18:01.
+    for (const scenario of ['disjoint','both-running','previous-ended','other-court','expired','lost','cutoff']) {
+      clock=saved;record=undefined;exercise=second(scenario==='both-running'?1055:scenario==='previous-ended'?900:1200);
+      const name='running-move-'+scenario;
+      const before:number=writes.length;
+      worker=create(name);
+      assert.equal(await worker.syncNext(date),'SYNCED');
+      const owned=record;
+      exercise=scenario==='other-court'?game(1050):second(1050);
+      clock=at(scenario==='expired'?'18:30':'18:01');
+      if (scenario==='expired') {
+        assert.equal(await worker.syncNext(date),'ACTIVE_GAP');
+        clock=at('21:00');
+        assert.equal(await worker.syncNext(date),'CURRENT');
+        assert.deepEqual(writes.slice(before),['LUNDA create']);
+      } else if (scenario==='cutoff') {
+        worker.close();
+        worker=openZavidovoMirror(settings(name),{store,admin,viva,transport,authorize:op=>{
+          assert.equal(op.target,'LUNDA');assert.equal(op.action,'MOVE');
+          clock=at('18:30');return true;
+        }});
+        clock=at('18:30')-5000;
+        assert.equal(await worker.syncNext(date),'ACTIVE_GAP');
+        assert.equal(worker.pendingDate(),undefined);
+        assert.deepEqual(writes.slice(before),['LUNDA create']);
+      } else if (scenario==='lost') {
+        fail='move-timeout';
+        assert.equal(await worker.syncNext(date),'UNKNOWN');
+        worker.close();fail='';worker=open(name);
+        assert.equal(await worker.syncNext(date,true),'UNKNOWN');
+        assert.equal(worker.pendingDate(),date);
+        assert.deepEqual(writes.slice(before),['LUNDA create','LUNDA update']);
+      } else {
+        if (scenario==='disjoint') {
+          const foreign=booking('17:45');foreign.slots[0].courtUid=courts[1];others=[foreign];
+          assert.equal(await worker.syncNext(date),'CONFLICT');
+          others=[];
+          record={...owned,uid:'swapped'};
+          assert.equal(await worker.syncNext(date),'REVIEW');
+          record=owned;authorized=false;
+          assert.equal(await worker.syncNext(date),'REVIEW');
+          assert.equal(worker.pendingDate(),undefined);
+          authorized=true;
+        }
+        assert.equal(await worker.syncNext(date),'SYNCED',scenario);
+        assert.equal(record.uid,owned.uid);
+        assert.equal(record.externalId,owned.externalId);
+        assert.deepEqual(record.slots,[{courtUid:courts[scenario==='other-court'?0:1],begin:date+'T17:30:00',duration:60}]);
+        worker.close();worker=open(name);
+        assert.equal(await worker.syncNext(date),'CURRENT');
+        assert.equal(worker.pendingDate(),undefined);
+        assert.deepEqual(writes.slice(before),['LUNDA create','LUNDA update']);
+      }
+      worker.close();
+    }
+    // The old interval starts while a move to a later slot is being authorized.
+    for (const stage of ['authorization','commit']) {
+      const file='move-start-'+stage;
+      clock=saved;record=undefined;exercise=second(1080);
+      worker=create(file);
+      assert.equal(await worker.syncNext(date),'SYNCED');
+      worker.close();
+      clock=at('18:00')-5000;exercise=second(1200);
+      const count:number=writes.length;
+      let committing=false;
+      worker=openZavidovoMirror(settings(file),{store,admin,viva,transport,authorize:()=>{
+        if (stage==='authorization') clock=at('18:00');else committing=true;
+        return true;
+      }});
+      const proto=require('node:sqlite').DatabaseSync.prototype;
+      const exec=proto.exec;
+      if (stage==='commit') proto.exec=function(sql:string) {
+        const value=exec.call(this,sql);
+        if (committing && sql==='COMMIT') {committing=false;clock=at('18:00');}
+        return value;
+      };
+      try {
+        assert.equal(await worker.syncNext(date),stage==='commit'?'UNKNOWN':'ACTIVE_GAP');
+        assert(!committing && clock>=at('18:00') && clock<at('18:01')); // Includes a possible verification GET.
+        assert.equal(worker.pendingDate(),stage==='commit'?date:undefined);
+        assert.equal(writes.length,count);
+      } finally {proto.exec=exec;worker.close();}
+    }
+    clock=saved;exercise=undefined;record=undefined;
   }
   {
     worker=create('minutes');
