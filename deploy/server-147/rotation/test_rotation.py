@@ -20,7 +20,7 @@ class Rotation(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        for name in ['LK', 'CUP', 'NR', 'BACKUPS', 'STATE', 'HANDOFF']:
+        for name in ['LK', 'CUP', 'NR', 'BACKUPS', 'STATE', 'HANDOFF', 'ECP']:
             d = self.root / name
             d.mkdir(mode=0o700)
             stack.enter_context(patch.object(r, name, d))
@@ -55,6 +55,103 @@ class Rotation(unittest.TestCase):
         dump(r.LK / (d.name + '.receipt.json'), dict(source=source, rolledBack=False,
              state=dict(version='v1', source=source, hashes=hashes)))
         return d
+
+    def full(self, **fields):
+        d = self.ds[-1]
+        assets = {k: dict(sourceCommit=d.name[:40], sha256=r.digest(d / k))
+                  for k in r.STATIC if k.endswith('.js')}
+        manifest = dict(version='v1', sourceCommit=d.name[:40], sourceDirty=False, assetSources=assets)
+        manifest.update(fields)
+        dump(d / 'release.json', manifest)
+        receipt = r.LK / (d.name + '.receipt.json')
+        record = r.read(receipt)
+        record['state']['hashes']['release.json'] = r.digest(d / 'release.json')
+        dump(receipt, record)
+        return assets
+
+    def test_full_with_verified_return_and_protected_sources(self):
+        prior = self.ds[-2]
+        record = r.read(r.LK / (prior.name + '.receipt.json'))
+        record['rolledBack'] = True
+        dump(r.LK / (self.ds[0].name[:40] + '-' + '4' * 16 + '.receipt.json'), record)
+        self.full()
+        protected, candidates = r.lk_policy()
+        self.assertTrue({d.name[:40] for d in [self.ds[0], prior, self.ds[-1]]} <= protected)
+        self.assertIn(self.ds[1], candidates)
+        record['state']['version'] = 'wrong'
+        dump(r.LK / ('b' * 40 + '-' + '4' * 16 + '.receipt.json'), record)
+        with self.assertRaisesRegex(r.Hold, 'ambiguous-rollback-history'):
+            r.lk_policy()
+
+    def test_partial_cannot_fall_back_to_full(self):
+        self.full(changedAssets=[])
+        with self.assertRaisesRegex(r.Hold, 'unknown-inherited'):
+            r.lk_policy()
+
+    def test_full_requires_complete_single_source_and_hashes(self):
+        assets = self.full()
+        for change in (dict(sourceCommit='c' * 40), dict(sha256='0' * 64)):
+            self.full(assetSources={**assets, 'games.js': {**assets['games.js'], **change}})
+            with self.assertRaisesRegex(r.Hold, 'unverified-full'):
+                r.lk_policy()
+        del assets['games.js']
+        self.full(assetSources=assets)
+        with self.assertRaisesRegex(r.Hold, 'unverified-full'):
+            r.lk_policy()
+
+    def test_full_rejects_reordered_and_missing_receipts(self):
+        self.full()
+        gap = r.LK / ('1' * 40 + '-' + '3' * 16)
+        gap.mkdir()
+        with self.assertRaisesRegex(r.Hold, 'missing-publication-receipt'):
+            r.lk_policy()
+        gap.rmdir()
+        (r.LK / (self.ds[1].name + '.receipt.json')).touch()
+        self.full()
+        with self.assertRaisesRegex(r.Hold, 'ambiguous-full-predecessor'):
+            r.lk_policy()
+
+    def handoff(self):
+        src, old = 'a' * 40, 'b' * 40
+        current, previous = [r.CUP / ('ph-admin-backend-' + s) for s in (src, old)]
+        for d in [current, previous]:
+            d.mkdir()
+            dump(d / 'runtime-manifest.json', dict(sourceCommit=d.name[-40:]))
+        stage = r.HANDOFF / ('staged-' + src[:12])
+        stage.mkdir()
+        folder = r.ECP / ('ecp-188-' + src[:9] + '-r3')
+        folder.mkdir()
+        dump(folder / 'state.json', dict(old=previous.name, manifest=r.digest(previous / 'runtime-manifest.json')))
+        with self.assertRaisesRegex(r.Hold, 'unknown-cup-predecessor'):
+            r.cup_predecessor(src)
+        dump(folder / 'info.json', dict(source=src, manifest=r.digest(current / 'runtime-manifest.json')))
+        (folder / 'old-unit.before').write_text('WorkingDirectory=/opt/ph-admin-releases/' + previous.name)
+        return src, old, folder, stage
+
+    def test_cup_ecp_chain_and_digest(self):
+        src, old, folder, stage = self.handoff()
+        self.assertEqual(r.cup_predecessor(src), {old})
+        dump(folder / 'info.json', dict(source=src, manifest='0' * 64))
+        with self.assertRaisesRegex(r.Hold, 'ecp-manifest-drift'):
+            r.cup_predecessor(src)
+
+    def test_cup_duplicate_working_directory(self):
+        src, old, folder, stage = self.handoff()
+        with (folder / 'old-unit.before').open('a') as unit:
+            unit.write('\n WorkingDirectory = /other')
+        with self.assertRaisesRegex(r.Hold, 'ambiguous-ecp-predecessor'):
+            r.cup_predecessor(src)
+
+    def test_cup_legacy_conflict(self):
+        src, old, folder, stage = self.handoff()
+        dump(stage / 'info.json', dict(source=src))
+        unit = stage / 'old-unit.before'
+        unit.write_text('WorkingDirectory=/opt/ph-admin-releases/ph-admin-backend-' + 'c' * 40)
+        with self.assertRaisesRegex(r.Hold, 'unknown-cup-predecessor'):
+            r.cup_predecessor(src)
+        unit.write_text((folder / 'old-unit.before').read_text())
+        folder.rename(r.ECP / 'other')
+        self.assertEqual(r.cup_predecessor(src), {old})
 
     def test_roundtrip(self):
         d = self.ds[0]

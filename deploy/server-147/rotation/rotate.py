@@ -21,6 +21,8 @@ BACKUPS = NR / '.padlhub-reviewed-flow-backups'
 STATE = Path('/var/lib/phab-release-rotation')
 PINS = Path('/etc/phab-release-rotation/keep')
 HANDOFF = Path('/var/lib/phab-cup206-handoff')
+ECP = Path('/root')
+ECP_ID = re.compile(r'ecp-\d+-([a-f0-9]{7,40})(?:-[a-zA-Z0-9._-]+)?')
 DAY, MIB = 86400, 1048576
 MIN_AGE, KEEP = 14 * DAY, 10
 LK_ID = re.compile(r'[0-9a-f]{40}-[0-9a-f]{16}')
@@ -189,6 +191,7 @@ def lk_policy():
                     for p in items), 'unfinished-release')
     protected = {current.name[:40]}
     history = []
+    returns = []
     for p in items:
         if not p.name.endswith('.receipt.json'):
             continue
@@ -198,6 +201,7 @@ def lk_policy():
         if r['rolledBack'] is True:
             protected.add(src)
             protected.add(p.name[:40])
+            returns.append((p.stat().st_ctime_ns, r['state']))
         elif r['rolledBack'] is False and LK_ID.fullmatch(p.name[:-13]):
             history.append((p.stat().st_ctime_ns, p.name[:-13]))
         else:
@@ -209,15 +213,85 @@ def lk_policy():
     fileset(current, 'lk', False)
     fileset(previous, 'lk', False)
     active_manifest = read(current / 'release.json')
-    require(active_manifest.get('inheritedRelease') == read(previous / 'release.json')['version']
-            and active_manifest.get('inheritedManifestSha256') == digest(previous / 'release.json'),
-            'unknown-inherited-predecessor')
-    for manifest in (active_manifest, read(previous / 'release.json')):
+    previous_manifest = read(previous / 'release.json')
+    if {'inheritedRelease', 'inheritedManifestSha256', 'changedAssets'} & active_manifest.keys():
+        require(active_manifest.get('inheritedRelease') == previous_manifest['version']
+                and active_manifest.get('inheritedManifestSha256') == digest(previous / 'release.json'),
+                'unknown-inherited-predecessor')
+    else:
+        # A full build never inherits files. Require complete, single-source widget
+        # provenance and two distinct, ordered, verified publications under the LK lock.
+        last, prior = history[0][0], history[1][0]
+        require(history[2][0] < previous.stat().st_ctime_ns <= prior
+                < current.stat().st_ctime_ns <= last, 'ambiguous-full-predecessor')
+        receipts = {p.name[:-13] for p in items if p.name.endswith('.receipt.json')}
+        require(all(p.name in receipts or p.lstat().st_ctime_ns < prior
+                    for p in items if LK_ID.fullmatch(p.name)), 'missing-publication-receipt')
+        current_state = read(LK / (current.name + '.receipt.json'))['state']
+        prior_state = read(LK / (previous.name + '.receipt.json'))['state']
+        require(all(stamp < prior or (prior < stamp < last and state == prior_state)
+                    or (stamp > last and state == current_state)
+                    for stamp, state in returns), 'ambiguous-rollback-history')
+        assets = active_manifest.get('assetSources')
+        widgets = {name for name in STATIC if name.endswith('.js')}
+        require(isinstance(assets, dict) and set(assets) == widgets
+                and all(isinstance(item, dict) and item.get('sourceCommit') == current.name[:40]
+                        and item.get('sha256') == digest(current / name)
+                        for name, item in assets.items()), 'unverified-full-release')
+    for manifest in (active_manifest, previous_manifest):
         for entry in manifest.get('assetSources', {}).values():
+            require(re.fullmatch(r'[a-f0-9]{40}', entry['sourceCommit']), 'invalid-asset-source')
             protected.add(entry['sourceCommit'])
     protected.update(name[:40] for _, name in history[:KEEP])
     return protected, [LK / name for _, name in reversed(history[KEEP:])
                        if (LK / name).is_dir() and old((LK / (name + '.receipt.json')).stat())]
+
+
+def ecp_handoffs():
+    trusted(ECP, True)
+    for folder in entries(ECP):
+        match = ECP_ID.fullmatch(folder.name)
+        if match and folder.is_dir():
+            yield folder, match[1]
+
+
+def cup_predecessor(src):
+    prior = set()
+    for folder in entries(HANDOFF):
+        if src[:12] not in folder.name or not folder.is_dir():
+            continue
+        f = folder / 'old-unit.before'
+        if f.is_file() and read(folder / 'info.json')['source'] == src:
+            trusted(f)
+            found = set(re.findall(r'/opt/ph-admin-releases/ph-admin-backend-([a-f0-9]{40})\b', f.read_text()))
+            require(len(found) == 1, 'unknown-cup-predecessor')
+            prior.update(found)
+    # Staged packages are not activation receipts. The ECP switch records both
+    # manifest digests and the displaced unit in its own protected directory.
+    for folder, prefix in ecp_handoffs():
+        if not src.startswith(prefix) or not (folder / 'info.json').is_file():
+            continue
+        trusted(folder, True)
+        info = read(folder / 'info.json')
+        if info['source'] != src:
+            continue
+        state = read(folder / 'state.json')
+        old_unit = folder / 'old-unit.before'
+        trusted(old_unit)
+        paths = re.findall(r'^[ \t]*WorkingDirectory[ \t]*=(.*)$', old_unit.read_text(), re.MULTILINE)
+        require(CUP_ID.fullmatch(state['old']) and paths == ['/opt/ph-admin-releases/' + state['old']],
+                'ambiguous-ecp-predecessor')
+        previous = CUP / state['old']
+        trusted(previous, True)
+        require(info['manifest'] == digest(CUP / ('ph-admin-backend-' + src) / 'runtime-manifest.json')
+                and state['manifest'] == digest(previous / 'runtime-manifest.json'), 'ecp-manifest-drift')
+        prior.add(previous.name[-40:])
+    require(len(prior) == 1 and src not in prior, 'unknown-cup-predecessor')
+    for s in {src} | prior:
+        d = CUP / ('ph-admin-backend-' + s)
+        trusted(d, True)
+        require(read(d / 'runtime-manifest.json')['sourceCommit'] == s, 'unverified-cup-chain')
+    return prior
 
 
 def cup_policy():
@@ -234,19 +308,7 @@ def cup_policy():
             and CUP_ID.fullmatch(current.name) and current.resolve(strict=True) == current
             and Path('/proc', str(pid), 'cwd').resolve(strict=True) == current, 'cup-not-stable')
     src = current.name[-40:]
-    prior = set()
-    for folder in entries(HANDOFF):
-        if src[:12] not in folder.name or not folder.is_dir():
-            continue
-        f = folder / 'old-unit.before'
-        if f.is_file() and read(folder / 'info.json')['source'] == src:
-            trusted(f)
-            prior.update(re.findall(r'/opt/ph-admin-releases/ph-admin-backend-([a-f0-9]{40})\b', f.read_text()))
-    require(len(prior) == 1 and src not in prior, 'unknown-cup-predecessor')
-    for s in {src} | prior:
-        d = CUP / ('ph-admin-backend-' + s)
-        trusted(d, True)
-        require(read(d / 'runtime-manifest.json')['sourceCommit'] == s, 'unverified-cup-chain')
+    prior = cup_predecessor(src)
     recent = sorted([d for d in entries(CUP) if CUP_ID.fullmatch(d.name)],
                     key=lambda p: p.lstat().st_ctime_ns, reverse=True)
     return prior | {src} | {d.name[-40:] for d in recent[:KEEP]}, list(reversed(recent[KEEP:]))
@@ -357,6 +419,13 @@ def references(kind, names, deep):
              '/usr/local/bin', '/usr/local/sbin', '/opt/ph-admin-ops', '/opt/ph-admin-deployments']
     if kind == 'cup':
         roots.extend([str(HANDOFF), '/var/lib/ph-admin'])
+        for folder, _ in ecp_handoffs():
+            trusted(folder, True)
+            for name in ('old-unit.before', 'info.json', 'state.json'):
+                path = folder / name
+                if path.is_file():
+                    trusted(path)
+                    scanfile(path)
     roots += ['/opt/ph-admin-release-backups', '/var/backups', '/opt/ph-admin/deploy']
     for f in ['/etc/crontab', '/etc/rc.local', '/root/.pm2/dump.pm2', '/root/.node-red/flows.json']:
         scanfile(Path(f))
