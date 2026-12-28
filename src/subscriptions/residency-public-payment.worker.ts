@@ -31,7 +31,7 @@ type PaymentScan = {
   references: Awaited<ReturnType<VivaAdminService['scanResidencyTransactions']>>;
   next: number;
   additions: number;
-  refreshPending?: boolean;
+  refreshRetryUsed?: boolean;
   freeScopeDigest?: string;
   verified: Set<string>;
   bindings: Map<string, BindingHint>;
@@ -179,7 +179,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     }
   }
 
-  private async scanSlice(settings: ScanSettings, started: number) {
+  private async scanSlice(settings: ScanSettings, started: number): Promise<ScanResult> {
     const deadline = started + SCAN_BUDGET_MS;
     let scan = this.pendingScan;
     const previousErrors = scan?.metrics.unverified ?? 0;
@@ -203,8 +203,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     } else if (settings.activate && !this.stopped) {
       // Pick up purchases made during a long scan without restarting it or running a second writer.
       const pending = scan;
+      const refreshDeadline = started + REFRESH_BUDGET_MS;
       try {
-        const refreshDeadline = started + REFRESH_BUDGET_MS;
         const fresh = await this.readOnly('refresh', refreshDeadline, signal =>
           this.viva.scanResidencyTransactions(settings.studios, settings.studioId, refreshDeadline, signal));
         const known = new Map(pending.references.map(r => [r.transactionId, r.clientId]));
@@ -214,24 +214,37 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         }
         const incoming = fresh.filter(r => !known.has(r.transactionId));
         const additions = incoming.slice(0, MAX_ADDITIONS_PER_SCAN - pending.additions);
-        // A changed cohort or deferred overflow must never certify a complete reconciliation.
-        if (fresh.length - incoming.length !== known.size || incoming.length > additions.length) {
-          pending.metrics.unverified += 1;
+        // A missing reference must never be processed from a stale list.
+        // On recovery, require enough room to include every new purchase as well.
+        const overflow = incoming.length > additions.length;
+        if (fresh.length - incoming.length !== known.size || (pending.refreshRetryUsed && overflow)) {
+          this.pendingScan = undefined;
+          return { ...emptyMetrics(), state: 'INCOMPLETE_SCAN', stage: 'refresh', unverified: 1, sliceFailed: true };
         }
+        if (overflow) pending.metrics.unverified += 1;
         pending.references.splice(pending.next, 0, ...additions);
         pending.additions += additions.length;
-        // Only a new complete discovery can clear a transport failure. Candidate,
-        // identity, coverage and overflow errors remain in the cumulative count.
-        pending.refreshPending = false;
       } catch (error) {
-        if (error instanceof ScanInterrupted) throw error;
+        // Retry only a read-only refresh. A stopped worker, exhausted writer budget
+        // or saturated read slots must still invalidate the whole scan.
+        this.requireTime(deadline);
+        const timedOut = error instanceof ScanInterrupted && Date.now() >= refreshDeadline;
+        const transient = error instanceof ServiceUnavailableException
+          && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_SCAN_TRANSIENT';
         this.reportFailure('refresh', error);
-        if (error instanceof ServiceUnavailableException
-          && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_SCAN_TRANSIENT') {
-          pending.refreshPending = true;
-        } else {
-          pending.metrics.unverified += 1;
+        if (!timedOut && !transient) {
+          if (error instanceof ScanInterrupted) throw error;
+          this.pendingScan = undefined;
+          return { ...emptyMetrics(), state: 'INCOMPLETE_SCAN', stage: 'refresh', unverified: 1, sliceFailed: true };
         }
+        // Keep no partial pages. Retry the whole list once per scan, before any more
+        // writes. An incomplete list must never advance the cursor or certify coverage.
+        if (pending.refreshRetryUsed || this.outstandingReads >= 2) throw new ScanInterrupted();
+        pending.refreshRetryUsed = true;
+        return { ...pending.metrics, state: 'IN_PROGRESS', stage: 'refresh',
+          reason: timedOut ? 'REFRESH_DEADLINE' : 'REFRESH_TRANSIENT',
+          remainingPayments: pending.references.length - pending.next,
+          unverified: pending.metrics.unverified + 1, sliceFailed: true };
       }
     }
     const { references, metrics, windows } = scan;
@@ -255,8 +268,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       if (this.stopped || Date.now() + 32_000 > deadline
         || (settings.activate && Date.now() >= started + ACTIVE_SLICE_MS)) {
         return { ...metrics, state: 'IN_PROGRESS', remainingPayments: references.length - scan.next,
-          unverified: metrics.unverified + Number(!!scan.refreshPending),
-          sliceFailed: !!scan.refreshPending || metrics.unverified > previousErrors };
+          unverified: metrics.unverified,
+          sliceFailed: metrics.unverified > previousErrors };
       }
       const reference = references[scan.next++];
       let stage: 'candidate' | 'binding' | 'expired' = 'candidate';
@@ -379,7 +392,6 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       own.sort((a, b) => a.paidAt - b.paidAt);
       return own.some((window, index) => index > 0 && own[index - 1].until > window.paidAt);
     }).length;
-    if (scan.refreshPending) metrics.unverified += 1;
     if (metrics.unverified) metrics.state = 'INCOMPLETE';
     else if (metrics.paidWithoutRights || metrics.competingClients) metrics.state = 'ALERT';
     const expiredSet = residencyDigest(scan.expired.sort());

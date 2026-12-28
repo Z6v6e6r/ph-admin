@@ -220,12 +220,18 @@ export async function checkScanRecovery() {
       assert.deepEqual(reads, [row.transactionId, 'new', 'second']);
     }
 
-    // Lose the refresh of a partial scan. A clean discovery must revisit the first item.
+    // A single missed refresh suspends all work until a new full list arrives.
+    // The failed transport may still complete, but its result must never change the cursor.
     let lists = 0;
     const reads: string[] = [];
     const refresh = deferred<typeof row[]>();
     const scanner = new ResidencyPublicPaymentWorker({
-      scanResidencyTransactions: async () => ++lists === 2 ? refresh.promise : [row, { ...row, transactionId: 'second' }],
+      scanResidencyTransactions: async () => {
+        if (++lists === 2) return refresh.promise;
+        const batch = [row, { ...row, transactionId: 'second' }];
+        if (lists === 3) batch.push({ ...row, transactionId: 'late-purchase' });
+        return batch;
+      },
       readResidencyPaymentCandidate: async (item: typeof row) => {
         reads.push(item.transactionId);
         return reads.length === 1 ? candidate : null;
@@ -241,11 +247,57 @@ export async function checkScanRecovery() {
     await tick(0);
     assert.equal(lists, 2);
     await tick(80_001);
-    assert.equal((await stalled).stage, 'refresh');
+    const paused = await stalled;
+    assert.equal(paused.stage, 'refresh');
+    assert.equal(paused.state, 'IN_PROGRESS');
+    assert.equal(paused.remainingPayments, 1);
+    assert.equal(paused.confirmedPayments, 1);
+    assert.equal(paused.unverified, 1);
+    assert.equal(paused.sliceFailed, true);
+    assert.deepEqual(reads, [row.transactionId]);
     assert.equal((await scanner.runCycle(settings)).state, 'CLEAR');
     refresh.resolve([]);
     await tick(0);
-    assert.deepEqual(reads, [row.transactionId, row.transactionId, 'second']);
+    assert.deepEqual(reads, [row.transactionId, 'late-purchase', 'second']);
+
+    // The retry allowance is per traversal. Two consecutive deadlines force discovery.
+    const orphan = deferred<typeof row[]>();
+    const later = deferred<typeof row[]>();
+    let retryLookups = 0;
+    const visited: string[] = [];
+    const repeated = new ResidencyPublicPaymentWorker({
+      scanResidencyTransactions: async () => {
+        retryLookups++;
+        if (retryLookups === 2) return orphan.promise;
+        if (retryLookups === 3) return later.promise;
+        return [row, { ...row, transactionId: 'other' }];
+      },
+      readResidencyPaymentCandidate: async (item: typeof row) => {
+        visited.push(item.transactionId);
+        return candidate;
+      },
+    } as never, {
+      reconcilePublicPayment: async () => {
+        if (visited.length === 1) mock.timers.setTime(Date.now() + 90_001);
+        return { active: true, activated: false };
+      },
+    } as never);
+    assert.equal((await repeated.runCycle(settings)).state, 'IN_PROGRESS');
+    for (const expected of ['IN_PROGRESS', 'INCOMPLETE_SCAN']) {
+      const cycle = repeated.runCycle(settings);
+      await tick(0);
+      await tick(80_001);
+      assert.equal((await cycle).state, expected);
+      assert.deepEqual(visited, [row.transactionId]);
+    }
+    orphan.resolve([]);
+    later.resolve([]);
+    await tick(0);
+    const recovered = await repeated.runCycle(settings);
+    assert.equal(recovered.state, 'ALERT');
+    assert.equal(recovered.competingClients, 1);
+    assert.equal(recovered.unverified, 0);
+    assert.deepEqual(visited, [row.transactionId, row.transactionId, 'other']);
 
     // Stall a write for half an hour. Only its settlement may release the slot.
     const pending = deferred<{ active: boolean; activated: boolean }>();
