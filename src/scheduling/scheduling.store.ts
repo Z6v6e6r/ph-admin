@@ -499,45 +499,89 @@ export class MongoSchedulingStore implements SchedulingStore {
     }
   }
 
-  // The quota applies to a whole club, including all web and dispatcher replicas.
+  // The two standalone processes share one FIFO. Keep expiresAt as the actual
+  // gate so older workers and Retry-After can still push the next grant back.
+  private async zavidovoQuota(locks:Collection<Record<string,unknown>>, key:string) {
+    const _id=key as never;
+    const interval=175, started=Date.now(), deadline=started+1500;
+    const id=randomUUID();
+    const busy=()=>Object.assign(this.storageError(),{lundaQueueBusy:true});
+    const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
+    type Ticket={id:string;until:Date};
+    while (Date.now()<deadline) {
+      const row=await locks.findOne({_id});
+      const now=Date.now();
+      if (now<started || now>=deadline) break;
+      if (row && !(row.expiresAt instanceof Date)) throw this.storageError();
+      const next=row ? (row.expiresAt as Date).getTime() : 0;
+      if (!Number.isSafeInteger(next)) throw this.storageError();
+      if (next>=deadline && next-now>interval)
+        throw Object.assign(this.storageError(),{lundaPauseUntil:next});
+
+      const list=row?.lundaQueue ?? [];
+      if (!Array.isArray(list) || list.length>8 || list.some(t=>!t || typeof t.id!=='string' ||
+          !(t.until instanceof Date) || !Number.isSafeInteger(t.until.getTime()))) throw this.storageError();
+      const queue:Ticket[]=list.filter(t=>t.until.getTime()>now);
+      let index=queue.findIndex(t=>t.id===id);
+      const joined=index>=0;
+      if (!joined) {
+        if (queue.length>=8) throw busy();
+        index=queue.push({id,until:new Date(deadline)})-1;
+      }
+      const grant=index===0 && now>=next;
+      if (!joined || grant || queue.length!==list.length) {
+        // Match both the FIFO revision and the legacy gate. A concurrent pause
+        // or grant invalidates the snapshot, including for a sleeping waiter.
+        const match=row ? {_id,expiresAt:row.expiresAt,lundaRevision:row.lundaRevision ?? null} : {_id,expiresAt:{$exists:false}};
+        try {
+          const result=await locks.updateOne(match,{$set:{
+            expiresAt:grant ? new Date(now+interval) : new Date(next),
+            lundaRevision:randomUUID(),lundaQueue:grant ? queue.slice(1) : queue
+          }},{upsert:!row});
+          if (!result.matchedCount && !result.upsertedCount) continue;
+        } catch (e) {
+          if (!row && e instanceof MongoServerError && e.code===11000) continue;
+          throw e;
+        }
+        if (grant) {
+          const at=Date.now();
+          if (at>=now && at<deadline && at-now<=45) return;
+          // A slow database acknowledgement cannot be spent next to a later
+          // grant. Discard this turn before the caller can authorize a send.
+          continue;
+        }
+      }
+      const wait=index===0 ? next-now : Math.min(interval,queue[0].until.getTime()-now,next>now ? next-now+10 : 20);
+      await sleep(Math.max(1,Math.min(deadline-Date.now(),now+wait-Date.now())));
+    }
+    throw busy();
+  }
+
   async governLunda(station: string, pauseUntil?: number) {
     await this.guard(async () => {
       const locks = await this.locks();
-      const _id = ('lunda-rate/' + station) as never;
+      const key = 'lunda-rate/' + station;
+      const _id = key as never;
       if (pauseUntil) {
         await locks.updateOne({ _id }, { $max: { expiresAt: new Date(pauseUntil) } }, { upsert: true });
         return;
       }
-      // Both standalone processes contend for this station key. Reserve the
-      // next slot atomically. A waiter still has to win the lock after waking.
-      const interval = station === 'Zavidovo' ? 200 : 125;
+      if (station==='Zavidovo') return this.zavidovoQuota(locks,key);
       const deadline = Date.now() + 1500;
-      let quotaUntil = 0;
       do {
         const now = new Date();
         try {
           const slot = await locks.findOneAndUpdate(
             { _id, expiresAt: { $lte: now } },
-            { $set: { expiresAt: new Date(now.getTime() + interval) } },
+            { $set: { expiresAt: new Date(now.getTime() + 125) } },
             { upsert: true, returnDocument: 'after' }
           );
           if (slot) return;
         } catch (e) {
           if (!(e instanceof MongoServerError) || e.code !== 11000) throw e;
         }
-        let wait = 65;
-        if (station === 'Zavidovo') {
-          const busy = await locks.findOne({ _id }, { projection: { expiresAt: 1 } });
-          if (busy?.expiresAt instanceof Date) {
-            const until = busy.expiresAt.getTime();
-            quotaUntil = until;
-            if (until >= deadline) break;
-            wait = Math.max(5, Math.min(interval, until - Date.now()));
-          }
-        }
-        await new Promise(resolve => setTimeout(resolve, wait));
+        await new Promise(resolve => setTimeout(resolve, 65));
       } while (Date.now() < deadline);
-      if (quotaUntil > 0) throw Object.assign(this.storageError(), { lundaPauseUntil: quotaUntil });
       throw this.storageError();
     });
   }
