@@ -103,6 +103,13 @@ export function classifyLundaFeedError(error: unknown) {
   return {reason: 'INTERNAL', retryable: false};
 }
 
+// Log only closed categories. A parsed update response is not a confirmed move.
+function reportMove(phase:'UPDATE'|'READBACK'|'VERIFY',reason:string,started:number) {
+  try {
+    console.info('MIRROR_MOVE '+JSON.stringify({phase,reason,elapsedMs:Math.max(0,Date.now()-started)}));
+  } catch { /* Diagnostics cannot change the outcome of an irreversible request. */ }
+}
+
 function ensure(condition: unknown): asserts condition {
   if (!condition) throw new LundaError();
 }
@@ -255,13 +262,21 @@ export class LundaClub {
       },
       async verify(link:Link) {
         ensure(link.source==='VIVA' && identifier(link.remote) && identifier(link.origin));
-        await club.verifyCourts(true);
-        const byExternal=await club.load('externalId='+link.origin);
-        const byUid=await club.load('uid='+link.remote);
-        if (!link.slot) return !!(!byExternal && !byUid && link.previous && link.proof) &&
-          club.absentFromDay(target(link.previous!),link.remote,link.origin);
-        return [byExternal,byUid].every(r=>r && r.uid===link.remote && r.externalId===link.origin &&
-          club.isTechnical(r,link.proof) && !!link.slot && !r.cancelled && matches(r,target(link.slot)));
+        const started=Date.now();
+        try {
+          await club.verifyCourts(true);
+          const byExternal=await club.load('externalId='+link.origin);
+          const byUid=await club.load('uid='+link.remote);
+          if (!link.slot) return !!(!byExternal && !byUid && link.previous && link.proof) &&
+            club.absentFromDay(target(link.previous!),link.remote,link.origin);
+          const matched=[byExternal,byUid].every(r=>r && r.uid===link.remote && r.externalId===link.origin &&
+            club.isTechnical(r,link.proof) && !!link.slot && !r.cancelled && matches(r,target(link.slot)));
+          if (link.previous && !matched) reportMove('VERIFY','MISMATCH',started);
+          return matched;
+        } catch (error) {
+          if (link.previous && link.slot) reportMove('VERIFY',classifyLundaFeedError(error).reason,started);
+          throw error;
+        }
       }
     });
   }
@@ -317,6 +332,9 @@ export class LundaClub {
       this.authorizeSend();
       this.authorizeSend=undefined;
     }
+    const move=this.pinnedMirror && path==='bookings/update';
+    const started=Date.now();
+    let businessError=false;
     try {
       const response = await this.transport(base + path, {
         method: parameters ? 'POST' : 'GET',
@@ -343,13 +361,16 @@ export class LundaClub {
       }
       const payload = await boundedJson(response, path === 'courts' ? 1048576 : 262144);
       if (this.pinnedMirror && path==='bookings/cancel' && payload?.errorType) throw new LundaError(400);
-      ensure(payload && typeof payload === 'object' && !payload.errorType);
+      businessError=!!payload?.errorType;
+      ensure(payload && typeof payload === 'object' && !businessError);
+      if (move) reportMove('UPDATE','RESPONSE_OK',started);
       this.failures = 0;
       return 'result' in payload ? payload.result : payload;
     } catch (error) {
       const safe = error instanceof LundaError ? error :
         new LundaTransportError(error instanceof SyntaxError ? 'JSON' :
           error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT' : 'TRANSPORT', this.mode==='observe'?transientNetwork(error):undefined);
+      if (move) reportMove('UPDATE',businessError ? 'PROVIDER_ERROR' : classifyLundaFeedError(safe).reason,started);
       if (![404,409,400].includes(safe.status) && ++this.failures >= 3) {
         this.pauseUntil = Math.max(this.pauseUntil, Date.now() + 30000);
       }
@@ -773,6 +794,18 @@ export class LundaClub {
     // A replay without an acknowledged create identity is not proof of ownership.
     if (requireCreateUid && (job.sent || job.verifyOnly) && !identifier(createdUid)) return review;
     const read = () => this.load('externalId=' + externalId);
+    const readAfterUpdate = async () => {
+      const started=Date.now();
+      try {
+        const current=await read();
+        reportMove('READBACK',confirmed(current) ? 'MATCH' : 'MISMATCH',started);
+        return current;
+      } catch (error) {
+        reportMove('READBACK',classifyLundaFeedError(error).reason,started);
+        throw error;
+      }
+    };
+    const afterCommand=this.pinnedMirror && job.previous && job.target ? readAfterUpdate : read;
     const owned = (r: Reservation) => r.externalId === externalId && this.isTechnical(r, proof) &&
       (!job.previous || r.uid === claim.lundaUid) &&
       (!!job.previous || (!requireCreateUid && proof === undefined) || r.uid === createdUid);
@@ -840,12 +873,12 @@ export class LundaClub {
       } catch (e) {
         if (requireCreateUid) return review;
         if (e instanceof LundaError && e.status === 409) {
-          const latest = await read();
+          const latest = await afterCommand();
           return confirmed(latest) ? success(latest) : { state: 'CONFLICT' };
         }
         if (e instanceof LundaError && [400,401,403].includes(e.status)) return review;
       }
-      const after = await read();
+      const after = await afterCommand();
       if (confirmed(after)) return success(after);
       if (deletionAcknowledged && !after && before && job.previous &&
           !await this.load('uid=' + before.uid) &&
