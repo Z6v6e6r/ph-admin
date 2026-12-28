@@ -1,3 +1,4 @@
+import { DISPLAY_SCHEMA, DisplayProjection, VivaOrganizerDisplay } from './viva-organizer-display';
 import { OrganizerEditorMode, TournamentOrganizerService } from './tournament-organizer.service';
 import { TournamentCheckoutService } from './tournament-checkout.service';
 import {
@@ -59,7 +60,8 @@ export class TournamentsController {
     private readonly tournamentResultsExportService: TournamentResultsExportService,
     @Optional() private readonly serverBookingService?: TournamentServerBookingService,
     @Optional() private readonly checkoutService?: TournamentCheckoutService,
-    @Optional() private readonly organizerService?: TournamentOrganizerService
+    @Optional() private readonly organizerService?: TournamentOrganizerService,
+    @Optional() private readonly display?: VivaOrganizerDisplay
   ) {}
 
   @Get()
@@ -69,8 +71,20 @@ export class TournamentsController {
     @Query('from') from?: string,
     @Query('to') to?: string,
     @Query('refresh') refresh?: string,
-    @CurrentUser() user?: RequestUser
-  ): Promise<Tournament[] | TournamentListSnapshotResponse> {
+    @CurrentUser() user?: RequestUser,
+    @Query('projection') projection?: string,
+    @Res({ passthrough: true }) response?: Response,
+    @Query() query?: Record<string, unknown>
+  ): Promise<Tournament[] | TournamentListSnapshotResponse | DisplayProjection> {
+    if (projection !== undefined) {
+      response?.setHeader('Cache-Control', 'private, no-store');
+      if (projection !== DISPLAY_SCHEMA || !date || from !== undefined || to !== undefined
+        || refresh !== undefined || Object.keys(query ?? {}).some(key => !['projection', 'date'].includes(key))) {
+        throw new BadRequestException('Invalid tournament projection');
+      }
+      if (!this.display) throw new ServiceUnavailableException();
+      return this.display.project(date);
+    }
     const options = { date, from, to, user };
     return refresh === 'if-stale'
       ? this.tournamentsService.findAllWithSnapshotRevalidation(options)

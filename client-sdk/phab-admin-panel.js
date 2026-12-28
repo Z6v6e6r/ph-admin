@@ -8556,6 +8556,145 @@
     void model.load(); return { root: root, destroy: model.destroy };
   }
 
+  function createVivaOrganizerDisplay(options) {
+    var root = document.createElement('section');
+    root.style.gridColumn = '1 / -1';
+    root.setAttribute('aria-label', 'Имя организатора в ЛК2');
+    function element(tag, text, parent) {
+      var node = document.createElement(tag);
+      node.textContent = text;
+      (parent || root).appendChild(node);
+      return node;
+    }
+    element('strong', 'Имя организатора в ЛК2');
+    element('p', 'Это публичная подпись. Права доступа и тренер в Viva не изменятся.');
+    var current = element('p', '');
+    var label = element('label', 'Публичное имя');
+    var input = element('input', '', label);
+    input.className = 'phab-admin-input';
+    input.maxLength = 120;
+    input.autocomplete = 'off';
+    var status = element('p', 'Проверяем турнир…');
+    status.setAttribute('role', 'status');
+    var actions = element('div', '');
+    Object.assign(actions.style, { display: 'flex', flexWrap: 'wrap', gap: '8px' });
+    function button(text, fn) {
+      var b = element('button', text, actions);
+      b.type = 'button';
+      b.className = 'phab-admin-btn';
+      b.addEventListener('click', fn);
+      return b;
+    }
+    var set = button('Опубликовать имя', function () { void submit('SET'); });
+    var revoke = button('Отозвать имя', function () { void submit('REVOKE'); });
+    var reload = button('Обновить', function () { void load(); });
+    var state = null, busy = false, closed = false, pending = null;
+    function alive() { return !closed && options.isCurrent(); }
+    function render() {
+      input.disabled = set.disabled = busy || !!pending || !state || !state.canSet;
+      revoke.disabled = busy || !!pending || !state || !state.displayName;
+      reload.disabled = busy;
+      reload.textContent = pending ? 'Проверить статус' : 'Обновить';
+      current.textContent = !state ? '' : state.displayName ? 'Назначено имя «' + state.displayName + '»' : 'Имя не назначено.';
+    }
+    function accept(receipt) {
+      if (!pending || !receipt || receipt.status !== 'CONFIRMED' || receipt.operationId !== pending.operationId
+        || receipt.action !== pending.action || receipt.revision !== pending.revision + 1
+        || options.storage.getItem(options.key) !== JSON.stringify(pending)) return false;
+      options.storage.removeItem(options.key);
+      pending = null;
+      state = null;
+      input.value = '';
+      return true;
+    }
+    async function readState(notice) {
+      var next = await options.request('read');
+      if (!alive()) return;
+      if (!next || typeof next.canSet !== 'boolean' || !Number.isSafeInteger(next.revision) || next.revision < 0
+        || !/^[a-f0-9]{64}$/.test(next.target) || !(next.displayName === null || typeof next.displayName === 'string')) {
+        throw new Error('DISPLAY_STATE');
+      }
+      state = options.revokeOnly ? Object.assign({}, next, { canSet: false }) : next;
+      input.value = next.displayName || '';
+      status.textContent = notice || (state.canSet ? 'Изменение сохраняется отдельно от турнира.' : 'Можно только отозвать прежнюю подпись.');
+    }
+    async function load() {
+      if (!alive() || busy) return;
+      busy = true;
+      state = null;
+      input.value = '';
+      render();
+      try {
+        var raw = options.storage.getItem(options.key);
+        if (raw !== null) {
+          pending = JSON.parse(raw);
+          if (!pending || !/^[a-f0-9-]{36}$/.test(pending.operationId)) throw new Error('DISPLAY_PENDING');
+          var receipt = await options.request('status', pending.operationId);
+          if (!alive()) return;
+          if (!accept(receipt)) {
+            status.textContent = 'Результат ещё не подтверждён. Повторно запрос не отправляем.';
+            return;
+          }
+        }
+        await readState(raw ? 'Исходная операция подтверждена.' : '');
+      } catch (_) {
+        status.textContent = pending ? 'Не удалось проверить публикацию имени. Обновите статус.'
+          : 'Нужны свежие данные открытого турнира. Обновите дату в расписании ЦУП и проверьте снова.';
+      } finally {
+        busy = false;
+        if (alive()) render();
+      }
+    }
+    async function submit(action) {
+      if (!alive() || busy || pending || !state || (action === 'SET' ? !state.canSet : !state.displayName)) return;
+      var name = action === 'SET' ? input.value.normalize('NFC').trim().replace(/ +/g, ' ') : null;
+      if (action === 'SET' && (name.length > 120 || /\p{Default_Ignorable_Code_Point}/u.test(name)
+        || !/^\p{L}[\p{L}\p{M}]*(?:[ '’\-]\p{L}[\p{L}\p{M}]*)*$/u.test(name))) {
+        status.textContent = 'Укажите только имя без контактов, ссылок и других данных.';
+        return;
+      }
+      if (!window.confirm(name ? 'Подтверждаете публичный показ имени «' + name + '» в ЛК2?' : 'Отозвать опубликованное имя в ЛК2?')) return;
+      if (!alive()) return;
+      busy = true;
+      var submitted = false;
+      render();
+      try {
+        if (options.storage.getItem(options.key) !== null) throw new Error('DISPLAY_PENDING');
+        pending = { operationId: window.crypto.randomUUID(), action: action, revision: state.revision };
+        options.storage.setItem(options.key, JSON.stringify(pending));
+        if (options.storage.getItem(options.key) !== JSON.stringify(pending)) throw new Error('DISPLAY_STORAGE');
+        submitted = true;
+        var receipt = await options.request('command', {
+          action: action, confirmed: true, operationId: pending.operationId, expectedRevision: state.revision,
+          startsAt: options.startsAt, target: state.target, displayName: name
+        });
+        if (!alive()) return;
+        if (!accept(receipt)) throw new Error('DISPLAY_UNKNOWN');
+        await readState(name ? 'Имя опубликовано.' : 'Имя отозвано.');
+      } catch (error) {
+        if (!alive()) return;
+        state = null;
+        input.value = '';
+        if (pending && (!submitted || (error && [400, 401, 403, 404, 409].indexOf(error.status) >= 0))) {
+          try {
+            if (options.storage.getItem(options.key) === JSON.stringify(pending)) options.storage.removeItem(options.key);
+            pending = null;
+          } catch (_) {
+            status.textContent = 'Хранилище недоступно. Проверьте статус после восстановления.';
+            return;
+          }
+        }
+        status.textContent = pending ? 'Результат неизвестен. Проверьте статус исходной операции.' : 'Проверьте актуальные данные турнира.';
+      } finally {
+        busy = false;
+        if (alive()) render();
+      }
+    }
+    input.addEventListener('keydown', function (e) { if (e.key === 'Enter') e.preventDefault(); });
+    void load();
+    return { root: root, destroy: function () { closed = true; input.value = ''; state = null; } };
+  }
+
   function createApi(cfg) {
     var roleHeader = cfg.roles.join(',');
     var stationHeader = cfg.stationIds.join(',');
@@ -9189,6 +9328,15 @@
       },
       updateCustomTournament: function (tournamentId, payload) {
         return request('/tournaments/custom/' + encodeURIComponent(tournamentId), 'PATCH', payload);
+      },
+      vivaOrganizerDisplay: function (id, startsAt, action, value) {
+        var base = '/tournaments/viva/' + encodeURIComponent(id) + '/organizer-display/';
+        var url = action === 'read' ? 'state/' + encodeURIComponent(startsAt)
+          : action === 'status' ? 'operations/' + encodeURIComponent(value) : 'operations';
+        var headers = { 'X-Correlation-ID': window.crypto.randomUUID() };
+        if (action === 'command') headers['Idempotency-Key'] = value.operationId;
+        return request(base + url, action === 'command' ? 'POST' : 'GET', action === 'command' ? value : undefined,
+          { headers: headers, signal: AbortSignal.timeout(10000) });
       },
       organizerRequest: function (tournamentId, action, value) {
         var base = '/tournaments/custom/' + encodeURIComponent(tournamentId) + '/organizer';
@@ -29253,6 +29401,8 @@
 
     function closeTournamentEditorModal() {
       state.tournamentEditorEpoch = (state.tournamentEditorEpoch || 0) + 1;
+      if (state.vivaDisplayPanel) state.vivaDisplayPanel.destroy();
+      state.vivaDisplayPanel = null;
       if (state.tournamentOrganizerPanel) state.tournamentOrganizerPanel.destroy();
       state.tournamentOrganizerPanel = null;
       state.tournamentEditor = null;
@@ -29362,6 +29512,8 @@
         return !state.tournamentEditorLoggingOut && state.tournamentEditorEpoch === organizerEditorEpoch
           && cfg.userId === organizerEditorUser && cfg.authToken === organizerEditorToken;
       }
+      if (state.vivaDisplayPanel) state.vivaDisplayPanel.destroy();
+      state.vivaDisplayPanel = null;
       if (state.tournamentOrganizerPanel) state.tournamentOrganizerPanel.destroy();
       state.tournamentOrganizerPanel = null;
       var viewOptions = normalizeObject(options);
@@ -29426,6 +29578,8 @@
       var publicationCommunities = await loadTournamentPublicationCommunities();
       if (!isCurrentOrganizerEditor()) return;
 
+      if (state.vivaDisplayPanel) state.vivaDisplayPanel.destroy();
+      state.vivaDisplayPanel = null;
       if (state.tournamentOrganizerPanel) state.tournamentOrganizerPanel.destroy();
       state.tournamentOrganizerPanel = null;
       clearNode(dom.tournamentEditorBody);
@@ -29553,6 +29707,31 @@
       slugInput.placeholder = 'slug-ссылки, можно оставить пустым';
       appendCommunityFormField(form, 'Slug', slugInput);
 
+      var hasLiveDisplaySource = liveSourceTournament && liveSourceTournament.source === 'VIVA'
+        && liveSourceTournament.id === sourceTournamentId;
+      var displayEvent = hasLiveDisplaySource ? liveSourceTournament : customTournament;
+      if (isCurrentOrganizerEditor() && sourceTournamentId && cfg.authToken && cfg.userId
+        && hasPermission(cfg, 'tournaments:write') && displayEvent && Number.isFinite(Date.parse(displayEvent.startsAt))
+        && (hasLiveDisplaySource || displayEvent.sourceTournamentId === sourceTournamentId)) {
+        try {
+          var displayStart = new Date(displayEvent.startsAt).toISOString();
+          state.vivaDisplayPanel = createVivaOrganizerDisplay({
+            isCurrent: isCurrentOrganizerEditor, startsAt: displayStart, storage: window.sessionStorage,
+            revokeOnly: !hasLiveDisplaySource,
+            key: JSON.stringify(['viva-organizer-display-v1', cfg.apiBaseUrl, cfg.userId, sourceTournamentId]),
+            request: function (action, value) {
+              if (!isCurrentOrganizerEditor()) return Promise.reject(new Error('DISPLAY_CLOSED'));
+              return api.vivaOrganizerDisplay(sourceTournamentId, displayStart, action, value);
+            }
+          });
+          form.appendChild(state.vivaDisplayPanel.root);
+        } catch (_) {
+          var displayError = document.createElement('p');
+          displayError.textContent = 'Имя организатора сейчас недоступно.';
+          form.appendChild(displayError);
+        }
+      }
+      // Always restore a pending legacy operation, including when its controls are now hidden.
       if (isCurrentOrganizerEditor() && customTournament && hasPermission(cfg, 'tournaments:write') && cfg.userId) {
         try {
           var organizerId = String(customTournament.id);
@@ -29564,7 +29743,8 @@
             };
           });
           state.tournamentOrganizerPanel = createTournamentOrganizerEditor({ api: organizerApi, isCurrent: isCurrentOrganizerEditor,
-            mode: customTournament.organizerEditorMode,
+            mode: state.vivaDisplayPanel && customTournament.organizerEditorMode === 'manage'
+              ? 'hidden' : customTournament.organizerEditorMode,
             key: JSON.stringify([cfg.apiBaseUrl, cfg.userId, organizerId]), storage: window.sessionStorage,
             uuid: function () { return window.crypto.randomUUID(); } });
           form.appendChild(state.tournamentOrganizerPanel.root);
