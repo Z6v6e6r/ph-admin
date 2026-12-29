@@ -9,7 +9,7 @@ async function run() {
   const locks=new Map<string,Row>(),granted:number[]=[];
   const key='lunda-rate/Zavidovo';
   const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-  let offline=false,network=0,delayAck=false,extend=0;
+  let offline=false,network=0,delayAck=0,extend=0;
   // Simulate unique _id, CAS, and legacy updates which know only expiresAt.
   const collection={
     async findOneAndUpdate(filter:any,patch:any) {
@@ -34,8 +34,8 @@ async function run() {
       const next=patch.$set;
       locks.set(filter._id,next);
       if (!prior || +next.expiresAt!==+prior.expiresAt) {
-        granted.push(+next.expiresAt-175);
-        if (delayAck) { delayAck=false;await sleep(65); }
+        granted.push(+next.expiresAt-200);
+        if (delayAck) { const lag=delayAck;delayAck=0;await sleep(lag); }
       }
       return prior ? {matchedCount:1} : {upsertedCount:1};
     },
@@ -61,7 +61,7 @@ async function run() {
   };
   await Promise.all([stream(one,1),stream(two,2)]);
   assert.deepEqual(order,[1,2,1,2,1,2,1,2,1,2]);
-  assert(granted.slice(1).every((t,i)=>t-granted[i]>=175));
+  assert(granted.slice(1).every((t,i)=>t-granted[i]>=200));
   assert(granted.every(t=>granted.filter(a=>a>=t && a<t+1000).length<=6));
   assert.deepEqual(locks.get(key)?.lundaQueue,[]);
   // An abandoned ticket cannot strand the live worker.
@@ -69,7 +69,11 @@ async function run() {
   const until=+locks.get(key)!.lundaQueue![0].until;
   await one('Zavidovo');
   assert(granted.at(-1)!>=until);
-  delayAck=true;
+  delayAck=90;
+  const beforeLag=granted.length;
+  await two('Zavidovo');
+  assert.equal(granted.length,beforeLag+1,'moderately late acknowledgement still usable');
+  delayAck=180;
   const count=granted.length;
   await one('Zavidovo');
   assert.equal(granted.length,count+2,'discard late grant');
@@ -100,7 +104,17 @@ async function run() {
     });
   locks.set(key,{expiresAt:new Date(0),lundaQueue:Array.from({length:8},(_,i)=>
     ({id:String(i),until:new Date(Date.now()+1200)}))});
-  await assert.rejects(club(two,'90').changes(),e=>classifyLundaFeedError(e).reason==='QUOTA_WAIT');
+  const warn=console.warn;
+  const logs:string[]=[];
+  try {
+    console.warn=line=>logs.push(line);
+    await assert.rejects(club(two,'90').changes(),e=>classifyLundaFeedError(e).reason==='QUOTA_WAIT');
+  } finally {console.warn=warn;}
+  assert.equal(logs.length,1);
+  assert(logs[0].startsWith('LUNDA_QUOTA '));
+  const diagnostic=JSON.parse(logs[0].slice('LUNDA_QUOTA '.length));
+  assert.equal(diagnostic.depth,8);
+  assert.deepEqual(Object.keys(diagnostic).sort(),['collisions','depth','discarded','elapsedMs','event','maxAckMs']);
   assert.equal(network,0);
   locks.clear();
   const reader=club(one,'90'),peer=club(two,'90');

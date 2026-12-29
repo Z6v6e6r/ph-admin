@@ -503,9 +503,16 @@ export class MongoSchedulingStore implements SchedulingStore {
   // gate so older workers and Retry-After can still push the next grant back.
   private async zavidovoQuota(locks:Collection<Record<string,unknown>>, key:string) {
     const _id=key as never;
-    const interval=175, started=Date.now(), deadline=started+1500;
+    // Six reservations span >=1000 ms. Even if the first acknowledgement
+    // lags by 150 ms, a seventh cannot be admitted in a rolling second.
+    const interval=200, maxAck=150, started=Date.now(), deadline=started+1500;
     const id=randomUUID();
-    const busy=()=>Object.assign(this.storageError(),{lundaQueueBusy:true});
+    let discarded=0,maxAckMs=0,depth=0,collisions=0;
+    const busy=()=>{
+      console.warn('LUNDA_QUOTA '+JSON.stringify({event:'QUOTA_WAIT',elapsedMs:Date.now()-started,
+        discarded,maxAckMs,depth,collisions}));
+      return Object.assign(this.storageError(),{lundaQueueBusy:true});
+    };
     const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
     type Ticket={id:string;until:Date};
     while (Date.now()<deadline) {
@@ -522,6 +529,7 @@ export class MongoSchedulingStore implements SchedulingStore {
       if (!Array.isArray(list) || list.length>8 || list.some(t=>!t || typeof t.id!=='string' ||
           !(t.until instanceof Date) || !Number.isSafeInteger(t.until.getTime()))) throw this.storageError();
       const queue:Ticket[]=list.filter(t=>t.until.getTime()>now);
+      depth=Math.max(depth,queue.length);
       let index=queue.findIndex(t=>t.id===id);
       const joined=index>=0;
       if (!joined) {
@@ -538,14 +546,16 @@ export class MongoSchedulingStore implements SchedulingStore {
             expiresAt:grant ? new Date(now+interval) : new Date(next),
             lundaRevision:randomUUID(),lundaQueue:grant ? queue.slice(1) : queue
           }},{upsert:!row});
-          if (!result.matchedCount && !result.upsertedCount) continue;
+          if (!result.matchedCount && !result.upsertedCount) {collisions++;continue;}
         } catch (e) {
-          if (!row && e instanceof MongoServerError && e.code===11000) continue;
+          if (!row && e instanceof MongoServerError && e.code===11000) {collisions++;continue;}
           throw e;
         }
         if (grant) {
           const at=Date.now();
-          if (at>=now && at<deadline && at-now<=45) return;
+          maxAckMs=Math.max(maxAckMs,at-now);
+          if (at>=now && at<deadline && at-now<=maxAck) return;
+          discarded++;
           // A slow database acknowledgement cannot be spent next to a later
           // grant. Discard this turn before the caller can authorize a send.
           continue;
