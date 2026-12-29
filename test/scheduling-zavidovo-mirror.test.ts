@@ -1,5 +1,5 @@
 import * as assert from 'node:assert/strict';
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { chmodSync,renameSync,statSync,writeFileSync,mkdtempSync,realpathSync,readFileSync,rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -166,6 +166,17 @@ async function run(){
   assert.throws(()=>VivaAdminService.zavidovoBreakWorker('observe' as never));
   const admin=VivaAdminService.zavidovoBreakWorker('ZAVIDOVO_MIRROR');
   assert.throws(()=>prepareZavidovoMirror({...settings('disabled'),mode:'observe' as never}));
+  function retain(mode:string) {
+    const db=new (require('node:sqlite').DatabaseSync)(settings(mode).file);
+    const [sent,prior]=db.prepare('SELECT * FROM transitions ORDER BY seq DESC LIMIT 2').all();
+    const move=JSON.parse(sent.data);
+    const resolution={kind:'RETAIN_PREVIOUS',previousSeq:prior.seq,sentSeq:sent.seq,
+      sentDigest:createHash('sha256').update(sent.data).digest('hex'),providerAcknowledgement:false,targetConfirmed:false};
+    const retained={...move,slot:move.previous,previous:undefined,operatorResolution:resolution};
+    db.prepare("INSERT INTO transitions(at,attempt,source,identity,phase,data) VALUES(?,?,'VIVA',?,'SYNCED',?)")
+      .run(clock,move.attempt,move.key,JSON.stringify(retained));
+    db.close();
+  }
   const open=(name:string)=>openZavidovoMirror(settings(name),{store,admin,viva,transport,authorize:()=>authorized});
   const create=(name:string)=>{prepareZavidovoMirror(settings(name));return open(name);};
   const info=console.info, syncLogs:string[]=[];
@@ -335,6 +346,20 @@ async function run(){
     assert.equal(await worker.syncNext(date),'SYNCED','confirmed cancellation still works');
     assert.deepEqual(writes.slice(before+3),['LUNDA update','LUNDA update','LUNDA cancel']);
     worker.close();record=undefined;clock=saved;
+    destination=date;cancelled=false;desired=later;
+    prepareZavidovoMirror(settings('retained-dates'));
+    const reconnect=()=>openZavidovoMirror(settings('retained-dates'),{store:crossStore,admin,
+      viva:dates,transport:wrapper,rollingDateMoves:true,authorize:()=>true});
+    worker=reconnect();
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    destination=next;fail='move-400';
+    assert.equal(await worker.syncNext(next),'UNKNOWN');
+    worker.close();fail='';
+    // A same-day retention is the only supported operator resolution.
+    retain('retained-dates');
+    worker=reconnect();
+    assert.equal(await worker.syncNext(next),'UNAVAILABLE');
+    worker.close();record=undefined;clock=saved;
     // A future reservation on the next day moved back into today's running time.
     destination=date;cancelled=false;desired=later;
     prepareZavidovoMirror(settings('running-dates'));
@@ -415,6 +440,18 @@ async function run(){
         assert(Number.isSafeInteger(e.elapsedMs) && e.elapsedMs>=0);
       }
       assert(!logs.some(l=>/private|sensitive|own|synthetic/.test(l)||l.includes(record.externalId)));
+      if (mode==='move-400') {
+        worker.close();fail='';
+        retain(mode);
+        worker=open(mode);
+        assert.equal(await worker.syncNext(date),'ACTIVE_GAP');
+        worker.close();worker=open(mode);
+        assert.equal(await worker.syncNext(date),'ACTIVE_GAP');
+        assert.deepEqual(writes.slice(before),['LUNDA update']);
+        exercise=game(900);
+        assert.equal(await worker.syncNext(date),'SYNCED','a distinct movement still works');
+        assert.deepEqual(writes.slice(before),['LUNDA update','LUNDA update']);
+      }
     } finally {
       console.info=info;worker.close();clock=saved;exercise=undefined;record=undefined;fail='';
     }

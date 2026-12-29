@@ -114,6 +114,66 @@ async function safety(){
   assert(calls.includes('changes'),'reader falls back to provider');
 }
 
+async function adjacent() {
+  const {writer,review,calls,config,rows}=setup(2,join(root,'adjacent'));
+  const mirror=writer(),inbox=mirror.inbox!,tomorrow='2030-01-09';
+  const sweep=async (date:string,pending:string[]=[])=>{
+    const page=await mirror.changes(cursor);
+    inbox.accept(page,pending);
+    calls.length=0;
+    const frame=await mirror.frame(date,page);
+    inbox.finish([]);
+    return frame;
+  };
+  const expected=await review.observedDay(day);
+  await sweep(tomorrow);
+  await sweep(day);
+  now+=20000;
+  const padded=await sweep(tomorrow);
+  assert.deepEqual(padded.bookings,[]);
+  assert.deepEqual(calls,['bookings'],'no duplicate loads for verified previous-day holds');
+  calls.length=0;
+  assert.deepEqual(await review.observedDay(day,undefined,undefined,cursor),expected);
+  assert(calls.includes('load'),'own day retains the 8 second limit');
+  await sweep(tomorrow,[tomorrow]);
+  now+=20000;
+  const empty=await mirror.changes(cursor);
+  inbox.accept(empty,[]);
+  calls.length=0;
+  assert.deepEqual(await review.observedDay(tomorrow,undefined,undefined,cursor),[]);
+  assert(!calls.includes('load'),'fresh heartbeat and two bounded direct samples in padding');
+  config.move=true;
+  for (const target of ['JOURNAL','VIVA','LUNDA'] as const) {
+    await assert.rejects(padded.beforeWrite(target),'hidden court change must stop any write');
+  }
+  assert.equal((await sweep(day)).bookings[0].slots[0].courtId,'court-2','own day is always fresh');
+  config.move=false;
+  await sweep(tomorrow,[tomorrow]);
+  assert(calls.includes('load'),'priority must check directly');
+  await sweep(day);
+  rows[0].externalId='private-new';
+  await sweep(tomorrow);
+  assert(calls.includes('load'),'changed external reference');
+  config.feed=[rows[1]];
+  await sweep(tomorrow);
+  assert(calls.includes('load'),'feed invalidation');
+  config.feed=[];
+  await sweep(day);
+  now+=110000;
+  await sweep(tomorrow);
+  assert.equal(calls.filter(c=>c==='load').length,4,'no renewal on padding hit');
+  calls.length=0;
+  await review.observedDay(day,undefined,undefined,cursor);
+  assert(calls.includes('load'),'control always expires');
+  await sweep(day);
+  const restarted=writer();
+  const page=await restarted.changes(cursor);
+  restarted.inbox!.accept(page,[]);
+  calls.length=0;
+  await restarted.frame(tomorrow,page);
+  assert(calls.includes('load'),'restart is cold');
+}
+
 async function paging(reject:boolean,advance=false) {
   const file=join(root,'pages-'+reject+'-'+advance);
   const limits:string[]=[];
@@ -215,7 +275,7 @@ async function replay(count:number,delta:boolean) {
 async function main(){
   Date.now=()=>now;
   try {
-    await safety();
+    await safety();await adjacent();
     await paging(false); await paging(true); await paging(false,true);
     await interrupted();
     for(const n of [0,3]){

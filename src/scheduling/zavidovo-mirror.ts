@@ -365,7 +365,11 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     const desired=await discover(old,start);
     if (!desired || (expected && (expected.date!==desired.date || !same(expected,desired))) ||
         !eligible(previous,Date.now()) || !eligible(desired,Date.parse(desired.date+'T00:00:00+03:00'))) return 'REVIEW';
-    const link:Link={...old,slot:desired,previous,attempt:randomUUID(),revision:old.revision+1};
+    // Resolution metadata belongs only to its original attempt.
+    const retained=journal.retainedTarget(old);
+    if (retained && retained.date===desired.date && same(retained,desired)) return 'REVIEW';
+    const {source,key,origin,remote,proof}=old;
+    const link:Link={source,key,origin,remote,proof,slot:desired,previous,attempt:randomUUID(),revision:old.revision+1};
     const current=await inspectMove(link,false);
     if (typeof current!=='function') return current;
     if (!canMoveHold(previous,desired,Date.now())) return 'ACTIVE_GAP';
@@ -491,7 +495,10 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
             !await verify(old,false)) return 'REVIEW';
         fresh(started);
         fresh(Date.parse(snapshot.checkedAt));
-        if (!canMoveHold(previous,desired,Date.now())) {
+        const retained=journal.retainedTarget(old);
+        if ((retained && retained.date===date && same(retained,desired)) ||
+            !canMoveHold(previous,desired,Date.now())) {
+          // A verified, operator-retained hold must not retry the same rejected target.
           // Never move into an elapsed slot or from a running slot into
           // the future. Keep the gap visible without starving other days.
           if (issue==='CURRENT' || issue==='COVERED') issue='ACTIVE_GAP';
