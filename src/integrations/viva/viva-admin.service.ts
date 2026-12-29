@@ -17,7 +17,7 @@ import { ensureMongoIndex, isMongoIndexReadinessError } from '../../common/mongo
 import { RESIDENCY_PRODUCT_ID } from '../../subscriptions/residency-booking-policy';
 import { confirmedResidencyPromos, residencyPromoAmount, type InvoiceJournal } from '../../subscriptions/direct-invoice';
 import { PAID_RESIDENCY_ORDER_AMOUNT_MINOR, confirmedFreeResidency, exactProviderId, hasConfirmedResidencyCard, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
-  listedResidencyPayment, ResidencyPaymentReference, residencyFailure, residencyTransactionAliases, validateResidencyPublicPayment } from '../../subscriptions/residency-provider-observation';
+  listedResidencyPayment, providerPaymentInstant, ResidencyPaymentReference, residencyFailure, residencyTransactionAliases, validateResidencyPublicPayment } from '../../subscriptions/residency-provider-observation';
 import type { TournamentMechanicsParticipant } from '../../tournaments/tournaments.types';
 import { VIVA_RESIDENT_DAY_SERVICE } from '../../tournaments/residency-7291-viva-evidence';
 
@@ -1413,6 +1413,20 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
   /** The existing Viva admin transaction list, including open transactions on every scan. */
   async scanResidencyTransactions(expectedStudios: number, studioId: string, deadline: number, signal?: AbortSignal,
     includeSettlement = false): Promise<ResidencyPaymentReference[]> {
+    return this.residencyTransactions(expectedStudios, studioId, deadline, signal, includeSettlement);
+  }
+
+  // A hint only. Viva dateFrom selects creation, not settlement. A late payment on an old
+  // invoice belongs in this window. Never return this prefix through the full-scan API.
+  async recentResidencyPayments(expectedStudios: number, studioId: string, since: number, deadline: number,
+    signal: AbortSignal) {
+    if (!Number.isSafeInteger(since) || since <= 0 || since > Date.now()) residencyFailure('PAYMENT_DATE');
+    const payments = await this.residencyTransactions(expectedStudios, studioId, deadline, signal, true, since);
+    return { since, payments };
+  }
+
+  private async residencyTransactions(expectedStudios: number, studioId: string, deadline: number,
+    signal: AbortSignal | undefined, includeSettlement: boolean, since?: number): Promise<ResidencyPaymentReference[]> {
     const get = await this.residencyAdminReader(deadline, 'sync', true, signal);
     const transient = (error: unknown) => error instanceof ServiceUnavailableException
       && (error.getResponse() as { code?: string }).code === 'RESIDENCY_SYNC_SCAN_TRANSIENT';
@@ -1420,7 +1434,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const read: ResidencyAdminReader = async path => {
       try { return await get(path); }
       catch (error) {
-        if (signal?.aborted || !transient(error) || deadline - Date.now() < 1500) throw error;
+        if (since !== undefined || signal?.aborted || !transient(error) || deadline - Date.now() < 1500) throw error;
         await new Promise(resolve => setTimeout(resolve, 300));
         return get(path);
       }
@@ -1431,7 +1445,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     // Two GET streams share the next studio. Never block a free slot on a slow sibling.
     // Keep pagination sequential and restore source order regardless of completion order.
     const ids = [...studios.keys()];
-    const transactions = new Map<string, { clientId: string; status: string; listed?: ResidencyPaymentReference['listed'] }>();
+    const transactions = new Map<string, { clientId: string; status: string; listed?: ResidencyPaymentReference['listed']; recent?: boolean }>();
     const orderedIds: string[][] = [];
     let next = 0;
     let failed = false;
@@ -1440,9 +1454,11 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         while (!failed && next < ids.length) {
           signal?.throwIfAborted();
           const index = next++;
-          const page = await this.residencyPages(read, '/api/v1/transactions',
-            { studioId: ids[index], productIds: RESIDENCY_PRODUCT_ID, sort: 'createDate,DESC' }, 100, 100,
-            row => exactProviderId([row.id, row.uuid, row.transactionId]));
+          const query = { studioId: ids[index], productIds: RESIDENCY_PRODUCT_ID };
+          const identify = (row: Record<string, unknown>) => exactProviderId([row.id, row.uuid, row.transactionId]);
+          const page = since === undefined
+            ? await this.residencyPages(read, '/api/v1/transactions', { ...query, sort: 'createDate,DESC' }, 100, 100, identify)
+            : await this.recentPaidPage(read, query, identify, since);
           orderedIds[index] = [...page.keys()];
           for (const [transactionId, row] of page) {
             if (!Array.isArray(row.products) || !row.products.some(value => {
@@ -1451,9 +1467,11 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
             })) residencyFailure('PRODUCT_FILTER_MISMATCH');
             const entry = { clientId: exactProviderId(residencyClientAliases(row)),
               status: exactProviderId([row.status, row.state, row.paymentStatus]),
+              recent: since === undefined || providerPaymentInstant(row.paymentDate).floorMs >= since,
               listed: includeSettlement ? listedResidencyPayment(row, Date.now()) : undefined };
             const previous = transactions.get(transactionId);
-            if (previous && (previous.clientId !== entry.clientId || previous.status !== entry.status)) {
+            if (previous && (previous.clientId !== entry.clientId || previous.status !== entry.status
+              || previous.recent !== entry.recent)) {
               residencyFailure('TRANSACTION_LIST_DRIFT');
             }
             // Multiple studios may list the same purchase. Never choose between conflicting receipts.
@@ -1475,9 +1493,37 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     signal?.throwIfAborted();
     return [...new Set(orderedIds.flat())].flatMap(transactionId => {
       const row = transactions.get(transactionId)!;
-      return ['PAID', 'COMPLETED'].includes(row.status) ? [{ transactionId, clientId: row.clientId,
+      return row.recent && ['PAID', 'COMPLETED'].includes(row.status) ? [{ transactionId, clientId: row.clientId,
         ...(row.listed && { listed: row.listed }) }] : [];
     });
+  }
+
+  private async recentPaidPage(read: ResidencyAdminReader, query: Record<string, string>,
+    identify: (row: Record<string, unknown>) => string, since: number) {
+    // At most one small page per studio. If the prefix cannot prove it reached
+    // the boundary (including ties), let the ordinary full reader take over.
+    const size = 10;
+    const params = new URLSearchParams({ ...query, status: 'PAID', sort: 'paymentDate,DESC', size: String(size), page: '0' });
+    const page = await read('/api/v1/transactions?' + params);
+    const total = page.totalElements as number;
+    if (page.number !== 0 || !Number.isSafeInteger(total) || total < 0 || !Array.isArray(page.content)
+      || page.content.length !== Math.min(size, total) || page.numberOfElements !== page.content.length
+      || page.last !== (total <= size) || !(page.totalPages === Math.ceil(total / size)
+        || (total === 0 && page.totalPages === 1))) residencyFailure('PAGINATION');
+    const rows = new Map<string, Record<string, unknown>>();
+    let previous: bigint | undefined;
+    for (const raw of page.content) {
+      const row = providerObject(raw);
+      const id = identify(row);
+      if (rows.has(id)) residencyFailure('PAGINATION_DUPLICATE');
+      rows.set(id, row);
+      const paid = providerPaymentInstant(row.paymentDate);
+      if (exactProviderId([row.status, row.paymentStatus, row.state]) !== 'PAID' || paid.ceilMs > Date.now()
+        || (previous !== undefined && BigInt(paid.exactNs) > previous)) residencyFailure('TRANSACTION_LIST_DRIFT');
+      previous = BigInt(paid.exactNs);
+    }
+    if (!page.last && (previous === undefined || previous >= BigInt(since) * 1_000_000n)) residencyFailure('PAGINATION_LIMIT');
+    return rows;
   }
 
   async readResidencyPaymentCandidate(input: { clientId: string; transactionId: string }, deadline: number,

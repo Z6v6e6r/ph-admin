@@ -140,6 +140,22 @@ export async function residencyPublicPaymentAdmitted(purchase: PublicPurchase, p
   } catch { return false; }
 }
 
+// A scheduling veto only. Never use a digest as issuance authority.
+export async function continuousResidencyScanKey(tenantId: string): Promise<string | null> {
+  const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+  if (!tenantId || !filename || process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXACT_PAYMENT !== 'true') return null;
+  const control = await readTrustedControl(filename);
+  if (!control?.rootOnly) return null;
+  try {
+    const grant = JSON.parse(control.contents);
+    if (grant?.mode !== 'autoactivate-paid' || grant.version !== 2 || grant.scope !== 'tenant'
+      || grant.tenantId !== tenantId || grant.expiresAt !== null || Object.keys(grant).length !== 8
+      || typeof grant.policyDigest !== 'string' || !fingerprintPattern.test(grant.policyDigest)
+      || !(utcTimestamp(grant.paidFrom) <= utcTimestamp(grant.issuedAt) && utcTimestamp(grant.issuedAt) <= Date.now())) return null;
+    return residencyDigest(grant);
+  } catch { return null; }
+}
+
 export function approvedLegacyZeroBindings(): string[] {
   const allowed = (process.env.SUBSCRIPTIONS_RESIDENCY_LEGACY_ZERO_BINDINGS ?? '').split(',');
   return allowed.length <= 2 && new Set(allowed).size === allowed.length

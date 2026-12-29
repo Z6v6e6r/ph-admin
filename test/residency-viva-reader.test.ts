@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { testRecentResidencyPayments } from './residency-recent-payments';
 import { mock } from 'node:test';
 import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-public-payment.worker';
 import * as assert from 'node:assert/strict';
@@ -12,6 +13,7 @@ async function advance(ms: number) {
 }
 
 async function main() {
+  await testRecentResidencyPayments();
   const oldFetch = globalThis.fetch, oldFlag = process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED;
   const oldQuoteFlag = process.env.SUBSCRIPTIONS_RESIDENCY_QUOTE_CONTEXT_ENABLED;
   process.env.SUBSCRIPTIONS_RESIDENCY_SYNC_ENABLED = 'true';

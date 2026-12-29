@@ -89,6 +89,7 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
   // Local due times are only hints. The durable lease is always checked by primary key.
   private readonly wakeups = new Map<string, number>();
   private nextRecovery = 0;
+  private lastWatchRestore?: number;
   private readonly recentChecks = new Set<Promise<void>>();
   private recentTimer?: NodeJS.Timeout;
   private stopping = false;
@@ -249,6 +250,14 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
       { ...readOptions, projection: { _id: 1, 'residencyWatch.due': 1 } })
       .sort({ 'residencyWatch.due': 1 }).limit(64).toArray();
     for (const row of rows) if (row.residencyWatch) this.remember(row._id, +row.residencyWatch.due);
+    this.lastWatchRestore = Date.now();
+  }
+
+  // Only a scheduling hint. A stale/disabled checkout watcher must not defer a full sweep.
+  residencyWatchReady() {
+    const age = Date.now() - (this.lastWatchRestore ?? 0);
+    return !this.stopping && recentEnabled() && !!this.residency && !!this.recentTimer
+      && this.lastWatchRestore !== undefined && age >= 0 && age < 60_000;
   }
 
   private scheduleRecent(delay: number) {
