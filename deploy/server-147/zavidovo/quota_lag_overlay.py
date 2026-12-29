@@ -7,27 +7,27 @@ from coverage_overlay import SCRIPT, UNIT, digest
 from date_overlay import once
 from read_overlay import REVIEW
 
-WRITER = '/opt/phab-zavidovo-mirror-quota-1229'
-READER = '/opt/phab-zavidovo-review-quota-1229'
+WRITER = '/opt/phab-zavidovo-mirror-quota-lag-1229'
+READER = '/opt/phab-zavidovo-review-quota-lag-1229'
 PINS = {
     'mirror': {
-        'phab-zavidovo-mirror.service': '622ae1ba6826be5b5c4963d40e976e5aeb2d75b6a12181fa29dc404fcd4f9553',
-        'start-mirror.py': '5c16c89675a6240b1ede326ead8f9302d2f984b20668b6c4041c4fe08fc9458b',
+        'phab-zavidovo-mirror.service': '67dd2d756f0b49b97a4814bf449cbc30fe516e34b7b062a1810e0c04400f59e1',
+        'start-mirror.py': 'f1ea725779269c59e31bf9d56b314c746eaf62583735c45799b296b3e062b7c7',
         'lunda.js': 'ab1eb93588e7edce94b7f3b3bb9123fb8561e35c2ad23d94ea7d7ecc357c5b59',
         'mirror-journal.js': 'ff96326529f9332f34c11161df4f79e3b21f29828bcbd652f8c1ac39dcc7f47b',
         'zavidovo-mirror.js': '4a34009b837f53aa4aff8411800d422d473f892c799e905a90c24ab9c04b9286',
         'zavidovo-schedule.js': '72dafd5f691c97be14393714bac0f780288050b408dfd6dee2a96ef748253826',
         'viva-break-command.js': '2e5971148c86e856e170e074a3ea624ffffd2dfef43e126c1e9e5b71608454c1',
         'mirror.cjs': '14970a4be440cddaa08766ad8df145c731797a3ef33e6e5bc6cd3c2ed2111700',
-        'scheduling.store.js': '252282f6b33a635645c215a0806269191fa656e8a4e13225441193574edcd49c',
+        'scheduling.store.js': '21511e6cb89fdcd0448d0e73b17298bfd9196e84af6701a1bac6a936c3740250',
     },
     'review': {
-        'phab-schedule-review.service': 'ee45a1110f9335d937ddc434d8f94b5c8179c15283e916c3d5f0849d334f273b',
-        'start.py': 'b6d4a7974a344dc95a95f8e2c72b5894f8ea95cd9b0dcf048070fbe21fc0c1c8',
+        'phab-schedule-review.service': 'e2f3045d49386f7cde3e80f1bddbff7dc0e77f95059319faf446dab1bdf97263',
+        'start.py': 'a12e75ff23aa6cd0533cff145356821408605ca21e05f283e304e5582feeea5b',
         'lunda.js': 'ab1eb93588e7edce94b7f3b3bb9123fb8561e35c2ad23d94ea7d7ecc357c5b59',
         'zavidovo-schedule.js': '72dafd5f691c97be14393714bac0f780288050b408dfd6dee2a96ef748253826',
         'monitor.js': '3ac5205597ba886a0e38359f492d9114c9f9cdee5bfdf3cde92ef0efd6ada003',
-        'scheduling.store.js': '252282f6b33a635645c215a0806269191fa656e8a4e13225441193574edcd49c',
+        'scheduling.store.js': '21511e6cb89fdcd0448d0e73b17298bfd9196e84af6701a1bac6a936c3740250',
     },
 }
 
@@ -38,7 +38,7 @@ def compose(role, previous):
     if any(digest(raw) != pins[name] for name, raw in files.items()):
         raise ValueError('Unexpected prior package')
     old, script, unit = (WRITER, SCRIPT, UNIT) if role == 'mirror' else (READER, 'start.py', REVIEW)
-    new = f'/opt/phab-zavidovo-{role}-quota-lag-1229'
+    new = f'/opt/phab-zavidovo-{role}-quota-adaptive-1229'
     service = files[unit].decode().replace(old, new)
     launcher = files[script].decode().replace(old, new)
     name = 'scheduling.store.js'
