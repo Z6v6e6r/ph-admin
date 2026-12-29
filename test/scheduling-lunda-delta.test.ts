@@ -174,6 +174,71 @@ async function adjacent() {
   assert(calls.includes('load'),'restart is cold');
 }
 
+async function repeatedBoundary() {
+  const file=join(root,'boundary');
+  const {writer,review,calls,config,rows}=setup(3,file);
+  const mirror=writer(),inbox=mirror.inbox!,tomorrow='2030-01-09';
+  const commit=async(pending:string[]=[])=>{
+    const p=await mirror.changes(cursor);
+    inbox.accept(p,pending);
+    return p;
+  };
+  await review.observedDay(day);
+  await mirror.frame(day,await commit());
+  inbox.finish([]);
+  const stamps=()=>JSON.parse(readFileSync(file,'utf8').slice(64)).days[day];
+  const before=stamps();
+  assert.equal(before.length,3);
+  config.feed=[rows[0]];
+  await commit();await commit();
+  assert.deepEqual(stamps(),before.slice(1),'repeated boundary evicts just its key without renewing the others');
+  calls.length=0;
+  const today=await review.observedDay(day,undefined,undefined,cursor);
+  assert.equal(today.length,3);
+  assert.equal(calls.filter(c=>c==='load').length,2,'only the dirty card needs a dual load');
+  now+=20000;
+  await mirror.frame(tomorrow,await commit());
+  inbox.finish([]);
+  await commit(); // repeated boundary invalidates the freshly read row, too
+  calls.length=0;
+  assert.deepEqual(await review.observedDay(tomorrow,undefined,undefined,cursor),[]);
+  assert.equal(calls.filter(c=>c==='load').length,2,'use preceding date only for verified padding');
+  calls.length=0;
+  await review.observedDay(day,undefined,undefined,cursor);
+  assert.equal(calls.filter(c=>c==='load').length,6,'never extend the same-day limit');
+  await commit([tomorrow]);
+  calls.length=0;
+  await review.observedDay(tomorrow,undefined,undefined,cursor);
+  assert.equal(calls.filter(c=>c==='load').length,6,'queued dates disable all shared evidence');
+  inbox.finish([]);
+  config.feed=[rows[1],rows[2]];
+  await commit();
+  assert.equal(stamps(),undefined,'remove empty date after all keys change');
+  calls.length=0;
+  await review.observedDay(tomorrow,undefined,undefined,cursor);
+  assert.equal(calls.filter(c=>c==='load').length,6,'all affected dates invalidated');
+  assert(!/private-|fixture-delta|placeholderProof|customer|externalId/.test(readFileSync(file,'utf8')));
+}
+
+async function unsafePadding() {
+  const tomorrow='2030-01-09';
+  for (const overnight of [false,true]) {
+    const {writer,review,calls,rows}=setup(1,join(root,'unsafe-'+overnight));
+    if (overnight) Object.assign(rows[0],{begin:day+'T23:30:00',end:tomorrow+'T00:30:00'});
+    const mirror=writer(),inbox=mirror.inbox!;
+    const expected=await review.observedDay(tomorrow);
+    assert.equal(expected.length,overnight?1:0);
+    // Duplicate the same UID under a different snapshot date without
+    // seeding the destination. Even matching duplicates are ambiguous.
+    if (!overnight) await mirror.frame('2030-01-10');
+    await mirror.frame(day);
+    inbox.accept(await mirror.changes(cursor),[]);
+    calls.length=0;
+    assert.deepEqual(await review.observedDay(tomorrow,undefined,undefined,cursor),expected);
+    assert.equal(calls.filter(c=>c==='load').length,2,overnight?'midnight tail':'ambiguous history');
+  }
+}
+
 async function paging(reject:boolean,advance=false) {
   const file=join(root,'pages-'+reject+'-'+advance);
   const limits:string[]=[];
@@ -275,7 +340,7 @@ async function replay(count:number,delta:boolean) {
 async function main(){
   Date.now=()=>now;
   try {
-    await safety();await adjacent();
+    await safety();await adjacent();await repeatedBoundary();await unsafePadding();
     await paging(false); await paging(true); await paging(false,true);
     await interrupted();
     for(const n of [0,3]){
