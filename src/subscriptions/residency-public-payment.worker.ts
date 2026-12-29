@@ -12,12 +12,10 @@ const ACTIVE_SLICE_MS = 90_000;
 // A slow page plus its single retry can consume 32.3s of the refresh.
 const REFRESH_BUDGET_MS = ACTIVE_SLICE_MS - 10_000;
 const MAX_ADDITIONS_PER_SCAN = 16;
-// Bound the next start independently of the prefix. The 8-minute heartbeat
-// still requires a completed full scan, even if it takes multiple slices.
+// The independent checkout timer handles known IDs. Only a full pass counts
+// toward the eight-minute control heartbeat. Recheck local readiness every 30s.
 const FULL_INTERVAL_MS = 150_000;
-const RECENT_BUDGET_MS = 60_000;
-const OVERLAP_MS = 60_000;
-type Checkpoint = { since: number; completed: number; policy: string; scope: string };
+type AuditSchedule = { completed: number; policy: string; scope: string };
 type ScanStage = 'discovery' | 'refresh' | 'scope' | 'candidate' | 'binding' | 'free' | 'expired';
 type ScanSettings = { studios: number; studioId: string; graceMinutes: number; activate: boolean };
 class ScanInterrupted extends Error {}
@@ -62,8 +60,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   private pendingScan?: PaymentScan;
   private previousTransactions = new Set<string>();
   private previousBindings = new Map<string, BindingHint>();
-  private checkpoint?: Checkpoint;
-  private nextPollAfter = 0;
+  private background?: AuditSchedule;
 
   constructor(private readonly viva: VivaAdminService, private readonly owner: ResidencyProviderSyncService,
     private readonly checkout?: CheckoutRecovery) {}
@@ -92,21 +89,18 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     }
     const scan = async () => {
       let delay = mode === 'activate' ? 30_000 : 120_000;
-      // One bounded, read-only poll between full sweeps. Never advance the
-      // checkpoint from a prefix or publish it as a full worker heartbeat.
-      const checkpoint = this.checkpoint;
-      this.checkpoint = undefined;
       try {
-        if (checkpoint && mode === 'activate' && !this.pendingScan && !this.outstandingReads) {
-          const remaining = await this.pollRecent(checkpoint, studios, studioId);
+        if (mode === 'activate' && this.background && !this.pendingScan && !this.outstandingReads) {
+          const wait = await this.backgroundDelay(this.background);
           if (this.stopped) return;
-          if (remaining > 0) { delay = remaining; return; }
+          if (wait > 0) { delay = Math.min(delay, wait); return; }
         }
+        this.background = undefined;
         const publishBefore = Date.now() + SCAN_BUDGET_MS;
         const result = await this.runCycle({ studios, studioId, graceMinutes, activate: mode === 'activate' });
         if (this.stopped) return;
         const metrics = Date.now() >= publishBefore ? this.interruptScan(true) : result;
-        if (metrics.sliceFailed || metrics.state === 'INCOMPLETE_SCAN') this.checkpoint = undefined;
+        if (metrics.sliceFailed || metrics.state === 'INCOMPLETE_SCAN') this.background = undefined;
         const log = JSON.stringify({ type: 'residency_public_viva', mode, ...metrics });
         if (metrics.state === 'CLEAR') this.logger.log(log);
         else this.logger.warn(log);
@@ -125,57 +119,21 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     this.timer.unref();
   }
 
-  private async pollRecent(checkpoint: Checkpoint, studios: number, studioId: string): Promise<number> {
-    const checkout = this.checkout;
-    const start = Date.now();
-    const due = checkpoint.completed + FULL_INTERVAL_MS;
-    const deadline = Math.min(due, start + RECENT_BUDGET_MS);
-    if (this.running || this.stopped || start < checkpoint.completed || start + RECENT_BUDGET_MS > due
-      || !checkout?.residencyWatchReady()) return 0;
-    this.running = true;
-    let rows = 0, outcome = 'RECHECK', stage = 'scope';
+  // No Viva calls or simulated full results between audits. On loss of the
+  // ID worker, change of authority or clock rollback, resume the ordinary scan.
+  private async backgroundDelay(previous: AuditSchedule): Promise<number> {
+    const start = Date.now(), due = previous.completed + FULL_INTERVAL_MS;
+    if (this.running || this.stopped || start < previous.completed || start >= due
+      || !this.checkout?.residencyWatchReady()) return 0;
+    const tenant = process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? '';
     try {
-      const tenant = process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? '';
-      const readScope = async () => {
+      const unchanged = await this.readOnly('scope', Math.min(start + 3000, due), async () => {
         const scope = { free: await freeResidencyScope(tenant), purchases: await residencyPaymentRechecks(tenant) };
-        if (residencyDigest(scope) !== checkpoint.scope || !scope.purchases
-          || await continuousResidencyScanKey(tenant) !== checkpoint.policy) throw new ScanInterrupted();
-        return new Set(scope.purchases);
-      };
-      const rechecks = await this.readOnly('scope', Math.min(start + 5000, deadline), readScope);
-      stage = 'discovery';
-      const { payments } = await this.readOnly('discovery', deadline, signal =>
-        this.viva.recentResidencyPayments(studios, studioId, checkpoint.since, deadline, signal));
-      rows = payments.length;
-      stage = 'binding';
-      const until = Math.min(deadline, Date.now() + 6000);
-      const covered = await this.readOnly('binding', until, async () => {
-        // The invoice watcher may already have issued a new payment. Uncovered,
-        // disputed or ambiguous purchases go straight to the normal authority.
-        if (rows) {
-          if (payments.some(row => !row.listed)) return false;
-          const receipts = await this.owner.settledPublicPayments(payments, until, rechecks);
-          if (!payments.every(row => receipts.has(row.transactionId))) return false;
-          await readScope();
-          return (await checkout.residencyDisputes([...receipts.keys()], until)).size === 0;
-        }
-        await readScope();
-        return true;
+        return residencyDigest(scope) === previous.scope && await continuousResidencyScanKey(tenant) === previous.policy;
       });
       const now = Date.now();
-      if (!covered || now < start || now >= due || !checkout.residencyWatchReady()) return 0;
-      outcome = 'COVERED';
-      return due - now;
-    } catch {
-      // A prefix cannot establish absence, especially for refunds, older changes
-      // or a provider timeout. Resume full discovery, without replaying a write.
-      outcome = 'INCOMPLETE';
-      this.nextPollAfter = Date.now() + 300_000;
-      return 0;
-    } finally {
-      this.running = false;
-      this.logger.log(JSON.stringify({ type: 'residency_recent_payments', outcome, stage, rows, elapsedMs: Date.now() - start }));
-    }
+      return unchanged && now >= start && this.checkout.residencyWatchReady() ? due - now : 0;
+    } catch { return 0; }
   }
 
   onModuleDestroy() {
@@ -229,7 +187,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   async runCycle(settings: ScanSettings): Promise<ScanResult> {
     if (this.running || this.stopped) throw new ScanInterrupted();
     this.running = true;
-    this.checkpoint = undefined;
+    this.background = undefined;
     this.stalled = false;
     const started = Date.now();
     const watchdog = setTimeout(() => {
@@ -531,9 +489,8 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     this.previousTransactions = scan.verified;
     this.previousBindings = metrics.unverified ? new Map() : scan.bindings;
     this.pendingScan = undefined;
-    // Only a successful single-slice full pass can delay the next one. Use the
-    // START, not the end: a payment can arrive while a different studio is read.
-    if (settings.activate && firstSlice && this.timer && started >= this.nextPollAfter
+    // A partial scan or an unexplained missing right never slows down recovery.
+    if (settings.activate && firstSlice && this.timer
       && this.checkout?.residencyWatchReady() && scope?.purchases
       && metrics.settledPayments > 0 && !metrics.unverified && !metrics.remainingPayments
       && !metrics.noIssuedInstance && !metrics.withinGrace && !metrics.freeUnverified
@@ -542,7 +499,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       && !this.outstandingReads) {
       const policy = await this.readOnly('scope', Math.min(deadline, Date.now() + 1500),
         () => continuousResidencyScanKey(tenantId)).catch(() => null);
-      if (policy) this.checkpoint = { since: started - OVERLAP_MS, completed: Date.now(), policy, scope: scopeDigest };
+      if (policy) this.background = { completed: Date.now(), policy, scope: scopeDigest };
     }
     return { ...metrics, expiredCandidates: scan.expired.length,
       ...(metrics.settledPayments ? { paymentRecheckDigest: residencyDigest(scope?.purchases) } : {}),

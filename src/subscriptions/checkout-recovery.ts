@@ -66,6 +66,7 @@ interface Check extends Document {
   closedAt?: Date;
   open: boolean;
   started: Date;
+  residencyReviewUntil?: Date;
   residencyWatch?: { owner: string; until: Date; due: Date; attempt: number; lease?: string; alerted?: boolean };
 }
 const readOptions = { readConcern: { level: 'majority' as const }, maxTimeMS: 3000 };
@@ -90,6 +91,13 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
   private readonly wakeups = new Map<string, number>();
   private nextRecovery = 0;
   private lastWatchRestore?: number;
+  private lastReviewPoll?: number;
+  private nextReview = 0;
+  private unavailableUntil = 0;
+  private readonly watchStarts = new Map<string, number>();
+  private reviewStarted?: number;
+  private restoring?: Promise<void>;
+  private reviewing?: Promise<void>;
   private readonly recentChecks = new Set<Promise<void>>();
   private recentTimer?: NodeJS.Timeout;
   private stopping = false;
@@ -118,7 +126,7 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     clearTimeout(this.recentTimer);
     clearTimeout(this.startup);
     clearInterval(this.timer);
-    await Promise.allSettled([...this.recentChecks]);
+    await Promise.allSettled([...this.recentChecks, this.restoring, this.reviewing]);
     await this.mongo?.close();
   }
   private db() {
@@ -181,16 +189,19 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     try {
       const actor = await this.profile(auth);
       const journal = this.db().collection<InvoiceJournal>('lk_storefront_invoice_v1');
-      if (input.action === 'lookup' && !input.verifyMissing) return await directInvoice(journal, this.viva, actor, auth, input);
-      const result = await this.invoiceGovernor.run({
-        bucket: input.verifyMissing ? 'storefront-history' : 'storefront-widget',
-        key: createHash('sha256').update(JSON.stringify([actor.id, input])).digest('hex'),
-        priority: 'command',
-        timeoutMs: 45000,
-        execute: () => directInvoice(journal, this.viva, actor, auth, input, this.missingChecks),
-      });
-      if (input.action === 'create' && input.offer === 'residency' && 'transactionId' in result) {
-        await this.watchResidency(actor.id, result.transactionId, 'created');
+      const result = input.action === 'lookup' && !input.verifyMissing
+        ? await directInvoice(journal, this.viva, actor, auth, input)
+        : await this.invoiceGovernor.run({
+          bucket: input.verifyMissing ? 'storefront-history' : 'storefront-widget',
+          key: createHash('sha256').update(JSON.stringify([actor.id, input])).digest('hex'),
+          priority: 'command',
+          timeoutMs: 45000,
+          execute: () => directInvoice(journal, this.viva, actor, auth, input, this.missingChecks),
+        });
+      if (input.offer === 'residency' && 'transactionId' in result) {
+        // A lookup recovers the actor's journaled ID after a lost create response.
+        // Never enqueue an ID supplied by the caller without ownership evidence.
+        await this.watchResidency(actor.id, result.transactionId, input.action === 'create' ? 'created' : 'lookup');
       }
       if (input.verifyMissing && 'state' in result) this.logger.log('RESIDENCY_INVOICE_CHECK ' + result.state);
       return result;
@@ -207,20 +218,24 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
   }
 
   // One short-lived watch per verified invoice, independent of browser return and process lifetime.
-  private async watchResidency(clientId: string, transactionId: string, source: 'created' | 'card' | 'status', expiresAt?: string) {
+  private async watchResidency(clientId: string, transactionId: string, source: 'created' | 'lookup' | 'card' | 'status' | 'review', expiresAt?: string) {
     if (this.stopping || !this.residency || !recentEnabled() || !uuid(clientId) || !uuid(transactionId)) return;
     const now = Date.now();
     const until = Math.min(now + 20 * 60_000, expiresAt ? Date.parse(expiresAt) + 60_000 : Infinity);
     if (!(until > now)) return;
     try {
-      if (source !== 'status') await this.enqueue(transactionId, 'residency', false, source === 'card' ? new Date(now) : undefined);
-      const due = new Date(now + (source === 'card' ? 0 : 2000));
+      if (source !== 'status' && source !== 'review') {
+        await this.enqueue(transactionId, 'residency', false, source === 'card' ? new Date(now) : undefined);
+      }
+      const due = new Date(now);
       const armed = await this.queue().updateOne(
-        { _id: transactionId, offer: 'residency', open: true, $or: [
-          { residencyWatch: { $exists: false } },
-          { 'residencyWatch.until': { $lte: new Date(now) }, 'residencyWatch.due': { $lte: new Date(now) } },
-        ] },
-        { $set: { residencyWatch: { owner: watchOwner(transactionId, clientId), until: new Date(until),
+        { _id: transactionId, offer: 'residency', open: true,
+          $and: [{ $or: [{ residencyReviewUntil: { $exists: false } }, { residencyReviewUntil: { $lte: new Date(now) } }] }],
+          $or: [
+            { residencyWatch: { $exists: false } },
+            { 'residencyWatch.until': { $lte: due }, 'residencyWatch.due': { $lte: due } },
+          ] },
+        { $unset: { residencyReviewUntil: '' }, $set: { residencyWatch: { owner: watchOwner(transactionId, clientId), until: new Date(until),
           due, attempt: 0 } } }, watchWrite);
       if (!armed.modifiedCount && source === 'card') {
         // Only expedite a sleeping job. An in-flight verifier retains its lease.
@@ -255,28 +270,45 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
 
   // Only a scheduling hint. A stale/disabled checkout watcher must not defer a full sweep.
   residencyWatchReady() {
-    const age = Date.now() - (this.lastWatchRestore ?? 0);
+    const now = Date.now();
+    const fresh = (at?: number) => at !== undefined && now >= at && now - at < 60_000;
     return !this.stopping && recentEnabled() && !!this.residency && !!this.recentTimer
-      && this.lastWatchRestore !== undefined && age >= 0 && age < 60_000;
+      && now >= this.unavailableUntil && fresh(this.lastWatchRestore) && fresh(this.lastReviewPoll)
+      && (this.reviewStarted === undefined || fresh(this.reviewStarted)) && [...this.watchStarts.values()].every(fresh);
+  }
+
+  private noteUnavailable(reason: string) {
+    this.unavailableUntil = Date.now() + 60_000;
+    this.logger.warn(reason);
   }
 
   private scheduleRecent(delay: number) {
     this.recentTimer = setTimeout(() => {
       if (this.stopping || !recentEnabled()) return;
-      const run = (check: Promise<void>) => {
-        const work = check.catch(() => { this.logger.warn('RESIDENCY_RECENT_CHECK_INCOMPLETE'); })
-          .finally(() => this.recentChecks.delete(work));
+      const run = (id: string) => {
+        this.watchStarts.set(id, Date.now());
+        const work = this.checkRecent(id).catch(() => { this.noteUnavailable('RESIDENCY_RECENT_CHECK_INCOMPLETE'); })
+          .finally(() => { this.recentChecks.delete(work); this.watchStarts.delete(id); });
         this.recentChecks.add(work);
       };
       const now = Date.now();
-      if (now >= this.nextRecovery) {
-        this.nextRecovery = now + 30000;
-        run(this.restoreRecent());
+      // Queue maintenance and disputes never occupy the two new-invoice slots.
+      if (now >= this.nextRecovery && !this.restoring) {
+        this.nextRecovery = now + 30_000;
+        this.restoring = this.restoreRecent().catch(() => { this.noteUnavailable('RESIDENCY_WATCH_RESTORE_INCOMPLETE'); })
+          .finally(() => { this.restoring = undefined; });
+      }
+      if (now >= this.nextReview && !this.reviewing) {
+        this.nextReview = now + 5_000;
+        this.reviewStarted = now;
+        this.reviewing = this.reviewDueResidency().catch(() => { this.noteUnavailable('RESIDENCY_REVIEW_INCOMPLETE'); })
+          .finally(() => { this.reviewing = undefined; this.reviewStarted = undefined; });
       }
       for (const [id, due] of [...this.wakeups].sort((a, b) => a[1] - b[1])) {
         if (this.recentChecks.size >= 2 || due > now) break;
+        if (this.watchStarts.has(id)) continue;
         this.wakeups.delete(id);
-        run(this.checkRecent(id));
+        run(id);
       }
       this.scheduleRecent(500);
     }, delay);
@@ -305,23 +337,31 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     const filter = { _id: row._id, offer: 'residency' as const, 'residencyWatch.lease': lease };
     let done = !row.open || !uuid(row._id) || !(job.until instanceof Date && +job.until > now);
     let paidAt: number | undefined;
+    let settle = false;
     if (!done) {
       try {
-        const { clientId, candidate } = await this.viva.readWatchedResidencyPayment(row._id,
-          id => uuid(id) && watchOwner(row._id, id) === job.owner, now + 8000);
+        const until = Math.min(now + 8000, +job.until);
+        const matches = (id: string) => uuid(id) && watchOwner(row._id, id) === job.owner;
+        // Only the side-effect-free read can lose this race. Never detach a grant.
+        const { clientId, candidate, receiptPaid } = await withinResidencyDeadline(
+          () => this.viva.readWatchedResidencyPayment(row._id, matches, until), until);
+        if (!matches(clientId) || Date.now() >= until) throw Error('WATCH_UNVERIFIED');
         if (candidate && !candidate.freeIssue && !candidate.reversed) {
           paidAt = candidate.paidAt;
-          if (candidate.eligible && candidate.clientSubscriptionId && !this.stopping && recentEnabled()
-            && Date.now() < +job.until && Date.now() < now + 60_000) {
+          if (candidate.eligible && candidate.clientSubscriptionId
+            && !await this.hasClosure(row)
+            && await queue.findOne({ ...filter, open: true }, { ...readOptions, projection: { _id: 1 } })
+            && !this.stopping && recentEnabled() && Date.now() < +job.until && Date.now() < now + 60_000) {
             const result = await this.residency.reconcilePublicPayment({
               providerClientId: clientId, providerTransactionId: row._id,
               clientSubscriptionId: candidate.clientSubscriptionId
             }, true, true);
             done = result.active;
+            settle = done && receiptPaid;
           }
         }
       } catch {
-        this.logger.warn('RESIDENCY_RECENT_CHECK_INCOMPLETE');
+        this.noteUnavailable('RESIDENCY_RECENT_CHECK_INCOMPLETE');
       }
     }
     const age = paidAt === undefined ? undefined : Date.now() - paidAt;
@@ -330,35 +370,41 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     const delay = [2000, 3000, 5000, 8000, 15000][job.attempt] ?? 30000;
     const alarmAt = paidAt !== undefined && age !== undefined && age < 60000 ? paidAt + 60000 : Infinity;
     const due = new Date(Math.min(+job.until, alarmAt, Math.max(Date.now() + 1000, now + delay)));
-    const result = await queue.updateOne(filter, done ? { $unset: { residencyWatch: '' } }
+    const result = await queue.updateOne(settle ? { ...filter, open: true, state: row.state, at: row.at } : filter,
+      done ? { $unset: { residencyWatch: '' },
+        ...(settle && { $set: { state: 'paid', open: false, at: new Date(), next: new Date(Date.now() + 86400000) } }) }
       : { $set: { residencyWatch: { owner: job.owner, until: job.until, attempt,
         due,
         alerted: Boolean(alert || job.alerted) } } }, watchWrite);
     if (result.modifiedCount && !done) this.remember(row._id, +due);
     if (result.modifiedCount && alert) this.logger.warn('RESIDENCY_PAID_UNBOUND_60S');
     if (result.modifiedCount && done && age !== undefined) {
-      this.logger.log(JSON.stringify({ type: 'residency_watch_confirmed', ageMs: age }));
+      this.logger.log(JSON.stringify({ type: 'residency_watch_confirmed', ageMs: age, receiptPaid: settle }));
+      if (settle) await this.auditTransition(row, 'paid');
     }
   }
 
   // The invoice is verified first. The same owner as the background worker then
   // re-reads the exact payment, checks admission and confirms the durable binding.
   private async confirmResidency(clientId: string, transactionId: string,
-    rights: Array<Record<string, unknown>>, deadline: number) {
+    rights: Array<Record<string, unknown>>, deadline: number, reserved = false) {
     const activate = process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE === 'activate';
     const owner = this.residency;
     try {
       if (!owner || rights.length !== 1) return false;
       const right = rights[0];
       const clientSubscriptionId = exactProviderId([right.subscriptionId, right.clientSubscriptionId, right.id, right.uuid]);
-      const result = await withinResidencyDeadline(() => owner.reconcilePublicPayment({
+      const confirm = () => owner.reconcilePublicPayment({
         providerClientId: clientId, providerTransactionId: transactionId, clientSubscriptionId
-      }, activate, true), deadline);
+      }, activate, true);
+      // The background claimant must retain its slot through the actual outcome.
+      const result = reserved ? await confirm() : await withinResidencyDeadline(confirm, deadline);
       if (result.active) return true;
     } catch {
       // A lost response or a deadline cannot certify activation. Recheck via the existing queue.
     }
-    this.logger.warn('RESIDENCY_CHECKOUT_BINDING_PENDING');
+    if (reserved) this.noteUnavailable('RESIDENCY_CHECKOUT_BINDING_PENDING');
+    else this.logger.warn('RESIDENCY_CHECKOUT_BINDING_PENDING');
     return false;
   }
 
@@ -441,7 +487,7 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
         if (result.state === 'active' && result.expiresAt) {
           await this.watchResidency(actor.id, id, 'status', result.expiresAt);
         } else if (result.state === 'paid-review' || result.state === 'pending') {
-          await this.watchResidency(actor.id, id, 'status');
+          await this.watchResidency(actor.id, id, 'review');
         }
       }
       return {
@@ -484,12 +530,39 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async inspect(row: Check) {
+  // Use the existing next-check time as a lease. Reserve only open Residency checks without
+  // a buyer watch. A crash makes the same ID eligible again after one minute.
+  private async reviewDueResidency() {
+    const results = await Promise.allSettled([this.reviewResidencyId(), this.reviewResidencyId()]);
+    if (results.some(result => result.status === 'rejected')) throw Error('REVIEW_FAILED');
+    this.lastReviewPoll = Date.now();
+  }
+
+  private async reviewResidencyId() {
+    if (this.stopping || !recentEnabled() || !this.residency) return false;
+    const now = Date.now();
+    const row = await this.queue().findOneAndUpdate({
+      offer: 'residency', open: true, residencyWatch: { $exists: false },
+      $or: [{ residencyReviewUntil: { $exists: false } }, { residencyReviewUntil: { $lte: new Date(now) } }],
+      next: { $lte: new Date(now) }
+    }, { $set: { next: new Date(now + 60_000), residencyReviewUntil: new Date(now + 60_000) } },
+    { ...watchWrite, sort: { next: 1, _id: 1 }, returnDocument: 'after' });
+    if (!row || this.stopping || !recentEnabled() || Date.now() >= +row.next) return false;
+    return this.inspect(row, true);
+  }
+
+  private async inspect(row: Check, reserved = false) {
+    const filter = { _id: row._id, at: row.at, state: row.state,
+      ...(reserved && { offer: 'residency' as const, open: true, next: row.next, residencyReviewUntil: row.next, residencyWatch: { $exists: false } }) };
+    const current = () => !reserved || (!this.stopping && recentEnabled() && Date.now() < +row.next);
     let state = 'unknown';
     let historical = false;
     try {
       const deadline = Date.now() + 14000;
-      const info = await this.viva.checkoutEvidence(row._id, deadline);
+      const info = reserved
+        ? await withinResidencyDeadline(() => this.viva.checkoutEvidence(row._id, deadline), deadline)
+        : await this.viva.checkoutEvidence(row._id, deadline);
+      if (!current()) return false;
       const result = evaluate({
         input: { version: 1, offer: row.offer, transactionId: row._id, resume: false },
         actor: identify(info.transaction),
@@ -497,29 +570,12 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
       });
       historical = Date.parse(String(info.transaction.createDate)) < Date.now() - 86400000;
       if (result) state = result.state;
-      if (state === 'paid') {
-        // A status request can commit the receipt before the queue observes the release.
-        if (
-          row.closedAt ||
-          row.state === 'closed' ||
-          (await this.db()
-            .collection('lk_tournament_subscription_sales')
-            .findOne(
-              {
-                transactionId: row._id,
-                $or: [
-                  { 'checkoutReset.state': 'PROVIDER_EXPIRED_UNPAID' },
-                  { 'storefrontClosure.state': 'PROVIDER_EXPIRED_UNPAID' },
-                ],
-              },
-              { ...readOptions, projection: { _id: 1 } }
-            ))
-        )
-          state = 'paid-review';
-      }
+      if (state === 'paid' && await this.hasClosure(row)) state = 'paid-review';
       if (state === 'paid' && row.offer === 'residency') {
         const actor = identify(info.transaction);
-        if (!actor || !await this.confirmResidency(actor.id, row._id, info.rights, deadline)) state = 'paid-review';
+        if (reserved && (!await this.queue().findOne(filter, { ...readOptions, projection: { _id: 1 } })
+          || !current() || Date.now() >= deadline)) return false;
+        if (!actor || !await this.confirmResidency(actor.id, row._id, info.rights, deadline, reserved)) state = 'paid-review';
       }
       if (state === 'closed') {
         const sales = await this.db()
@@ -567,13 +623,17 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
           state = 'hold';
       }
     } catch {
+      if (reserved) this.noteUnavailable('RESIDENCY_REVIEW_READ_INCOMPLETE');
       state = 'unknown'; // A timeout reading a reservation is never proof of its release.
     }
+    if (!current()) return false;
+    if (reserved && state === 'unknown' && row.state === 'paid-review') state = 'paid-review';
     const now = new Date(),
       open = !['paid', 'closed'].includes(state);
     const alert = open && !['active', 'pending'].includes(state);
     // Watch for late settlement for a day from closure, including old purchases.
-    const ms =
+    const urgent = reserved && open && +now - +row.started < 20 * 60_000;
+    const ms = urgent ? 30_000 :
       state === 'closed'
         ? 3600000
         : state === 'paid'
@@ -582,8 +642,9 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
             ? 3600000
             : interval - 10000;
     const result = await this.queue().updateOne(
-      { _id: row._id, at: row.at, state: row.state },
+      filter,
       {
+        ...(reserved && { $unset: { residencyReviewUntil: '' } }),
         $set: {
           state,
           at: now,
@@ -594,14 +655,29 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
       },
       { writeConcern: { w: 'majority' }, maxTimeMS: 3000 }
     );
+    if (result.modifiedCount === 1) await this.auditTransition(row, state, alert);
+    return result.modifiedCount === 1;
+  }
+
+  private async hasClosure(row: Check) {
+    return Boolean(row.closedAt || row.state === 'closed' ||
+      await this.db().collection('lk_tournament_subscription_sales').findOne({
+        transactionId: row._id,
+        $or: [
+          { 'checkoutReset.state': 'PROVIDER_EXPIRED_UNPAID' },
+          { 'storefrontClosure.state': 'PROVIDER_EXPIRED_UNPAID' },
+        ],
+      }, { ...readOptions, projection: { _id: 1 } }));
+  }
+
+  private async auditTransition(row: Check, state: string, alert = false) {
     if (
-      result.modifiedCount === 1 &&
       state !== row.state &&
       (alert || ['paid-review', 'review', 'unknown', 'hold'].includes(row.state))
     ) {
       await this.audit.appendAudit({
         id: randomUUID(),
-        at: now.toISOString(),
+        at: new Date().toISOString(),
         action: reasons[state],
         actor: { id: 'checkout-monitor', title: 'Сверка счетов' },
         targetType: 'RESOURCE',
@@ -676,7 +752,7 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
           {
             next: { $lte: new Date() },
             $or: [
-              { open: true },
+              recentEnabled() && this.residency ? { open: true, offer: { $ne: 'residency' } } : { open: true },
               {
                 state: 'closed',
                 $or: [
@@ -696,7 +772,8 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
         await this.inspect(row);
         checked++;
       }
-      if (discovery && checked === rows.length && rows.length <= 75) this.lastSuccess = new Date(now);
+      if (discovery && checked === rows.length && rows.length <= 75
+        && (!recentEnabled() || !this.residency || this.residencyWatchReady())) this.lastSuccess = new Date(now);
       this.logger.log(JSON.stringify({ type: 'checkout_review', checked, discovery }));
     } catch {
       this.logger.warn('CHECKOUT_SWEEP_INCOMPLETE');
