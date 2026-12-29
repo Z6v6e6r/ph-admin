@@ -11,7 +11,7 @@ import { type ChangePage, type ChangeState, operationalDay } from './observed';
 export class SimulationMonitor {
   private timer?: NodeJS.Timeout;
   private running?: Promise<unknown>;
-  private reading?: string;
+  private reading?: {date:string;control:boolean};
   private cursor=0;
   private recoveryTurn=true;
   private future=0;
@@ -107,7 +107,7 @@ export class SimulationMonitor {
         ...this.registry.trackedDates(day(4)).filter(d=>d<day(this.registry.horizon))])];
       date=dates[this.future++%dates.length];
     }
-    await this.pollDay(date,true,page);
+    await this.pollDay(date,true,page,true);
   }
 
   private pollFeed() {
@@ -116,9 +116,9 @@ export class SimulationMonitor {
     return read;
   }
 
-  private async pollDay(date:string,allowPriority=true,page?:ChangePage) {
+  private async pollDay(date:string,allowPriority=true,page?:ChangePage,control=false) {
     const started=Date.now();
-    const quotaRetry=await this.refreshDay(date,allowPriority,page);
+    const quotaRetry=await this.refreshDay(date,allowPriority,page,control);
     // A repeated day can span several ticks. Catch up only a feed poll
     // that fell due during this read. Manual callers wait for the day only.
     if (quotaRetry && this.registry.horizon===183 && !this.stopped && !this.running && !this.changeFailures &&
@@ -189,7 +189,9 @@ export class SimulationMonitor {
           ...(reason ? {phase:trace.phase,reason} : {})})+'\n');
       };
       try {
-        const observed=await this.club.observedDay(date,trace,attempt===1 ? page : undefined);
+        const feed=attempt===1 && this.reading?.control && this.registry.feedState();
+        const observed=await this.club.observedDay(date,trace,attempt===1 ? page : undefined,
+          feed && !feed.more && !feed.failed && !feed.pending.includes(date) ? feed.cursor : undefined);
         if (attempt===2 && !this.stopped) log('RECOVERED');
         return {observed,quotaRetry};
       } catch (error) {
@@ -213,18 +215,18 @@ export class SimulationMonitor {
     await this.refreshDay(date,allowPriority,page);
   }
 
-  private async refreshDay(date:string,allowPriority:boolean,page?:ChangePage) {
+  private async refreshDay(date:string,allowPriority:boolean,page?:ChangePage,control=false) {
     simulationDate(date);
     const now=Date.now();
     if (date<operationalDay(now) || date>=operationalDay(now,this.registry.horizon))
       throw new ConflictException({code:'SIMULATION_DATE'});
     if (this.stopped || Date.now()<Math.max(this.next,this.pauseUntil)) throw new ConflictException({code:'SIMULATION_RETRY'});
     if (this.running) {
-      if (this.reading===date) { await this.running; return; }
+      if (this.reading?.date===date) { await this.running; return; }
       throw new ConflictException({code:'SIMULATION_BUSY_READING'});
     }
     const started=Date.now();
-    this.reading=date;
+    this.reading={date,control};
     const read=(async()=>{
       let stage: 'CUP_READ'|'REGISTRY'|'LUNDA_READ'|undefined;
       try {

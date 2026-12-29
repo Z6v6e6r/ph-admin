@@ -1,0 +1,230 @@
+import * as assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { LundaClub } from '../src/scheduling/lunda';
+import type { Link } from '../src/scheduling/mirror-journal';
+import { runZavidovoMirrorFeed } from '../src/scheduling/zavidovo-mirror';
+
+const root=mkdtempSync(join(realpathSync(tmpdir()),'delta-'));
+const real=Date.now, timer=global.setTimeout;
+const day='2030-01-08', cursor='2030-01-08T05:30:00.010Z', detail='2030-01-08T05:30:00.001Z';
+const named=Array.from({length:6},(_,i)=>({uid:'private-court-'+i,number:i+1,active:true,
+  name:i===5?'Сингл корт №1':'Корт №'+(i+1)}));
+const courts=named.map(c=>c.uid), mapping=new Map(courts.map((uid,i)=>['court-'+(i+1),uid]));
+const secret='fixture-delta', hmac=(key:string,text:string)=>createHmac('sha256',key).update(text).digest('hex');
+const binding=hmac(secret,JSON.stringify(['Zavidovo','https://partner-api.lundapadel.app/v1/',[...mapping].sort()]));
+const customer={name:'private-name',phone:'private-phone'};
+let now=Date.parse('2030-01-08T06:00:00Z');
+const reply=(result:unknown)=>Response.json({result});
+function setup(count:number,file?:string) {
+  const calls:string[]=[];
+  const rows=Array.from({length:count},(_,i)=>({uid:'private-id-'+i,externalId:'private-origin-'+i,
+    status:'NOT_PAID',begin:day+'T11:00:00',end:day+'T12:00:00',updatedAt:cursor,placeholder:true,totalPrice:0,payedSum:0}));
+  const config={move:false,owner:false,feed:[] as typeof rows,lag:true};
+  const govern=async()=>{now+=200;};
+  const transport:typeof fetch=async (target,init)=>{
+    assert.equal(init?.method,'GET');
+    const url=new URL(String(target)), op=url.pathname.split('/').pop()!;
+    calls.push(op);
+    if(op==='courts') return reply(named);
+    if(op==='changes') return reply({items:config.feed,nextCursor:cursor,hasNext:false});
+    if(op==='bookings') return reply({items:rows,hasNext:false});
+    assert.equal(op,'load');
+    const i=rows.findIndex(r=>r.uid===url.searchParams.get('uid') || r.externalId===url.searchParams.get('externalId'));
+    assert(i>=0);
+    const row=rows[i];
+    return reply({...row,updatedAt:config.lag?detail:cursor,customer:config.owner?null:customer,
+      forSplitGame:false,payments:[],extraServices:[],slots:[{courtUid:courts[config.move?1:i],begin:row.begin,duration:60}]});
+  };
+  const writer=()=>LundaClub.zavidovoMirror(secret,courts,govern,transport,file);
+  const review=new LundaClub('observe',secret,mapping,'Zavidovo',govern,transport,file);
+  const links:Link[]=rows.map(({uid,externalId},i)=>({
+    source:'VIVA',key:'f'.repeat(64),origin:externalId,remote:uid,attempt:'test',revision:1,
+    slot:{date:day,courtId:'court-'+(i+1),startMinute:660,durationMinutes:60},
+    proof:hmac(secret,JSON.stringify(['zavidovo-placeholder-v1',binding,uid,externalId,customer.name,customer.phone]))
+  }));
+  return {writer,review,calls,config,links,rows};
+}
+
+async function safety(){
+  const file=join(root,'safety');
+  const {writer,review,calls,config,links,rows}=setup(1,file);
+  const mirror=writer();
+  const inbox=mirror.inbox!;
+  await review.changes(cursor);
+  const local=await review.observedDay(day);
+  const page=await mirror.changes(cursor);
+  inbox.accept(page,[day]);
+  assert.deepEqual(writer().inbox!.restore(),[day],'restart before applying a durable date');
+  const frame=await mirror.frame(day,page);
+  assert.equal(await frame.currentHold(links[0]),true);
+  assert.equal(await frame.currentHold(links[0]),undefined,'one use only');
+  inbox.finish([]);
+  assert.deepEqual(writer().inbox!.restore(),[]);
+  assert.equal(statSync(file).mode&0o777,0o600);
+  assert(!/private-|fixture-delta|placeholderProof|customer|externalId/.test(readFileSync(file,'utf8')));
+  calls.length=0;
+  assert.deepEqual(await review.changes(cursor),page);
+  assert.deepEqual(await review.observedDay(day,undefined,undefined,cursor),local);
+  assert.deepEqual(calls,['bookings'],'matching reader and newer independent writer');
+  config.move=true;
+  await assert.rejects(frame.beforeWrite('LUNDA'),'another block moved before a write');
+  await assert.rejects(frame.beforeWrite('JOURNAL'));
+  assert.equal((await review.observedDay(day,undefined,undefined,detail))[0].slots[0].courtId,'court-2');
+  assert.equal((await mirror.frame(day)).bookings[0].slots[0].courtId,'court-2','unchanged summary cannot hide a court move');
+  config.move=false;
+  config.owner=true;
+  assert.equal(await (await mirror.frame(day)).currentHold(links[0]),false);
+  config.owner=false;
+  config.lag=false;
+  const single=await mirror.frame(day);
+  calls.length=0;
+  assert.equal(await single.currentHold(links[0]),true);
+  assert.deepEqual(calls,['load'],'without dual proof external ID remains mandatory');
+  const expired=await mirror.frame(day);
+  now+=8000;
+  assert.equal(await expired.currentHold(links[0]),undefined);
+  calls.length=0;
+  await review.changes(cursor);
+  assert(calls.includes('changes'),'expired heartbeat');
+  config.feed=rows;
+  const shared=await mirror.changes(cursor);
+  inbox.accept(shared,[]);
+  const direct=new LundaClub('observe',secret,mapping,'Zavidovo',async()=>{now+=200;},async input=>{
+    const op=new URL(String(input)).pathname.split('/').pop();
+    if(op==='courts')return reply(named);
+    if(op==='changes')return reply({items:rows,hasNext:false,nextCursor:cursor});
+    return reply({...rows[0],customer,forSplitGame:false,payments:[],extraServices:[],
+      slots:[{courtUid:courts[0],begin:rows[0].begin,duration:60}]});
+  });
+  const control=await direct.changes(cursor);
+  calls.length=0;
+  assert.deepEqual(await review.changes(cursor),control,'translate opaque identities to observer binding');
+  assert.equal(calls.length,0);
+  assert.notEqual(shared.bookings[0].key,control.bookings[0].key);
+  inbox.invalidate();
+  await review.changes(cursor);
+  assert(calls.includes('changes'),'withdraw evidence before dispatch');
+  writeFileSync(file,'broken');
+  assert.throws(writer,'writer must not discard an unreadable queue');
+  calls.length=0;
+  await review.changes(cursor);
+  assert(calls.includes('changes'),'reader falls back to provider');
+}
+
+async function paging(reject:boolean,advance=false) {
+  const file=join(root,'pages-'+reject+'-'+advance);
+  const limits:string[]=[];
+  const mirror=LundaClub.zavidovoMirror(secret,courts,async()=>{now+=200;},async target=>{
+    const u=new URL(String(target));
+    if(u.pathname.endsWith('/courts'))return reply(named);
+    if(u.pathname.endsWith('/load'))return reply({uid:u.searchParams.get('uid'),status:'CANCELLED',updatedAt:cursor});
+    const limit=u.searchParams.get('limit')!;
+    limits.push(limit);
+    if(limit==='20' && reject)return new Response(null,{status:400});
+    const items=Array.from({length:Number(limit)},(_,i)=>({uid:'r'+i,status:'CANCELLED',updatedAt:cursor}));
+    return reply({items,hasNext:limits.length===1,
+      nextCursor:advance && limits.length>1 ? '2030-01-08T05:30:01Z' : cursor});
+  },file);
+  const page=await mirror.changes(detail);
+  assert.equal(page.more,true);
+  if (advance) assert.equal((await mirror.changes(cursor)).bookings.length,20);
+  else await assert.rejects(mirror.changes(cursor),'a full equal boundary can hide tied rows');
+  assert.deepEqual(limits,reject?['10','20','10']:['10','20']);
+}
+
+async function interrupted() {
+  const file=join(root,'interrupted');
+  const {writer,config,rows}=setup(1,file);
+  const tomorrow='2030-01-09';
+  const applied:string[]=[];
+  let exported:string|undefined,failed=false;
+  config.feed=rows;
+  const start=async()=>{
+    const mirror=writer();
+    const worker={
+      inbox:mirror.inbox,changes:mirror.changes,probe:mirror.probe,
+      changeDates:(items:unknown[])=>items.length?[tomorrow]:[],
+      async syncNext(date:string){applied.push(date);return 'CURRENT';}
+    };
+    const stop=runZavidovoMirrorFeed(worker as never,[day,tomorrow],()=>{},{
+      cursor:exported??detail,onCursor(next){
+        assert.deepEqual(writer().inbox!.restore(),[tomorrow]);
+        exported=next;throw Error('interrupted after cursor export');
+      },onFeedError(){failed=true;}
+    });
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    await stop();
+  };
+  await start();
+  assert(failed && exported===cursor && !applied.length);
+  failed=false;
+  config.feed=[];
+  await start();
+  assert(!failed);
+  assert.deepEqual(applied,[tomorrow,day],'resume before normal sweep even when feed no longer contains the change');
+  assert.deepEqual(writer().inbox!.restore(),[]);
+}
+
+async function replay(count:number,delta:boolean) {
+  const file=delta?join(root,'replay-'+count):undefined;
+  const {writer,links,review,calls}=setup(count,file);
+  const mirror=writer();
+  const times:number[]=[], elapsed:number[]=[];
+  let next:(()=>void)|undefined, delay=0;
+  global.setTimeout=((fn:()=>void,ms:number)=>{
+    if(fn.name!=='run')return timer(fn,ms);
+    assert(!next);next=fn;delay=ms;return 1;
+  }) as unknown as typeof setTimeout;
+  const worker={
+    inbox:mirror.inbox,changes:mirror.changes,probe:mirror.probe,changeDates:()=>[],
+    async syncNext(date:string,_recovery:boolean,page:Awaited<ReturnType<typeof mirror.changes>>){
+      const start=now;
+      const frame=await mirror.frame(date,page);
+      for (const link of links) assert(await frame.currentHold(link) ?? await mirror.verify(link,true));
+      times.push(start);elapsed.push(now-start);
+      return 'CURRENT';
+    }
+  };
+  // Exercise the real feed scheduler. Review follows the independent cadence.
+  const start=now, until=start+80000;
+  let nextReview=start;
+  const stop=runZavidovoMirrorFeed(worker as never,[day],()=>{},{
+    cursor,pollMs:delta?5000:8000,onFeedError:e=>{throw e;}
+  });
+  for (;;) {
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert(next);
+    const wake=now+delay;
+    if(nextReview<=now) {
+      if(nextReview===start || nextReview===start+40000)await review.changes(cursor);
+      await review.observedDay(day,undefined,undefined,cursor);
+      nextReview+=10000;
+    }
+    if(wake>=until)break;
+    now=Math.max(now,wake);
+    const fn=next;next=undefined;fn();
+  }
+  await stop();
+  global.setTimeout=timer;
+  return {total:calls.length,details:calls.filter(x=>x==='load').length,
+    feed:calls.filter(x=>x==='changes').length,times:times.map(t=>t-start),maxDay:Math.max(...elapsed)};
+}
+async function main(){
+  Date.now=()=>now;
+  try {
+    await safety();
+    await paging(false); await paging(true); await paging(false,true);
+    await interrupted();
+    for(const n of [0,3]){
+      const old=await replay(n,false), delta=await replay(n,true);
+      console.log(JSON.stringify({n,old,delta}));
+      assert.equal(delta.times.length,old.times.length);
+      assert(delta.total<old.total && delta.maxDay<=old.maxDay);
+      assert(delta.times.every((t,i)=>t<=old.times[i]));
+    }
+  } finally {Date.now=real;global.setTimeout=timer;rmSync(root,{recursive:true,force:true});}
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});
