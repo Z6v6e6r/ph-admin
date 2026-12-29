@@ -2,6 +2,12 @@ import { IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } fro
 import { SCHEDULE_OCCURRENCE_TYPES, SCHEDULE_PAYMENT_STATUSES } from '../scheduling.types';
 
 export class CreateScheduleOccurrenceDto {
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
+  deskPoolVersion?: number;
+
   @IsString()
   @MinLength(1)
   @MaxLength(120)

@@ -56,7 +56,10 @@ export class SchedulingController {
     @Body() dto: CreateScheduleOccurrenceDto,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @CurrentUser() user?: RequestUser
-  ): Promise<ScheduleOccurrenceView> {
+  ) {
+    if (dto.deskPoolVersion !== undefined) {
+      return this.service.holdPreblocked(dto, dto.deskPoolVersion, user, idempotencyKey);
+    }
     return this.service.create(dto, user, idempotencyKey);
   }
 

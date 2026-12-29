@@ -8,6 +8,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
   Logger,
   OnModuleDestroy
 } from '@nestjs/common';
@@ -19,6 +20,7 @@ import { reportRecheck, RecheckReason } from './recheck-diagnostics';
 import { scheduleFailure, zavidovoCourts, ZavidovoSchedule, ZavidovoSnapshot } from '../integrations/viva/zavidovo-schedule';
 import { assessHold } from './booking-card';
 import { ReviewDesk } from './review-desk';
+import { PreblockedDesk } from './preblocked-desk';
 import { reviewIssues } from './schedule-review';
 import { overlaps, vivaGrid } from './viva-grid';
 import { blocked, configuredClubs, freeOfLocal, unavailable, Block } from './lunda';
@@ -213,7 +215,8 @@ export class SchedulingService implements OnModuleDestroy {
 
   constructor(
     @Inject(SCHEDULING_STORE) private readonly store: SchedulingStore,
-    @Inject(ZavidovoSchedule) private readonly viva?: ZavidovoSchedule
+    @Inject(ZavidovoSchedule) private readonly viva?: ZavidovoSchedule,
+    @Optional() @Inject(PreblockedDesk) private readonly preblocked?: PreblockedDesk
   ) {
     const mode = process.env.SCHEDULING_VIVA_ZAVIDOVO?.trim() || 'off';
     if (!['off', 'public', 'review', 'primary'].includes(mode)) throw new Error('SCHEDULE_VIVA_MODE_INVALID');
@@ -221,6 +224,14 @@ export class SchedulingService implements OnModuleDestroy {
     this.vivaPrimary = mode === 'primary';
     this.vivaPublic = mode === 'public';
     this.clubs = configuredClubs(process.env, store.governLunda?.bind(store));
+    this.preblocked?.validate(slot => {
+      const normalized = this.normalizeOccurrence(slot.stationId, { ...slot, type: 'COURT_RENTAL', title: 'Резерв ЛК2' }, null);
+      if (this.clubs.has(slot.stationId) || !this.config.stations.some(item => item.id === slot.stationId) ||
+          normalized.date !== slot.date || normalized.courtId !== slot.courtId ||
+          normalized.startMinute !== slot.startMinute || normalized.durationMinutes !== slot.durationMinutes) {
+        throw new Error('SCHEDULE_DESK_BINDING_INVALID');
+      }
+    });
     if (this.vivaPilot) {
       const club = this.clubs.get('Zavidovo');
       if (club && (mode !== 'review' || club.mode !== 'observe')) {
@@ -488,6 +499,9 @@ export class SchedulingService implements OnModuleDestroy {
     if (this.vivaPilot && stationId.toLowerCase() === 'zavidovo' && stationId !== 'Zavidovo') {
       throw new BadRequestException({ code: 'SCHEDULE_STATION_INVALID', message: 'Выберите Завидово из списка станций' });
     }
+    if (this.preblocked && stationId.toLowerCase() === 'yasenevo' && stationId !== 'Yasenevo') {
+      throw new BadRequestException({ code: 'SCHEDULE_STATION_INVALID', message: 'Выберите Ясенево из списка станций' });
+    }
     if (!this.stationAllowed(user, stationId, 'schedule:read')) {
       throw new ForbiddenException({
         code: 'SCHEDULE_STATION_FORBIDDEN',
@@ -707,7 +721,12 @@ export class SchedulingService implements OnModuleDestroy {
     const end = pilot ? 1380 : this.config.workdayEndMinute;
     // A disconnected mirror cannot certify the release of pending cancellations.
     if (!club && stored.some(cancellationHeld)) throw unavailable();
-    const summary = this.buildSummary(date, resources, active, busy, start, end);
+    const deskDay = this.preblocked?.day(stationId, date, active, user);
+    const deskWindows = deskDay?.windows ?? [];
+    const deskBusy = deskWindows.filter(w => w.state !== 'AVAILABLE').map(w =>
+      ({ ...w, technical: w.state === 'CLOSED' || w.state === 'CONFLICT' }));
+    const summary = this.buildSummary(date, resources, active, [...(busy ?? []), ...deskBusy], start, end);
+    summary.attentionCount += deskDay?.conflicts ?? 0;
     if (lunda && !lunda.available) summary.freeWindowCount = 0;
     if (viva) {
       const last = new Map<string, number>();
@@ -771,6 +790,7 @@ export class SchedulingService implements OnModuleDestroy {
       },
       resources,
       occurrences: active,
+      ...(deskWindows.length ? { deskWindows } : {}),
       ...(desk ? {desk} : {}),
       ...(desk?.canHold && this.simulation ? {simulation:this.simulation.registry.view(date,user!.id)} : {}),
       ...(lunda ? { lunda } : {}),
@@ -848,7 +868,7 @@ export class SchedulingService implements OnModuleDestroy {
     payload: unknown
   ): Promise<{ hash: string; key: string } | { replay: unknown }> {
     const key = String(idempotencyKey ?? '').trim();
-    if (!key || key.length > 200) {
+    if (!key || key.length > 200 || key.startsWith('lk2desk.')) {
       throw new BadRequestException({
         code: 'IDEMPOTENCY_KEY_REQUIRED',
         message: 'Требуется заголовок Idempotency-Key'
@@ -1034,6 +1054,18 @@ export class SchedulingService implements OnModuleDestroy {
     }
   }
 
+  async holdPreblocked(input: ScheduleWriteInput, poolVersion: number, user?: RequestUser, key?: string) {
+    if (!user) throw new ForbiddenException({ code: 'SCHEDULE_FORBIDDEN', message: 'Нет доступа к расписанию' });
+    this.assertStationPermission(user, input.stationId, 'schedule:write');
+    if (!this.preblocked || input.stationId !== 'Yasenevo') {
+      throw new ConflictException({ code: 'SCHEDULE_DESK_CONFLICT', message: 'Окно ЛК2 недоступно' });
+    }
+    const slot = this.normalizeOccurrence(input.stationId, input, null);
+    // Legacy orders can veto the handoff. Only LK2 arbitrates capacity and replays.
+    return this.preblocked.hold(input, poolVersion, user, key, () =>
+      this.assertNoConflict(slot.stationId, slot.date, slot.courtId, slot.startMinute, slot.durationMinutes));
+  }
+
   async create(
     input: ScheduleWriteInput,
     user: RequestUser | undefined,
@@ -1049,6 +1081,7 @@ export class SchedulingService implements OnModuleDestroy {
     this.assertStationPermission(user, stationId, 'schedule:write');
     this.assertCupWriter(stationId);
     const normalized = this.normalizeOccurrence(stationId, input, null);
+    this.preblocked?.assertLocal(normalized);
     await this.checkLunda(normalized);
     return this.exclusive(async () => {
       return this.store.withDayLocks([stationId + ':' + normalized.date], async () => {
@@ -1144,6 +1177,8 @@ export class SchedulingService implements OnModuleDestroy {
           });
         }
         const normalized = this.normalizeOccurrence(current.stationId, input, current);
+        this.preblocked?.assertLocal(current);
+        this.preblocked?.assertLocal(normalized);
         await this.assertNoConflict(
           current.stationId,
           normalized.date,
@@ -1220,6 +1255,7 @@ export class SchedulingService implements OnModuleDestroy {
         if (!current) throw new NotFoundException({ code: 'SCHEDULE_OCCURRENCE_NOT_FOUND', message: 'Событие не найдено' });
         this.assertStationPermission(user, current.stationId, 'schedule:cancel');
         this.assertCupWriter(current.stationId);
+        if (current.type === 'TECHNICAL_CLOSURE') this.preblocked?.assertLocal(current);
         if (!Number.isInteger(input.expectedVersion) || input.expectedVersion !== current.version) {
           throw new ConflictException({
             code: 'SCHEDULE_VERSION_CONFLICT',
