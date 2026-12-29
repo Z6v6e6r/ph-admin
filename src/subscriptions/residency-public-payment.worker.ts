@@ -1,7 +1,7 @@
 import { CheckoutRecovery } from './checkout-recovery';
 import { isDeepStrictEqual } from 'node:util';
 import { residencyDigest } from './residency-provider-observation';
-import { freeResidencyScope } from './residency-admission-control';
+import { freeResidencyScope, residencyPaidRecoveryFingerprint, residencyPaymentRechecks } from './residency-admission-control';
 import { Injectable, Logger, ServiceUnavailableException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
@@ -24,6 +24,7 @@ type ScanResult = ReturnType<typeof emptyMetrics> & {
   sliceFailed: boolean;
   expiredCandidates?: number;
   expiredSet?: string;
+  paymentRecheckDigest?: string;
   stage?: ScanStage;
   reason?: string;
 };
@@ -34,7 +35,7 @@ type PaymentScan = {
   next: number;
   additions: number;
   refreshRetryUsed?: boolean;
-  freeScopeDigest?: string;
+  scopeDigest?: string;
   verified: Set<string>;
   bindings: Map<string, BindingHint>;
   expired: string[];
@@ -182,14 +183,17 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     }
   }
 
-  private async settled(references: PaymentScan['references'], deadline: number) {
+  private async settled(references: PaymentScan['references'], deadline: number, rechecks: ReadonlySet<string>,
+    finalScopeMatches?: () => Promise<boolean>) {
     const listed = references.filter(r => r.listed && r.listed.until > Date.now());
     const checkout = this.checkout;
     if (!listed.length || !checkout) return new Map<string, string>();
     const until = Math.min(deadline, Date.now() + 6000);
     try {
       return await this.readOnly('binding', until, async () => {
-        const receipts = await this.owner.settledPublicPayments(listed, until);
+        const receipts = await this.owner.settledPublicPayments(listed, until, rechecks);
+        this.requireTime(until);
+        if (finalScopeMatches && !await finalScopeMatches()) throw new ScanInterrupted();
         this.requireTime(until);
         // Read the dispute veto last. A reopened review during the local checks must win.
         if (receipts.size) {
@@ -273,16 +277,20 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
       }
     }
     const { references, metrics, windows } = scan;
-    const readScope = () => this.readOnly('scope', Math.min(deadline, Date.now() + 5000),
-      () => freeResidencyScope(process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? ''));
-    const scope = settings.activate ? await readScope() : null;
-    const includeFree = scope?.writable === true;
+    const tenantId = process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? '';
+    const readScope = async () => ({
+      free: await freeResidencyScope(tenantId), purchases: await residencyPaymentRechecks(tenantId)
+    });
+    const scope = settings.activate
+      ? await this.readOnly('scope', Math.min(deadline, Date.now() + 5000), readScope) : null;
+    const includeFree = scope?.free?.writable === true;
+    const rechecks = scope?.purchases ? new Set(scope.purchases) : null;
     const scopeDigest = residencyDigest(scope);
-    if (scan.freeScopeDigest && scan.freeScopeDigest !== scopeDigest) {
+    if (scan.scopeDigest && scan.scopeDigest !== scopeDigest) {
       this.pendingScan = undefined;
       return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: metrics.unverified + 1, sliceFailed: true };
     }
-    scan.freeScopeDigest = scopeDigest;
+    scan.scopeDigest = scopeDigest;
     metrics.freeEnabled = includeFree;
     const recordPayment = (clientId: string, payment: { paidAt: number; until: number }) => {
       const own = windows.get(clientId) ?? [];
@@ -291,7 +299,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     };
     // Keep settled receipts at the tail until every outstanding detail has been processed.
     // On a slice refresh reclassify the tail from scratch, including any newly opened disputes.
-    const settled = settings.activate ? await this.settled(references.slice(scan.next), deadline) : new Map<string, string>();
+    const settled = rechecks ? await this.settled(references.slice(scan.next), deadline, rechecks) : new Map<string, string>();
     const deferred = references.slice(scan.next).filter(r => settled.has(r.transactionId));
     if (deferred.length) {
       const urgent = references.slice(scan.next).filter(r => !settled.has(r.transactionId));
@@ -310,8 +318,10 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         const readUntil = Math.min(deadline, Date.now() + 30_000);
         // Skip redundant discovery reads only when a fresh check proves the same active right.
         // Never replay a previous result or use this shortcut to grant a missing right.
-        const hint = settings.activate && this.previousBindings.get(reference.transactionId);
-        if (hint && hint.clientId === reference.clientId && hint.until > Date.now()) {
+        const hint = rechecks && this.previousBindings.get(reference.transactionId);
+        if (hint && hint.clientId === reference.clientId && hint.until > Date.now()
+          && !rechecks.has(residencyPaidRecoveryFingerprint({ tenantId, providerClientId: reference.clientId,
+            providerTransactionId: reference.transactionId, clientSubscriptionId: hint.clientSubscriptionId }))) {
           stage = 'binding';
           let payment;
           try {
@@ -417,14 +427,17 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
         metrics.unverified += 1;
       }
     }
-    if (settings.activate && residencyDigest(await readScope()) !== scopeDigest) {
-      this.pendingScan = undefined;
-      return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: metrics.unverified + 1, sliceFailed: true };
-    }
-    // A changed right, new dispute or expiry during processing invalidates this snapshot.
-    if (deferred.length && !isDeepStrictEqual(settled, await this.settled(deferred, deadline))) {
+    // On the fast path seal the operator inputs inside the bounded read, before the final dispute veto.
+    const scopeMatches = async () => residencyDigest(await readScope()) === scopeDigest;
+    if (deferred.length && (!rechecks || !isDeepStrictEqual(settled,
+      await this.settled(deferred, deadline, rechecks, scopeMatches)))) {
       this.pendingScan = undefined;
       return { ...metrics, state: 'INCOMPLETE_SCAN', stage: 'binding', unverified: metrics.unverified + 1, sliceFailed: true };
+    }
+    if (settings.activate && !deferred.length
+      && !await this.readOnly('scope', Math.min(deadline, Date.now() + 5000), scopeMatches)) {
+      this.pendingScan = undefined;
+      return { ...metrics, state: 'INCOMPLETE_SCAN', unverified: metrics.unverified + 1, sliceFailed: true };
     }
     for (const reference of deferred) {
       if (!reference.listed || reference.listed.until <= Date.now()) throw new ScanInterrupted();
@@ -446,6 +459,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     this.previousBindings = metrics.unverified ? new Map() : scan.bindings;
     this.pendingScan = undefined;
     return { ...metrics, expiredCandidates: scan.expired.length,
+      ...(metrics.settledPayments ? { paymentRecheckDigest: residencyDigest(scope?.purchases) } : {}),
       expiredSet, sliceFailed: metrics.unverified > previousErrors };
   }
 }

@@ -2,6 +2,8 @@ import 'reflect-metadata';
 import { matchesFreeMigration, legacyZeroBindingDigest } from '../src/subscriptions/residency-admission-control';
 import { checkScanRecovery } from './residency-scan-recovery';
 import { randomUUID } from 'node:crypto';
+import { mock } from 'node:test';
+import * as admission from '../src/subscriptions/residency-admission-control';
 import { directInvoice, InvoiceJournal, residencyPromoAmount } from '../src/subscriptions/direct-invoice';
 import * as assert from 'node:assert/strict';
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
@@ -1066,7 +1068,7 @@ async function testStorefrontPromo(fullPrice = false) {
   } as any, viva);
   let stored: StoredResidencyObservation | undefined, writes = 0;
   try {
-    const instant = new Date(Date.now() - 60000).toISOString();
+    const instant = new Date(Date.now() - (fullPrice ? 600_000 : 60_000)).toISOString();
     tx.paymentDate = tx.createDate = source.subscription.purchaseDate = instant;
     delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
     process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = 'monitor';
@@ -1149,9 +1151,69 @@ async function testStorefrontPromo(fullPrice = false) {
       assert.equal(again.confirmedPayments, 1);
       assert.equal(again.activated, 0);
       assert.deepEqual([transactionReads, ownedReads, productReads, writes], [0, 0, 0, 1]);
+      // A late provider expiry can leave both the paid list and the local issuance unchanged.
+      const shadow = Object.create(sync);
+      const provider = Object.create(viva);
+      const purchase = residencyDigest([customer.tenantId, RESIDENCY_PRODUCT_ID, clientId, transactionId, clientSubscriptionId]);
+      const until = stored!.facts.activeTo!;
+      const proof = residencyDigest('expired fixture');
+      let details = 0;
+      provider.readResidencyPaymentCandidate = async () => {
+        details++;
+        return { clientSubscriptionId, eligible: false, paidAt: Date.parse(instant), until: Date.parse(until), expiredDigest: proof };
+      };
+      shadow.expiredPaymentEvidence = async (input: unknown) => {
+        assert.deepEqual(input, ids);
+        return { purchase, proof, until };
+      };
+      shadow.reconcilePublicPayment = () => assert.fail('an expired purchase must never be issued');
+      const scanner = () => new ResidencyPublicPaymentWorker(provider, shadow, checkout as never);
+      process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE = '/nonexistent/stop-residency';
+      try {
+        const report = await run(scanner());
+        assert.equal(report.settledPayments, 0, 'unavailable payment review list must force a fresh detail read');
+        assert.equal(report.expiredCandidates, 1);
+        assert.equal(details, 1);
+      } finally { delete process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE; }
+      // A new process and a subsequent scan must both veto the matching stored ACTIVE right.
+      let checks = 0, changeDuringScan = false;
+      const snapshot = mock.method(admission, 'residencyPaymentRechecks', async () =>
+        changeDuringScan && ++checks > 1 ? [] : [purchase]);
+      try {
+        const restarted = scanner();
+        for (const w of [restarted, restarted, scanner()]) {
+          const result = await run(w);
+          assert.deepEqual([result.confirmedPayments, result.settledPayments, result.activeRights,
+            result.paidWithoutRights, result.expiredCandidates, result.unverified, result.activated],
+          [1, 0, 0, 1, 1, 0, 0]);
+          assert.equal(result.expiredSet, residencyDigest([purchase + '/' + proof + '/' + until]));
+          assert.ok(!JSON.stringify(result).includes(purchase));
+        }
+        assert.equal(details, 4);
+        changeDuringScan = true;
+        const changed = await run(restarted);
+        assert.equal(changed.state, 'INCOMPLETE_SCAN');
+        assert.equal(changed.sliceFailed, true);
+        assert.equal(writes, 1);
+      } finally { snapshot.mock.restore(); }
+      // A paid-review can open while the final operator file is being read.
+      let reads = 0;
+      const lateDispute = mock.method(admission, 'residencyPaymentRechecks', async () => {
+        if (++reads === 2) disputed = true;
+        return [];
+      });
+      try {
+        const late = await run();
+        assert.equal(late.state, 'INCOMPLETE_SCAN', 'late dispute must veto the final local shortcut');
+        assert.equal(late.settledPayments, 0);
+        assert.equal(late.activated, 0);
+        assert.equal(writes, 1);
+      } finally { lateDispute.mock.restore(); disputed = false; }
       const reference = { clientId, transactionId, listed: listedResidencyPayment(tx, Date.now())! };
-      const settled = () => sync.settledPublicPayments([reference], Date.now() + 2000);
+      const settled = () => sync.settledPublicPayments([reference], Date.now() + 2000, new Set());
       assert.equal((await settled()).size, 1);
+      assert.equal((await sync.settledPublicPayments([reference], Date.now() + 2000, new Set([purchase]))).size, 0);
+      assert.equal((await sync.settledPublicPayments([reference], Date.now() + 2000, new Set([proof]))).size, 1);
       const issued = structuredClone(stored!);
       for (const corrupt of [
         { tenantId: 'other' }, { providerClientId: randomUUID() }, { clientRefHash: 'invalid' },
@@ -1186,9 +1248,9 @@ async function testStorefrontPromo(fullPrice = false) {
     assert.deepEqual(await sync.reconcilePublicPayment(ids, true), { active: true, activated: false });
     assert.equal(await sync.recheckPublicPayment(ids), null); // The card hint never certifies promo evidence.
     const promoRef = { transactionId, clientId, listed: listedResidencyPayment(tx, Date.now())! };
-    assert.equal((await sync.settledPublicPayments([promoRef], Date.now() + 2000)).size, 1);
+    assert.equal((await sync.settledPublicPayments([promoRef], Date.now() + 2000, new Set())).size, 1);
     journalRow = undefined;
-    assert.equal((await sync.settledPublicPayments([promoRef], Date.now() + 2000)).size, 0);
+    assert.equal((await sync.settledPublicPayments([promoRef], Date.now() + 2000, new Set())).size, 0);
     journalRow = saved;
     assert.equal(writes, 1);
     assert.equal((await sync.readPaidDisplay('Bearer fixture', clientSubscriptionId)).state, 'ACTIVE');

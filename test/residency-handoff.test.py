@@ -149,6 +149,23 @@ class Handoff(unittest.TestCase):
                 with self.assertRaises(guard["GuardError"]):
                     check(audit, seed, source, dict(scan, **change), now, now, approved)
 
+    def test_payment_rechecks_only_veto_shortcuts(self):
+        digest, check = guard["digest"], guard["check_settlements"]
+        a, b = digest("a"), digest("b")
+        events = [dict(action=action, case=dict(purchase=purchase)) for action, purchase in (
+            ("REVIEW", b), ("CONFIRM_EARLY_EXPIRY", b), ("REVOKE", b), ("REVIEW", a))]
+        self.assertEqual(guard["payment_rechecks"](events), sorted([a, b]))
+        check(dict(activeRights=1), events)
+        check(dict(activeRights=1, settledPayments=0), events)
+        scan = dict(activeRights=462, settledPayments=461, paymentRecheckDigest=digest(sorted([a, b])))
+        check(scan, events)
+        for invalid in [True, -1, 463, 0.1, "1"]:
+            with self.assertRaisesRegex(guard["GuardError"], "SETTLEMENT_COUNT"):
+                check(dict(scan, settledPayments=invalid), events)
+        for invalid in (None, digest([]), digest([a]), digest([b])):
+            with self.assertRaisesRegex(guard["GuardError"], "PAYMENT_RECHECK_DRIFT"):
+                check(dict(scan, paymentRecheckDigest=invalid), events)
+
     def test_decision_input_and_locked_history(self):
         now = guard["parse_utc"](seed["issuedAt"])
         digest, record = guard["digest"], guard["record_decision"]
@@ -297,7 +314,13 @@ class Handoff(unittest.TestCase):
             scan["paidWithoutRights"] = 1
             with self.assertRaisesRegex(guard["GuardError"], "UNRECONCILED"):
                 invoke()
+            with self.assertRaisesRegex(guard["GuardError"], "EXCEPTION_STOP_REQUIRED"):
+                invoke("--export-payment-rechecks")
+            self.assertEqual(gate.read_bytes(), v2)
             self.assertEqual(invoke("--stop")["state"], "operator_stop")
+            self.assertEqual(invoke("--export-payment-rechecks"),
+                             dict(version=1, tenantId=seed["tenantId"], purchases=[]))
+            self.assertEqual(gate.read_bytes(), b"stop\n")
             with self.assertRaisesRegex(guard["GuardError"], "ADMISSION_STOPPED"):
                 invoke("--enable-continuous")
             self.assertEqual(gate.read_bytes(), b"stop\n")
