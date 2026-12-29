@@ -57,7 +57,7 @@ type Reservation = {
 type FeedCard = { item: Reservation; begin: string; end: string; totalPrice: number; at: number };
 type DayRead = { cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: ReadProbe[];
   heartbeat?:number; control?:Map<string,CardStamp>; stamps:CardStamp[];
-  padding:Array<()=>Promise<void>>;
+  paddingControl?:Map<string,CardStamp>; padding:Array<()=>Promise<void>>;
   verified:Map<string,{item:Reservation;at:number;dual:boolean}> };
 
 // Compare scheduling inputs only. These fingerprints cannot supply a booking,
@@ -146,7 +146,11 @@ class LundaInbox {
     this.state.pending=[...pending];
     const dirty=new Set(feed.page.bookings.map(b=>b.key));
     for (const [date,cards] of Object.entries(this.state.days)) {
-      if (cards.some(c=>dirty.has(c.booking.key))) delete this.state.days[date];
+      // Terminal pages can repeat one unchanged key on every poll. Evict
+      // that key across all dates without extending any other sample's age.
+      const keep=cards.filter(c=>!dirty.has(c.booking.key));
+      if (!keep.length) delete this.state.days[date];
+      else if (keep.length!==cards.length) this.state.days[date]=keep;
     }
     this.store();
   }
@@ -758,7 +762,7 @@ export class LundaClub {
           } else {
             const probe=pass?.probes && this.predictRead(row,pass);
             const at=Date.now();
-            const stamp=probe && pass?.control?.get(probe.key);
+            const own=probe && pass?.control?.get(probe.key);
             // The same placeholder appears again in the following day's
             // midnight padding. Skip only a previously verified single slot
             // wholly before this day, on the first frame after a terminal page.
@@ -780,6 +784,8 @@ export class LundaClub {
             // independent direct observations must agree, including the actual
             // court. Neither clock is refreshed by a hit. Check the heartbeat
             // again here because the list and earlier rows may have taken time.
+            const stamp=own ?? (probe && prior?.technicalEnd && prior.technicalEnd<=day
+              ? pass?.paddingControl?.get(probe.key) : undefined);
             if (stamp && probe?.previous && row.placeholder===true &&
                 probe.summary===stamp.summary && probe.previous.summary===stamp.summary &&
                 probe.previous.shape===stamp.shape && probe.previous.detailVersion===stamp.version &&
@@ -1063,9 +1069,23 @@ export class LundaClub {
   private async observedFrame(date:string,trace?:LundaDayTrace,page?:ChangePage,controlCursor?:string) {
     ensure(this.observationBinding);
     const evidence=controlCursor ? this.shared?.evidence() : undefined;
+    const days=evidence && evidence.feed?.page.next===controlCursor ? evidence.days : undefined;
+    // The writer omits already checked padding from its next snapshot.
+    // Reuse a single unambiguous stamp on the original day, never a mixed
+    // history or a slot crossing midnight. The caller still lists this day.
+    const paddingControl=new Map<string,CardStamp>();
+    if (days) {
+      const previous=new Date(Date.parse(date+'T00:00:00Z')-86400000).toISOString().slice(0,10);
+      const others=new Set(Object.entries(days).filter(([d])=>d!==previous)
+        .flatMap(([,items])=>items.map(s=>s.booking.key)));
+      for (const stamp of days[previous] ?? []) {
+        const {key,slots}=stamp.booking;
+        if (!others.has(key) && slots.length===1 && slots[0].technical && slots[0].date===previous)
+          paddingControl.set(key,stamp);
+      }
+    }
     const pass:DayRead={reused:[],padding:[],heartbeat:evidence?.feed?.at,verified:new Map(),stamps:[],
-      control:evidence && evidence.feed?.page.next===controlCursor ?
-        new Map(evidence.days[date]?.map(s=>[s.booking.key,s])) : undefined,
+      paddingControl,control:days && new Map(days[date]?.map(s=>[s.booking.key,s])),
       cards:page && this.handoff?.page===page ? this.handoff.cards : undefined,
       probes:this.standalone ? [] : undefined};
     this.handoff=undefined;
