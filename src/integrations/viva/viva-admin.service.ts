@@ -1,3 +1,4 @@
+import { mirrorStations, type MirrorStation } from './mirror-stations';
 import {
   BadRequestException,
   Injectable,
@@ -25,12 +26,9 @@ import { VIVA_RESIDENT_DAY_SERVICE } from '../../tournaments/residency-7291-viva
 // Identify server-side widget traffic consistently, including preview and the single dispatch.
 export const STOREFRONT_USER_AGENT = 'PadlHub-LK-Subscription-Checkout/1.0';
 
-export const ZAVIDOVO_STUDIO_ID = '35a83a42-cf68-4c1c-ba1a-7fb5f1c744e9';
+export const ZAVIDOVO_STUDIO_ID = mirrorStations.Zavidovo.studio;
 const SCHEDULE_USER_AGENT = 'PadlHub/1.0';
-export const ZAVIDOVO_RENTALS = {
-  panoramic: '24e07dde-f232-4a5a-a030-24813b1b81f7',
-  single: '2618226d-2478-4b4a-9018-631416c7c66e'
-} as const;
+export const ZAVIDOVO_RENTALS = mirrorStations.Zavidovo.rentals;
 
 type ResidencyAdminReader = (path: string) => Promise<Record<string, unknown>>;
 
@@ -1131,6 +1129,8 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return numeric;
   }
 
+  #scheduleStation: MirrorStation = 'Zavidovo';
+
   // The reader is scoped to the existing Viva admin connection. Never hand a credential to a caller.
   async scheduleExercisesReader(signal: AbortSignal, publicOnly = false) {
     const origin = 'https://api.vivacrm.ru';
@@ -1147,7 +1147,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
       const path = publicOnly ? '/end-user/api/v1/iSkq6G/exercises' : '/api/v1/exercises';
       const url = new URL(path, origin);
       url.search = new URLSearchParams({
-        date, studioId: ZAVIDOVO_STUDIO_ID, page: String(page), size: '1000',
+        date, studioId: mirrorStations[this.#scheduleStation].studio, page: String(page), size: '1000',
         ...(!publicOnly ? { includeCanceled: 'true', includeCompleted: 'true' } : {})
       }).toString();
       const response = await fetch(url, {
@@ -1163,7 +1163,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const { config } = await this.getResolvedSettings();
     if (config.baseUrl !== 'https://api.vivacrm.ru') throw new Error('VIVA_SCHEDULE_ORIGIN');
     const url = new URL('/api/v1/breaks', config.baseUrl);
-    url.search = new URLSearchParams({ studioId: ZAVIDOVO_STUDIO_ID, dateFrom, dateTo, includeCanceled: 'false' }).toString();
+    url.search = new URLSearchParams({ studioId: mirrorStations[this.#scheduleStation].studio, dateFrom, dateTo, includeCanceled: 'false' }).toString();
     const response = await fetch(url, {
       method: 'GET', signal, redirect: 'error',
       headers: { Accept: 'application/json', 'User-Agent': SCHEDULE_USER_AGENT,
@@ -1172,12 +1172,29 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     return this.schedulePayload(response);
   }
 
-  // Standalone Zavidovo worker only. No caller-supplied URL, method, customer,
+  // Standalone workers only. No caller-supplied URL, method, customer,
   // raw payload or authorization header. Never retry a write inside the adapter.
   static zavidovoBreakWorker(mode:'ZAVIDOVO_MIRROR') {
     if (mode!=='ZAVIDOVO_MIRROR') throw Error('VIVA_BREAK_DISABLED');
+    return new VivaAdminService().#breakWorker('Zavidovo');
+  }
+
+  static lyubertsyBreakWorker(mode:'LYUBERTSY_MIRROR') {
+    if (mode!=='LYUBERTSY_MIRROR') throw Error('VIVA_BREAK_DISABLED');
     const connection=new VivaAdminService();
+    connection.#scheduleStation='Lyubertsy';
     return Object.freeze({
+      ...connection.#breakWorker('Lyubertsy'),
+      scheduleExercisesReader:connection.scheduleExercisesReader.bind(connection),
+      scheduleRentalTimes:connection.scheduleRentalTimes.bind(connection)
+    });
+  }
+
+  #breakWorker<T extends MirrorStation>(station:T) {
+    if (station!==this.#scheduleStation) throw Error('VIVA_BREAK_DISABLED');
+    const connection=this;
+    return Object.freeze({
+      station,
       init:()=>connection.onModuleInit(),
       close:()=>connection.onModuleDestroy(),
       scheduleBreaks:connection.scheduleBreaks.bind(connection),
@@ -1192,7 +1209,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(attempt)) throw Error('VIVA_BREAK_SCOPE');
     const authorization = 'Bearer ' + await this.requireAccessToken();
     const { prepareBreak } = await import('../../scheduling/viva-break-command');
-    const prepared=prepareBreak(change,Date.now(),evidence);
+    const prepared=prepareBreak(change,Date.now(),evidence,this.#scheduleStation);
     if (prepared.state!=='PREVIEW' || signal.aborted) throw Error('VIVA_BREAK_REVIEW');
     const {method,path}=prepared.draft;
     const body=prepared.draft.method==='DELETE' ? undefined : JSON.stringify(prepared.draft.body);
@@ -1220,7 +1237,7 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const row=Array.isArray(result) && result.length===1 ? result[0] : result;
     if (!row || typeof row!=='object' || Array.isArray(row) || typeof row.id!=='string' ||
         !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(row.id) ||
-        (expected && row.id!==expected) || (row.studioId!=null && row.studioId!==ZAVIDOVO_STUDIO_ID) ||
+        (expected && row.id!==expected) || (row.studioId!=null && row.studioId!==mirrorStations[this.#scheduleStation].studio) ||
         (row.canceled!=null && row.canceled!==(method==='DELETE')) ||
         (prepared.draft.method!=='DELETE' && ((row.roomId!=null && row.roomId!==prepared.draft.body[0].roomId) ||
           (row.comment!=null && row.comment!==prepared.draft.body[0].comment)))) throw Error('VIVA_BREAK_UNKNOWN');
@@ -1232,12 +1249,12 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || (format !== 'panoramic' && format !== 'single')) {
       throw new Error('VIVA_SCHEDULE_QUERY');
     }
-    const url = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/products/master-services/26c3e2b0-0269-4404-9a42-037d5d218a2b/timeslots';
+    const url = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/products/master-services/' + mirrorStations[this.#scheduleStation].master + '/timeslots';
     const response = await fetch(url, {
       method: 'POST', signal, redirect: 'error',
       headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': SCHEDULE_USER_AGENT },
       body: JSON.stringify({ date, trainers: { type: 'NO_TRAINER' }, roomFormat: 'FULL_ROOM',
-        subServiceIds: [ZAVIDOVO_RENTALS[format]] })
+        subServiceIds: [mirrorStations[this.#scheduleStation].rentals[format]] })
     }).catch(() => { throw Object.assign(new Error('VIVA_SCHEDULE_NETWORK'), { status: 503 }); });
     return this.schedulePayload(response);
   }
@@ -3449,9 +3466,12 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     body.set('username', config.username || '');
     body.set('password', config.password || '');
 
+    const lyubertsy=this.#scheduleStation==='Lyubertsy';
+    if (lyubertsy && config.tokenUrl!=='https://kc.vivacrm.ru/realms/prod/protocol/openid-connect/token')
+      throw Error('VIVA_SCHEDULE_ORIGIN');
     const response = await fetch(config.tokenUrl, {
       method: 'POST',
-      ...(account ? { redirect: 'error' as const } : {}),
+      ...(account || lyubertsy ? { redirect: 'error' as const } : {}),
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json'

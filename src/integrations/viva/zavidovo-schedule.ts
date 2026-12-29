@@ -1,23 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
-import { VivaAdminService, ZAVIDOVO_RENTALS, ZAVIDOVO_STUDIO_ID } from './viva-admin.service';
+import { VivaAdminService, ZAVIDOVO_RENTALS } from './viva-admin.service';
 import { VivaCircuitOpenError, VivaRequestGovernorService, VivaRequestTimeoutError } from './viva-request-governor.service';
 
-const studio = ZAVIDOVO_STUDIO_ID;
-// Public Viva directory and LK1 zavidovoCourt. The two courts numbered 1 are distinct.
-const rooms = [
-  '82bae79d-8df6-4690-a8af-41264f0b7117',
-  'fd26d911-f11b-42dc-8704-3afe603bc48f',
-  '2da33138-e1a0-4dee-b3ae-1fc174a69ff4',
-  '3b701f77-7c04-405f-b583-bbf9aae76609',
-  '1779c4a4-fd48-477f-bd2d-25706611172e',
-  '7240febc-d242-4735-b90c-8c8770d842fc'
-];
+import { isMirrorCourt, mirrorStations, type MirrorStation } from './mirror-stations';
 
+const rooms = mirrorStations.Zavidovo.rooms;
 export const zavidovoCourtOneRoomId = rooms[0];
-export function mirrorRoom(courtId:string) {
-  if (!/^court-[1-6]$/.test(courtId)) throw Error('VIVA_BREAK_ROOM');
-  return rooms[Number(courtId.slice(-1))-1];
+export function mirrorRoom(courtId:string, station:MirrorStation='Zavidovo') {
+  if (!isMirrorCourt(courtId,station)) throw Error('VIVA_BREAK_ROOM');
+  return mirrorStations[station].rooms[Number(courtId.slice(-1))-1];
 }
 export const zavidovoCourts = rooms.map((_, index) => ({
   id: 'court-' + (index + 1),
@@ -86,12 +78,14 @@ function minute(raw: unknown, date: string) {
   return offset;
 }
 
-function readSlot(row: Row, date: string): VivaSlot | null {
+function readSlot(row: Row, date: string, club:MirrorStation): VivaSlot | null {
+  const {studio,rooms}=mirrorStations[club];
   const station = identity(row.studioId, record(row.studio) ? row.studio.id : null,
     row.stationId, record(row.station) ? row.station.id : null);
   const candidates = [row.roomId, row.courtId, record(row.room) ? row.room.id : null,
     record(row.court) ? row.court.id : null];
   if (station !== studio) {
+    valid(club!=='Lyubertsy');
     valid(!candidates.some(v => rooms.includes(String(v).toLowerCase())));
     return null;
   }
@@ -122,11 +116,12 @@ function readSlot(row: Row, date: string): VivaSlot | null {
   const end = typeof rawEnd === 'string' && /^00:00(:00)?$/.test(rawEnd) && start > 0
     ? 1440 : minute(rawEnd, date);
   valid(start >= 0 && start < 1440 && end > start && end - start <= 1440);
-  return { courtId: zavidovoCourts[index].id, startMinute: start, durationMinutes: end - start, kind: kind(row), activity: activity(row) };
+  return { courtId: 'court-' + (index + 1), startMinute: start, durationMinutes: end - start, kind: kind(row), activity: activity(row) };
 }
 
 // The cabinet has a separate, non-paginated break list. Read the previous day too for midnight carry.
-export function closureSlots(raw: unknown, date: string): VivaSlot[] {
+export function closureSlots(raw: unknown, date: string, club:MirrorStation='Zavidovo'): VivaSlot[] {
+  const {studio,rooms}=mirrorStations[club];
   valid(Array.isArray(raw) && raw.length < 1000);
   const seen = new Set<string>();
   const slots: VivaSlot[] = [];
@@ -159,7 +154,7 @@ export function closureSlots(raw: unknown, date: string): VivaSlot[] {
     const start = parse(row.timeFrom), end = parse(row.timeTo);
     valid(start >= -1440 && start < 1440 && end > start);
     if (end <= 0) continue;
-    slots.push({ courtId: zavidovoCourts[index].id, startMinute: Math.max(0, start),
+    slots.push({ courtId: 'court-' + (index + 1), startMinute: Math.max(0, start),
       durationMinutes: Math.min(1440, end) - Math.max(0, start), kind: 'closure' });
   }
   return slots;
@@ -168,7 +163,8 @@ export function closureSlots(raw: unknown, date: string): VivaSlot[] {
 // Private source identity for the isolated simulator. Never attach it to the day DTO or its cache.
 export type VivaObservation = { key: string; slot: VivaSlot | null };
 async function readDate(date: string, fetchPage: (date: string, page: number) => Promise<unknown>,
-  observations?: VivaObservation[]) {
+  observations: VivaObservation[] | undefined, club:MirrorStation) {
+  const {studio}=mirrorStations[club];
   const slots: VivaSlot[] = [];
   const seen = new Set<string>();
   let total: number | undefined;
@@ -209,13 +205,13 @@ async function readDate(date: string, fetchPage: (date: string, page: number) =>
       const id = identity(row.id, row.exerciseId, row.uuid);
       valid(!seen.has(id));
       seen.add(id);
-      const slot = readSlot(row, date);
+      const slot = readSlot(row, date, club);
       if (slot) slots.push(slot);
       if (observations && (slot || identity(row.studioId, record(row.studio) ? row.studio.id : null,
         row.stationId, record(row.station) ? row.station.id : null) === studio)) {
         // readSlot only returns null for a foreign studio or explicit cancellation.
         valid(row.date == null || row.date === date);
-        observations.push({ key:createHash('sha256').update('Zavidovo/viva/' + id).digest('hex'), slot });
+        observations.push({ key:createHash('sha256').update(club + '/viva/' + id).digest('hex'), slot });
       }
     }
     if (last) {
@@ -277,7 +273,8 @@ export type ZavidovoSnapshot = {
 };
 
 // Viva may advance to the next available date. Never shift those times back onto the requested day.
-export function rentalStarts(raw: unknown, date: string, format: RentalFormat): RentalStart[] {
+export function rentalStarts(raw: unknown, date: string, format: RentalFormat, club:MirrorStation='Zavidovo'): RentalStart[] {
+  const {studio,rooms,rentals,open,close}=mirrorStations[club];
   valid(record(raw) && record(raw.byTrainer) && Object.keys(raw.byTrainer).length === 1);
   const group = raw.byTrainer.NO_TRAINER;
   valid(record(group) && group.trainer == null && Array.isArray(group.slots) && group.slots.length <= 48 * rooms.length);
@@ -290,12 +287,12 @@ export function rentalStarts(raw: unknown, date: string, format: RentalFormat): 
   for (const line of group.slots) {
     valid(Array.isArray(line) && line.length <= rooms.length);
     for (const row of line) {
-      valid(record(row) && row.studioId === studio && row.subServiceId === ZAVIDOVO_RENTALS[format]);
+      valid(record(row) && row.studioId === studio && row.subServiceId === rentals[format]);
       for (const [nested, id] of [[row.studio, row.studioId], [row.subService, row.subServiceId], [row.room, row.roomId]] as const) {
         valid(nested == null || (record(nested) && nested.id === id));
       }
       const index = rooms.indexOf(identity(row.roomId, row.courtId, record(row.court) ? row.court.id : null));
-      valid(index >= 0 && (index === 5) === (format === 'single'));
+      valid(index >= 0 && (index === rooms.length-1) === (format === 'single'));
       // A single, valid later day means no offers for this date. Still validate every row,
       // including its room, product, offset and end time. Mixed and earlier days are errors.
       valid(typeof row.timeFrom === 'string');
@@ -305,17 +302,19 @@ export function rentalStarts(raw: unknown, date: string, format: RentalFormat): 
       valid(row.roomPartGroupId == null && row.roomPartGroup == null && row.roomPartGroupName == null &&
         row.trainerId == null && row.trainer == null && (row.date == null || row.date === day));
       valid(row.roomFormat == null || row.roomFormat === 'FULL_ROOM');
-      const courtId = zavidovoCourts[index].id;
-      const times = [row.timeFrom, row.timeTo].map(value => {
-        valid(typeof value === 'string' && value.startsWith(day + 'T') && value.endsWith('+03:00'));
-        return minute(value, day);
+      const courtId = 'court-' + (index + 1);
+      const times = [row.timeFrom, row.timeTo].map((value,i) => {
+        valid(typeof value === 'string' && value.endsWith('+03:00'));
+        const offset=minute(value,day);
+        valid(value.startsWith(day+'T') || (i===1 && close===1440 && offset===1440));
+        return offset;
       });
       const [startMinute, end] = times;
       valid(++count <= 48 * rooms.length && end === startMinute + 30);
       const key = courtId + '/' + startMinute;
       valid(!seen.has(key));
       seen.add(key);
-      if (startMinute < 660 || end > 1380 || row.available === false || row.isAvailable === false) continue;
+      if (startMinute < open || end > close || row.available === false || row.isAvailable === false) continue;
       valid((row.available == null || row.available === true) && (row.isAvailable == null || row.isAvailable === true));
       const match = typeof row.availableDuration === 'string' && /^PT(?:(\d{1,2})H)?(?:(\d{1,2})M)?$/.exec(row.availableDuration);
       valid(match && Number(match[2] ?? 0) < 60);
@@ -334,12 +333,14 @@ export function rentalStarts(raw: unknown, date: string, format: RentalFormat): 
   });
 }
 
-@Injectable()
-export class ZavidovoSchedule {
-  constructor(private readonly admin: VivaAdminService, private readonly governor: VivaRequestGovernorService) {}
-
+type ScheduleReader = Pick<VivaAdminService,'scheduleExercisesReader'|'scheduleRentalTimes'|'scheduleBreaks'>;
+class MirrorSchedule {
+  constructor(private readonly admin: ScheduleReader, private readonly governor: VivaRequestGovernorService,
+    private readonly club:MirrorStation) {}
+  get station() { return this.club; }
+  private get scope() { return 'viva:'+this.club.toLowerCase()+':'; }
   private readonly cache = new Map<string, ZavidovoSnapshot>();
-  private readonly logger = new Logger('ZavidovoSchedule');
+  private readonly logger = new Logger(this.club+'Schedule');
   private readonly limits = new Map<string, { since: number; count: number }>();
   private reading = 0;
   private nextRead = 0;
@@ -348,11 +349,11 @@ export class ZavidovoSchedule {
     return this.readDay(date,actor,fresh,publicOnly);
   }
 
-  async simulationDay(date: string) {
+  async simulationDay(date: string): Promise<{snapshot:ZavidovoSnapshot; observations:VivaObservation[]; station?:MirrorStation}> {
     const observations: VivaObservation[] = [];
-    const snapshot = await this.readDay(date,'zavidovo-simulation',true,false,observations);
+    const snapshot = await this.readDay(date,this.club.toLowerCase()+'-simulation',true,false,observations);
     if (snapshot.closures === null) throw new VivaClosureReadError(snapshot.closureFailure ?? 'FAILED');
-    return {snapshot, observations};
+    return {snapshot, observations, station:this.club};
   }
 
   private admit(actor: string, dates: readonly string[]) {
@@ -383,10 +384,10 @@ export class ZavidovoSchedule {
   // date still has its own deadline so pagination can't consume the next one.
   async excludesExercise(dates: readonly string[], key: string): Promise<boolean> {
     valid(dates.length > 0 && dates.length <= 3 && /^[a-f0-9]{64}$/.test(key));
-    this.admit('zavidovo-simulation', dates);
+    this.admit(this.club.toLowerCase()+'-simulation', dates);
     for (const date of dates) {
       const clear = await this.governor.run({
-        bucket: 'viva:zavidovo:schedule', key: 'viva:zavidovo:simulation:' + randomUUID(), timeoutMs: 8500,
+        bucket: this.scope+'schedule', key: this.scope+'simulation:' + randomUUID(), timeoutMs: 8500,
         execute: async signal => {
           if (this.reading >= 2) throw new Error('VIVA_SCHEDULE_BUSY');
           this.reading++;
@@ -397,7 +398,7 @@ export class ZavidovoSchedule {
               return readDate(date, async (day, page) => {
                 await this.pace(signal);
                 return fetchPage(day, page);
-              }, observations);
+              }, observations,this.club);
             };
             const slots = await load(false);
             checkPublished(slots, await load(true));
@@ -419,13 +420,13 @@ export class ZavidovoSchedule {
     if (!fresh && cached && now - Date.parse(cached.checkedAt) < 5000) return cached;
     if (fresh) this.cache.delete(key);
     return this.governor.run({
-      bucket: 'viva:zavidovo:schedule', key: observations ? 'viva:zavidovo:simulation:' + randomUUID() : 'viva:zavidovo:' + (fresh ? 'check:' : 'day:') + key,
+      bucket: this.scope+'schedule', key: observations ? this.scope+'simulation:' + randomUUID() : this.scope + (fresh ? 'check:' : 'day:') + key,
       timeoutMs: 8500,
       execute: async signal => {
         if (this.reading >= 2) throw new Error('VIVA_SCHEDULE_BUSY');
         this.reading++;
         try {
-          const checkedAt = new Date().toISOString();
+          const checkedAt = new Date(Date.now()).toISOString();
           let fetchPage = await this.admin.scheduleExercisesReader(signal, publicOnly);
           const pace = () => this.pace(signal);
           const read = async (target: string, page: number) => {
@@ -433,15 +434,15 @@ export class ZavidovoSchedule {
             return fetchPage(target, page);
           };
           const previous = new Date(Date.parse(date + 'T00:00:00Z') - 86400000).toISOString().slice(0, 10);
-          const prior = await readDate(previous, read);
-          const today = await readDate(date, read, observations);
+          const prior = await readDate(previous, read,undefined,this.club);
+          const today = await readDate(date, read, observations,this.club);
           if (!publicOnly) {
             fetchPage = await this.admin.scheduleExercisesReader(signal, true);
-            checkPublished(prior, await readDate(previous, read), true);
+            checkPublished(prior, await readDate(previous, read,undefined,this.club), true);
             // A different exercise occupying the same time can mask a still-published cancellation.
             const cancelled = new Set(observations?.filter(item => !item.slot).map(item => item.key));
             const visible: VivaObservation[] = [];
-            checkPublished(today, await readDate(date, read, cancelled.size ? visible : undefined));
+            checkPublished(today, await readDate(date, read, cancelled.size ? visible : undefined,this.club));
             for (const item of visible) {
               if (item.slot) valid(!cancelled.has(item.key));
             }
@@ -459,11 +460,11 @@ export class ZavidovoSchedule {
           if (!publicOnly) {
             await pace();
             try {
-              const bucket = 'viva:zavidovo:breaks';
+              const bucket = this.scope+'breaks';
               closures = await this.governor.run({
                 bucket, key: bucket + (fresh ? ':check:' : ':day:') + date, timeoutMs: 2600,
                 execute: async inner => closureSlots(
-                  await this.admin.scheduleBreaks(previous, date, AbortSignal.any([signal, inner])), date)
+                  await this.admin.scheduleBreaks(previous, date, AbortSignal.any([signal, inner])), date,this.club)
               });
             } catch (error) {
               signal.throwIfAborted();
@@ -473,16 +474,17 @@ export class ZavidovoSchedule {
           }
           const offers: RentalStart[] = [];
           const unverifiedCourts: string[] = [];
-          if (closures && Date.parse(date + 'T23:00:00+03:00') > Date.now()) {
+          const profile=mirrorStations[this.club];
+          if (closures && Date.parse(date+'T00:00:00+03:00')+profile.close*60000 > Date.now()) {
             for (const format of ['panoramic', 'single'] as const) {
               await pace();
               try {
-                const bucket = 'viva:zavidovo:rentals:' + format;
+                const bucket = this.scope+'rentals:' + format;
                 const raw = await this.governor.run({
                   bucket, key: bucket + (fresh ? ':check:' : ':day:') + date, timeoutMs: 2600,
                   execute: inner => this.admin.scheduleRentalTimes(date, format, AbortSignal.any([signal, inner]))
                 });
-                const starts = rentalStarts(raw, date, format);
+                const starts = rentalStarts(raw, date, format,this.club);
                 // Only the standalone readers consume off-grid starts. Keep
                 // the public and staff booking interfaces on their original grid.
                 offers.push(...(observations ? starts : starts.filter(o => o.startMinute % 30 === 0)));
@@ -490,7 +492,9 @@ export class ZavidovoSchedule {
                 signal.throwIfAborted();
                 rentalFailures[format] = scheduleFailure(error);
                 this.logger.warn('VIVA_RENTALS_UNVERIFIED ' + format);
-                unverifiedCourts.push(...zavidovoCourts.filter(c => (c.number === 6) === (format === 'single')).map(c => c.id));
+                profile.rooms.forEach((_,i)=>{
+                  if ((i===profile.rooms.length-1)===(format==='single')) unverifiedCourts.push('court-'+(i+1));
+                });
               }
             }
           }
@@ -505,5 +509,21 @@ export class ZavidovoSchedule {
         } finally { this.reading--; }
       }
     });
+  }
+}
+
+@Injectable()
+export class ZavidovoSchedule extends MirrorSchedule {
+  constructor(admin:VivaAdminService, governor:VivaRequestGovernorService) {
+    super(admin,governor,'Zavidovo');
+  }
+}
+
+// No Nest provider or public route. The reader and the command adapter share
+// one station-bound connection in the dedicated worker.
+export class LyubertsySchedule extends MirrorSchedule {
+  constructor(admin:ReturnType<typeof VivaAdminService.lyubertsyBreakWorker>, governor:VivaRequestGovernorService) {
+    valid(admin.station==='Lyubertsy');
+    super(admin,governor,'Lyubertsy');
   }
 }

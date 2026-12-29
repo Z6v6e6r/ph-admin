@@ -78,10 +78,11 @@ async function main() {
   const old = new SchedulingService(store);
   const local = await old.create(input, user, 'seed');
   assert.equal((await old.getDay(user,stationId,date)).viva, undefined);
-  const admin = Object.assign(Object.create(VivaAdminService.prototype), {
+  const admin = new VivaAdminService();
+  Object.assign(admin, {
     getResolvedSettings: async () => ({ config: { baseUrl: 'https://api.vivacrm.ru' } }),
     requireAccessToken: async () => 'synthetic-only'
-  }) as VivaAdminService;
+  });
   const previous = new Date(Date.parse(date) - 86400000).toISOString().slice(0, 10);
   const closure = { id: 'test-break', room, studio, canceled: false, title: 'Sensitive', comment: 'Sensitive',
     timeFrom: date + 'T13:00:00+03:00', timeTo: date + 'T13:30:00+03:00' };
@@ -364,7 +365,8 @@ async function main() {
     process.env.SCHEDULING_VIVA_ZAVIDOVO = 'public';
     const scope = new MemorySchedulingStore();
     data = 'public';
-    const publicAdmin = Object.assign(Object.create(VivaAdminService.prototype), {
+    const publicAdmin = new VivaAdminService();
+    Object.assign(publicAdmin, {
       getResolvedSettings: async () => { throw new Error('public reader must not use admin'); }
     });
     const publicSchedule = new SchedulingService(scope,
@@ -389,9 +391,10 @@ async function main() {
     const restricted = new ZavidovoSchedule(admin, new VivaRequestGovernorService());
     await assert.rejects(restricted.day('2000-01-01','reader'));
     assert.equal(calls,noCalls);
-    const wrongOrigin = Object.assign(Object.create(VivaAdminService.prototype), {
+    const wrongOrigin = new VivaAdminService();
+    Object.assign(wrongOrigin, {
       getResolvedSettings: async () => ({ config: { baseUrl: 'https://other.invalid' } })
-    }) as VivaAdminService;
+    });
     await assert.rejects(wrongOrigin.scheduleExercisesReader(AbortSignal.timeout(100)),/ORIGIN/);
     await assert.rejects(wrongOrigin.scheduleBreaks(previous,date,AbortSignal.timeout(100)),/ORIGIN/);
     await assert.rejects(admin.scheduleBreaks(date,date,AbortSignal.timeout(100)),/QUERY/);

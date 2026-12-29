@@ -1,18 +1,19 @@
+import { isMirrorCourt, type MirrorStation } from '../integrations/viva/mirror-stations';
 import { createHmac, randomUUID } from 'node:crypto';
 import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { VivaCircuitOpenError, VivaRequestGovernorService, VivaRequestTimeoutError } from '../integrations/viva/viva-request-governor.service';
-import { closureSlots, scheduleFailure, type ScheduleFailure, VivaClosureReadError, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
+import { closureSlots, LyubertsySchedule, scheduleFailure, type ScheduleFailure, VivaClosureReadError, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
 import { classifyLundaDayError, classifyLundaFeedError, LundaClub, type LundaDayTrace } from './lunda';
 import { type Coverage, Link, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
 import { MongoSchedulingStore, type SchedulingStore } from './scheduling.store';
 import { cursorValue, operationalDay, type ChangePage, type ObservedBooking } from './simulation/observed';
-import { breakMarker, eligible, matchesBreak, MirrorSlot, prepareBreak, BreakChange } from './viva-break-command';
+import { breakMarker, eligible as stationEligible, matchesBreak, MirrorSlot, prepareBreak, BreakChange } from './viva-break-command';
 import { Interval, overlaps } from './viva-grid';
 
 type Settings={mode:'ZAVIDOVO_MIRROR';file:string; apiKey:string; courts:readonly string[];deltaFile?:string};
 type Dependencies={
   rollingDateMoves?:boolean;
-  viva:Pick<ZavidovoSchedule,'simulationDay'> & Partial<Pick<ZavidovoSchedule,'excludesExercise'>>;
+  viva:Pick<ZavidovoSchedule,'simulationDay'> & Partial<Pick<ZavidovoSchedule,'excludesExercise'|'station'>>;
   admin:ReturnType<typeof VivaAdminService.zavidovoBreakWorker>;
   store:Required<Pick<SchedulingStore,'governLunda'|'listByDay'|'withDayLocks'>>;
   transport:typeof fetch;
@@ -24,23 +25,9 @@ type Dependencies={
 type Observation=Pick<Link,'source'|'key'|'slot'|'version'|'listed'>;
 type State='COVERED'|'ACTIVE_GAP'|'CURRENT'|'SYNCED'|'CONFLICT'|'REVIEW'|'UNKNOWN'|'UNAVAILABLE'|'BUSY';
 const same=(a:Interval,b:Interval)=>a.courtId===b.courtId && a.startMinute===b.startMinute && a.durationMinutes===b.durationMinutes;
-const mapped=(s:Interval)=>/^court-[1-6]$/.test(s.courtId);
 const slot=(s:Interval,date:string):MirrorSlot=>({date,courtId:s.courtId,startMinute:s.startMinute,durationMinutes:s.durationMinutes});
 function check(ok:unknown):asserts ok {if(!ok) throw Error('MIRROR_REVIEW');}
 function fresh(at:number) {const age=Date.now()-at;check(age>=0 && age<30000);}
-// The exception belongs only to Lunda placeholders. Viva break commands
-// retain their future-only eligibility check.
-function runningSlot(s:MirrorSlot,now:number) {
-  const midnight=Date.parse(s.date+'T00:00:00+03:00');
-  const start=midnight+s.startMinute*60000;
-  return operationalDay(now)===s.date && eligible(s,midnight) &&
-    start<=now && now<start+s.durationMinutes*60000;
-}
-function canMoveHold(previous:MirrorSlot,desired:MirrorSlot,now:number) {
-  if (eligible(desired,now)) return eligible(previous,now);
-  return runningSlot(desired,now) && (previous.date===desired.date
-    ? eligible(previous,Date.parse(previous.date+'T00:00:00+03:00')) : eligible(previous,now));
-}
 function change(link:Link):BreakChange {
   const {origin,revision,previous,slot:desired}=link;
   return {origin,revision,previous,desired,action:!desired?'REMOVE':previous?'MOVE':'BLOCK'};
@@ -109,9 +96,50 @@ export function prepareZavidovoMirror(settings:Settings) {
 // Each pass rereads both providers and sends at most one command for the requested day.
 export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
   check(settings.mode==='ZAVIDOVO_MIRROR');
+  check((deps.admin.station ?? 'Zavidovo')==='Zavidovo' && (deps.viva.station ?? 'Zavidovo')==='Zavidovo');
+  return openMirror('Zavidovo',settings,deps);
+}
+
+type LyubertsySettings=Omit<Settings,'mode'|'deltaFile'> & {mode:'LYUBERTSY_MIRROR'};
+type LyubertsyAdmin=ReturnType<typeof VivaAdminService.lyubertsyBreakWorker>;
+
+export function prepareLyubertsyMirror(settings:LyubertsySettings) {
+  check(settings.mode==='LYUBERTSY_MIRROR');
+  const offline=async():Promise<never>=>{throw Error('OFFLINE');};
+  const club=LundaClub.lyubertsyMirror(settings.apiKey,settings.courts,offline,offline);
+  prepareMirrorJournal(settings.file,club.binding);
+}
+
+export function openLyubertsyMirror(settings:LyubertsySettings,
+  deps:Omit<Dependencies,'admin'|'viva'|'rollingDateMoves'> & {admin:LyubertsyAdmin}) {
+  check(settings.mode==='LYUBERTSY_MIRROR' && deps.admin.station==='Lyubertsy');
+  const viva=new LyubertsySchedule(deps.admin,new VivaRequestGovernorService());
+  return openMirror('Lyubertsy',{...settings,deltaFile:settings.file+'.inbox'},
+    {...deps,rollingDateMoves:false,viva});
+}
+
+function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
+  deps:Omit<Dependencies,'admin'> & {admin:Dependencies['admin']|LyubertsyAdmin}) {
   check(typeof deps.authorize==='function' && deps.store instanceof MongoSchedulingStore);
   const {admin,store,viva}=deps;
-  const club=LundaClub.zavidovoMirror(settings.apiKey,settings.courts,store.governLunda.bind(store),deps.transport,settings.deltaFile);
+  const mapped=(s:Interval)=>isMirrorCourt(s.courtId,station);
+  const eligible=(s:MirrorSlot,now:number)=>stationEligible(s,now,station);
+  const bucket='viva:'+station.toLowerCase()+':';
+  const createClub=station==='Lyubertsy' ? LundaClub.lyubertsyMirror : LundaClub.zavidovoMirror;
+  const club=createClub(settings.apiKey,settings.courts,store.governLunda.bind(store),deps.transport,settings.deltaFile);
+  // The exception belongs only to Lunda placeholders. Viva break commands
+  // retain their future-only eligibility check.
+  function runningSlot(s:MirrorSlot,now:number) {
+    const midnight=Date.parse(s.date+'T00:00:00+03:00');
+    const start=midnight+s.startMinute*60000;
+    return operationalDay(now)===s.date && eligible(s,midnight) &&
+      start<=now && now<start+s.durationMinutes*60000;
+  }
+  function canMoveHold(previous:MirrorSlot,desired:MirrorSlot,now:number) {
+    if (eligible(desired,now)) return eligible(previous,now);
+    return runningSlot(desired,now) && (previous.date===desired.date
+      ? eligible(previous,Date.parse(previous.date+'T00:00:00+03:00')) : eligible(previous,now));
+  }
   const journal=openMirrorJournal(settings.file,club.binding);
   const governor=new VivaRequestGovernorService();
   let running=false,closed=false,transientRead=false,quotaWait=false;
@@ -129,9 +157,9 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     const prior=new Date(Date.parse(date)-86400000).toISOString().slice(0,10);
     const checkedAt=Date.now();
     trace.phase='VIVA_BREAKS';
-    const breaks=await governor.run({bucket:'viva:zavidovo:breaks',key:randomUUID(),
+    const breaks=await governor.run({bucket:bucket+'breaks',key:randomUUID(),
       execute:signal=>admin.scheduleBreaks(prior,date,signal)});
-    const intervals=closureSlots(breaks,date);
+    const intervals=closureSlots(breaks,date,station);
     trace.phase='RECONCILE';
     return {checkedAt,date,breaks,intervals};
   }
@@ -139,16 +167,22 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     if (link.source==='VIVA') return club.verify(link);
     const date=(link.slot ?? link.previous)!.date;
     const evidence=await readBreaks(date);
-    const marker=breakMarker(link.origin);
+    const marker=breakMarker(link.origin,station);
     if (!link.remote) return false;
     if (link.slot) {
       if (!matchesBreak({...evidence,state:'ACKNOWLEDGED',id:link.remote,origin:link.origin,
-        revision:link.revision},link.slot,marker,Date.now())) return false;
+        revision:link.revision},link.slot,marker,Date.now(),station)) return false;
     } else if (!Array.isArray(evidence.breaks) ||
       evidence.breaks.some(r=>r.id===link.remote || r.comment===marker)) return false;
     return !afterWrite || !link.previous || !evidence.intervals.some(s=>overlaps(s,link.previous!));
   }
 
+  async function stationDay(date:string) {
+    const frame=await viva.simulationDay(date);
+    // Older Zavidovo readers predate the station discriminator.
+    check((frame.station ?? 'Zavidovo')===station);
+    return frame;
+  }
   async function read(date:string,page?:ChangePage,initial=false) {
     const started=Date.now();
     trace.phase='VALIDATE';
@@ -156,7 +190,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       /^\d{4}-\d\d-\d\d$/.test(date) && new Date(date).toISOString().startsWith(date));
     trace.initial=initial;
     trace.phase='VIVA_DAY';
-    const {snapshot,observations}=await viva.simulationDay(date);
+    const {snapshot,observations}=await stationDay(date);
     // Still read the complete Lunda day. A second fault cannot turn a
     // partial Viva snapshot (e.g. LIMIT) into a fast retry of both providers.
     trace.partialViva=!snapshot.closures || !!snapshot.rentalFailures?.panoramic ||
@@ -164,7 +198,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     trace.phase='LUNDA_DAY';
     const {bookings,beforeWrite,currentHold}=await club.frame(date,page,trace.lunda);
     trace.phase='CUP_DAY';
-    const local=await store.listByDay('Zavidovo',date);
+    const local=await store.listByDay(station,date);
     trace.phase='VALIDATE';
     fresh(Date.parse(snapshot.checkedAt));
     check(snapshot.closures);
@@ -180,7 +214,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     const inputs:Observation[]=[];
     const occupied:Interval[]=[];
     for (const row of local) {
-      check(row.stationId==='Zavidovo' && row.date===date && ['CONFIRMED','CANCELLED'].includes(row.status));
+      check(row.stationId===station && row.date===date && ['CONFIRMED','CANCELLED'].includes(row.status));
       if (row.status==='CONFIRMED') occupied.push(row);
     }
     for (const item of observations) {
@@ -322,7 +356,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     let desired:MirrorSlot|undefined;
     for (const date of dates) {
       trace.phase='VIVA_DISCOVERY';
-      const {observations}=await viva.simulationDay(date);
+      const {observations}=await stationDay(date);
       trace.phase='RECONCILE';
       sameWindow(start);
       for (const item of observations) {
@@ -389,10 +423,10 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     const lockStart=Date.now();
     const days=[previous,desired].sort((a,b)=>a.date.localeCompare(b.date));
     let position=seq;
-    const blocked=await store.withDayLocks<State|undefined>(days.map(s=>'Zavidovo:'+s.date),async()=>{
+    const blocked=await store.withDayLocks<State|undefined>(days.map(s=>station+':'+s.date),async()=>{
       for (const s of days) {
-        for (const row of await store.listByDay('Zavidovo',s.date)) {
-          check(row.stationId==='Zavidovo' && row.date===s.date && ['CONFIRMED','CANCELLED'].includes(row.status));
+        for (const row of await store.listByDay(station,s.date)) {
+          check(row.stationId===station && row.date===s.date && ['CONFIRMED','CANCELLED'].includes(row.status));
           if (row.status==='CONFIRMED' && overlaps(row,s)) return 'CONFLICT';
         }
       }
@@ -472,6 +506,9 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       if (previous && desired && previous.date!==date) return moveDate(seq,old!,desired);
       if (old && (!previous || previous.date!==date)) return 'REVIEW';
       const unchanged=!!(desired && previous && same(desired,previous));
+      // A standalone mirror must not bypass Lyubertsy's provider restrictions.
+      // Keep the original hold until an operator verifies moves and removals.
+      if (station==='Lyubertsy' && source==='VIVA' && previous && !unchanged && !elapsed(previous)) return 'REVIEW';
       if (old && source==='LUNDA') {
         const detail=cursorValue(input.version), listed=cursorValue(input.listed);
         const prior=cursorValue(old.version), high=cursorValue(old.listed);
@@ -572,10 +609,10 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       let position=seq,readbackOnly=false,expiredBeforeSend=false;
       const lockStart=Date.now();
       trace.phase='LOCK';
-      const blocked=await store.withDayLocks<State|undefined>(['Zavidovo:'+date],async()=>{
-        const latest=await store.listByDay('Zavidovo',date);
+      const blocked=await store.withDayLocks<State|undefined>([station+':'+date],async()=>{
+        const latest=await store.listByDay(station,date);
         for (const row of latest) {
-          check(row.stationId==='Zavidovo' && row.date===date && ['CONFIRMED','CANCELLED'].includes(row.status));
+          check(row.stationId===station && row.date===date && ['CONFIRMED','CANCELLED'].includes(row.status));
           if (row.status==='CONFIRMED' && ((desired && overlaps(row,desired)) ||
               (previous && overlaps(row,previous)))) return 'CONFLICT';
         }
@@ -613,12 +650,12 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           const list=await readBreaks(date);
           check(Array.isArray(list.breaks));
           if (desired && list.intervals.some(s=>overlaps(desired,s))) return 'CONFLICT';
-          if (!old && list.breaks.some(r=>r.comment===breakMarker(link.origin))) return 'REVIEW';
+          if (!old && list.breaks.some(r=>r.comment===breakMarker(link.origin,station))) return 'REVIEW';
           const evidence=old ? {...list,state:'ACKNOWLEDGED' as const,id:old.remote!,origin:old.origin,
             revision:old.revision} : {state:'UNBOUND' as const};
-          if (prepareBreak(change(link),Date.now(),evidence).state!=='PREVIEW') return 'REVIEW';
+          if (prepareBreak(change(link),Date.now(),evidence,station).state!=='PREVIEW') return 'REVIEW';
           trace.phase='COMMAND';
-          link.remote=await governor.run({key:link.attempt,bucket:'viva:zavidovo:write-break',priority:'command',timeoutMs:4000,
+          link.remote=await governor.run({key:link.attempt,bucket:bucket+'write-break',priority:'command',timeoutMs:4000,
             execute:signal=>admin.commitScheduleBreak(change(link),evidence,link.attempt,signal,sent)});
         } else if (previous && !desired) {
           trace.phase='COMMAND';
@@ -635,6 +672,13 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           trace.phase='COMMAND';
           const result=await club.apply(link,sent);
           if (expiredBeforeSend && position===seq) return;
+          // A validated creation receipt survives a temporarily unavailable
+          // readback. Recovery may only verify both identifiers, never resend.
+          if (station==='Lyubertsy' && position===seq+1 && !old && result.state==='PENDING' &&
+              result.uid && result.placeholderProof) {
+            journal.append(position,'ACK',{...link,remote:result.uid,proof:result.placeholderProof});
+            return 'UNKNOWN';
+          }
           if (result.state!=='SYNCED' || !result.uid || !result.placeholderProof || (old && result.uid!==old.remote))
             return position===seq?'REVIEW':'UNKNOWN';
           link.remote=result.uid;
@@ -662,6 +706,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     inbox:club.inbox,
     probe:club.probe,
     readPauseUntil:club.pauseUntil,
+    station,
     transientRead:()=>transientRead,
     quotaWait:()=>quotaWait,
     fastRead:()=>fastRead,
