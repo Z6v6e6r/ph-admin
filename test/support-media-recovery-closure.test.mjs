@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
+import { MEDIA_GAME_SALES_CANDIDATE_SDK_SHA256, MEDIA_GAME_WORKPLACE_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { MEDIA_GAME_SALES_CANDIDATE_SDK_SHA256, MEDIA_COMMUNITY_POINTS_CANDIDATE_SDK_SHA256, MEDIA_ORGANIZER_CANDIDATE_SDK_SHA256, MEDIA_ORGANIZER_147_SDK_SHA256,
+import { MEDIA_COMMUNITY_POINTS_CANDIDATE_SDK_SHA256, MEDIA_ORGANIZER_CANDIDATE_SDK_SHA256, MEDIA_ORGANIZER_147_SDK_SHA256,
   MEDIA_STATION_DIALOGS_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_SHIFT_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_TEAM_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_JOURNEY_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_OVERVIEW_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_CONSOLE_CANDIDATE_SDK_SHA256, MEDIA_CUSTOMER_PREVIEW_CANDIDATE_SDK_SHA256, MEDIA_RECOVERY_SOURCES, verifyMediaRecoverySources, verifyMediaRecoveryCompilation, restoreEquivalentRecoveryDeclarations, verifyMediaRecoveryCandidateHash, MEDIA_RECOVERY_SDK_SHA256, MEDIA_FPR_CANDIDATE_SDK_SHA256, MEDIA_FPR_V5_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_AUDIT_CANDIDATE_SDK_SHA256, MEDIA_CUP_LEVEL_STATION_CANDIDATE_SDK_SHA256, MEDIA_TOURNAMENT_SCALE_CANDIDATE_SDK_SHA256, MEDIA_DIALOG_EXPORT_CANDIDATE_SDK_SHA256, MEDIA_LOCATION_COURTS_CANDIDATE_SDK_SHA256, MEDIA_LEAGUE_EXPORT_CANDIDATE_SDK_SHA256, MEDIA_GIFT_CERTIFICATES_CANDIDATE_SDK_SHA256, MEDIA_SCHEDULE_MARKETING_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
 test('actual recovery patch derives 24 reviewed sources with the pinned historical photo SDK', t => {
   assert.equal(MEDIA_RECOVERY_SOURCES.length, 24);
@@ -31,16 +32,6 @@ test('actual recovery patch derives 24 reviewed sources with the pinned historic
     fs.writeFileSync(target, original);
   }
 });
-test('game sales panel accepts only the reviewed candidate with the historical photo SDK', () => {
-  const hash = MEDIA_GAME_SALES_CANDIDATE_SDK_SHA256;
-  const drift = (hash.startsWith('0') ? '1' : '0') + hash.slice(1);
-  for (const name of ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js']) {
-    verifyMediaRecoveryCandidateHash(name, hash, MEDIA_RECOVERY_SDK_SHA256);
-    assert.throws(() => verifyMediaRecoveryCandidateHash(name, drift, MEDIA_RECOVERY_SDK_SHA256), /candidate SDK drift/);
-    assert.throws(() => verifyMediaRecoveryCandidateHash(name, hash, hash), /recovery SDK drift/);
-  }
-});
-
 test('organizer candidate panels preserve the exact historical media rollback', () => {
   for (const name of ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js']) {
     for (const hash of [MEDIA_ORGANIZER_CANDIDATE_SDK_SHA256, MEDIA_ORGANIZER_147_SDK_SHA256]) {
@@ -135,4 +126,25 @@ test('only semantically equivalent union-order declarations can be restored; run
   assert(fs.readFileSync(path.join(root, 'unrelated.d.ts')).equals(original));
   fs.writeFileSync(path.join(root, 'unrelated.d.ts'), 'export declare const permissions: ("admin" | "read")[];\n');
   assert.throws(() => restoreEquivalentRecoveryDeclarations(before, root), /semantics changed/);
+});
+
+test('workplace panel pins one candidate without relaxing the historical media recovery hash', () => {
+  const hash = MEDIA_GAME_WORKPLACE_CANDIDATE_SDK_SHA256;
+  assert.notEqual(hash, MEDIA_GAME_SALES_CANDIDATE_SDK_SHA256);
+  for (const name of ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js']) {
+    verifyMediaRecoveryCandidateHash(name, hash, MEDIA_RECOVERY_SDK_SHA256);
+    const changed = (hash.startsWith('0') ? '1' : '0') + hash.slice(1);
+    assert.throws(() => verifyMediaRecoveryCandidateHash(name, changed, MEDIA_RECOVERY_SDK_SHA256), /candidate SDK drift/);
+    assert.throws(() => verifyMediaRecoveryCandidateHash(name, hash, hash), /recovery SDK drift/);
+  }
+});
+
+test('game sales panel accepts only the reviewed candidate with the historical photo SDK', () => {
+  const hash = MEDIA_GAME_SALES_CANDIDATE_SDK_SHA256;
+  const drift = (hash.startsWith('0') ? '1' : '0') + hash.slice(1);
+  for (const name of ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js']) {
+    verifyMediaRecoveryCandidateHash(name, hash, MEDIA_RECOVERY_SDK_SHA256);
+    assert.throws(() => verifyMediaRecoveryCandidateHash(name, drift, MEDIA_RECOVERY_SDK_SHA256), /candidate SDK drift/);
+    assert.throws(() => verifyMediaRecoveryCandidateHash(name, hash, hash), /recovery SDK drift/);
+  }
 });

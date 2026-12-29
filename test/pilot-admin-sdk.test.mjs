@@ -11,6 +11,7 @@ assert.ok(start > 0 && end > start);
 class Element {
   children = [];
   listeners = {};
+  style = {};
   constructor(tag) { this.tag = tag; }
   append(...children) { this.children.push(...children); }
   appendChild(child) { this.append(child); }
@@ -40,7 +41,7 @@ function setup() {
       sent.push({ path, options });
       const result = pending.shift();
       return { ok: result.status === 200, status: result.status,
-        headers: { get: () => '1' }, json: async () => result.body };
+        headers: { get: () => result.version || '1' }, json: async () => result.body };
     }
   };
   const pending = [];
@@ -59,6 +60,63 @@ test('older host and absent capabilities leave the existing toolbar untouched', 
   assert.equal(mount({}), null);
   assert.equal(toolbar.children.length, 0);
   assert.equal(sent.length, 0);
+});
+
+test('C08 links a report to the selected service day and opens just its case without sending a command', async () => {
+  const { mount, window, toolbar, document, sent, pending, config } = setup();
+  let report, desk, queue;
+  const view = { load() {}, destroy() {} };
+  window.PHABPilotReports = { create(_, api) { report = api; return view; } };
+  window.PHABPilotDesk = { create(_, api) { desk = api; return view; } };
+  window.PHABPilotFinance = { create(_, api) { queue = api; return view; } };
+  const dispose = mount({ desk: true, reports: true, finance: true, sellerId: 'seller' });
+  const nodes = () => document.body.nodes();
+  toolbar.children[0].listeners.click();
+  assert.equal(desk.submit, undefined);
+  nodes().find(el => el.textContent === 'Сверка').listeners.click();
+  assert.equal(report.exportRegister, undefined);
+  const link = { stationId: config.stationId, day: config.day, sellerId: 'seller',
+    orderId: 'order-1', serviceDay: '2030-01-16' };
+  pending.push({ status: 200, body: link });
+  report.openOrder(await report.order(link.orderId));
+  const subject = { stationId: config.stationId, day: link.serviceDay };
+  const order = { orderId: link.orderId, version: 3 };
+  pending.push({ status: 200, body: { ...subject, orders: [order, { orderId: 'other' }] } },
+    { status: 200, body: { ...subject, ...order, payment: { amountMinor: 120000, paymentStatus: 'captured' } } });
+  const list = await desk.list();
+  assert.deepEqual(list.orders, [order]);
+  assert.ok(nodes().some(el => el.textContent?.includes('Оплачено')));
+  assert.ok(nodes().some(el => el.textContent?.includes('16.01.2030')));
+  await assert.rejects(report.read());
+  const task = { ...subject, orderId: link.orderId, differenceId: 'case-1', destination: 'finance' };
+  pending.push({ status: 200, body: task }, { status: 200, body: { ...subject, cases: [] } });
+  desk.openCase(await desk.handoff(link.orderId, task.differenceId));
+  await queue.list();
+  await assert.rejects(desk.order(link.orderId));
+  assert.deepEqual(sent.map(s => JSON.parse(s.options.body).op), ['order', 'list', 'order', 'handoff', 'case']);
+  assert.deepEqual(JSON.parse(sent.at(-1).options.body), {
+    op: 'case', day: link.serviceDay, orderId: link.orderId, differenceId: task.differenceId, destination: 'finance'
+  });
+  assert.ok(sent.every(s => s.options.mode === 'same-origin' && s.options.cache === 'no-store'));
+  dispose();
+});
+
+test('C08 locks the pilot on a mismatched server version or response station and preserves other toolbar actions', async () => {
+  for (const foreign of [true, false]) {
+    const { mount, window, toolbar, document, pending, config } = setup();
+    toolbar.append({ textContent: 'Расписание' });
+    let adapter;
+    window.PHABPilotDesk = { create(_, api) { adapter = api; return { load() {}, destroy() {} }; } };
+    const dispose = mount({ desk: true });
+    toolbar.children[1].listeners.click();
+    pending.push({ status: 200, version: foreign ? '1' : '2', body: {
+      day: config.day, stationId: foreign ? 'other' : config.stationId, orders: [] } });
+    await assert.rejects(adapter.list());
+    assert.equal(toolbar.children[1].disabled, true);
+    assert.equal(toolbar.children[0].textContent, 'Расписание');
+    assert.ok(document.body.nodes().some(n => n.textContent?.includes('Доступ закрыт')));
+    dispose();
+  }
 });
 
 test('finance uses only same-origin session, clears all modules on lost rights and rejects stale calls', async () => {

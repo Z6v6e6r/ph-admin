@@ -14,6 +14,8 @@ import { PilotFinanceService } from '../pilot-finance/finance-service';
 import { CatalogOwner, catalogProjection } from './catalog-adapter';
 import { FinanceOwner, financeAdapter } from './finance-adapter';
 import { SellerOwner, sellerOperation } from './seller-adapter';
+import { localWorkplaceServices, PilotWorkplace, WORKPLACE_SERVICES, WorkplaceServices,
+  workplaceAccess, workplaceOperation } from './workplace';
 
 export const PILOT_BACKEND = Symbol('PILOT_BACKEND');
 interface Station {
@@ -41,6 +43,7 @@ export interface PilotSession extends Station {
   finance?: FinanceOwner;
   catalog?: CatalogOwner;
   seller?: SellerOwner;
+  workplace?: PilotWorkplace;
 }
 export interface PilotBackend {
   current(): Readonly<PilotBinding> | undefined;
@@ -48,7 +51,7 @@ export interface PilotBackend {
 
 const noAccess = () => new ForbiddenException('GAME_SALES_FORBIDDEN');
 const unavailable = () => new ServiceUnavailableException('GAME_SALES_UNAVAILABLE');
-type Feature = 'finance' | 'catalog' | 'seller';
+type Feature = 'finance' | 'catalog' | 'seller' | 'desk' | 'reports';
 const keyPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 function implemented(value: unknown, methods: string[]) {
   return !!value && methods.every(method => typeof (value as Record<string, unknown>)[method] === 'function');
@@ -59,7 +62,8 @@ export class PilotAdminService {
   constructor(
     private readonly auth: AuthService,
     private readonly persistence: AuthPersistenceService,
-    @Optional() @Inject(PILOT_BACKEND) private readonly backend?: PilotBackend
+    @Optional() @Inject(PILOT_BACKEND) private readonly backend?: PilotBackend,
+    @Optional() @Inject(WORKPLACE_SERVICES) private readonly modules: WorkplaceServices = localWorkplaceServices()
   ) {}
 
   private binding() {
@@ -98,12 +102,14 @@ export class PilotAdminService {
     const catalog = access.catalog && implemented(session.catalog, ['read', 'publish']);
     const seller = access.seller && implemented(session.seller, ['selected', 'deliverInOrder', 'isAcknowledged', 'publishGameSaleSellerProfile']) &&
       implemented(session.seller?.journal, ['read', 'append']) && implemented(session.seller?.routes, ['isApproved']);
-    if (!finance && !catalog && !seller) throw noAccess();
+    const workplace = workplaceAccess(session.workplace, access.financeUser, this.modules);
+    if (!finance && !catalog && !seller && !workplace.desk && !workplace.reports) throw noAccess();
     const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Moscow' }).format(new Date());
     const context = createHash('sha256').update(JSON.stringify([route.tenantId, route.stationId,
-      route.cupStationKey, route.environment, route.revision, actorId, day])).digest('hex');
+      route.cupStationKey, route.environment, route.revision, actorId, day,
+      ...(workplace.desk || workplace.reports ? [workplace] : [])])).digest('hex');
     const manifest = { version: 1, stationId: route.stationId, stationName: route.stationName,
-      day, timeZone: 'Europe/Moscow', context, finance, catalog, seller };
+      day, timeZone: 'Europe/Moscow', context, finance, catalog, seller, ...workplace };
     return { manifest, session, access, check };
   }
 
@@ -125,7 +131,7 @@ export class PilotAdminService {
       if (request.authSource !== 'token' || request.user?.authSource !== 'token' ||
           request.user.storedRightsConfirmed === false) throw noAccess();
       if (request.get('X-Game-Sales-Version') !== '1' || Object.keys(request.query || {}).length ||
-          !['finance', 'catalog', 'seller'].includes(feature)) throw new BadRequestException();
+          !['finance', 'catalog', 'seller', 'desk', 'reports'].includes(feature)) throw new BadRequestException();
       const origin = request.get('Origin');
       if ((command || origin !== undefined) && origin !== route.origin) throw noAccess();
       const key = request.get('Idempotency-Key') ?? '';
@@ -137,10 +143,24 @@ export class PilotAdminService {
         const { tenantId, stationId, cupStationKey, environment } = route;
         const { user, financeUser } = access;
         const execute = async () => {
+          if (feature === 'desk' || feature === 'reports') {
+            if (!command || !session.workplace) throw new BadRequestException();
+            return workplaceOperation(this.modules, session.workplace, feature, command.body, key, correlationId,
+              { tenantId, stationId, user: financeUser }, manifest.finance ? session.finance : undefined, check);
+          }
           if (feature === 'finance' && session.finance) {
-            const service = new PilotFinanceService(financeAdapter(session.finance, check));
+            const financeCheck = () => {
+              check();
+              if (session.workplace && session.workplace.current({
+                tenantId, stationId, day: manifest.day, actorId, feature: 'finance'
+              }) !== true) throw noAccess();
+            };
+            financeCheck();
+            const service = new PilotFinanceService(financeAdapter(session.finance, financeCheck));
             const scope = { tenantId, stationId, day: manifest.day, user: financeUser };
-            return command ? service.submit(scope, command.body, key, correlationId) : service.list(scope);
+            const result = command ? await service.submit(scope, command.body, key, correlationId) : await service.list(scope);
+            financeCheck();
+            return result;
           }
           if (feature === 'seller' && session.seller) {
             return sellerOperation(session.seller, { tenantId, stationId, environment, user }, check, correlationId,
