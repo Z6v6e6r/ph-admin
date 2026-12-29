@@ -824,14 +824,16 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           const {reason,retryable}=classifyLundaFeedError(error);
           transientOnly=transientOnly && retryable;
           const willStop=feedFailures>=(transientOnly?12:3);
-          // Two local denials can occur while both readers wait for admission.
-          // Never shorten a mixed failure sequence or bypass a shared pause.
           quotaOnly=quotaOnly && reason==='QUOTA_WAIT';
+          // The feed's retryable flag also covers 429 and unclassified transport failures.
+          // Use the stricter GET checks from day reads for one early retry per page.
+          const fastRead=feedFailures===1 && !quotaOnly && part.phase!=='MAPPING' &&
+            classifyLundaDayError(error).retryable;
           let backoff=Math.min(60000,pollMs*2**feedFailures);
           if(quotaOnly && feedFailures===1) backoff=500;
-          if(quotaOnly && feedFailures===2) backoff=Math.min(backoff,1000);
+          else if(fastRead || (quotaOnly && feedFailures===2)) backoff=Math.min(backoff,1000);
           const retryMs=willStop?0:delay(backoff);
-          warnRead('MIRROR_READ',{phase:'LUNDA_CHANGES',part:part.phase,reason,attempt:feedFailures,quotaOnly,
+          warnRead('MIRROR_READ',{phase:'LUNDA_CHANGES',part:part.phase,reason,attempt:feedFailures,quotaOnly,fastRead,
             elapsedMs:Math.max(0,Date.now()-readStarted),retryMs,willStop});
           options.onFeedError?.(error,willStop,transientOnly && !willStop);
           if(willStop){stop();return;}

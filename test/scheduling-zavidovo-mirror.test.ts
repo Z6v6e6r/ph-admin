@@ -1297,9 +1297,9 @@ async function transientFeedTest() {
     for(let i=0;i<3;i++)await drive();
     assert.deepEqual(writes,[]);
     assert.deepEqual(stops,[false,false,false,false]);
-    assert.deepEqual(delays,[10000,20000,40000,60000]);
+    assert.deepEqual(delays,[1000,20000,40000,60000]);
     await drive();assert.deepEqual(writes,['after','reconcile']);
-    await drive();assert.equal(delays.at(-1),10000);
+    await drive();assert.equal(delays.at(-1),1000,'a complete page restores the first early retry');
     assert.deepEqual(calls,['before','before','before','before','before','after']);
     assert(logs[0].includes('TIMEOUT') && !logs.join('').includes('private-test'));
     await stop();tick=undefined;
@@ -1337,9 +1337,11 @@ async function transientFeedTest() {
     assert.deepEqual(flags,[true,true,false]);assert(!tick);
     assert.deepEqual(delays.slice(-2),[30000,60000],'ordinary read failures keep their backoff');
     await stop();writes.length=0;
-    // Only the first two consecutive local denials get short retries.
+    // Only two consecutive local denials can shorten the second retry.
     for(const [first,second,expected] of [
-      [busy,busy,[500,1000]], [busy,timeout,[500,32000]], [timeout,busy,[16000,32000]],
+      [busy,busy,[500,1000]], [busy,timeout,[500,32000]], [timeout,busy,[1000,32000]],
+      [timeout,timeout,[1000,32000]], [transport,timeout,[16000,32000]],
+      [new LundaError(503),timeout,[16000,32000]], [new ChangeReadError('DETAIL'),timeout,[16000,32000]],
       [new LundaError(429),busy,[16000,32000]], [busy,new LundaError(503),[500,32000]],
       [new ChangeReadError('CURSOR'),busy,[16000,32000]]
     ] as const) {
@@ -1360,6 +1362,27 @@ async function transientFeedTest() {
     assert.deepEqual(stops,[...Array(11).fill(false),true]);
     assert(!tick && writes.length===0);
     await stop();
+
+    // A confirmed timeout cannot bypass a shared pause published while asleep.
+    calls.length=delays.length=0;
+    worker.changes=async(cursor:string)=>{calls.push(cursor);throw timeout;};
+    stop=runZavidovoMirrorFeed(worker,[date],()=>assert.fail(),{...options,pollMs:8000});
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    pause=clock+90000;
+    await drive();
+    assert.deepEqual(delays,[1000,89000]);
+    assert.deepEqual(calls,['before']);
+    await drive();
+    assert.deepEqual(calls,['before','before']);
+    assert.equal(delays.at(-1),32000);
+    await stop();tick=undefined;pause=0;
+    for(const phase of ['COURTS','MAPPING'] as const) {
+      worker.changes=async(_cursor:string,part:{phase:string})=>{part.phase=phase;throw timeout;};
+      stop=runZavidovoMirrorFeed(worker,[date],()=>assert.fail(),{...options,pollMs:phase==='COURTS'?100:8000});
+      await new Promise<void>(resolve=>setImmediate(resolve));
+      assert.equal(delays.at(-1),phase==='COURTS'?200:16000);
+      await stop();tick=undefined;
+    }
 
     // A pause appearing after the second denial wins even on early wake-up.
     calls.length=delays.length=0;
@@ -1393,7 +1416,7 @@ async function transientFeedTest() {
     stop=runZavidovoMirrorFeed(worker,[date,'2030-12-25'],()=>{},
       {...options,pollMs:8000,onCursor:v=>order.push(v)});
     await drive();await drive();
-    assert.deepEqual(delays,[16000,500,1000]);
+    assert.deepEqual(delays,[1000,500,1000]);
     assert.deepEqual(order,['p2']);
     await drive();
     assert.deepEqual(calls,['before','before','p2','p2','p2']);
