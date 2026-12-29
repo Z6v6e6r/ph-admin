@@ -13,15 +13,17 @@ const realNow=Date.now, timer=global.setTimeout, warn=console.warn;
 const courts=Array.from({length:6},(_,n)=>'test-court-'+n);
 const directory=mkdtempSync(join(realpathSync(tmpdir()),'mirror-reads-'));
 let serial=0;
-type Fault={at:'viva'|'bookings'|'load'|'local'|'single'|'changes'|'quotaBurst'; error?:unknown; status?:number;
-  retryAfter?:string; repeat?:boolean; brokenLog?:boolean; partial?:boolean; early?:boolean};
+type Fault={at:'viva'|'bookings'|'load'|'local'|'single'|'changes'|'courts'|'quotaBurst'; error?:unknown; status?:number;
+  inFeed?:boolean; retryAfter?:string; repeat?:boolean; brokenLog?:boolean; partial?:boolean; early?:boolean};
 
 async function run(fault:Fault, expectedMs:number, phase:string, reason:string) {
   let now=Date.parse('2030-01-08T06:00:00Z');
   Date.now=()=>now;
   let next:(()=>void)|undefined;
   const timers:number[]=[], states:string[]=[], log:string[]=[], calls:string[]=[], cursors:string[]=[];
-  const loads:string[]=[];
+  const loads:string[]=[], checkpoints:string[]=[];
+  const feedFault=fault.at==='changes' || fault.at==='courts' || fault.inFeed;
+  const nextCursor=fault.inFeed?'2030-01-08T05:30:01Z':cursor;
   const rows=['private-first','private-second'].map(uid=>({uid,status:'CANCELLED',updatedAt:cursor}));
   const settings={mode:'ZAVIDOVO_MIRROR' as const,file:join(directory,String(++serial)+'.sqlite'),apiKey:'fixture',courts};
   let failures=0,sharedPauses=0,denied=0;
@@ -61,8 +63,8 @@ async function run(fault:Fault, expectedMs:number, phase:string, reason:string) 
       return new Response('private-payload',{status:fault.status,headers:{'content-type':'application/json',...(fault.retryAfter?{'retry-after':fault.retryAfter}:{})}});
     }
     const result=op==='courts'?courts.map((uid,i)=>({uid,active:true,number:i+1,name:i===5?'Сингл корт №1':'Корт №'+(i+1)})):
-      op==='changes'?{items:[],hasNext:false,nextCursor:cursor}:
-      op==='bookings'?{items:fault.at==='load' || fault.at==='quotaBurst'?rows:[],hasNext:false}:rows.find(r=>r.uid===id);
+      op==='changes'?{items:fault.inFeed?rows:[],hasNext:false,nextCursor}:
+      op==='bookings'?{items:(fault.at==='load' && !fault.inFeed) || fault.at==='quotaBurst'?rows:[],hasNext:false}:rows.find(r=>r.uid===id);
     return Response.json({result});
   };
   prepareZavidovoMirror(settings);
@@ -72,10 +74,17 @@ async function run(fault:Fault, expectedMs:number, phase:string, reason:string) 
     assert(!next);next=fn;timers.push(ms);return 1;
   }) as unknown as typeof setTimeout;
   console.warn=(s:string)=>{if(fault.brokenLog)throw Error('log sink offline');log.push(s);};
-  const stop=runZavidovoMirrorFeed(worker,[date],(_date,state)=>states.push(state),{cursor,pollMs:8000});
+  const stop=runZavidovoMirrorFeed(worker,[date],(_date,state)=>states.push(state),{
+    cursor,pollMs:8000,onCursor:v=>checkpoints.push(v)
+  });
   try {
     await new Promise<void>(resolve=>setImmediate(resolve));
     assert.equal(timers[0],expectedMs,phase+' '+reason);
+    if (feedFault) {
+      assert.deepEqual(states,[]);
+      assert.deepEqual(checkpoints,[],'never checkpoint a failed page');
+      assert(!calls.includes('GET bookings'));
+    }
     const drive=async()=>{
       assert(next);
       now+=timers.at(-1)!;
@@ -108,8 +117,9 @@ async function run(fault:Fault, expectedMs:number, phase:string, reason:string) 
       assert(!next);
       assert.deepEqual(states,['UNAVAILABLE','UNAVAILABLE','UNAVAILABLE']);
     } else {
-      assert.deepEqual(states,fault.at==='changes'?['CURRENT']:['UNAVAILABLE','CURRENT']);
-      assert.deepEqual(cursors,[cursor,cursor]);
+      assert.deepEqual(states,feedFault?['CURRENT']:['UNAVAILABLE','CURRENT']);
+      assert.deepEqual(cursors,fault.at==='courts'?[cursor]:[cursor,cursor]);
+      assert.deepEqual(checkpoints,fault.inFeed?[nextCursor]:[]);
     }
     if (fault.at==='quotaBurst') {
       assert.equal(denied,3);
@@ -117,8 +127,8 @@ async function run(fault:Fault, expectedMs:number, phase:string, reason:string) 
       assert.equal(calls.filter(s=>s==='GET bookings').length,2);
     }
     if (fault.at==='load') {
-      assert.deepEqual(loads,[...rows,...rows].map(r=>r.uid),'failed partial day must reread every card');
-      assert.equal(calls.filter(s=>s==='GET bookings').length,2);
+      assert.deepEqual(loads,[...rows,...rows].map(r=>r.uid),'reread every card on a failed page or day');
+      assert.equal(calls.filter(s=>s==='GET bookings').length,fault.inFeed?1:2);
     }
     assert.equal(sharedPauses,fault.retryAfter?1:0,'publish a server deadline to the shared governor exactly once');
     assert(calls.every(s=>s.startsWith('GET ')));
@@ -126,11 +136,14 @@ async function run(fault:Fault, expectedMs:number, phase:string, reason:string) 
     assert(!log.join('').includes('private'));
     if (!fault.brokenLog) {
       const row=(prefix:string)=>JSON.parse(log.find(s=>s.startsWith(prefix+' '))!.slice(prefix.length+1));
-      const d=row(fault.at==='changes'?'MIRROR_READ':'MIRROR_DAY');
+      const d=row(feedFault?'MIRROR_READ':'MIRROR_DAY');
       assert.equal(d.phase,phase);assert.equal(d.reason,reason);
       assert(d.elapsedMs>=0);
-      if (fault.at==='changes') assert.equal(d.part,'LIST');
-      else {
+      if (feedFault) {
+        assert.equal(d.part,fault.inFeed?'DETAIL':fault.at==='courts'?'COURTS':'LIST');
+        assert.equal(d.retryMs,expectedMs);
+        assert.equal(d.fastRead,expectedMs===1000);
+      } else {
         assert.equal(d.date,date);
         if (fault.partial) assert(d.partialViva && !d.fastEligible);
         const attempts=log.filter(l=>l.startsWith('MIRROR_DAY_RETRY ')).map(l=>JSON.parse(l.slice(l.indexOf('{'))));
@@ -176,7 +189,20 @@ const socket=Object.assign(new TypeError('private-network'),{cause:{code:'UND_ER
   await run({at:'bookings',status:401},30000,'LUNDA_LIST','HTTP_401');
   await run({at:'bookings',error:Object.assign(new TypeError('private'),{cause:{code:'private'}})},30000,'LUNDA_LIST','TRANSPORT');
   await run({at:'bookings',error:new TypeError('private')},30000,'LUNDA_LIST','TRANSPORT');
-  await run({at:'changes',error:socket},16000,'LUNDA_CHANGES','TRANSPORT');
+  await run({at:'changes',error:new DOMException('private','TimeoutError')},1000,'LUNDA_CHANGES','TIMEOUT');
+  await run({at:'changes',error:socket},1000,'LUNDA_CHANGES','TRANSPORT');
+  await run({at:'courts',error:socket},1000,'LUNDA_CHANGES','TRANSPORT');
+  await run({at:'load',inFeed:true,error:socket},1000,'LUNDA_CHANGES','TRANSPORT');
+  for (const status of [408,500,502,503,504]) {
+    await run({at:'changes',status},1000,'LUNDA_CHANGES','HTTP_'+status);
+    await run({at:'changes',status,retryAfter:'10'},16000,'LUNDA_CHANGES','HTTP_'+status);
+  }
+  await run({at:'changes',status:503,retryAfter:'90',early:true},90000,'LUNDA_CHANGES','HTTP_503');
+  await run({at:'changes',status:429,retryAfter:'90'},90000,'LUNDA_CHANGES','HTTP_429');
+  for (const status of [401,403,501]) await run({at:'changes',status},16000,'LUNDA_CHANGES','HTTP_'+status);
+  await run({at:'changes',status:200},16000,'LUNDA_CHANGES','JSON');
+  await run({at:'changes',error:new TypeError('private')},16000,'LUNDA_CHANGES','TRANSPORT');
+  await run({at:'changes',error:Object.assign(new TypeError('private'),{code:'private'})},16000,'LUNDA_CHANGES','TRANSPORT');
   await run({at:'viva',error:new VivaRequestTimeoutError(100),brokenLog:true},1000,'VIVA_DAY','TIMEOUT');
   console.log(serial,'mirror read diagnostics and bounded retries OK');
 })().finally(()=>{Date.now=realNow;rmSync(directory,{recursive:true,force:true});})
