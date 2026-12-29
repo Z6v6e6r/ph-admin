@@ -376,6 +376,11 @@ export class LundaClub {
     const club=new LundaClub('mirror',key,new Map(uids.map((uid,i)=>['court-'+(i+1),uid])),
       station,govern,transport);
     club.pinnedMirror=true;
+    if (station==='Lyubertsy') {
+      const pin=process.env.SCHEDULING_LUNDA_LYUBERTSY_CONTACT_PROOF;
+      ensure(pin===undefined || /^[a-f0-9]{64}$/.test(pin));
+      club.lyubertsyContact=pin;
+    }
     const inbox=deltaFile ? new LundaInbox(deltaFile,club.inboxKey()) : undefined;
     club.writer=inbox;
     const target=(s:NonNullable<Link['slot']>)=>club.target(s);
@@ -498,6 +503,7 @@ export class LundaClub {
   private countStart = Date.now();
   private counts = emptyCounts();
   private readonly shadow = new Map<string,ShadowCard>();
+  private lyubertsyContact?:string;
   private writer?:LundaInbox;
   private saved=0;
   private shared?:LundaInbox;
@@ -668,13 +674,19 @@ export class LundaClub {
     if (joint && this.standalone) this.catalogAt=now;
   }
 
-  // Zavidovo can attach its own customer to an empty placeholder. Only an
-  // acknowledged create may establish the proof. A lookup alone cannot adopt it.
+  // A station may have its own contact attached to an empty placeholder.
+  // Only an acknowledged create can bind it. A lookup alone never adopts it.
   private decode(raw: any): Reservation {
     // A technical block may follow a Viva booking starting between grid ticks.
     const item = reservation(raw,this.station==='Zavidovo' || this.pinnedMirror);
     const customer = raw.customer;
-    if ((this.station === 'Zavidovo' || (this.pinnedMirror && item.technical)) && item.placeholder === true && identifier(item.externalId) &&
+    const pinnedContact=this.pinnedMirror && this.lyubertsyContact && customer &&
+      typeof customer==='object' && typeof customer.name==='string' && typeof customer.phone==='string' &&
+      this.lyubertsyContact===createHmac('sha256',this.key).update(JSON.stringify([
+        'Lyubertsy/mirror/contact/v1',customer.name,customer.phone
+      ])).digest('hex');
+    if ((this.station === 'Zavidovo' || (this.pinnedMirror && item.technical) || pinnedContact) &&
+        item.placeholder === true && identifier(item.externalId) &&
         item.status === 'NOT_PAID' && item.slots.length === 1 && raw.totalPrice === 0 &&
         raw.forSplitGame === false && raw.cancellation == null && raw.payedSum === 0 &&
         (raw.slotsPriceAdjustment === undefined || raw.slotsPriceAdjustment === 0) &&
@@ -699,7 +711,10 @@ export class LundaClub {
   // The list and the detail have distinct clocks. Accept only the observed
   // millisecond skew on a fully matched slot. This does not confer ownership.
   private async matchesListLag(row: any, item: Reservation, raw: any) {
-    if (this.station !== 'Zavidovo' || !raw || item.uid !== row.uid) return false;
+    // In Lyubertsy only a technical block with a validated proof may use
+    // different clocks. Require both identifiers even for a 1 ms difference.
+    const strict=this.station==='Lyubertsy' && this.pinnedMirror && !!item.placeholderProof;
+    if ((this.station !== 'Zavidovo' && !strict) || !raw || item.uid !== row.uid) return false;
     const known = (uid: string) => [...this.courts.values()].includes(uid);
     if (!item.placeholderProof) return matchesUnpaidObservation(row, raw, known);
     // Whole seconds may omit .000. Never round a sub-millisecond version into the lag window.
@@ -713,7 +728,7 @@ export class LundaClub {
         row.externalId !== item.externalId || row.payedSum !== 0 ||
         typeof row.begin !== 'string' || typeof row.end !== 'string' ||
         !sameInterval(row, item.slots) || !known(item.slots[0].courtUid)) return false;
-    if (lag <= 5) return true;
+    if (!strict && lag <= 5) return true;
     // Some empty placeholders have a later list timestamp even after a fresh
     // load. A wider skew requires two identical complete, zero-price reads.
     // The isolated observer permits uid only. The writer cross-checks both IDs.
@@ -845,7 +860,8 @@ export class LundaClub {
               pass.stamps.push({summary,shape,version,at,booking:this.observed(detail,this.binding)});
             }
             if (pass && this.pinnedMirror && detail.placeholderProof && !detail.cancelled) {
-              const dual=!!detail.listedAt && Date.parse(detail.listedAt)-Date.parse(detail.updatedAt!)>5;
+              const dual=!!detail.listedAt && (this.station==='Lyubertsy' ||
+                Date.parse(detail.listedAt)-Date.parse(detail.updatedAt!)>5);
               pass.verified.set(detail.uid,{item:detail,at,dual});
             }
           }
@@ -1007,8 +1023,20 @@ export class LundaClub {
       const version = cursorValue(current.updatedAt);
       const listed = cursorValue(row.updatedAt);
       if (this.station==='Lyubertsy') {
-        ensure(version===listed && row.updatedAt===current.updatedAt &&
-          (current.cancelled || typeof row.placeholder==='boolean'));
+        ensure((current.cancelled || typeof row.placeholder==='boolean') &&
+          ((version===listed && row.updatedAt===current.updatedAt) ||
+           (version<listed && this.pinnedMirror && current.placeholderProof)));
+        if (this.pinnedMirror && current.placeholder && !current.cancelled) {
+          // Never let two stale details overrule a different court on the list.
+          ensure((row.courtUid===undefined || row.courtUid===current.slots[0].courtUid) &&
+            (row.slots===undefined || (Array.isArray(row.slots) && row.slots.length===1 &&
+              isDeepStrictEqual([slot(row.slots[0],true)],current.slots))) &&
+            (row.customer===undefined || isDeepStrictEqual(row.customer,raw.customer)) &&
+            (row.cancellation===undefined || row.cancellation===null) &&
+            (row.forSplitGame===undefined || row.forSplitGame===false) &&
+            [row.extraServices,row.payments].every(v=>v===undefined || (Array.isArray(v) && !v.length)) &&
+            (row.slotsPriceAdjustment===undefined || row.slotsPriceAdjustment===0));
+        }
       }
       if (this.pinnedMirror && current.placeholder && !current.cancelled && version <= listed &&
           row.totalPrice !== undefined) ensure(row.totalPrice === raw.totalPrice);
