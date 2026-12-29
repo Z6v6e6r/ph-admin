@@ -1,5 +1,5 @@
 import * as assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { mkdtempSync, realpathSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +27,10 @@ const settings=(name:string)=>({mode,file:join(dir,name),apiKey,courts} as const
 let clock=Date.parse('2030-12-29T04:00:00Z');
 const stamp=()=>new Date(clock).toISOString();
 let locked=false, competing=false, authorized=true, exercise=false, cancelled=false, wrong=false;
+let assigned=false,skew=0,otherExternal=false;
+let listOverride:Record<string,unknown>={};
+const contact={name:'private-service',phone:'private-contact'};
+const contactPin=createHmac('sha256',apiKey).update(JSON.stringify(['Lyubertsy/mirror/contact/v1',contact.name,contact.phone])).digest('hex');
 let customer=false, lost=false, delayed=false, stale=false, moved=false, details=0;
 let record:any, older:any, dailyLookup=false, breaks:any[]=[];
 let exerciseDate=date, courtIndex=5, exerciseCourt=5, duplicate=false, denyRemove=false, loseUpdate=false;
@@ -104,10 +108,11 @@ const transport:typeof fetch=async(target,init)=>{
     if (url.pathname==='/v1/courts') return provider(wrong ? catalogue.map((r,i)=>i?r:{...r,uid:'wrong'}) : catalogue);
     if (url.pathname==='/v1/bookings' || url.pathname==='/v1/bookings/changes') {
       dailyLookup=!!record;
-      return provider({items:record?[{...record,updatedAt:stale?stamp():record.updatedAt}]:[],hasNext:false,nextCursor:stamp()});
+      return provider({items:record?[{...record,...listOverride,updatedAt:stale?stamp():skew?new Date(Date.parse(record.updatedAt)+skew).toISOString():record.updatedAt}]:[],hasNext:false,nextCursor:stamp()});
     }
     assert.equal(url.pathname,'/v1/bookings/load');
     details++;
+    if (otherExternal && record && url.searchParams.has('externalId')) return provider({...record,payedSum:100});
     if (older && !dailyLookup) return provider(older);
     dailyLookup=false;
     if (delayed && record) return provider({},503);
@@ -143,12 +148,14 @@ const transport:typeof fetch=async(target,init)=>{
   record={...parameters,uid:'owned-block',customer:customer?{name:'private-name',phone:'private-phone'}:null,
     status:'NOT_PAID',totalPrice:0,payedSum:0,forSplitGame:false,cancellation:null,updatedAt:stamp(),
     begin:date+'T07:00:00',end:date+'T08:00:00'};
+  if (assigned) {record.customer={...contact};delete record.cancellation;}
   if (lost) throw Error('private-error');
   return provider(record);
 };
 async function run(){
   Date.now=()=>clock;global.fetch=http;Logger.overrideLogger(false);
   console.info=console.warn=(line:string)=>logs.push(line);
+  delete process.env.SCHEDULING_LUNDA_LYUBERTSY_CONTACT_PROOF;
   delete process.env.SCHEDULING_LUNDA_KEY_LYUBERTSY;
   await assert.rejects(provisionLyubertsyMirror(),/LYUBERTSY_MIRROR_CONFIG/);
   await assert.rejects(startLyubertsyMirror(undefined as never),/DISABLED/);
@@ -342,6 +349,47 @@ async function run(){
     worker.close();
     assert(!readFileSync(settings(reason).file).includes('private-'));
   }
+  assigned=true;lost=customer=delayed=false;
+  for(const name of ['unpinned','incorrect','approved','new-contact','no-ack']){
+    record=undefined;cancelled=moved=removePending=otherExternal=false;skew=5;lost=name==='no-ack';
+    if(name!=='unpinned')process.env.SCHEDULING_LUNDA_LYUBERTSY_CONTACT_PROOF=name==='incorrect'?'f'.repeat(64):contactPin;
+    const count:number=writes.length;
+    worker=create(name);
+    if(['unpinned','incorrect','no-ack'].includes(name)){
+      assert.equal(await worker.syncNext(date),'UNKNOWN');worker.close();worker=open(name);
+      assert.equal(await worker.syncNext(date,true),'UNKNOWN');
+      assert.deepEqual(writes.slice(count),[createPath]);worker.close();continue;
+    }
+    assert.equal(await worker.syncNext(date),'SYNCED',name);
+    worker.close();worker=open(name);
+    assert.equal(await worker.syncNext(date),'CURRENT');
+    if(name==='new-contact'){
+      record.customer={...contact,name:'another'};skew=0;cancelled=true;
+      assert.equal(await worker.syncNext(date),'REVIEW');
+      assert.deepEqual(writes.slice(count),[createPath]);
+    }else{
+      const latest=await worker.changes();assert.equal(latest.bookings.length,1);
+      otherExternal=true;assert.equal(await worker.syncNext(date),'UNAVAILABLE');otherExternal=false;
+      for(const delta of [51,-1]){skew=delta;assert.equal(await worker.syncNext(date),'UNAVAILABLE');}
+      skew=5;cancelled=true;
+      for(const row of [{slots:[{...record.slots[0],courtUid:courts[0]}]},{courtUid:courts[0]},
+          {slots:[]},{customer:{...contact,name:'another'}},{payedSum:100},{payments:[{}]},{cancellation:{}}]){
+        listOverride=row;
+        assert.equal(await worker.syncNext(date),'UNAVAILABLE');
+        assert.deepEqual(writes.slice(count),[createPath]);
+      }
+      listOverride={customer:undefined,slots:undefined};cancelled=false;
+      skew=50;assert.equal(await worker.syncNext(date),'CURRENT');
+      listOverride={};
+      skew=5;moved=true;assert.equal(await worker.syncNext(date),'SYNCED');
+      cancelled=true;excluded.clear();assert.equal(await worker.syncNext(date),'SYNCED');
+      assert.deepEqual(writes.slice(count),[createPath,updatePath,cancelPath]);
+    }
+    worker.close();
+    assert(!readFileSync(settings(name).file).includes('private-'));
+  }
+  delete process.env.SCHEDULING_LUNDA_LYUBERTSY_CONTACT_PROOF;
+  assert(!logs.join('').includes(contactPin));
   assert(!/private-|fixture-only|owned-block|foreign-booking/.test(logs.join('')));
 }
 run().then(()=>info('Lyubertsy mirror: seven courts, midnight, isolation, automatic moves and cancellation, recovery OK'))
