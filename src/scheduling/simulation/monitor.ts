@@ -11,7 +11,7 @@ import { type ChangePage, operationalDay } from './observed';
 export class SimulationMonitor {
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
-  private reading?: string;
+  private reading?: {date:string;control:boolean};
   private cursor=0;
   private recoveryTurn=true;
   private future=0;
@@ -134,7 +134,7 @@ export class SimulationMonitor {
     }
   }
 
-  private async readObservedDay(date:string,started:number,page?:ChangePage,controlCursor?:string) {
+  private async readObservedDay(date:string,started:number,page?:ChangePage) {
     if (!this.club) return;
     // The full-day reader already has a 22s budget. Leave room for a
     // complete second snapshot and the downstream checks within 60s.
@@ -150,8 +150,9 @@ export class SimulationMonitor {
           ...(reason ? {phase:trace.phase,reason} : {})})+'\n');
       };
       try {
+        const feed=attempt===1 && this.reading?.control && this.registry.feedState();
         const observed=await this.club.observedDay(date,trace,attempt===1 ? page : undefined,
-          attempt===1 ? controlCursor : undefined);
+          feed && !feed.more && !feed.failed && !feed.pending.includes(date) ? feed.cursor : undefined);
         if (attempt===2 && !this.stopped) log('RECOVERED');
         return observed;
       } catch (error) {
@@ -175,18 +176,16 @@ export class SimulationMonitor {
       throw new ConflictException({code:'SIMULATION_DATE'});
     if (this.stopped || Date.now()<Math.max(this.next,this.pauseUntil)) throw new ConflictException({code:'SIMULATION_RETRY'});
     if (this.running) {
-      if (this.reading===date) return this.running;
+      if (this.reading?.date===date) return this.running;
       throw new ConflictException({code:'SIMULATION_BUSY_READING'});
     }
     const started=Date.now();
-    this.reading=date;
+    this.reading={date,control};
     this.running=(async()=>{
       let stage: 'CUP_READ'|'REGISTRY'|'LUNDA_READ'|undefined;
       try {
         stage=this.club ? 'LUNDA_READ' : undefined;
-        const feed=control && this.registry.feedState();
-        const observed=await this.readObservedDay(date,started,page,
-          feed && !feed.more && !feed.failed && !feed.pending.includes(date) ? feed.cursor : undefined);
+        const observed=await this.readObservedDay(date,started,page);
         if (this.stopped) return;
         stage=undefined;
         const frame=await this.viva.simulationDay(date);
