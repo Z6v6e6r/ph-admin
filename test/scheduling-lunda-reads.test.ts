@@ -339,6 +339,36 @@ async function pairedVersions() {
     detail='2030-01-08T05:10:00.006000001Z';
     assert.equal((await check()).shadowMismatch,1,'never round a newer detail');
     assert.equal((await check()).shadowNew,1,'an unconfirmed newer detail cannot seed a prediction');
+
+    // The provider can omit .000 on either clock. Keep both source strings intact.
+    technical=true;
+    detail='2030-01-08T05:10:01Z';listed='2030-01-08T05:10:01.004Z';
+    calls.length=0;
+    const page=await club.changes(cursor);
+    assert.deepEqual(calls.filter(n=>n!=='courts'),['changes','load']);
+    assert.equal(page.next,listed);
+    assert.equal(page.bookings[0].updatedAt,detail);
+    assert.equal(page.bookings[0].listedAt,listed);
+    await check();
+    assert.equal((await check()).shadowLagMatch,1);
+    listed='2030-01-08T05:10:01.050Z';
+    await check(2);
+    disagree=true;
+    await assert.rejects(read());
+    assert.equal(loads,2);
+    disagree=false;
+    for (listed of ['2030-01-08T05:10:01.051Z','2030-01-08T05:10:01.004000001Z']) {
+      await assert.rejects(club.changes(cursor),e=>classifyLundaFeedError(e).reason==='DETAIL');
+    }
+    listed='2030-01-08T05:10:02Z';detail='2030-01-08T05:10:01.996Z';
+    await check();
+    proof=false;
+    await assert.rejects(read());
+    proof=true;
+    detail='2030-01-08T05:10:01.996000001Z';
+    await assert.rejects(read());
+    detail='2030-01-08T05:10:02.004Z';
+    await check();
   }
 }
 
