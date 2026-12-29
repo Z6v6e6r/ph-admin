@@ -47,6 +47,15 @@ const VIVA_TOURNAMENT_DATE_FAN_IN_STUDIO_IDS_BY_WIDGET: Readonly<
   iSkq6G: ['1ea77cbf-bc36-49a1-96d6-f35c216a409b']
 };
 
+// Viva omits these clubs from both the network calendar and the network day list.
+// Their calendars require singular studioId, even when /studios includes both.
+const VIVA_TOURNAMENT_STUDIO_CALENDARS: Readonly<Record<string, readonly string[]>> = {
+  iSkq6G: [
+    '0ee051b1-53e2-443f-941c-9168e7b22245', // Люберцы
+    '35a83a42-cf68-4c1c-ba1a-7fb5f1c744e9'  // Завидово
+  ]
+};
+
 @Injectable()
 export class VivaTournamentsService {
   private readonly logger = new Logger(VivaTournamentsService.name);
@@ -144,7 +153,9 @@ export class VivaTournamentsService {
         this.logger.warn(
           `Failed to load Viva tournaments for widget ${widgetId}: ${String(error)}`
         );
-        if (requestedDate) {
+        // Any failed network leg also discards its club calendars. Never let
+        // another widget alone replace the snapshot when these clubs are missing.
+        if (requestedDate || VIVA_TOURNAMENT_STUDIO_CALENDARS[widgetId]) {
           return null;
         }
       }
@@ -300,16 +311,20 @@ export class VivaTournamentsService {
           studios.map((studio) => studio.id),
           widgetId
         );
-    const exercises = await Promise.all(
-      dates.map((dateKey) => this.fetchExercisesByDate(
+    const includePast = options?.includePast === true;
+    const exercises = await Promise.all([
+      ...dates.map((dateKey) => this.fetchExercisesByDate(
         dateKey,
         widgetId,
-        options?.includePast === true,
+        includePast,
         requestedDate
           ? VIVA_TOURNAMENT_DATE_FAN_IN_STUDIO_IDS_BY_WIDGET[widgetId] ?? []
           : []
-      ))
-    );
+      )),
+      ...(VIVA_TOURNAMENT_STUDIO_CALENDARS[widgetId] ?? []).map((studioId) =>
+        this.fetchStudioCalendar(widgetId, studioId, rangeFrom, rangeTo, includePast, requestedDate)
+      )
+    ]);
 
     const studioNames = new Map(studios.map((studio) => [studio.id, studio.name]));
     const trainerNames = new Map(trainers.map((trainer) => [trainer.id, trainer.name]));
@@ -559,6 +574,41 @@ export class VivaTournamentsService {
     return payloads.flatMap((payload) => this.unwrapRecords(payload));
   }
 
+  private async fetchStudioCalendar(
+    widgetId: string,
+    studioId: string,
+    from: string,
+    to: string,
+    includePast: boolean,
+    requestedDate?: string
+  ): Promise<VivaRawRecord[]> {
+    try {
+      // Manual refresh already supplies a day. For background refresh, only read
+      // dates advertised by this club, with at most two concurrent reads per club.
+      const dates = requestedDate ? [requestedDate] :
+        (await this.fetchTournamentDatesByQuery(from, to, studioId, true, widgetId))
+          .filter((date) => date >= from && date <= to);
+      const rows: VivaRawRecord[] = [];
+      for (let i = 0; i < dates.length; i += 2) {
+        const batch = await Promise.all(dates.slice(i, i + 2).map(async (date) => {
+          const payload = await this.fetchJson('exercises', {
+            date, studioId, ...(includePast ? { includePast: 'true', past: 'true' } : {})
+          }, widgetId);
+          if (!Array.isArray(payload) || payload.some((row) =>
+            !this.isRecord(row) || this.readStudioId(row) !== studioId
+          )) {
+            throw new Error('Invalid studio day response');
+          }
+          return payload as VivaRawRecord[];
+        }));
+        rows.push(...batch.flat());
+      }
+      return rows;
+    } catch (error) {
+      throw new Error(`Failed Viva studio calendar ${studioId}: ${String(error)}`);
+    }
+  }
+
   private async fetchTournamentDates(
     dateFrom: string,
     dateTo: string,
@@ -606,14 +656,18 @@ export class VivaTournamentsService {
   private async fetchTournamentDatesByQuery(
     dateFrom: string,
     dateTo: string,
-    studioIds: string[],
+    studioIds: string[] | string,
     includeExerciseTypeIds: boolean,
     widgetId: string
   ): Promise<string[]> {
     const query = new URLSearchParams();
     query.set('dateFrom', dateFrom);
     query.set('dateTo', dateTo);
-    studioIds.forEach((studioId) => query.append('studioIds', studioId));
+    if (typeof studioIds === 'string') {
+      query.set('studioId', studioIds);
+    } else {
+      studioIds.forEach((studioId) => query.append('studioIds', studioId));
+    }
     if (includeExerciseTypeIds) {
       // Discover closed and corporate dates too; filter individual exercises below.
       new Set([...this.exerciseTypeIds, CLOSED_EXERCISE_TYPE_ID, CORPORATE_EXERCISE_TYPE_ID])
@@ -621,6 +675,13 @@ export class VivaTournamentsService {
     }
 
     const payload = await this.fetchJson(`exercises/dates?${query.toString()}`, undefined, widgetId);
+    if (typeof studioIds === 'string') {
+      const dates = Array.isArray(payload) ? payload : this.readRecord(payload)?.availableDates;
+      if (!Array.isArray(dates) || dates.some((date) => typeof date !== 'string' || !this.normalizeDateKey(date))) {
+        throw new Error('Invalid studio calendar dates');
+      }
+      return this.collectDateKeys(dates);
+    }
     return this.collectDateKeys(payload);
   }
 
@@ -760,6 +821,14 @@ export class VivaTournamentsService {
     return url.toString();
   }
 
+  private readStudioId(exercise: VivaRawRecord): string | undefined {
+    return this.readString(exercise.studioId) ??
+      this.readString(exercise.studio_id) ??
+      this.readNestedId(exercise.studio) ??
+      this.readString(exercise.clubId) ??
+      this.readString(exercise.club_id);
+  }
+
   private toTournament(
     exercise: VivaRawRecord,
     studioNames: Map<string, string | undefined>,
@@ -831,12 +900,7 @@ export class VivaTournamentsService {
           this.readTimeString(exercise.endTime) ??
           this.readTimeString(exercise.end_time)
       );
-    const studioId =
-      this.readString(exercise.studioId) ??
-      this.readString(exercise.studio_id) ??
-      this.readNestedId(exercise.studio) ??
-      this.readString(exercise.clubId) ??
-      this.readString(exercise.club_id);
+    const studioId = this.readStudioId(exercise);
     const trainerId =
       this.readString(exercise.trainerId) ??
       this.readString(exercise.trainer_id) ??

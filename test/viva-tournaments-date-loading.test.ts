@@ -20,6 +20,7 @@ async function main(): Promise<void> {
       return new Response('Unavailable', { status: 503 });
     }
 
+    if (studioId && studioId !== '1ea77cbf-bc36-49a1-96d6-f35c216a409b') return jsonResponse([]);
     if (studioId) {
       return jsonResponse([
         {
@@ -72,7 +73,7 @@ async function main(): Promise<void> {
       tournaments?.find((tournament) => tournament.id === 'piter-tournament')?.participantsCount,
       10
     );
-    assert.equal(requestedUrls.length, 2);
+    assert.equal(requestedUrls.length, 4);
     assert.ok(requestedUrls.every((url) => url.includes('date=2026-05-06')));
     assert.ok(requestedUrls.every((url) => url.includes('includePast=true')));
     assert.ok(requestedUrls.every((url) => url.includes('past=true')));
@@ -87,7 +88,7 @@ async function main(): Promise<void> {
       null,
       'a failed supplemental request must not expose a partial date snapshot'
     );
-    assert.equal(requestedUrls.length, 4);
+    assert.equal(requestedUrls.length, 8);
   } finally {
     globalThis.fetch = originalFetch;
     if (originalApiBaseUrl === undefined) {

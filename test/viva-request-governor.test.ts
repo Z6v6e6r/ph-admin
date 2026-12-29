@@ -115,9 +115,10 @@ async function testVivaTournamentsUsesGovernorSingleflight(): Promise<void> {
   const responsePromise = new Promise<void>((resolve) => {
     release = resolve;
   });
-  globalThis.fetch = (async () => {
+  globalThis.fetch = (async (input: string | URL | Request) => {
     fetchCount += 1;
     await responsePromise;
+    if (new URL(String(input)).searchParams.has('studioId')) return Response.json([]);
     return new Response(
       JSON.stringify([
         {
@@ -142,13 +143,13 @@ async function testVivaTournamentsUsesGovernorSingleflight(): Promise<void> {
     const second = service.listTournaments({ date: '2026-07-04' });
 
     await Promise.resolve();
-    assert.equal(fetchCount, 2);
+    assert.equal(fetchCount, 4, 'one shared request for each distinct URL');
     release?.();
 
     const [firstResult, secondResult] = await Promise.all([first, second]);
     assert.equal(firstResult?.length, 1);
     assert.equal(secondResult?.length, 1);
-    assert.equal(fetchCount, 2);
+    assert.equal(fetchCount, 4, 'one shared request for each distinct URL');
   } finally {
     globalThis.fetch = originalFetch;
     if (originalApiBaseUrl === undefined) {
@@ -183,6 +184,8 @@ async function testVivaTournamentsGovernorDisabledByDefault(): Promise<void> {
   globalThis.fetch = (async (input: string | URL | Request) => {
     fetchCount += 1;
     const url = new URL(String(input));
+    const studioId = url.searchParams.get('studioId');
+    if (studioId && studioId !== '1ea77cbf-bc36-49a1-96d6-f35c216a409b') return Response.json([]);
     return new Response(
       JSON.stringify([
         {
@@ -208,7 +211,7 @@ async function testVivaTournamentsGovernorDisabledByDefault(): Promise<void> {
       service.listTournaments({ date: '2026-07-04' })
     ]);
 
-    assert.equal(fetchCount, 4);
+    assert.equal(fetchCount, 8, 'two independent loads of four requests');
     assert.equal(firstResult?.length, 2);
     assert.equal(secondResult?.length, 2);
     assert.equal(service.getRequestGovernorDiagnostics().enabled, false);

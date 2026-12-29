@@ -87,6 +87,9 @@ async function testRangeRefreshIsSequentialAndPreservesFailedDates(): Promise<vo
       return true;
     };
 
+    // These are upcoming events. Already-started omissions are intentionally retained.
+    const realNow = Date.now;
+    Date.now = () => Date.parse('2026-07-01T10:00:00Z');
     try {
       const result = await snapshotService.refreshRange(
         '2026-07-04',
@@ -123,6 +126,7 @@ async function testRangeRefreshIsSequentialAndPreservesFailedDates(): Promise<vo
         ['untouched-07']
       );
     } finally {
+      Date.now = realNow;
       await snapshotService.onModuleDestroy();
     }
   });
