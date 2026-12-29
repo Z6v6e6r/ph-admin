@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, HttpException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, unlinkSync } from 'node:fs';
+import { open, rename, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute } from 'node:path';
 import type { ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule';
 import type { ScheduleOccurrence } from '../scheduling.types';
@@ -144,10 +145,74 @@ export function prepareSimulation(file:string, binding?:string) {
 
 type Receipt = {request:string; reply:string};
 type Result = {mode:typeof mode; id:string; revision:number; status:Status};
+// The isolated observer publishes dates only. This is neither a command nor a
+// snapshot of bookings. No file operation is awaited by the registry or monitor.
+type HintSource='VIVA'|'LUNDA';
+type ChangedDates=Map<string,HintSource|'BOTH'>;
+function noteChange(dates:ChangedDates|undefined,e:Entry) {
+  if (!dates || e.source==='CUP' || e.technical || e.owner || e.cancelled) return;
+  const previous=dates.get(e.date);
+  dates.set(e.date,previous && previous!==e.source ? 'BOTH' : e.source);
+}
+
+export class ObserverPriorityWriter {
+  private latest=new Map<string,{date:string;source:HintSource|'BOTH';at:number}>();
+  private writing?:Promise<void>;
+  private dirty=false;
+  private failed=false;
+  constructor(private readonly file:string) {}
+
+  ready() {
+    // An empty snapshot also proves that both isolated processes can use the
+    // channel on a quiet day. No periodic writes or persisted queue.
+    this.dirty=true;
+    if (!this.writing) this.writing=this.flush();
+  }
+
+  publish(dates:ChangedDates) {
+    const at=Date.now(),first=operationalDay(at),last=operationalDay(at,13);
+    for (const [d,h] of this.latest)
+      if (d<first || d>last || at<h.at || at-h.at>=180000) this.latest.delete(d);
+    for (const [date,source] of dates) {
+      if (date<first || date>last) continue;
+      this.latest.set(date,{date,source,at});
+      this.dirty=true;
+    }
+    if (this.dirty && !this.writing) this.writing=this.flush();
+  }
+
+  private async flush() {
+    // At most one write in flight, plus the latest coalesced snapshot.
+    while (this.dirty) {
+      this.dirty=false;
+      let created:string|undefined;
+      try {
+        const temp=this.file+'.'+randomUUID();
+        const fd=await open(temp,'wx',0o600);
+        created=temp;
+        try { await fd.writeFile(JSON.stringify([...this.latest.values()])); }
+        finally { await fd.close(); }
+        await rename(temp,this.file);
+        this.failed=false;
+      } catch {
+        if (created) await unlink(created).catch(()=>{});
+        if (!this.failed) {
+          this.failed=true;
+          try { console.warn('SCHEDULE_PRIORITY WRITE_FAILED'); } catch { /* diagnostic only */ }
+        }
+      }
+    }
+    this.writing=undefined;
+  }
+  settled() { return this.writing; }
+}
+
 export class SimulationRegistry {
   private db:DB;
   private readonly identity: {dev:bigint; ino:bigint};
-  constructor(private readonly file:string, binding?:string, readonly horizon:14|183=183) {
+  constructor(private readonly file:string, binding?:string, readonly horizon:14|183=183,
+    private readonly priority=binding && horizon===183 && process.env.ZAVIDOVO_PRIORITY_SHADOW==='1'
+      ? new ObserverPriorityWriter('/run/phab-zavidovo-priority/dates.json') : undefined) {
     this.identity=lstatSync(file,{bigint:true});
     this.db=connect(file);
     try {
@@ -191,6 +256,7 @@ export class SimulationRegistry {
         simulationDate(date); valid(Array.isArray(d.blocks) && Array.isArray(d.offers) && Array.isArray(d.unknown) && Number.isFinite(d.checked));
       }
     } catch (e) { this.close(); throw e; }
+    this.priority?.ready();
   }
   checkDeskFile(desk:string) {
     const s=lstatSync(desk,{bigint:true});
@@ -203,7 +269,8 @@ export class SimulationRegistry {
     if (!row) throw Error('SIMULATION_SCHEMA');
     return JSON.parse(row.body);
   }
-  private tx<T>(fn:(state:State,now:number)=>T,write=true):T {
+  private tx<T>(fn:(state:State,now:number,dates?:ChangedDates)=>T,write=true):T {
+    const dates=write && this.priority && this.horizon===183 ? new Map<string,HintSource|'BOTH'>() : undefined;
     this.db.exec(write?'BEGIN IMMEDIATE':'BEGIN');
     try {
       const now=Date.now(), state=this.state();
@@ -218,7 +285,7 @@ export class SimulationRegistry {
           if (now-mark.at>14*86400000) delete state.departed![key];
       }
       const copySnapshot=write ? state.copies.map(c=>({...c})) : [];
-      const result=fn(state,now);
+      const result=fn(state,now,dates);
       if (write) {
         const cutoff=now-30*86400000;
         this.db.prepare('DELETE FROM receipts WHERE at<?').run(cutoff);
@@ -235,6 +302,11 @@ export class SimulationRegistry {
         this.db.prepare('UPDATE zavidovo_sim SET body=? WHERE id=1').run(body);
       }
       this.db.exec('COMMIT');
+      // A rejected transaction must never produce a hint, nor can a failed
+      // diagnostic roll back an already committed observation.
+      if (dates?.size) {
+        try { this.priority?.publish(dates); } catch { /* diagnostic only */ }
+      }
       return result;
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
@@ -271,7 +343,7 @@ export class SimulationRegistry {
   }
 
   applyChanges(page:ChangePage) {
-    this.tx((state,now)=>{
+    this.tx((state,now,dates)=>{
       const feed=state.feed!;
       valid(feed && feed.cursor===page.cursor);
       const next=cursorValue(page.next);
@@ -282,7 +354,7 @@ export class SimulationRegistry {
         if (page.bookings.length) valid(page.bookings.length<10 &&
           page.bookings.every(b=>cursorValue(b.listedAt ?? b.updatedAt)===next));
       }
-      this.importBookings(state,page.bookings,now);
+      this.importBookings(state,page.bookings,now,dates);
       if (!feed.cursor || feed.failed || !feed.sweep || operationalDay(now)!==operationalDay(feed.sweep) ||
           (feed.checked && now-feed.checked>60000)) sweep(feed,now,this.horizon);
       delete feed.reason;
@@ -297,7 +369,7 @@ export class SimulationRegistry {
 
   // Group slots by a club-bound opaque identity, including both halves of midnight.
   // A full detail replaces its group. An omitted group is never a cancellation.
-  private importBookings(state:State,bookings:ObservedBooking[],now:number,date?:string) {
+  private importBookings(state:State,bookings:ObservedBooking[],now:number,dates?:ChangedDates,date?:string) {
     const seen=new Set<string>();
     const dirty=new Set<string>();
     for (const b of bookings) {
@@ -351,6 +423,7 @@ export class SimulationRegistry {
       for (const old of previous) {
         const index=Number(old.binding.slice(prefix.length));
         if (index<b.slots.length || old.cancelled) continue;
+        noteChange(dates,old);
         old.cancelled=true; old.missing=false; old.seen=now; old.revision++;
         dirty.add(old.date);
         this.log(old,now,'CANCEL','CUP');
@@ -362,14 +435,18 @@ export class SimulationRegistry {
         const old=previous.find(e=>e.binding===binding);
         if (old) {
           old.seen=now;
-          if (!old.missing && !old.cancelled && same(old,s) && old.technical===s.technical) return;
+          const changed=old.cancelled || !same(old,s) || old.technical!==s.technical;
+          if (!old.missing && !changed) return;
           dirty.add(old.date);
+          if (changed) noteChange(dates,old);
           Object.assign(old,slot(s),{cancelled:false,missing:false,technical:s.technical,revision:old.revision+1,status:'PENDING'});
+          if (changed) noteChange(dates,old);
           this.log(old,now,'UPDATE','CUP');
         } else {
           const e:Entry={...slot(s),id:randomUUID(),source:'LUNDA',binding,revision:1,seen:now,observedAt:b.updatedAt,listedAt:b.listedAt,observedShape:shape,
             technical:s.technical,cancelled:false,missing:false,status:'PENDING'};
           state.entries.push(e);
+          noteChange(dates,e);
           this.log(e,now,'IMPORT','CUP');
         }
         dirty.add(s.date);
@@ -398,19 +475,21 @@ export class SimulationRegistry {
     const blocks=[...snapshot.closures,...snapshot.slots.filter(s=>s.kind==='closure'||s.startMinute===0 && !observations.some(o=>o.slot && same({date,...o.slot},{date,...s})))];
     [...blocks,...snapshot.offers].forEach(validateInterval);
     valid(snapshot.unverifiedCourts.every(id=>/^court-[1-6]$/.test(id)));
-    return this.tx((state,now)=>{
+    return this.tx((state,now,dates)=>{
       valid(!!state.feed===!!observed);
       if (this.horizon===14) valid(date>=operationalDay(now) && date<=operationalDay(now,13));
       if (state.days[date]?.checked>=checked) return false;
       valid(checked<=now && now-checked<=60000);
       if (observed && state.feed) {
-        this.importBookings(state,observed,now,date);
+        this.importBookings(state,observed,now,dates,date);
         enqueueDays(state.feed,[],now,false,this.horizon);
         state.feed.pending=state.feed.pending.filter(d=>d!==date);
         if (!state.feed.pending.length && !state.feed.more && !state.feed.failed && state.feed.sweep &&
             (state.feed.reconciled ?? 0)<state.feed.sweep) state.feed.reconciled=now;
       }
       const seen=new Set<string>();
+      const vivaDates=!dates || snapshot.unverifiedCourts.length || snapshot.rentalFailures?.panoramic ||
+        snapshot.rentalFailures?.single ? undefined : dates;
       const take=(source:'VIVA'|'CUP',binding:string,value:Interval|null,technical=false)=>{
         valid(!seen.has(binding));
         seen.add(binding);
@@ -419,6 +498,7 @@ export class SimulationRegistry {
         if (!value) {
           if (old && old.date===date) {
             old.seen=checked;
+            noteChange(vivaDates,old);
             if (!old.cancelled) { old.cancelled=true; old.missing=false; old.revision++; this.log(old,now,'CANCEL','CUP'); }
           }
           return;
@@ -428,12 +508,15 @@ export class SimulationRegistry {
         if (old) {
           old.seen=checked; old.missing=false;
           if (!same(old,next) || old.cancelled || old.technical!==technical) {
+            noteChange(vivaDates,old);
             Object.assign(old,next,{cancelled:false,technical,revision:old.revision+1});
+            noteChange(vivaDates,old);
             this.log(old,now,'UPDATE','CUP');
           }
         } else {
           const e:Entry={...next,id:randomUUID(),source,binding,revision:1,seen:checked,technical,
             cancelled:false,missing:false,status:'PENDING'};
+          noteChange(vivaDates,e);
           state.entries.push(e); this.log(e,now,'IMPORT','CUP');
         }
       };
