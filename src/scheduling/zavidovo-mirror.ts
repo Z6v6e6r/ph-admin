@@ -46,6 +46,20 @@ function change(link:Link):BreakChange {
   return {origin,revision,previous,desired,action:!desired?'REMOVE':previous?'MOVE':'BLOCK'};
 }
 
+// Both sources have a local read start and a durable SENT fence. Only Lunda
+// also supplies a provider modification time. Never log the link itself.
+function reportSync(link:Link,started:number,sentAt:number,state:State) {
+  try {
+    const now=Date.now();
+    const modified=link.source==='LUNDA' ? Date.parse(link.listed ?? link.version ?? '') : NaN;
+    console.info('MIRROR_SYNC '+JSON.stringify({
+      direction:link.source==='LUNDA'?'LUNDA_TO_VIVA':'VIVA_TO_LUNDA',
+      action:change(link).action,state,elapsedMs:Math.max(0,now-started),afterSentMs:Math.max(0,now-sentAt),
+      ...(state==='SYNCED' && modified<=now ? {sourceAgeMs:now-modified} : {})
+    }));
+  } catch { /* Logging must not alter command or recovery state. */ }
+}
+
 export function prepareZavidovoMirror(settings:Settings) {
   check(settings.mode==='ZAVIDOVO_MIRROR');
   const offline=async():Promise<never>=>{throw Error('OFFLINE');};
@@ -63,6 +77,12 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
   const journal=openMirrorJournal(settings.file,club.binding);
   const governor=new VivaRequestGovernorService();
   let running=false,closed=false,transientRead=false;
+  let command:{link:Link;sentAt:number}|undefined;
+  function markSent(seq:number,link:Link) {
+    const position=journal.append(seq,'SENT',link);
+    command={link,sentAt:Date.now()};
+    return position;
+  }
   async function readBreaks(date:string) {
     const prior=new Date(Date.parse(date)-86400000).toISOString().slice(0,10);
     const checkedAt=Date.now();
@@ -85,12 +105,12 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return !afterWrite || !link.previous || !evidence.intervals.some(s=>overlaps(s,link.previous!));
   }
 
-  async function read(date:string) {
+  async function read(date:string,page?:ChangePage) {
     const started=Date.now();
     check(date>=operationalDay(started) && date<=operationalDay(started,13) &&
       /^\d{4}-\d\d-\d\d$/.test(date) && new Date(date).toISOString().startsWith(date));
     const {snapshot,observations}=await viva.simulationDay(date);
-    const bookings=await club.read(date);
+    const {bookings,beforeWrite}=await club.frame(date,page);
     const local=await store.listByDay('Zavidovo',date);
     fresh(Date.parse(snapshot.checkedAt));
     check(snapshot.closures && !snapshot.rentalFailures?.panoramic &&
@@ -118,7 +138,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     }
     check(new Set(inputs.map(o=>o.source+o.key)).size===inputs.length);
     fresh(started);
-    return {started,inputs,observations,snapshot,occupied,bookings,lunda:bookings.flatMap(b=>b.slots)};
+    return {started,inputs,observations,snapshot,occupied,bookings,beforeWrite,lunda:bookings.flatMap(b=>b.slots)};
   }
 
   // No day lock or write capability is needed for independent observations.
@@ -308,7 +328,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           deps.authorize(Object.freeze({target:'LUNDA',action:'MOVE',previous:Object.freeze({...previous}),
             desired:Object.freeze({...desired})}))===true);
         checkWindow();
-        position=journal.append(position,'SENT',link);
+        position=markSent(position,link);
         check(Date.now()-lockStart<9000 && canMoveHold(previous,desired,Date.now()));
       });
       if (expired && position===seq) return 'ACTIVE_GAP';
@@ -319,7 +339,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return blocked ?? settleMove(position,link,false);
   }
 
-  async function step(date:string,recoverOnly:boolean,checkedCancel?:{key:string;start:number}):Promise<State> {
+  async function step(date:string,recoverOnly:boolean,checkedCancel?:{key:string;start:number},page?:ChangePage):Promise<State> {
     let {seq,links,pending}=journal.snapshot();
     if (pending) {
       if ((pending.link.slot ?? pending.link.previous)?.date!==date) return 'UNKNOWN';
@@ -338,7 +358,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       return 'SYNCED';
     }
     if (recoverOnly) return 'CURRENT';
-    const frame=await read(date);
+    const frame=await read(date,page);
     const {inputs,snapshot,lunda,occupied,started,bookings}=frame;
     const targets={VIVA:lunda,LUNDA:[...snapshot.slots,...snapshot.closures!]};
     let issue:State='CURRENT';
@@ -351,6 +371,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     if (!replacements) return 'REVIEW';
     const {covered,pins}=replacements;
     if (covered.size) {
+      if (pins.length) await frame.beforeWrite('JOURNAL');
       fresh(started);
       fresh(Date.parse(snapshot.checkedAt));
       if (pins.length) seq=journal.pinCoverage(seq,pins);
@@ -423,8 +444,11 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
               (source==='VIVA' ? !('technical' in matches[0] && matches[0].technical) :
                 !('kind' in matches[0] && matches[0].kind==='closure'))) return 'REVIEW';
           if (unchanged) {
-            if (!await verify(old!,false)) return 'REVIEW';
+            const current=source==='VIVA' ? await club.verify(old!,true) : await verify(old!,false);
+            if (!current) return 'REVIEW';
             if (old && source==='LUNDA' && (old.version!==input.version || old.listed!==input.listed)) {
+              await frame.beforeWrite('JOURNAL');
+              fresh(started);
               // Metadata can advance without a move. Retain both high-water marks
               // so that a later stale cancellation cannot pass the next poll.
               seq=journal.append(seq,'OBSERVED',{...old,...input,attempt:randomUUID()});
@@ -447,6 +471,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         if (checkedCancel || await discover(old,start)!==null) return 'REVIEW';
         return step(date,false,{key,start});
       }
+      await frame.beforeWrite(source==='VIVA'?'LUNDA':'VIVA');
       const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
         revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
       const windowClosed=()=>moveHold && previous && desired ? !canMoveHold(previous,desired,Date.now()) :
@@ -476,7 +501,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           check(deps.authorize(Object.freeze({target:source==='VIVA'?'LUNDA':'VIVA',action:change(link).action,
             previous:previous && Object.freeze({...previous}),desired:desired && Object.freeze({...desired})}))===true);
           checkExpiry();
-          position=journal.append(position,'SENT',link);
+          position=markSent(position,link);
           // After SENT even an overrun during SQLite commit needs review.
           check(Date.now()-lockStart<9000 && !windowClosed());
         };
@@ -533,12 +558,17 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       const link=journal.snapshot().pending?.link;
       return link && (link.slot ?? link.previous)!.date;
     },
-    async syncNext(date:string,recoverOnly=false):Promise<State> {
+    async syncNext(date:string,recoverOnly=false,page?:ChangePage):Promise<State> {
       if (closed) return 'UNAVAILABLE';
       if (running) return 'BUSY';
       running=true;
       transientRead=false;
-      try {return await step(date,recoverOnly);}
+      const started=Date.now();
+      let state:State='UNKNOWN';
+      try {
+        state=await step(date,recoverOnly,undefined,page);
+        return state;
+      }
       catch (error) {
         try {
           if (journal.snapshot().pending) return 'UNKNOWN';
@@ -549,7 +579,11 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           return 'UNAVAILABLE';
         }
         catch {return 'UNKNOWN';}
-      } finally {running=false;}
+      } finally {
+        if (command) reportSync(command.link,started,command.sentAt,state);
+        command=undefined;
+        running=false;
+      }
     },
     changes(cursor?:string):Promise<ChangePage> { return club.changes(cursor); },
     changeDates(bookings:readonly ObservedBooking[]):string[] {
@@ -568,7 +602,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       }
       return [...dates].sort();
     },
-    close(){check(!running && !closed);closed=true;journal.close();}
+    close(){check(!running && !closed);closed=true;club.flushCounts();journal.close();}
   });
 }
 
@@ -668,6 +702,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         report(recovery,state);
         if(stopped || (state!=='SYNCED' && state!=='CURRENT')) {stop();return;}
       }
+      let lastPage:ChangePage|undefined;
       for(;;) {
         if(stopped)return;
         let page;
@@ -696,13 +731,14 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           b.key,b.updatedAt??null,b.listedAt??null,b.cancelled,b.outsideCourt??false,b.slots])]);
         if(signature!==pageSignature){pageSignature=signature;add(worker.changeDates(page.bookings));}
         if(page.next!==cursor){cursor=page.next;options.onCursor?.(cursor);}
-        if(!page.more) break;
+        if(!page.more) {lastPage=page;break;}
       }
       while(!stopped&&pending.length) {
         const date=pending[0], at=Date.now();
         refreshWindow(at);
         if(!allowed.has(date)||date<operationalDay(at)){pending.shift();continue;}
-        const state=await worker.syncNext(date);
+        const state=await worker.syncNext(date,false,lastPage);
+        lastPage=undefined;
         report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
         if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}
@@ -725,7 +761,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           index%=days.length;
         }
         const date=days[index];
-        const state=await worker.syncNext(date);
+        const state=await worker.syncNext(date,false,lastPage);
         report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
         if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}

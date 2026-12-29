@@ -16,13 +16,13 @@ const date='2030-12-24',courtId='court-1',courts=['first','second','third','four
 const stamp=()=>new Date(clock).toISOString();
 const writes:string[]=[];
 const settings=(file:string)=>({mode:'ZAVIDOVO_MIRROR' as const,file:join(dir,file),apiKey:'fixture-mirror',courts});
-let locked=false,competing=false,authorized=true,shiftedOffers=false;
+let locked=false,competing=false,authorized=true,shiftedOffers=false,quotaMs=160;
 const store=Object.assign(new MongoSchedulingStore(),{
   async withDayLocks<T>(keys:string[],fn:()=>Promise<T>){
     assert.deepEqual(keys,['Zavidovo:'+date]);locked=true;
     try{return await fn();}finally{locked=false;}
   },
-  async governLunda(){clock+=160;},
+  async governLunda(){clock+=quotaMs;},
   async listByDay(){return competing && locked ? [{stationId:'Zavidovo',date,courtId,startMinute:840,
     durationMinutes:60,status:'CONFIRMED'} as import('../src/scheduling/scheduling.types').ScheduleOccurrence] : [];}
 });
@@ -53,7 +53,11 @@ const transport:typeof fetch=async (target,init)=>{
       if (field==='uid' && fail==='offline') throw Error('private');
     }
     if (op==='bookings' && fail==='list-price') return provider({items:others.map(r=>({...r,totalPrice:1})),hasNext:false});
-    if (op==='bookings') return provider({items:[...others,...(record?[record]:[])],hasNext:false});
+    if (op==='bookings') {
+      const offset=Number(u.searchParams.get('offset')),limit=Number(u.searchParams.get('limit'));
+      const items=[...others,...(record?[record]:[])];
+      return provider({items:items.slice(offset,offset+limit),hasNext:offset+limit<items.length});
+    }
     assert.equal(op,'load');
     if (fail==='late-uid' && record && u.searchParams.has('uid')) throw Error('offline');
     const other=others.find(r=>u.searchParams.get('uid')===r.uid ||
@@ -134,6 +138,7 @@ const http:typeof fetch=async(target,init)=>{
   const attempt=h.get('Idempotency-Key')!;
   assert(!attempts.has(attempt));attempts.add(attempt);
   writes.push('VIVA '+init.method);
+  clock+=25; // Simulate provider time after the durable SENT marker.
   if (init.method==='DELETE'){
     assert.equal(url.pathname,'/api/v1/breaks/'+appId);
     assert.equal(init.body,undefined);
@@ -162,6 +167,8 @@ async function run(){
   assert.throws(()=>prepareZavidovoMirror({...settings('disabled'),mode:'observe' as never}));
   const open=(name:string)=>openZavidovoMirror(settings(name),{store,admin,viva,transport,authorize:()=>authorized});
   const create=(name:string)=>{prepareZavidovoMirror(settings(name));return open(name);};
+  const info=console.info, syncLogs:string[]=[];
+  console.info=(line:string)=>{if (line.startsWith('MIRROR_SYNC ')) syncLogs.push(line);};
   assert.throws(()=>open('missing'));
   let worker=create('direct');
   assert.throws(()=>openZavidovoMirror(settings('direct'),{store:Object.assign(new MemorySchedulingStore(),{governLunda:store.governLunda}),admin,viva,
@@ -212,6 +219,12 @@ async function run(){
   assert.equal(await worker.syncNext(date),'SYNCED');
   assert.deepEqual(writes.slice(3),['LUNDA create','LUNDA update','LUNDA cancel']);
   worker.close();
+  console.info=info;
+  assert(!/sensitive|foreign-booking|fixture|court-|uid|origin/.test(syncLogs.join('')));
+  const timings=syncLogs.map(line=>JSON.parse(line.slice('MIRROR_SYNC '.length)));
+  assert.deepEqual(timings.map(t=>t.direction),[...Array(3).fill('LUNDA_TO_VIVA'),...Array(3).fill('VIVA_TO_LUNDA')]);
+  assert(timings.every(t=>t.state==='SYNCED' && t.elapsedMs>=t.afterSentMs && t.afterSentMs>=25));
+  assert(timings.every(t=>('sourceAgeMs' in t)===(t.direction==='LUNDA_TO_VIVA')));
   for(const name of ['direct','reverse']){
     const file=readFileSync(settings(name).file);
     for(const word of ['sensitive-name','sensitive-phone','foreign-booking','fixture-mirror'])assert(!file.includes(word));
@@ -573,6 +586,26 @@ async function run(){
     record.slots[0].begin=date+'T12:20:01';
     assert.equal(await worker.syncNext(date),'UNAVAILABLE','seconds are never rounded');
     worker.close();record=undefined;
+  }
+  // Actual worker, including both absence proofs and the intervening full snapshot.
+  // A slow/incomplete snapshot cannot send a cancel, even with working pagination.
+  for (const size of [101,115]) {
+    exercise=game(720); record=removed=undefined; fail=''; quotaMs=200;
+    worker=create('crowded-'+size);
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    const before:number=writes.length;
+    others=Array.from({length:size},(_,i)=>({uid:'expired-'+i,externalId:'other:ref/'+i,
+      updatedAt:stamp(),status:'CANCELLED',placeholder:false,slots:[]}));
+    exercise=null;
+    if (size===115) {
+      assert.equal(await worker.syncNext(date),'UNAVAILABLE');
+      assert.equal(writes.length,before);
+      others=[];
+    }
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.deepEqual(writes.slice(before),['LUNDA cancel']);
+    assert.equal(worker.pendingDate(),undefined);
+    worker.close();others=[];quotaMs=160;
   }
   for (const fault of ['empty','cancelled','partial','lost-cancel','lag','externalId','uid','listed',
     'more','duplicate','null','offline','missing-source','restored','overlap','revoked','denied','mismatch','paid','customer']) {

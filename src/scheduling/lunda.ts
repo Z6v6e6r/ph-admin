@@ -50,6 +50,22 @@ type Reservation = {
   slots: Slot[];
 };
 
+// Only decoded scheduling fields cross from a feed page into its first day read.
+// Never persist provider responses, customers or evidence of placeholder ownership.
+type FeedCard = { item: Reservation; begin: string; end: string; totalPrice: number; at: number };
+type DayRead = { cards?: Map<string, FeedCard>; reused: Reservation[] };
+
+function sameSummary(row: any, card: FeedCard) {
+  const { item } = card;
+  return row.uid === item.uid && row.updatedAt === item.updatedAt && row.status === item.status &&
+    row.placeholder === false && row.externalId == null && row.begin === card.begin && row.end === card.end &&
+    row.payedSum === item.payedSum && row.totalPrice === card.totalPrice;
+}
+
+function emptyCounts() {
+  return {courts:0,changes:0,bookings:0,load:0,create:0,update:0,cancel:0,courtHits:0,detailHits:0};
+}
+
 export class ChangeReadError extends Error {
   constructor(readonly reason:'CURSOR'|'DETAIL') { super('LUNDA_CHANGE_INVALID'); }
 }
@@ -221,7 +237,9 @@ export class LundaClub {
     return Object.freeze({
       binding:club.observationBinding,
       pauseUntil:()=>club.readPauseUntil,
+      flushCounts:()=>club.flushCounts(),
       read:(date:string)=>club.observedDay(date),
+      frame:(date:string,page?:ChangePage)=>club.observedFrame(date,undefined,page),
       changes:(cursor?:string)=>club.changes(cursor),
       async remove(link:Link, sent:()=>void) {
         ensure(link.source==='VIVA' && link.previous && !link.slot && identifier(link.origin) &&
@@ -264,11 +282,11 @@ export class LundaClub {
             lundaJob:job,lundaSync:'PENDING',lundaUid:link.remote},async()=>true);
         } finally {club.authorizeSend=undefined;}
       },
-      async verify(link:Link) {
+      async verify(link:Link,current=false) {
         ensure(link.source==='VIVA' && identifier(link.remote) && identifier(link.origin));
         const started=Date.now();
         try {
-          await club.verifyCourts(true);
+          await club.verifyCourts(true,current && !!link.slot);
           const byExternal=await club.load('externalId='+link.origin);
           const byUid=await club.load('uid='+link.remote);
           if (!link.slot) return !!(!byExternal && !byUid && link.previous && link.proof) &&
@@ -301,7 +319,8 @@ export class LundaClub {
     return Object.freeze({
       observationBinding: club.observationBinding,
       changes: (cursor?: string) => club.changes(cursor),
-      observedDay: (date: string, trace?: LundaDayTrace) => club.observedDay(date,trace)
+      observedDay: (date: string, trace?: LundaDayTrace, page?:ChangePage) => club.observedDay(date,trace,page),
+      flushCounts:()=>club.flushCounts()
     });
   }
   get readPauseUntil() { return this.pauseUntil; }
@@ -309,6 +328,10 @@ export class LundaClub {
   private next = 0;
   private pauseUntil = 0;
   private failures = 0;
+  private catalogAt?: number;
+  private handoff?: {page:ChangePage;cards:Map<string,FeedCard>};
+  private countStart = Date.now();
+  private counts = emptyCounts();
   private readonly details = new Map<string, { revision: string; item: Reservation; until: number }>();
   private readonly reads = new Map<string, Promise<Reservation[]>>();
 
@@ -321,6 +344,32 @@ export class LundaClub {
     private readonly transport: typeof fetch = fetch
   ) {
     this.binding = createHmac('sha256', key).update(JSON.stringify([station, base, [...courts].sort()])).digest('hex');
+  }
+
+  private get standalone() {
+    return this.station==='Zavidovo' && this.courts.size===6 && (this.pinnedMirror || this.mode==='observe');
+  }
+
+  flushCounts() {
+    if (!Object.values(this.counts).some(Boolean)) return;
+    const now=Date.now();
+    try {
+      console.info('LUNDA_REQUESTS '+JSON.stringify({role:this.pinnedMirror?'mirror':'review',
+        windowMs:Math.max(0,now-this.countStart),...this.counts}));
+    } catch { /* Telemetry cannot decide whether to dispatch or retry. */ }
+    this.counts=emptyCounts();
+    this.countStart=now;
+  }
+
+  private countRequest(path:string) {
+    if (!this.standalone) return;
+    if (Date.now()-this.countStart>=60000) this.flushCounts();
+    // Closed labels only. Never log URLs, query values or correlation IDs.
+    const name=path.split('?',1)[0].replace(/^bookings\//,'');
+    switch (name) {
+      case 'courts': case 'changes': case 'bookings': case 'load':
+      case 'create': case 'update': case 'cancel': this.counts[name]++;
+    }
   }
 
   private async request(path: string, parameters?: object): Promise<any> {
@@ -351,10 +400,12 @@ export class LundaClub {
       this.authorizeSend();
       this.authorizeSend=undefined;
     }
+    if (parameters) this.handoff=undefined;
     const move=this.pinnedMirror && path==='bookings/update';
     const started=Date.now();
     let businessError=false;
     try {
+      this.countRequest(path);
       const response = await this.transport(base + path, {
         method: parameters ? 'POST' : 'GET',
         headers: { 'X-Api-Key': this.key, 'X-Correlation-ID': randomUUID(), 'Content-Type': 'application/json' },
@@ -400,7 +451,14 @@ export class LundaClub {
     }
   }
 
-  private async verifyCourts(joint = false) {
+  private async verifyCourts(joint = false, reuse = false) {
+    const now=Date.now();
+    if (reuse && this.standalone && this.catalogAt!==undefined &&
+        now>=this.catalogAt && now-this.catalogAt<3600000) {
+      this.counts.courtHits++;
+      return;
+    }
+    this.catalogAt=undefined;
     const list = await this.request('courts');
     ensure(Array.isArray(list));
     if (joint || this.pinnedMirror) {
@@ -416,6 +474,7 @@ export class LundaClub {
       }
     }
     for (const uid of this.courts.values()) ensure(list.some(c => c?.uid === uid && c.active === true));
+    if (joint && this.standalone) this.catalogAt=now;
   }
 
   // Zavidovo can attach its own customer to an empty placeholder. Only an
@@ -515,9 +574,9 @@ export class LundaClub {
   }
 
   private async fetchDay(date: string, joint?: { fresh: boolean }, cancelled?: Reservation[],
-    trace?: LundaDayTrace): Promise<Reservation[]> {
+    trace?: LundaDayTrace, pass?: DayRead): Promise<Reservation[]> {
     const deadline = Date.now() + 22000;
-    await this.verifyCourts(!!joint);
+    await this.verifyCourts(!!joint,!!pass && (!this.pinnedMirror || !!pass.cards));
     const day = Date.parse(date + 'T00:00:00Z');
     // Include the previous operational day for slots crossing midnight.
     const from = new Date(day - 86400000).toISOString().slice(0,19);
@@ -539,7 +598,14 @@ export class LundaClub {
           ensure(!listed.has(row.uid));
           listed.add(row.uid);
           if (trace) trace.phase='DETAIL';
-          const detail = await this.observedDetail(row,trace);
+          const hit=pass?.cards?.get(row.uid);
+          const age=hit ? Date.now()-hit.at : -1;
+          let detail:Reservation;
+          if (hit && age>=0 && age<8000 && sameSummary(row,hit)) {
+            detail=hit.item;
+            pass!.reused.push(detail);
+            this.counts.detailHits++;
+          } else detail=await this.observedDetail(row,trace);
           if (trace) trace.phase='LIST';
           if (detail.cancelled) cancelled.push(detail);
           else found.set(detail.uid, detail);
@@ -664,22 +730,54 @@ export class LundaClub {
       ...(item.updatedAt !== undefined ? {updatedAt:item.updatedAt} : {})};
   }
 
-  async observedDay(date:string,trace?:LundaDayTrace) {
+  async observedDay(date:string,trace?:LundaDayTrace,page?:ChangePage) {
+    return (await this.observedFrame(date,trace,page)).bookings;
+  }
+
+  private async observedFrame(date:string,trace?:LundaDayTrace,page?:ChangePage) {
     ensure(this.observationBinding);
+    const pass:DayRead={reused:[],cards:page && this.handoff?.page===page ? this.handoff.cards : undefined};
+    this.handoff=undefined;
     const cancelled:Reservation[]=[];
     if (trace) trace.phase='COURTS';
-    const rows=await this.fetchDay(date,{fresh:true},cancelled,trace);
-    if (trace) trace.phase='MAPPING';
-    return [...rows,...cancelled].map(item=>this.observed(item))
-      .filter(b=>b.cancelled || b.outsideCourt || b.slots.some(s=>s.date===date));
+    try {
+      const rows=await this.fetchDay(date,{fresh:true},cancelled,trace,pass);
+      if (trace) trace.phase='MAPPING';
+      const bookings=[...rows,...cancelled].map(item=>this.observed(item))
+        .filter(b=>b.cancelled || b.outsideCourt || b.slots.some(s=>s.date===date));
+      // Reused details are sufficient for comparison only. Revalidate before
+      // changing either system, even for an apparently unrelated court.
+      let checkedJournal=false;
+      const beforeWrite=async (target:'VIVA'|'LUNDA'|'JOURNAL')=>{
+        if (target==='JOURNAL' && checkedJournal) return;
+        if (target!=='LUNDA' && pass.cards) await this.verifyCourts(true);
+        for (const prior of pass.reused) ensure(isDeepStrictEqual(prior,await this.load('uid='+prior.uid)));
+        // The metadata check may precede an unrelated command on the same day.
+        // That command must still obtain its own fresh evidence.
+        if (target==='JOURNAL') checkedJournal=true;
+      };
+      return {bookings,beforeWrite};
+    } catch (error) {
+      this.catalogAt=undefined;
+      throw error;
+    }
   }
 
   // One bounded page per pass. Fetch the latest detail, never apply a stale summary
   // over a newer move or turn an absent /load response into a cancellation.
   async changes(cursor?:string):Promise<ChangePage> {
+    this.handoff=undefined;
+    try { return await this.readChanges(cursor); }
+    catch (error) {
+      this.catalogAt=undefined;
+      throw error;
+    }
+  }
+
+  private async readChanges(cursor?:string):Promise<ChangePage> {
     ensure(this.observationBinding);
     if (cursor!==undefined) cursorValue(cursor);
-    await this.verifyCourts(true);
+    await this.verifyCourts(true,true);
     const query=new URLSearchParams({limit:'10'});
     if (cursor) query.set('cursor',cursor);
     const page=await this.request('bookings/changes?'+query);
@@ -709,16 +807,26 @@ export class LundaClub {
       } catch { throw new ChangeReadError('CURSOR'); }
     }
     const deadline=Date.now()+22000;
+    const cards=new Map<string,FeedCard>();
     for (const row of rows.values()) {
       ensure(Date.now()<deadline);
       try {
-        bookings.push(this.observed(await this.observedDetail(row)));
+        const item=await this.observedDetail(row);
+        bookings.push(this.observed(item));
+        if (this.standalone && !item.cancelled && item.placeholder===false && !item.externalId &&
+            !item.listedAt && typeof row.begin==='string' && typeof row.end==='string' &&
+            Number.isFinite(row.totalPrice) && Number.isFinite(row.payedSum)) {
+          const card={item,begin:row.begin,end:row.end,totalPrice:row.totalPrice,at:Date.now()};
+          if (sameSummary(row,card)) cards.set(row.uid,card);
+        }
       } catch (error) {
         if (error instanceof LundaTransportError || error instanceof LundaCooldown || error instanceof LundaQueueBusy || (error instanceof LundaError && error.status)) throw error;
         throw new ChangeReadError('DETAIL');
       }
     }
-    return {cursor,next:page.nextCursor,more:page.hasNext,bookings};
+    const result={cursor,next:page.nextCursor,more:page.hasNext,bookings};
+    if (this.standalone && !page.hasNext) this.handoff={page:result,cards};
+    return result;
   }
 
   private target(item: Pick<ScheduleOccurrence,'date'|'courtId'|'startMinute'|'durationMinutes'>): Slot {
@@ -795,11 +903,29 @@ export class LundaClub {
     const start = Date.parse(previous.begin.slice(0, 10) + 'T00:00:00Z');
     const dateFrom = new Date(start - 86400000).toISOString().slice(0, 19);
     const dateTo = new Date(start + 86400000).toISOString().slice(0, 19);
-    const query = new URLSearchParams({ dateFrom, dateTo, offset: '0', limit: '100' });
-    const page = await this.request('bookings?' + query);
-    return page?.hasNext === false && Array.isArray(page.items) && page.items.length <= 100 &&
-      new Set(page.items.map((r: any) => r?.uid)).size === page.items.length &&
-      page.items.every((r: any) => identifier(r?.uid) && r.uid !== uid && r.externalId !== externalId);
+    const seen = new Set<string>();
+    const started = Date.now();
+    let boundary:string|undefined;
+    for (let pages=0;pages<10;pages++) {
+      // Re-read one boundary UID. A shifted page is not proof of absence.
+      const offset=boundary ? seen.size-1 : 0;
+      const query = new URLSearchParams({ dateFrom, dateTo, offset: String(offset), limit: '100' });
+      const page = await this.request('bookings?' + query);
+      const age = Date.now()-started;
+      if (age<0 || age>=22000 || typeof page?.hasNext!=='boolean' || !Array.isArray(page.items) ||
+          page.items.length>100 || (!page.items.length && (pages>0 || page.hasNext))) return false;
+      if (boundary && (page.items.length<2 || page.items[0]?.uid!==boundary)) return false;
+      for (const [index,row] of page.items.entries()) {
+        if (!identifier(row?.uid) || row.uid===uid || row.externalId===externalId ||
+            (row.externalId!=null && typeof row.externalId!=='string')) return false;
+        if (boundary && !index) continue;
+        if (seen.has(row.uid)) return false;
+        seen.add(row.uid);
+      }
+      if (!page.hasNext) return true;
+      boundary=page.items[page.items.length-1].uid;
+    }
+    return false;
   }
 
   // Persist dispatch before POST. Expired claims and uncertain responses may only read back.

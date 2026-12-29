@@ -4,7 +4,7 @@ import { reportRecheck, RecheckReason } from '../recheck-diagnostics';
 import { scheduleFailure, VivaClosureReadError, ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule';
 import type { ScheduleOccurrence } from '../scheduling.types';
 import { SimulationRegistry, simulationDate } from './registry';
-import { operationalDay } from './observed';
+import { type ChangePage, operationalDay } from './observed';
 
 // A single reader serializes change pages with the full-day reconciliation.
 // Neither mode installs an outbound booking transport.
@@ -56,7 +56,7 @@ export class SimulationMonitor {
 
   constructor(readonly registry:SimulationRegistry,private readonly viva:Pick<ZavidovoSchedule,'simulationDay'>,
     private readonly local:(date:string)=>Promise<ScheduleOccurrence[]>,
-    private readonly club?:Pick<LundaClub,'observedDay'|'changes'|'observationBinding'>) {
+    private readonly club?:Pick<LundaClub,'observedDay'|'changes'|'observationBinding'> & Partial<Pick<LundaClub,'flushCounts'>>) {
     if (registry.feedState()?.binding!==club?.observationBinding) throw Error('SIMULATION_BINDING');
   }
 
@@ -79,8 +79,9 @@ export class SimulationMonitor {
     this.registry.retryRemovals();
     if (this.running) return;
     if (Date.now()<this.pauseUntil) throw new ConflictException({code:'SIMULATION_RETRY'});
+    let page:ChangePage|undefined;
     if (this.club && Date.now()>=this.nextChanges) {
-      this.running=this.advance().finally(()=>{ this.running=undefined; });
+      this.running=this.advance().then(result=>{page=result;}).finally(()=>{ this.running=undefined; });
       await this.running;
     }
     if (this.stopped || this.running) return;
@@ -98,7 +99,7 @@ export class SimulationMonitor {
     if (retry) { await this.refresh(retry); return; }
     const priority=this.priority && this.registry.feedState()?.pending.find(d=>d>=day(0));
     this.priority=!priority;
-    if (priority) { await this.refresh(priority); return; }
+    if (priority) { await this.refresh(priority,true,page); return; }
     const offset=this.cursor++%5;
     let date=day(offset);
     if (offset===4) {
@@ -107,7 +108,7 @@ export class SimulationMonitor {
         ...this.registry.trackedDates(day(4)).filter(d=>d<day(this.registry.horizon))])];
       date=dates[this.future++%dates.length];
     }
-    await this.refresh(date);
+    await this.refresh(date,true,page);
   }
 
   private async advance() {
@@ -120,6 +121,7 @@ export class SimulationMonitor {
       this.recovered();
       this.changeFailures=0;
       this.nextChanges=page.more ? 0 : Date.now()+30000;
+      return page;
     } catch (error) {
       if (this.stopped) return;
       this.nextChanges=Date.now()+Math.min(300000,10000*2**Math.min(5,this.changeFailures++));
@@ -129,7 +131,7 @@ export class SimulationMonitor {
     }
   }
 
-  private async readObservedDay(date:string,started:number) {
+  private async readObservedDay(date:string,started:number,page?:ChangePage) {
     if (!this.club) return;
     // The full-day reader already has a 22s budget. Leave room for a
     // complete second snapshot and the downstream checks within 60s.
@@ -145,7 +147,7 @@ export class SimulationMonitor {
           ...(reason ? {phase:trace.phase,reason} : {})})+'\n');
       };
       try {
-        const observed=await this.club.observedDay(date,trace);
+        const observed=await this.club.observedDay(date,trace,attempt===1 ? page : undefined);
         if (attempt===2 && !this.stopped) log('RECOVERED');
         return observed;
       } catch (error) {
@@ -162,7 +164,7 @@ export class SimulationMonitor {
     throw Error('LUNDA_READ');
   }
 
-  async refresh(date:string,allowPriority=true) {
+  async refresh(date:string,allowPriority=true,page?:ChangePage) {
     simulationDate(date);
     const now=Date.now();
     if (date<operationalDay(now) || date>=operationalDay(now,this.registry.horizon))
@@ -178,7 +180,7 @@ export class SimulationMonitor {
       let stage: 'CUP_READ'|'REGISTRY'|'LUNDA_READ'|undefined;
       try {
         stage=this.club ? 'LUNDA_READ' : undefined;
-        const observed=await this.readObservedDay(date,started);
+        const observed=await this.readObservedDay(date,started,page);
         if (this.stopped) return;
         stage=undefined;
         const frame=await this.viva.simulationDay(date);
@@ -214,6 +216,7 @@ export class SimulationMonitor {
     this.stopped=true;
     clearInterval(this.timer);
     await this.running?.catch(()=>undefined);
+    this.club?.flushCounts?.();
     this.registry.close();
   }
 }
