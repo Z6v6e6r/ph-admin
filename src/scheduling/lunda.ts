@@ -251,8 +251,8 @@ export class LundaClub {
       pauseUntil:()=>club.readPauseUntil,
       flushCounts:()=>club.flushCounts(),
       read:(date:string)=>club.observedDay(date),
-      frame:(date:string,page?:ChangePage)=>club.observedFrame(date,undefined,page),
-      changes:(cursor?:string)=>club.changes(cursor),
+      frame:(date:string,page?:ChangePage,trace?:LundaDayTrace)=>club.observedFrame(date,trace,page),
+      changes:(cursor?:string,trace?:LundaDayTrace)=>club.changes(cursor,trace),
       async remove(link:Link, sent:()=>void) {
         ensure(link.source==='VIVA' && link.previous && !link.slot && identifier(link.origin) &&
           identifier(link.remote) && link.proof && !club.authorizeSend);
@@ -431,8 +431,11 @@ export class LundaClub {
       if (this.pinnedMirror && path==='bookings/cancel')
         console.info('MIRROR_REMOVE '+JSON.stringify({event:'response',status:response.status}));
       if (!response.ok || response.status !== 200) {
+        // A server-directed pause also applies to the mirror's other transient
+        // GET statuses. Publish the absolute deadline to the shared governor.
         if (response.status === 429 || (this.station==='Zavidovo' && !parameters &&
-            response.status===503 && response.headers.has('retry-after'))) {
+            response.headers.has('retry-after') && (response.status===503 ||
+              (this.pinnedMirror && [408,500,502,504].includes(response.status))))) {
           const value = response.headers.get('retry-after') || '60';
           const wait = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
           const until = Date.now() + Math.max(1000,wait);
@@ -440,7 +443,9 @@ export class LundaClub {
             until<=8640000000000000 ? until : Date.now()+60000);
           await this.govern?.(this.station, this.pauseUntil);
         }
-        if (this.mode==='observe') {
+        // A 404 can contribute to absence evidence in the mirror. Keep its
+        // strict body handling, including failures while discarding that body.
+        if (this.mode==='observe' || (this.pinnedMirror && !parameters && response.status!==404)) {
           // A failure discarding an error body must not mask a denial or a server backoff.
           await response.body?.cancel().catch(()=>undefined);
           throw new LundaHttpError(response.status,response.headers.has('retry-after'),this.pauseUntil);
@@ -458,7 +463,8 @@ export class LundaClub {
     } catch (error) {
       const safe = error instanceof LundaError ? error :
         new LundaTransportError(error instanceof SyntaxError ? 'JSON' :
-          error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT' : 'TRANSPORT', this.mode==='observe'?transientNetwork(error):undefined);
+          error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT' : 'TRANSPORT',
+          this.mode==='observe' || (this.pinnedMirror && !parameters) ? transientNetwork(error) : undefined);
       if (move) reportMove('UPDATE',businessError ? 'PROVIDER_ERROR' : classifyLundaFeedError(safe).reason,started);
       if (![404,409,400].includes(safe.status) && ++this.failures >= 3) {
         this.pauseUntil = Math.max(this.pauseUntil, Date.now() + 30000);
@@ -864,9 +870,9 @@ export class LundaClub {
 
   // One bounded page per pass. Fetch the latest detail, never apply a stale summary
   // over a newer move or turn an absent /load response into a cancellation.
-  async changes(cursor?:string):Promise<ChangePage> {
+  async changes(cursor?:string,trace?:LundaDayTrace):Promise<ChangePage> {
     this.handoff=undefined;
-    try { return await this.readChanges(cursor); }
+    try { return await this.readChanges(cursor,trace); }
     catch (error) {
       this.shadow.clear();
       this.catalogAt=undefined;
@@ -874,10 +880,12 @@ export class LundaClub {
     }
   }
 
-  private async readChanges(cursor?:string):Promise<ChangePage> {
+  private async readChanges(cursor?:string,trace?:LundaDayTrace):Promise<ChangePage> {
     ensure(this.observationBinding);
     if (cursor!==undefined) cursorValue(cursor);
+    if (trace) trace.phase='COURTS';
     await this.verifyCourts(true,true);
+    if (trace) trace.phase='LIST';
     const query=new URLSearchParams({limit:'10'});
     if (cursor) query.set('cursor',cursor);
     const page=await this.request('bookings/changes?'+query);
@@ -909,6 +917,7 @@ export class LundaClub {
     const deadline=Date.now()+22000;
     const cards=new Map<string,FeedCard>();
     for (const row of rows.values()) {
+      if (trace) trace.phase='DETAIL';
       ensure(Date.now()<deadline);
       if (this.shadow.size) {
         try { this.shadow.delete(this.fingerprint(row.uid)); }
@@ -916,6 +925,7 @@ export class LundaClub {
       }
       try {
         const item=await this.observedDetail(row);
+        if (trace) trace.phase='MAPPING';
         bookings.push(this.observed(item));
         if (this.standalone && !item.cancelled && item.placeholder===false && !item.externalId &&
             !item.listedAt && typeof row.begin==='string' && typeof row.end==='string' &&

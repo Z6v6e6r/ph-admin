@@ -40,6 +40,7 @@ const transport:typeof fetch=async (target,init)=>{
   assert.equal(u.origin,'https://partner-api.lundapadel.app');
   assert.equal(init?.redirect,'error');
   if (init?.method==='GET') {
+    if (locked && fail==='pre-timeout') throw new DOMException('private','TimeoutError');
     if (locked && fail==='pre-limit') return new Response(null,{status:429,headers:{'retry-after':'90'}});
     if (op==='courts') return provider(courts.map((uid,i)=>({uid,number:i+1,name:i===5?'Сингл корт №1':'Корт №'+(i+1),active:!wrong||i!==2})));
     if (removed) {
@@ -371,7 +372,11 @@ async function run(){
   {
     const saved=clock,before=writes.length;
     record=undefined;others=[];breaks=[];exercise=game(930);
-    worker=create('pre-limit');fail='pre-limit';
+    worker=create('pre-limit');fail='pre-timeout';
+    assert.equal(await worker.syncNext(date),'UNAVAILABLE');
+    assert(!worker.fastRead() && !worker.quotaWait() && !worker.pendingDate());
+    assert.equal(writes.length,before,'no fast retry or write for an error under the day lock');
+    fail='pre-limit';
     assert.equal(await worker.syncNext(date),'UNAVAILABLE');
     assert(worker.transientRead() && !worker.pendingDate());
     assert(worker.readPauseUntil()-clock>89000);
@@ -393,8 +398,10 @@ async function run(){
       console.info=(line:string)=>{logs.push(line);};
       fail=mode;exercise=game(890);
       assert.equal(await worker.syncNext(date),'UNKNOWN');
+      assert(!worker.fastRead() && !worker.quotaWait());
       worker.close();worker=open(mode);
       assert.equal(await worker.syncNext(date,true),'UNKNOWN');
+      assert(!worker.fastRead() && !worker.quotaWait());
       assert.equal(worker.pendingDate(),date);
       assert.deepEqual(writes.slice(before),['LUNDA update']);
       const events=logs.filter(l=>l.startsWith('MIRROR_MOVE ')).map(l=>JSON.parse(l.slice(12)));

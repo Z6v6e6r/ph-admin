@@ -1,8 +1,8 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
-import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
-import { closureSlots, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
-import { classifyLundaFeedError, LundaClub } from './lunda';
+import { VivaCircuitOpenError, VivaRequestGovernorService, VivaRequestTimeoutError } from '../integrations/viva/viva-request-governor.service';
+import { closureSlots, scheduleFailure, type ScheduleFailure, VivaClosureReadError, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
+import { classifyLundaDayError, classifyLundaFeedError, LundaClub, type LundaDayTrace } from './lunda';
 import { type Coverage, Link, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
 import { MongoSchedulingStore, type SchedulingStore } from './scheduling.store';
 import { cursorValue, operationalDay, type ChangePage, type ObservedBooking } from './simulation/observed';
@@ -60,6 +60,44 @@ function reportSync(link:Link,started:number,sentAt:number,state:State) {
   } catch { /* Logging must not alter command or recovery state. */ }
 }
 
+type ReadPhase='JOURNAL'|'VIVA_DAY'|'VIVA_BREAKS'|'VIVA_DISCOVERY'|'VIVA_SINGLE'|'VIVA_PANORAMIC'|
+  'LUNDA_DAY'|'CUP_DAY'|'VALIDATE'|'RECONCILE'|'PREWRITE'|'LOCK'|'COMMAND'|'RECOVERY';
+type ReadTrace={phase:ReadPhase; lunda:LundaDayTrace; initial:boolean; partialViva?:boolean; rental?:ScheduleFailure};
+
+function warnRead(event:string,data:object) {
+  try { console.warn(event+' '+JSON.stringify(data)); }
+  catch { /* Diagnostics cannot stop a retry or alter the journal. */ }
+}
+
+// Only closed adapter codes can leave this boundary. In particular a 502 may
+// also mean a malformed Viva response, and a nested SERVER loses Retry-After.
+function dayFailure(trace:ReadTrace,error:unknown) {
+  const phase=trace.phase;
+  if (phase==='VIVA_DAY' || phase==='VIVA_DISCOVERY' || phase==='VIVA_BREAKS' || trace.rental) {
+    const closure=error instanceof VivaClosureReadError;
+    const failure=trace.rental ?? (closure ? error.failure : scheduleFailure(error));
+    const reason:ScheduleFailure=['TIMEOUT','NETWORK','SERVER','ACCESS','LIMIT','INVALID','BACKOFF','BUSY']
+      .includes(failure) ? failure : 'FAILED';
+    const {status:code,retryAfterMs:retryAfter}=(error??{}) as {status?:number;retryAfterMs?:number};
+    const status=!closure && !trace.rental && typeof code==='number' && Number.isInteger(code) &&
+      code>=400 && code<600 ? code : undefined;
+    const until=error instanceof VivaCircuitOpenError ? error.openUntil :
+      retryAfter && Number.isSafeInteger(retryAfter) && retryAfter>0 ? Date.now()+retryAfter : 0;
+    const confirmed=trace.rental || closure ? reason==='TIMEOUT' || reason==='NETWORK' :
+      (error instanceof VivaRequestTimeoutError && code===undefined) || (error instanceof Error && (
+        (error.message==='VIVA_SCHEDULE_NETWORK' && status===503) ||
+        (error.message==='VIVA_SCHEDULE_READ' && [408,500,503,504].includes(status??0))));
+    return {phase:closure?'VIVA_CLOSURES':phase,reason,status,until,
+      confirmed:confirmed && retryAfter===undefined && !until};
+  }
+  if (phase==='LUNDA_DAY') {
+    const fault=classifyLundaDayError(error);
+    return {phase:'LUNDA_'+trace.lunda.phase,reason:fault.reason,until:0,
+      confirmed:fault.retryable && fault.reason!=='QUOTA_WAIT' && trace.lunda.phase!=='MAPPING'};
+  }
+  return {phase,reason:classifyLundaFeedError(error).reason,until:0,confirmed:false};
+}
+
 export function prepareZavidovoMirror(settings:Settings) {
   check(settings.mode==='ZAVIDOVO_MIRROR');
   const offline=async():Promise<never>=>{throw Error('OFFLINE');};
@@ -77,6 +115,10 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
   const journal=openMirrorJournal(settings.file,club.binding);
   const governor=new VivaRequestGovernorService();
   let running=false,closed=false,transientRead=false,quotaWait=false;
+  // One trace per serial syncNext. Only the initial snapshot precedes every
+  // lock, command, secondary check and recovery operation.
+  let trace:ReadTrace;
+  let fastRead=false,retryAt=0;
   let command:{link:Link;sentAt:number}|undefined;
   function markSent(seq:number,link:Link) {
     const position=journal.append(seq,'SENT',link);
@@ -86,9 +128,11 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
   async function readBreaks(date:string) {
     const prior=new Date(Date.parse(date)-86400000).toISOString().slice(0,10);
     const checkedAt=Date.now();
+    trace.phase='VIVA_BREAKS';
     const breaks=await governor.run({bucket:'viva:zavidovo:breaks',key:randomUUID(),
       execute:signal=>admin.scheduleBreaks(prior,date,signal)});
     const intervals=closureSlots(breaks,date);
+    trace.phase='RECONCILE';
     return {checkedAt,date,breaks,intervals};
   }
   async function verify(link:Link,afterWrite=true) {
@@ -105,16 +149,34 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return !afterWrite || !link.previous || !evidence.intervals.some(s=>overlaps(s,link.previous!));
   }
 
-  async function read(date:string,page?:ChangePage) {
+  async function read(date:string,page?:ChangePage,initial=false) {
     const started=Date.now();
+    trace.phase='VALIDATE';
     check(date>=operationalDay(started) && date<=operationalDay(started,13) &&
       /^\d{4}-\d\d-\d\d$/.test(date) && new Date(date).toISOString().startsWith(date));
+    trace.initial=initial;
+    trace.phase='VIVA_DAY';
     const {snapshot,observations}=await viva.simulationDay(date);
-    const {bookings,beforeWrite}=await club.frame(date,page);
+    // Still read the complete Lunda day. A second fault cannot turn a
+    // partial Viva snapshot (e.g. LIMIT) into a fast retry of both providers.
+    trace.partialViva=!snapshot.closures || !!snapshot.rentalFailures?.panoramic ||
+      snapshot.unverifiedCourts.some(id=>mapped({courtId:id,startMinute:0,durationMinutes:1}));
+    trace.phase='LUNDA_DAY';
+    const {bookings,beforeWrite}=await club.frame(date,page,trace.lunda);
+    trace.phase='CUP_DAY';
     const local=await store.listByDay('Zavidovo',date);
+    trace.phase='VALIDATE';
     fresh(Date.parse(snapshot.checkedAt));
-    check(snapshot.closures && !snapshot.rentalFailures?.panoramic &&
-      !snapshot.unverifiedCourts.some(id=>mapped({courtId:id,startMinute:0,durationMinutes:1})));
+    check(snapshot.closures);
+    if (trace.partialViva) {
+      const {panoramic,single}=snapshot.rentalFailures??{};
+      if (panoramic || single) trace.phase=panoramic?'VIVA_PANORAMIC':'VIVA_SINGLE';
+      trace.rental=panoramic??single??'FAILED';
+      // Do not accelerate a mixed partial snapshot.
+      if (panoramic && single) trace.initial=false;
+      check(false);
+    }
+    trace.initial=false;
     const inputs:Observation[]=[];
     const occupied:Interval[]=[];
     for (const row of local) {
@@ -138,6 +200,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     }
     check(new Set(inputs.map(o=>o.source+o.key)).size===inputs.length);
     fresh(started);
+    trace.phase='RECONCILE';
     return {started,inputs,observations,snapshot,occupied,bookings,beforeWrite,lunda:bookings.flatMap(b=>b.slots)};
   }
 
@@ -246,7 +309,9 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     let desired:MirrorSlot|undefined;
     for (const date of mirrorDays(start)) {
       if (date===previous.date) continue;
+      trace.phase='VIVA_DISCOVERY';
       const {observations}=await viva.simulationDay(date);
+      trace.phase='RECONCILE';
       sameWindow(start);
       for (const item of observations) {
         if (item.key!==old.key) continue;
@@ -342,6 +407,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
   async function step(date:string,recoverOnly:boolean,checkedCancel?:{key:string;start:number},page?:ChangePage):Promise<State> {
     let {seq,links,pending}=journal.snapshot();
     if (pending) {
+      trace.phase='RECOVERY';
       if ((pending.link.slot ?? pending.link.previous)?.date!==date) return 'UNKNOWN';
       if (pending.link.previous && pending.link.slot && pending.link.previous.date!==pending.link.slot.date)
         return settleMove(seq,pending.link,pending.phase==='SENT');
@@ -358,7 +424,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       return 'SYNCED';
     }
     if (recoverOnly) return 'CURRENT';
-    const frame=await read(date,page);
+    const frame=await read(date,page,!checkedCancel);
     const {inputs,snapshot,lunda,occupied,started,bookings}=frame;
     const targets={VIVA:lunda,LUNDA:[...snapshot.slots,...snapshot.closures!]};
     let issue:State='CURRENT';
@@ -471,6 +537,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         if (checkedCancel || await discover(old,start)!==null) return 'REVIEW';
         return step(date,false,{key,start});
       }
+      trace.phase='PREWRITE';
       await frame.beforeWrite(source==='VIVA'?'LUNDA':'VIVA');
       const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
         revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
@@ -478,6 +545,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         createHold && desired && elapsed(desired);
       let position=seq,readbackOnly=false,expiredBeforeSend=false;
       const lockStart=Date.now();
+      trace.phase='LOCK';
       const blocked=await store.withDayLocks<State|undefined>(['Zavidovo:'+date],async()=>{
         const latest=await store.listByDay('Zavidovo',date);
         for (const row of latest) {
@@ -513,9 +581,11 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           const evidence=old ? {...list,state:'ACKNOWLEDGED' as const,id:old.remote!,origin:old.origin,
             revision:old.revision} : {state:'UNBOUND' as const};
           if (prepareBreak(change(link),Date.now(),evidence).state!=='PREVIEW') return 'REVIEW';
+          trace.phase='COMMAND';
           link.remote=await governor.run({key:link.attempt,bucket:'viva:zavidovo:write-break',priority:'command',timeoutMs:4000,
             execute:signal=>admin.commitScheduleBreak(change(link),evidence,link.attempt,signal,sent)});
         } else if (previous && !desired) {
+          trace.phase='COMMAND';
           const reason=await club.remove(link,sent);
           console.info('MIRROR_REMOVE '+JSON.stringify({event:'receipt',date,reason}));
           if (position===seq) return 'REVIEW';
@@ -526,6 +596,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
             return undefined;
           }
         } else {
+          trace.phase='COMMAND';
           const result=await club.apply(link,sent);
           if (expiredBeforeSend && position===seq) return;
           if (result.state!=='SYNCED' || !result.uid || !result.placeholderProof || (old && result.uid!==old.remote))
@@ -555,6 +626,8 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     readPauseUntil:club.pauseUntil,
     transientRead:()=>transientRead,
     quotaWait:()=>quotaWait,
+    fastRead:()=>fastRead,
+    retryAt:()=>retryAt,
     pendingDate() {
       const link=journal.snapshot().pending?.link;
       return link && (link.slot ?? link.previous)!.date;
@@ -564,7 +637,8 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       if (running) return 'BUSY';
       running=true;
       transientRead=false;
-      quotaWait=false;
+      quotaWait=false;fastRead=false;retryAt=0;
+      trace={phase:'JOURNAL',lunda:{phase:'COURTS'},initial:false};
       const started=Date.now();
       let state:State='UNKNOWN';
       try {
@@ -573,15 +647,19 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       }
       catch (error) {
         try {
-          if (journal.snapshot().pending) return 'UNKNOWN';
-          const {reason,retryable}=classifyLundaFeedError(error);
-          transientRead=retryable;
-          // A denied admission never sent this request. A pending command,
-          // recovery or a write in this step must never take the fast path.
-          quotaWait=reason==='QUOTA_WAIT' && !recoverOnly && !command;
-          if (retryable) console.warn('MIRROR_DAY '+JSON.stringify({date,reason,
-            waitMs:Math.max(0,club.pauseUntil()-Date.now())}));
-          return 'UNAVAILABLE';
+          const pending=!!journal.snapshot().pending;
+          const fault=dayFailure(trace,error);
+          const safe=!pending && !recoverOnly && !command;
+          quotaWait=safe && !trace.partialViva && fault.reason==='QUOTA_WAIT';
+          fastRead=safe && trace.initial && fault.confirmed && (!trace.partialViva || !!trace.rental);
+          retryAt=fault.until;
+          transientRead=!pending && (fastRead || classifyLundaFeedError(error).retryable);
+          state=pending?'UNKNOWN':'UNAVAILABLE';
+          warnRead('MIRROR_DAY',{date:/^\d{4}-\d\d-\d\d$/.test(date)?date:undefined,state,
+            phase:fault.phase,reason:fault.reason,status:'status' in fault?fault.status:undefined,
+            elapsedMs:Math.max(0,Date.now()-started),waitMs:Math.max(0,club.pauseUntil()-Date.now(),retryAt-Date.now()),
+            partialViva:trace.partialViva,recovery:recoverOnly,pending,sent:!!command,fastEligible:fastRead || quotaWait});
+          return state;
         }
         catch {return 'UNKNOWN';}
       } finally {
@@ -590,7 +668,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
         running=false;
       }
     },
-    changes(cursor?:string):Promise<ChangePage> { return club.changes(cursor); },
+    changes(cursor?:string,part?:LundaDayTrace):Promise<ChangePage> { return club.changes(cursor,part); },
     changeDates(bookings:readonly ObservedBooking[]):string[] {
       const links=journal.snapshot().links;
       const known=new Map<string,Link>();
@@ -694,19 +772,25 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   };
   // A shared provider pause is one incident, not a series of failed polls.
   // Never run a reconciliation, consume a retry or advance the cursor inside it.
-  const delay=(ms:number)=>Math.min(2147483647,Math.max(ms,(worker.readPauseUntil?.()??0)-Date.now()));
+  const delay=(ms:number)=>{
+    const until=Math.max(worker.readPauseUntil?.()??0,worker.retryAt?.()??0);
+    return Math.min(2147483647,Math.max(ms,until-Date.now()));
+  };
   // Re-enter through the feed and shared governor. Keep the date/index and
   // the existing failure limits, including backoff on a second denial.
   const retryDay=(date:string)=>{
     failures++;
-    if(failures>=3){stop();return;}
-    // Completing a different priority date must not fast-track this one again.
-    const fast=failures===1 && worker.quotaWait?.()===true && !expedited.has(date);
-    const retryMs=delay(fast?500:15000*(2**failures));
+    // A successful priority date must not renew this date's early retry.
+    const quota=worker.quotaWait?.()===true;
+    const fast=failures===1 && !expedited.has(date) && (quota || worker.fastRead?.()===true);
+    const willStop=failures>=3;
+    const base=fast?(quota?500:1000):15000*(2**failures);
+    const retryMs=willStop?0:delay(base);
+    warnRead('MIRROR_DAY_RETRY',{date,attempt:failures,fast,retryMs,willStop});
+    if(willStop){stop();return;}
     if(fast) {
       expedited.add(date);
-      try { console.warn('MIRROR_QUOTA_RETRY '+JSON.stringify({retryMs})); }
-      catch { /* Diagnostics cannot stop the feed. */ }
+      if (quota) warnRead('MIRROR_QUOTA_RETRY',{retryMs});
     }
     timer=setTimeout(run,retryMs);
   };
@@ -729,7 +813,8 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         if(stopped)return;
         let page;
         const readStarted=Date.now();
-        try { page=await worker.changes(cursor); }
+        const part:LundaDayTrace={phase:'COURTS'};
+        try { page=await worker.changes(cursor,part); }
         catch(error) {
           if(stopped)return;
           feedFailures++;
@@ -740,8 +825,8 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           const willStop=feedFailures>=(transientOnly?12:3);
           const fast=feedFailures===1 && reason==='QUOTA_WAIT';
           const retryMs=willStop?0:delay(fast?500:Math.min(60000,pollMs*2**feedFailures));
-          console.warn('MIRROR_READ '+JSON.stringify({reason,attempt:feedFailures,
-            elapsedMs:Math.max(0,Date.now()-readStarted),retryMs}));
+          warnRead('MIRROR_READ',{phase:'LUNDA_CHANGES',part:part.phase,reason,attempt:feedFailures,
+            elapsedMs:Math.max(0,Date.now()-readStarted),retryMs,willStop});
           options.onFeedError?.(error,willStop,transientOnly && !willStop);
           if(willStop){stop();return;}
           timer=setTimeout(run,retryMs);
