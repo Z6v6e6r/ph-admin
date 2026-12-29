@@ -396,6 +396,10 @@
       return payload;
     }
 
+    // A timeout may follow a committed hold. Keep one key across drawer closes and refreshes.
+    var deskKeys = new Map();
+    var windowLabels = { AVAILABLE: 'Доступен резерв ЛК2', HELD: 'Временный резерв ЛК2',
+      BOOKED: 'Бронь ЛК2', CLOSED: 'Техническое закрытие ЛК2', CONFLICT: 'Конфликт окна ЛК2' };
     var state = {
       loading: false,
       loaded: false,
@@ -1060,7 +1064,7 @@
           if (height < 46) classes.push('is-short');
           html += '<button type="button" class="' + classes.join(' ') + '" data-sch-action="open-event" ' +
             'data-event-id="' + escapeHtml(item.id) + '" style="top:' + top + 'px;height:' + height + 'px" ' +
-            'aria-label="' + escapeHtml((item.source === 'LUNDA' || item.source === 'VIVA' ? '' : meta.label + ' ') + item.title + ' ' + (item.lundaSync ? lundaLabel(item) + ' ' : '') + formatRange(item.startMinute, item.durationMinutes)) + '">' +
+            'aria-label="' + escapeHtml((item.source === 'LK2' || item.source === 'LUNDA' || item.source === 'VIVA' ? '' : meta.label + ' ') + item.title + ' ' + (item.lundaSync ? lundaLabel(item) + ' ' : '') + formatRange(item.startMinute, item.durationMinutes)) + '">' +
             '<span class="phab-sch-event-time">' + formatRange(item.startMinute, item.durationMinutes) + '</span>' +
             '<span class="phab-sch-event-title">' + escapeHtml((item.lundaSync && item.lundaSync !== 'SYNCED' ? lundaLabel(item) + ' · ' : '') + item.title) + '</span>' +
             (item.meta ? '<span class="phab-sch-event-meta">' + escapeHtml(item.meta) + '</span>' : '') +
@@ -1894,6 +1898,19 @@
         var item = occurrenceById(state.drawer.id);
         if (!item) { state.drawer = null; renderDrawer(); return; }
         var meta = typeMeta(item.type);
+        if (item.source === 'LK2') {
+          var canHold = item.canHold && state.permissions.write && !state.error;
+          els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><h2>' + escapeHtml(item.title) + '</h2>' +
+            '<button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
+            '<p>' + escapeHtml(formatDateLabel(item.date) + ' · ' + resourceName(item.courtId) + ' · ' +
+              formatRange(item.startMinute, item.durationMinutes)) + '</p>' +
+            (canHold ? '<p>Только временный резерв. Оплата и подтверждение брони здесь недоступны.</p>' +
+              '<button type="button" class="phab-sch-btn is-primary" data-sch-action="desk-hold"' +
+              (state.saving ? ' disabled' : '') + '>' +
+              (deskKeys.has(item.id) ? 'Повторить запрос в ЛК2' : 'Запросить резерв в ЛК2') + '</button>' :
+              '<p>' + escapeHtml(item.issue || 'Только просмотр. Окном управляет ЛК2.') + '</p>');
+          return;
+        }
         if (item.source === 'VIVA') {
           els.drawer.innerHTML = '<div class="phab-sch-drawer-head"><div><p class="phab-sch-kicker">VIVA · ТОЛЬКО ПРОСМОТР</p>' +
             '<h2>' + escapeHtml(item.title) + '</h2></div><button type="button" class="phab-sch-close" data-sch-action="close-drawer" aria-label="Закрыть">×</button></div>' +
@@ -1912,8 +1929,9 @@
           return;
         }
         var ready = !item.lundaSync || (state.lunda && item.lundaSync === 'SYNCED');
-        var canWrite = ready && state.permissions && state.permissions.write;
-        var canCancel = ready && state.permissions && state.permissions.cancel;
+        var canWrite = !item.deskConflict && ready && state.permissions && state.permissions.write;
+        var canCancel = !(item.deskConflict && item.type === 'TECHNICAL_CLOSURE') &&
+          ready && state.permissions && state.permissions.cancel;
         var rows = [
           ['Дата', formatDateLabel(item.date)],
           ['Время', formatRange(item.startMinute, item.durationMinutes)],
@@ -2103,6 +2121,16 @@
         state.stations = Array.isArray(data.stations) ? data.stations : [];
         state.resources = Array.isArray(data.resources) ? data.resources : [];
         state.occurrences = Array.isArray(data.occurrences) ? data.occurrences : [];
+        if (Array.isArray(data.deskWindows)) data.deskWindows.forEach(function (w) {
+          var id = ['lk2', data.stationId, data.date, w.courtId, w.startMinute, w.durationMinutes, w.poolVersion].join(':');
+          state.occurrences.push(Object.assign({}, w, {
+            id: id, date: data.date, stationId: data.stationId, source: 'LK2',
+            canHold: w.state === 'AVAILABLE' && w.canHold === true,
+            type: w.state === 'CLOSED' || w.state === 'CONFLICT' ? 'TECHNICAL_CLOSURE' : 'COURT_RENTAL',
+            title: windowLabels[w.state] || windowLabels.CONFLICT,
+            issue: w.state === 'CONFLICT' ? 'Требуется сверка с ЛК2. Продажа закрыта.' : null
+          }));
+        });
         state.viva = data.viva || null;
         state.reviewIssues = state.viva && state.viva.mode === 'review' && state.viva.coverage === 'admin' &&
           Array.isArray(data.reviewIssues) ? data.reviewIssues : null;
@@ -2281,6 +2309,39 @@
       renderDrawer();
       renderGrid();
       if (state.viva && window.innerWidth <= 1080) els.drawer.scrollIntoView({ block: 'nearest' });
+    }
+
+    async function holdDeskWindow() {
+      var item = state.drawer && state.drawer.kind === 'event' && occurrenceById(state.drawer.id);
+      if (!item || item.source !== 'LK2' || !item.canHold || !state.permissions.write || state.error ||
+          state.saving || state.loading || item.date !== state.date || item.stationId !== state.stationId) return;
+      var key = deskKeys.get(item.id) || 'lk2desk.' + randomKey();
+      deskKeys.set(item.id, key);
+      state.saving = true;
+      renderDrawer();
+      try {
+        var receipt = await apiRequest('/admin/scheduling/occurrences', {
+          method: 'POST', idempotencyKey: key, signal: AbortSignal.timeout(15000),
+          body: { stationId: item.stationId, date: item.date, courtId: item.courtId, startMinute: item.startMinute,
+            durationMinutes: item.durationMinutes, deskPoolVersion: item.poolVersion, type: 'COURT_RENTAL', title: 'Резерв ЛК2' }
+        });
+        if (!receipt || receipt.state !== 'HELD' || !(Date.parse(receipt.expiresAt) > Date.now())) throw new Error();
+        item.canHold = false;
+        item.title = windowLabels.HELD;
+        showToast('Временный резерв ЛК2 до ' + deskTime(Date.parse(receipt.expiresAt)) + '. Оплата не проводилась.');
+        await loadDay({ silent: true });
+      } catch (error) {
+        if (isDefinitiveFailure(error)) {
+          item.canHold = false;
+          showToast('ЛК2 отклонил запрос. Обновите расписание и проверьте доступ.', true);
+          await loadDay({ silent: true });
+        } else {
+          showToast('Результат не подтверждён. Повторите этот же запрос или сверьте окно в ЛК2.', true);
+        }
+      } finally {
+        state.saving = false;
+        if (state.drawer && state.drawer.id === item.id) renderDrawer();
+      }
     }
 
     function readFormValues(form) {
@@ -2636,6 +2697,7 @@
       var target = event.target && event.target.closest ? event.target.closest('[data-sch-action]') : null;
       if (target) {
         var action = target.getAttribute('data-sch-action');
+        if (action === 'desk-hold') { holdDeskWindow(); return; }
         if (state.reviewIssues) {
           if (action === 'open-card') { openCard(target.getAttribute('data-id')); return; }
           if ((action === 'reuse-customer' || action === 'reuse-coach') && state.drawer && state.drawer.kind === 'card') {

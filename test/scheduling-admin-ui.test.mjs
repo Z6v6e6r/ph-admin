@@ -11,6 +11,18 @@ const uiController = readFileSync(new URL('../src/ui/ui.controller.ts', import.m
 const clientScript = readFileSync(new URL('../src/client-script/client-script.controller.ts', import.meta.url), 'utf8');
 const copyScript = readFileSync(new URL('../scripts/copy-client-sdk.mjs', import.meta.url), 'utf8');
 
+test('preblocked desk cards have one hold action and reuse a key without a generic create fallback', () => {
+  const drawer = ui.slice(ui.indexOf("if (item.source === 'LK2')"), ui.indexOf("if (item.source === 'VIVA') {", ui.indexOf("if (item.source === 'LK2')")));
+  assert.match(drawer, /data-sch-action="desk-hold"/);
+  assert.doesNotMatch(drawer, /edit-event|move-event|cancel-event|history-event/);
+  const hold = ui.slice(ui.indexOf('async function holdDeskWindow()'), ui.indexOf('function readFormValues('));
+  assert.match(hold, /deskKeys.get\(item.id\) \|\| 'lk2desk\.'/);
+  assert.match(hold, /deskPoolVersion: item.poolVersion/);
+  assert.match(hold, /receipt.state !== 'HELD'/);
+  assert.equal(hold.match(/apiRequest\(/g)?.length, 1);
+  assert.doesNotMatch(hold, /paymentStatus|quoteId|holdId|openCreate|submitCreate/);
+});
+
 test('CUP mounts the schedule tab and hides it without schedule:read', () => {
   assert.match(panel, /tabSchedule\.textContent = 'Расписание'/);
   assert.match(panel, /function canAccessSchedule\(cfg\)/);

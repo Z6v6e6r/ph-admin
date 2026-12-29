@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { canRun, customerBridge } from '../customers/customer-bridge';
-import { Controller, Get, Logger, Query, Req, Res } from '@nestjs/common';
+import { Controller, Get, Logger, Optional, Query, Req, Res } from '@nestjs/common';
+import { PilotAdminService } from '../pilot-admin/pilot-admin.service';
 import { Request, Response } from 'express';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -95,7 +96,7 @@ const escapeHtml = (value: string): string =>
 export class UiController {
   private readonly logger = new Logger(UiController.name);
 
-  constructor(private readonly authService: AuthService) {}
+  constructor(private readonly authService: AuthService, @Optional() private readonly gameSales?: PilotAdminService) {}
 
   @Get('favicon.svg')
   faviconSvg(@Res() response: Response): void {
@@ -425,8 +426,12 @@ export class UiController {
     const giftOperations = giftUser ? giftCertificateAccess(giftUser) : undefined;
     const hasGiftAccess =
       giftAccess.read || Boolean(giftOperations && Object.values(giftOperations).some(Boolean));
+    const pilot = authContext.user && !query.apiBaseUrl && !query.authToken
+      ? await this.gameSales?.preview(request, authContext.user.id) : undefined;
+    if (pilot) response.setHeader('Cache-Control', 'private, no-store');
     const config = {
       ...releaseCapabilities(),
+      ...(pilot ? { gameSalesPilot: pilot } : {}),
       mountSelector: '#phab-admin-root',
       apiBaseUrl: query.apiBaseUrl?.trim() || `${hostUrl}/api`,
       userId: authContext.user?.id || query.userId?.trim() || 'local-admin',
@@ -568,6 +573,10 @@ export class UiController {
       window.__PHAB_ADMIN_CONFIG__ = ${configJson};
     </script>
     ${customerStation ? '<script src="/api/client-script/customers.js"></script>' : ''}
+    ${pilot?.finance ? '<script src="/api/client-script/pilot-finance.js"></script>' : ''}
+    ${pilot?.desk ? '<script src="/api/client-script/pilot-desk.js"></script>' : ''}
+    ${pilot?.reports ? '<script src="/api/client-script/pilot-reports.js"></script>' : ''}
+    ${pilot?.catalog ? '<script src="/api/client-script/pilot-catalog.js"></script>' : ''}
     <script src="/api/client-script/admin-panel.js"></script>
     <script src="/api/client-script/scheduling-admin.js"></script>
     <script src="/api/client-script/gift-certificates-admin.js"></script>
