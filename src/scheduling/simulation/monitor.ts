@@ -4,13 +4,13 @@ import { reportRecheck, RecheckReason } from '../recheck-diagnostics';
 import { scheduleFailure, VivaClosureReadError, ZavidovoSchedule } from '../../integrations/viva/zavidovo-schedule';
 import type { ScheduleOccurrence } from '../scheduling.types';
 import { SimulationRegistry, simulationDate } from './registry';
-import { type ChangePage, operationalDay } from './observed';
+import { type ChangePage, type ChangeState, operationalDay } from './observed';
 
 // A single reader serializes change pages with the full-day reconciliation.
 // Neither mode installs an outbound booking transport.
 export class SimulationMonitor {
   private timer?: NodeJS.Timeout;
-  private running?: Promise<void>;
+  private running?: Promise<unknown>;
   private reading?: {date:string;control:boolean};
   private cursor=0;
   private recoveryTurn=true;
@@ -81,8 +81,7 @@ export class SimulationMonitor {
     if (Date.now()<this.pauseUntil) throw new ConflictException({code:'SIMULATION_RETRY'});
     let page:ChangePage|undefined;
     if (this.club && Date.now()>=this.nextChanges) {
-      this.running=this.advance().then(result=>{page=result;}).finally(()=>{ this.running=undefined; });
-      await this.running;
+      page=await this.pollFeed();
     }
     if (this.stopped || this.running) return;
     if (Date.now()<this.pauseUntil) throw new ConflictException({code:'SIMULATION_UNAVAILABLE'});
@@ -92,14 +91,14 @@ export class SimulationMonitor {
     // Give an incomplete snapshot one priority turn, then resume fair rotation.
     const retryDate=this.retryDate;
     this.retryDate=undefined;
-    if (retryDate && retryDate>=day(0)) {await this.refresh(retryDate,false);return;}
+    if (retryDate && retryDate>=day(0)) {await this.pollDay(retryDate,false);return;}
     // Keep at least every other turn for normal coverage, even under failures.
     const retry=this.recoveryTurn && this.registry.dueRecovery(day(0));
     this.recoveryTurn=!retry;
-    if (retry) { await this.refresh(retry); return; }
+    if (retry) { await this.pollDay(retry); return; }
     const priority=this.priority && this.registry.feedState()?.pending.find(d=>d>=day(0));
     this.priority=!priority;
-    if (priority) { await this.refresh(priority,true,page); return; }
+    if (priority) { await this.pollDay(priority,true,page); return; }
     const offset=this.cursor++%5;
     let date=day(offset);
     if (offset===4) {
@@ -108,14 +107,53 @@ export class SimulationMonitor {
         ...this.registry.trackedDates(day(4)).filter(d=>d<day(this.registry.horizon))])];
       date=dates[this.future++%dates.length];
     }
-    await this.refresh(date,true,page,true);
+    await this.pollDay(date,true,page,true);
+  }
+
+  private pollFeed() {
+    const read=this.advance().finally(()=>{ this.running=undefined; });
+    this.running=read;
+    return read;
+  }
+
+  private async pollDay(date:string,allowPriority=true,page?:ChangePage,control=false) {
+    const started=Date.now();
+    const quotaRetry=await this.refreshDay(date,allowPriority,page,control);
+    // A repeated day can span several ticks. Catch up only a feed poll
+    // that fell due during this read. Manual callers wait for the day only.
+    if (quotaRetry && this.registry.horizon===183 && !this.stopped && !this.running && !this.changeFailures &&
+        this.nextChanges>started && Date.now()>=Math.max(this.nextChanges,this.pauseUntil)) {
+      await this.pollFeed();
+    }
+  }
+
+  private async readChanges(feed:ChangeState,started:number) {
+    try {
+      return await this.club!.changes(feed.cursor);
+    } catch (error) {
+      // Only a local admission refusal can leave this attempt open. Keep the
+      // previous checkpoint (including its age) until a whole page commits.
+      const eligible=()=>{
+        const now=Date.now();
+        return !this.stopped && now>=this.pauseUntil && now>=started && now-started<12000 &&
+          feed.checked && feed.checked<=started && now-feed.checked<=60000 &&
+          feed.sweep && operationalDay(feed.sweep)===operationalDay(now);
+      };
+      if (this.registry.horizon!==183 || this.changeFailures || !feed.cursor || feed.failed ||
+          classifyLundaFeedError(error).reason!=='QUOTA_WAIT' || !eligible()) throw error;
+      await new Promise(resolve=>setTimeout(resolve,500));
+      if (!eligible()) throw error;
+      this.readFailure('LUNDA_CHANGES',started,error);
+      this.changeFailures++;
+      return this.club!.changes(feed.cursor);
+    }
   }
 
   private async advance() {
     const started=Date.now();
     const feed=this.registry.feedState()!;
     try {
-      const page=await this.club!.changes(feed.cursor);
+      const page=await this.readChanges(feed,started);
       if (this.stopped) return;
       this.registry.applyChanges(page);
       this.recovered();
@@ -135,7 +173,8 @@ export class SimulationMonitor {
   }
 
   private async readObservedDay(date:string,started:number,page?:ChangePage) {
-    if (!this.club) return;
+    let quotaRetry=false;
+    if (!this.club) return {observed:undefined,quotaRetry};
     // The full-day reader already has a 22s budget. Leave room for a
     // complete second snapshot and the downstream checks within 60s.
     const withinBudget=()=>{
@@ -154,13 +193,16 @@ export class SimulationMonitor {
         const observed=await this.club.observedDay(date,trace,attempt===1 ? page : undefined,
           feed && !feed.more && !feed.failed && !feed.pending.includes(date) ? feed.cursor : undefined);
         if (attempt===2 && !this.stopped) log('RECOVERED');
-        return observed;
+        return {observed,quotaRetry};
       } catch (error) {
         const {reason,retryable}=classifyLundaDayError(error);
         if (attempt===1 && retryable && withinBudget()) {
           log('RETRY',reason);
           await new Promise(resolve=>setTimeout(resolve,500));
-          if (withinBudget()) continue;
+          if (withinBudget()) {
+            quotaRetry=reason==='QUOTA_WAIT';
+            continue;
+          }
         }
         if (!this.stopped) log('FAILED',reason);
         throw error;
@@ -169,23 +211,27 @@ export class SimulationMonitor {
     throw Error('LUNDA_READ');
   }
 
-  async refresh(date:string,allowPriority=true,page?:ChangePage,control=false) {
+  async refresh(date:string,allowPriority=true,page?:ChangePage) {
+    await this.refreshDay(date,allowPriority,page);
+  }
+
+  private async refreshDay(date:string,allowPriority:boolean,page?:ChangePage,control=false) {
     simulationDate(date);
     const now=Date.now();
     if (date<operationalDay(now) || date>=operationalDay(now,this.registry.horizon))
       throw new ConflictException({code:'SIMULATION_DATE'});
     if (this.stopped || Date.now()<Math.max(this.next,this.pauseUntil)) throw new ConflictException({code:'SIMULATION_RETRY'});
     if (this.running) {
-      if (this.reading?.date===date) return this.running;
+      if (this.reading?.date===date) { await this.running; return; }
       throw new ConflictException({code:'SIMULATION_BUSY_READING'});
     }
     const started=Date.now();
     this.reading={date,control};
-    this.running=(async()=>{
+    const read=(async()=>{
       let stage: 'CUP_READ'|'REGISTRY'|'LUNDA_READ'|undefined;
       try {
         stage=this.club ? 'LUNDA_READ' : undefined;
-        const observed=await this.readObservedDay(date,started,page);
+        const result=await this.readObservedDay(date,started,page);
         if (this.stopped) return;
         stage=undefined;
         const frame=await this.viva.simulationDay(date);
@@ -194,13 +240,14 @@ export class SimulationMonitor {
         stage='REGISTRY';
         if (!this.stopped) {
           if (this.club && Date.now()-started>60000) throw Error('STALE');
-          if (!this.registry.ingest(date,frame,local,observed) && this.club) throw Error('STALE');
+          if (!this.registry.ingest(date,frame,local,result.observed) && this.club) throw Error('STALE');
           this.recovered(date);
           const failures=frame.snapshot.rentalFailures;
           if (failures?.panoramic) reportRecheck('simulation',`PANORAMIC_${failures.panoramic}`,started);
           if (failures?.single) reportRecheck('simulation',`SINGLE_${failures.single}`,started);
         }
         this.failures=0;
+        return result.quotaRetry;
       } catch (error) {
         const reason: RecheckReason = stage ?? (error instanceof VivaClosureReadError
           ? `CLOSURES_${error.failure}` : `VIVA_${scheduleFailure(error)}`);
@@ -214,7 +261,8 @@ export class SimulationMonitor {
         throw new ConflictException({code:'SIMULATION_UNAVAILABLE'});
       }
     })().finally(()=>{ this.running=undefined; this.reading=undefined; });
-    return this.running;
+    this.running=read;
+    return read;
   }
 
   async close() {
