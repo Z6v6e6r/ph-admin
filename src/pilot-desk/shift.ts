@@ -71,6 +71,16 @@ function instant(value: string) {
   return Date.parse(value);
 }
 
+// Both timestamps have passed instant(). PostgreSQL may preserve fractions below
+// the millisecond that Date.parse truncates, including on the rental boundary.
+function atOrAfter(at: string, boundary: string) {
+  const delta = Date.parse(at) - Date.parse(boundary);
+  if (delta !== 0) return delta > 0;
+  const fraction = (s: string) => /\.(\d+)/.exec(s)?.[1] ?? '';
+  const a = fraction(at), b = fraction(boundary);
+  return a.padEnd(b.length, '0') >= b.padEnd(a.length, '0');
+}
+
 export function grant(scope: DeskScope, permission: 'game_sales.shift.read' | 'game_sales.attendance.write') {
   const user = scope?.user;
   const stations = user?.permissionStationScopes?.[permission];
@@ -153,13 +163,15 @@ export function deskDetail(scope: DeskScope, data: DeskSnapshot, orderId: string
   let marked = false;
   let closed = false;
   let revision = 0;
-  let time = -Infinity;
+  let time: string | undefined;
   const seen = new Set<string>();
   const records = history.records.map((r: RecordRow) => {
     check(r && version(r.version) && r.version > revision && r.version <= row.version &&
-      instant(r.recordedAt) >= time && Date.parse(r.recordedAt) <= Date.parse(shift.asOf) &&
       typeof r.actorId === 'string' && !!r.actorId.trim() && ['desk', 'lk2'].includes(r.source));
+    instant(r.recordedAt);
+    check((time === undefined || atOrAfter(r.recordedAt, time)) && atOrAfter(shift.asOf, r.recordedAt));
     const axis = change(previous, r);
+    if (axis === 'service_error' && r.serviceStatus === 'provided') check(atOrAfter(r.recordedAt, order.endsAt));
     if (r.correctionEvidenceId !== undefined || r.explanation !== undefined) {
       check(uuid(r.correctionEvidenceId) && !seen.has(r.correctionEvidenceId) && r.explanation === axis &&
         (axis === 'attendance_error' ? marked : closed));
@@ -171,7 +183,7 @@ export function deskDetail(scope: DeskScope, data: DeskSnapshot, orderId: string
     else closed = true;
     previous = r;
     revision = r.version;
-    time = Date.parse(r.recordedAt);
+    time = r.recordedAt;
     return { version: r.version, recordedAt: r.recordedAt, source: r.source, explanation: r.explanation,
       attendanceStatus: r.attendanceStatus, serviceStatus: r.serviceStatus, own: r.actorId === scope.user.id };
   });
@@ -195,6 +207,6 @@ export function deskDetail(scope: DeskScope, data: DeskSnapshot, orderId: string
   }
   return { ...base, history: records, attendanceStatus: current.attendanceStatus,
     canMark: editable && !marked,
-    canComplete: editable && !closed && Date.parse(order.endsAt) <= Date.parse(shift.asOf),
+    canComplete: editable && !closed && atOrAfter(shift.asOf, order.endsAt),
     corrections };
 }

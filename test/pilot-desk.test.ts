@@ -153,6 +153,47 @@ test('correction requires an independent grant and the authenticated reason; ser
     attendanceStatus: 'absent', serviceStatus: 'provided' });
 });
 
+test('a late correction cannot legitimize an early service completion, even after the slot ends', async () => {
+  const { desk, history, order, shift, submit, calls } = setup();
+  history.orderVersion = order.version = 5;
+  history.records = [
+    { ...first, attendanceStatus: 'not_marked', serviceStatus: 'provided', recordedAt: day + 'T16:29:59.999Z' },
+    { ...first, version: 5, attendanceStatus: 'not_marked', explanation: 'service_error', correctionEvidenceId: id(17) }
+  ];
+  history.corrections = [{ ...subject, orderVersion: 5, actorId, evidenceId,
+    attendanceStatus: 'not_marked', serviceStatus: 'provided', explanation: 'service_error' }];
+  const correction = { orderId, expectedVersion: 5, action: 'correct', correctionEvidenceId: evidenceId };
+  await assert.rejects(desk.order(scope(), orderId), error('DESK_INCOMPLETE'));
+  await assert.rejects(submit(correction), error('DESK_INCOMPLETE'));
+  order.endsAt = day + 'T19:30:00.000001+03:00';
+  history.records = [{ ...history.records[0], recordedAt: day + 'T16:30:00Z' }, history.records[1]];
+  await assert.rejects(submit(correction), error('DESK_INCOMPLETE'));
+  history.records = [{ ...history.records[0], recordedAt: day + 'T16:30:00.0000010Z' },
+    { ...history.records[1], recordedAt: day + 'T16:30:00Z' }];
+  await assert.rejects(submit(correction), error('DESK_INCOMPLETE'));
+  shift.asOf = history.asOf = day + 'T16:30:00Z';
+  history.records = [history.records[0], { ...history.records[1], recordedAt: order.endsAt }];
+  await assert.rejects(submit(correction), error('DESK_INCOMPLETE'));
+  assert.equal(calls.length, 0);
+
+  shift.asOf = history.asOf = order.endsAt;
+  assert.deepEqual(await submit(correction), { replayed: false, reviewCredit: true });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.serviceStatus, 'provided');
+});
+
+test('attendance and its correction remain available before the service ends', async () => {
+  const { order, desk, submit, history, calls } = setup();
+  order.endsAt = day + 'T21:00:00+03:00';
+  await submit(command);
+  history.corrections = [{ ...subject, orderVersion: 4, actorId, evidenceId,
+    attendanceStatus: 'absent', serviceStatus: 'not_provided', explanation: 'attendance_error' }];
+  assert.equal((await desk.order(scope(), orderId)).canComplete, false);
+  await submit({ orderId, expectedVersion: 4, action: 'correct', correctionEvidenceId: evidenceId }, id(83));
+  assert.equal(calls[1].body.attendanceStatus, 'absent');
+  assert.equal(calls[1].body.serviceStatus, 'not_provided');
+});
+
 test('cross-order, actor or version evidence and changing two facts at once fail closed', async () => {
   const { history, desk, order, submit, calls } = setup();
   history.records = [first];
