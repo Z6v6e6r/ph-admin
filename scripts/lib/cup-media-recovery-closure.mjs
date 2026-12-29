@@ -64,6 +64,8 @@ export const MEDIA_CUSTOMER_PREVIEW_CANDIDATE_SDK_SHA256 = 'e262b7740bf84961433c
 // Pass only the pilot mode and expiry to the customer panel. Keep recovery pinned.
 // Monthly tournament export changes the candidate only. Keep the historical recovery panel pinned.
 export const MEDIA_COMMUNITY_POINTS_CANDIDATE_SDK_SHA256 = 'f66747cd95a6b3220f1dba77bebbc6928c97464fd17acd6916808a1a72b27932';
+// C06 adds the optional sales panel. Recovery still serves the historical photo SDK.
+export const MEDIA_GAME_SALES_CANDIDATE_SDK_SHA256 = 'c1f26d3e160644afc4b9bf2779e928e55326374a128f17dc4e916de157436f95';
 export const MEDIA_CUSTOMER_SHIFT_CANDIDATE_SDK_SHA256 = '8d38f83308dd9926a8e5a9bb8cb01b2bfd11941988827f5fd8a9ed51f3c41d81';
 export const MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256 = 'bbfb97c0bae72d4efddc32854eea330c4ded313d2ebbbcc9b4a93e64abb636ef';
 export const MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256 = '53550580f0eab565216d10ab4dfd71013c7f4f4ddc2cf0de92e090a017fd59f9';
@@ -112,6 +114,7 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
       MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256,
       MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256,
       MEDIA_COMMUNITY_POINTS_CANDIDATE_SDK_SHA256,
+      MEDIA_GAME_SALES_CANDIDATE_SDK_SHA256,
       MEDIA_CUSTOMER_SHIFT_CANDIDATE_SDK_SHA256
     ].includes(candidateSha256), 'Unreviewed candidate SDK drift');
     return;

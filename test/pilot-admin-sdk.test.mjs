@@ -27,7 +27,14 @@ function setup() {
   const toolbar = new Element('nav');
   const document = { body: new Element('body'), createElement: tag => new Element(tag) };
   const sent = [];
+  const listeners = new Map(), channels = [];
   const window = {
+    addEventListener(name, fn) { listeners.set(name, fn); },
+    removeEventListener(name, fn) { if (listeners.get(name) === fn) listeners.delete(name); },
+    BroadcastChannel: class {
+      constructor(name) { this.name = name; channels.push(this); }
+      close() { this.closed = true; }
+    },
     crypto: { randomUUID: () => 'synthetic-request' },
     async fetch(path, options) {
       sent.push({ path, options });
@@ -42,7 +49,7 @@ function setup() {
   const config = { version: 1, stationId: 'station', context: 'a'.repeat(64), stationName: 'Пилот',
     day: '2030-01-15', timeZone: 'Europe/Moscow' };
   return { mount: override => mount(toolbar, override && { ...config, ...override }),
-    document, toolbar, window, pending, sent, config };
+    document, toolbar, window, pending, sent, config, listeners, channels };
 }
 
 test('older host and absent capabilities leave the existing toolbar untouched', () => {
@@ -82,6 +89,47 @@ test('finance uses only same-origin session, clears all modules on lost rights a
   await assert.rejects(api.list());
   assert.equal(sent.length, 2);
   dispose();
+});
+
+test('session replacement and pagehide clear the visible queue and invalidate late responses', async () => {
+  for (const reason of ['changed', 'logout', 'pagehide']) {
+    const { mount, window, toolbar, channels, listeners, document } = setup();
+    let adapter, release, signal, destroyed = 0;
+    window.PHABPilotFinance = {
+      create(root, api) {
+        adapter = api;
+        const row = new Element('article');
+        row.textContent = 'previous shift';
+        root.append(row);
+        return { load() {}, destroy() { destroyed++; } };
+      }
+    };
+    window.fetch = (_, options) => {
+      signal = options.signal;
+      return new Promise(resolve => { release = resolve; });
+    };
+    const dispose = mount({ finance: true });
+    const trigger = toolbar.children[0];
+    trigger.listeners.click();
+    const late = adapter.list();
+    assert.equal(channels[0].name, 'phab-admin-session');
+    channels[0].onmessage({ data: 'unrelated' });
+    assert.ok(document.body.nodes().some(n => n.textContent === 'previous shift'));
+    if (reason === 'pagehide') listeners.get('pagehide')();
+    else channels[0].onmessage({ data: reason });
+    assert.equal(destroyed, 1);
+    assert.equal(trigger.disabled, true);
+    assert.equal(signal.aborted, true);
+    assert.equal(channels[0].closed, true);
+    assert.equal(listeners.size, 0);
+    trigger.listeners.click();
+    assert.ok(!document.body.nodes().some(n => n.textContent === 'previous shift'));
+    release({ ok: true, headers: { get: () => '1' }, json: async () => ({ cases: [] }) });
+    await assert.rejects(late);
+    await assert.rejects(adapter.submit({ action: 'approve' }, 'test'));
+    dispose();
+    assert.equal(destroyed, 1);
+  }
 });
 
 test('seller displays no direct route settings, needs explicit consent and keeps the original retry key', async () => {

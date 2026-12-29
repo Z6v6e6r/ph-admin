@@ -224,6 +224,12 @@
     ['schedule:read', 'Расписание — просмотр'],
     ['schedule:write', 'Расписание — создание и изменение событий'],
     ['schedule:cancel', 'Расписание — отмена событий'],
+    ['game_sales.shift.read', 'Продажи игр — просмотр смены'],
+    ['game_sales.refund.read', 'Продажи игр — просмотр возвратов'],
+    ['game_sales.refund.request', 'Продажи игр — запрос возврата'],
+    ['game_sales.refund.decide', 'Продажи игр — решение о возврате'],
+    ['game_sales.refund.record', 'Продажи игр — запись подтверждения банка'],
+    ['game_sales.refund.verify', 'Продажи игр — независимая проверка возврата'],
     ['advertising:read', 'Реклама — просмотр'],
     ['advertising:write', 'Реклама — изменение'],
     ['qr:read', 'QR-коды — просмотр, статистика и выгрузка изображения'],
@@ -16291,16 +16297,33 @@
     close.addEventListener('click', function () { dialog.close(); });
     header.append(element('h2', 'Продажи игр'), close);
     var content = element('div');
-    dialog.append(css, header, element('p', pilot.stationName + ' · ' + pilot.day + ' · МСК'), content);
+    var stationLabel = element('p', pilot.stationName + ' · ' + pilot.day + ' · МСК');
+    dialog.append(css, header, stationLabel, content);
     document.body.appendChild(dialog);
     var active;
     var cleanups = [];
+    var sessionChannel;
 
     function clear() {
       if (active) active.abort();
       active = null;
-      cleanups.splice(0).forEach(function (dispose) { dispose(); });
       content.replaceChildren();
+      cleanups.splice(0).forEach(function (dispose) { dispose(); });
+    }
+    function detachSession() {
+      window.removeEventListener('pagehide', lock);
+      if (sessionChannel) {
+        sessionChannel.onmessage = null;
+        sessionChannel.close();
+        sessionChannel = null;
+      }
+    }
+    function lock() {
+      trigger.disabled = true;
+      stationLabel.textContent = '';
+      clear();
+      detachSession();
+      content.appendChild(message('Доступ закрыт. Обновите страницу для проверки прав и станции.'));
     }
     function message(text) {
       var line = element('p', text);
@@ -16308,6 +16331,7 @@
       return line;
     }
     function open() {
+      if (trigger.disabled) return;
       clear();
       var controller = new AbortController();
       active = controller;
@@ -16332,11 +16356,7 @@
         });
         if (active !== controller) throw new Error();
         if (!response.ok) {
-          if ([401, 403, 404].includes(response.status)) {
-            clear();
-            content.appendChild(message('Доступ закрыт. Обновите страницу для проверки прав и станции.'));
-            trigger.disabled = true;
-          }
+          if ([401, 403, 404].includes(response.status)) lock();
           var error = new Error();
           error.status = response.status;
           if (response.status === 409) error.code = 'CATALOG_STALE';
@@ -16412,9 +16432,18 @@
         } else finance.appendChild(message('Модуль сверки недоступен.'));
       }
     }
+    window.addEventListener('pagehide', lock);
+    try {
+      sessionChannel = new window.BroadcastChannel('phab-admin-session');
+      sessionChannel.onmessage = function (event) {
+        if (event.data === 'changed' || event.data === 'logout') lock();
+      };
+    } catch (_error) { /* Current access is still required on every server request. */ }
     dialog.addEventListener('close', clear);
     trigger.addEventListener('click', open);
     return function () {
+      trigger.disabled = true;
+      detachSession();
       clear();
       dialog.remove();
       trigger.remove();
@@ -43421,6 +43450,7 @@
 
     async function logout() {
       state.tournamentEditorLoggingOut = true;
+      if (closeSalesPilot) closeSalesPilot();
       closeTournamentEditorModal();
       dom.logoutBtn.disabled = true;
       dom.refreshBtn.disabled = true;
