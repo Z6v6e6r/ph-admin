@@ -57,7 +57,8 @@ type DayRead = { cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: 
 
 // Compare scheduling inputs only. These fingerprints cannot supply a booking,
 // a customer, a placeholder proof or any evidence for a command.
-type ShadowCard = { version:string; summary:string; shape:string; at:number };
+// The list revision is part of summary. Compare the detail revision independently.
+type ShadowCard = { detailVersion:string; lagged:boolean; summary:string; shape:string; at:number };
 type ReadProbe = {
   key:string; at:number; summary?:string; previous?:ShadowCard; fresh?:ShadowCard; technical?:boolean;
   failed?:boolean;
@@ -73,7 +74,8 @@ function sameSummary(row: any, card: FeedCard) {
 function emptyCounts() {
   return {courts:0,changes:0,bookings:0,load:0,create:0,update:0,cancel:0,courtHits:0,detailHits:0,
     shadowNew:0,shadowChanged:0,shadowExpired:0,shadowForced:0,shadowMatch:0,shadowMismatch:0,
-    shadowTechnicalMatch:0,shadowDays:0,shadowDifferentDays:0,shadowAborted:0};
+    shadowTechnicalMatch:0,shadowLagMatch:0,shadowLagMismatch:0,
+    shadowDays:0,shadowDifferentDays:0,shadowAborted:0};
 }
 
 export class ChangeReadError extends Error {
@@ -733,14 +735,16 @@ export class LundaClub {
         else if (summary!==previous.summary) this.counts.shadowChanged++;
         else {
           compared=true;
-          if (fresh && fresh.version===previous.version && fresh.shape===previous.shape) {
+          if (fresh && fresh.detailVersion===previous.detailVersion && fresh.shape===previous.shape) {
             this.counts.shadowMatch++;
             if (technical) this.counts.shadowTechnicalMatch++;
+            if (previous.lagged) this.counts.shadowLagMatch++;
             // A simulated hit cannot extend the lifetime of the earlier read.
             continue;
           }
           different=true;
           this.counts.shadowMismatch++;
+          if (previous.lagged) this.counts.shadowLagMismatch++;
           this.shadow.delete(key);
           continue;
         }
@@ -780,12 +784,14 @@ export class LundaClub {
           (current.cancelled || sameInterval(row, current.slots)));
       }
     }
-    if (probe?.summary && current.updatedAt && current.updatedAt===row.updatedAt && !current.listedAt &&
+    // listedAt is set only after matchesListLag validated the pair above.
+    // A detail newer than the list still cannot seed a prediction.
+    if (probe?.summary && current.updatedAt && (current.listedAt ?? current.updatedAt)===row.updatedAt &&
         !current.cancelled && current.slots.length===1 && raw.totalPrice===row.totalPrice &&
         (current.placeholder===false ? raw.externalId==null : !!current.placeholderProof)) {
       try {
         probe.technical=current.placeholder;
-        probe.fresh={at:probe.at,summary:probe.summary,version:current.updatedAt,
+        probe.fresh={at:probe.at,summary:probe.summary,detailVersion:current.updatedAt,lagged:current.listedAt!==undefined,
           shape:this.fingerprint(JSON.stringify(current.slots))};
       } catch { probe.failed=true; }
     }

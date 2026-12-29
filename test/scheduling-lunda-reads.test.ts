@@ -3,6 +3,7 @@ import { ServiceUnavailableException } from '@nestjs/common';
 import { LundaClub, classifyLundaFeedError } from '../src/scheduling/lunda';
 import type { Link } from '../src/scheduling/mirror-journal';
 import { SimulationMonitor } from '../src/scheduling/simulation/monitor';
+import { cursorValue } from '../src/scheduling/simulation/observed';
 import type { SimulationRegistry } from '../src/scheduling/simulation/registry';
 import type { ZavidovoSchedule } from '../src/integrations/viva/zavidovo-schedule';
 
@@ -256,6 +257,91 @@ async function shadowSafety() {
   assert.equal(last().shadowAborted,1,'comparison failure is isolated');
 }
 
+async function pairedVersions() {
+  for (const role of ['mirror','review']) {
+    const calls:string[]=[];
+    let listed='2030-01-08T05:10:00.005Z', detail=cursor, court=0, technical=true, proof=true;
+    let loads=0, disagree=false;
+    const transport:typeof fetch=async(target,opts)=>{
+      assert.equal(opts?.method,'GET');
+      const url=new URL(String(target)),name=url.pathname.split('/').pop()!;
+      calls.push(name);
+      if(name==='courts') return reply(courts);
+      const item={...row,updatedAt:listed,status:'NOT_PAID',placeholder:technical,payedSum:0,
+        totalPrice:technical?0:100,externalId:technical?'private-origin':undefined};
+      if(name!=='load') loads=0;
+      if(name==='bookings') return reply({items:[item],hasNext:false});
+      if(name==='changes') return reply({items:[item],nextCursor:listed,hasNext:false});
+      assert.equal(name,'load');
+      const second=++loads===2;
+      assert.deepEqual([...url.searchParams],second && role==='mirror'
+        ? [['externalId',item.externalId]] : [['uid',row.uid]]);
+      return reply({...item,updatedAt:detail,customer:{name:'private-name',phone:'private-phone'},
+        forSplitGame:false,payments:proof?[]:[{}],extraServices:[],
+        slots:[{courtUid:uids[second && disagree?court+1:court],begin:row.begin,duration:60}]});
+    };
+    const govern=async()=>{now+=200;};
+    const club=role==='mirror'?LundaClub.zavidovoMirror('private-fixture',uids,govern,transport):
+      new LundaClub('observe','private-fixture',new Map(uids.map((u,i)=>['court-'+(i+1),u])),
+        'Zavidovo',govern,transport);
+    const read=async()=>('read' in club?club.read(date):club.observedDay(date));
+    const counts=()=>{club.flushCounts();return JSON.parse(logs.at(-1)!.split(' ')[1]);};
+    const check=async(loads=1)=>{
+      calls.length=0;
+      const [booking]=await read();
+      assert.equal(booking.updatedAt,detail);
+      assert.equal(booking.listedAt,cursorValue(detail)<cursorValue(listed)?listed:undefined);
+      assert.equal(booking.slots[0].courtId,'court-'+(court+1));
+      assert.deepEqual(calls.filter(n=>n!=='courts'),['bookings',...Array(loads).fill('load')]);
+      return counts();
+    };
+    assert.equal((await check()).shadowNew,1);
+    const stable=await check();
+    assert.deepEqual([stable.shadowMatch,stable.shadowTechnicalMatch,stable.shadowLagMatch,stable.detailHits],
+      [1,1,1,0],'the same validated pair still reads the card');
+    detail='2030-01-08T05:10:00.002Z';
+    const drift=await check();
+    assert.deepEqual([drift.shadowMismatch,drift.shadowLagMismatch,drift.shadowDifferentDays],[1,1,1]);
+    assert.equal((await check()).shadowNew,1,'discard the divergent prediction');
+    listed='2030-01-08T05:10:00.006Z';
+    assert.equal((await check()).shadowChanged,1,'a list-only update invalidates the prediction');
+    listed='2030-01-08T05:10:00.007Z';detail='2030-01-08T05:10:00.003Z';
+    assert.equal((await check()).shadowChanged,1,'the same offset is not the same pair');
+    court=1;
+    assert.equal((await check()).shadowLagMismatch,1,'hidden court move uses the fresh slot');
+    await check();
+    await club.changes();counts();
+    assert.equal((await check()).shadowNew,1,'feed invalidation also applies to a pair');
+    now+=900000;
+    assert.equal((await check()).shadowExpired,1);
+    proof=false;
+    await assert.rejects(read());
+    assert.equal(counts().shadowAborted,1,'unconfirmed technical lag still fails closed');
+    proof=true;listed='2030-01-08T05:10:00.009Z';
+    assert.equal((await check(2)).shadowNew,1);
+    assert.equal((await check(2)).shadowLagMatch,1,'retain the mandatory second lookup');
+    disagree=true;
+    await assert.rejects(read(),e=>classifyLundaFeedError(e).reason==='RESPONSE');
+    assert.equal(loads,2);
+    assert.equal(counts().shadowAborted,1,'inconsistent responses invalidate the entire comparison');
+    disagree=false;
+    assert.equal((await check(2)).shadowNew,1);
+    technical=false;
+    await assert.rejects(read());
+    assert.equal(counts().shadowAborted,1,'ordinary bookings keep their stricter lag limit');
+    listed='2030-01-08T05:10:00.006Z';
+    await check();
+    const ordinary=await check();
+    assert.deepEqual([ordinary.shadowMatch,ordinary.shadowLagMatch,ordinary.shadowTechnicalMatch],[1,1,0]);
+    detail=listed;
+    assert.equal((await check()).shadowLagMismatch,1,'detail caught up while the list stayed unchanged');
+    await check();
+    detail='2030-01-08T05:10:00.006000001Z';
+    assert.equal((await check()).shadowMismatch,1,'never round a newer detail');
+    assert.equal((await check()).shadowNew,1,'an unconfirmed newer detail cannot seed a prediction');
+  }
+}
+
 async function traffic() {
   const {writer,config,calls}=fixture();
   const start=logs.length;
@@ -308,7 +394,7 @@ async function removal() {
 (async()=>{
   Date.now=()=>now;
   console.info=(line:string)=>{logs.push(line);};
-  try {await pass();await monitor();await comparison();await reviewQuota();await shadowSafety();await traffic();await removal();}
+  try {await pass();await monitor();await comparison();await reviewQuota();await shadowSafety();await pairedVersions();await traffic();await removal();}
   finally {Date.now=realNow;console.info=info;}
   console.log('Lunda one-pass reads, independent checks, quotas, metrics and paged removal OK');
 })().catch(error=>{console.error(error);process.exitCode=1;});
