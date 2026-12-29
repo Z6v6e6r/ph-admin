@@ -1,4 +1,5 @@
 import * as assert from 'node:assert/strict';
+import { ServiceUnavailableException } from '@nestjs/common';
 import { LundaClub, classifyLundaFeedError } from '../src/scheduling/lunda';
 import type { Link } from '../src/scheduling/mirror-journal';
 import { SimulationMonitor } from '../src/scheduling/simulation/monitor';
@@ -18,15 +19,21 @@ const logs:string[]=[];
 
 function fixture() {
   const calls:string[]=[];
-  const config={court:0,active:true,fail:false,price:100,placeholder:false,blocked:false,empty:false};
-  const govern=async()=>{if(config.blocked) throw Error('private-govern');now+=200;};
+  const config={court:0,active:true,fail:false,price:100,placeholder:false,blocked:false,empty:false,
+    busy:false,version:cursor,cancelled:false};
+  const govern=async()=>{
+    if(config.busy) throw Object.assign(new ServiceUnavailableException(),{lundaQueueBusy:true});
+    if(config.blocked) throw Error('private-govern');
+    now+=200;
+  };
   const transport:typeof fetch=async (target,init)=>{
     assert.equal(init?.method,'GET');
     const url=new URL(String(target)), op=url.pathname.split('/').pop()!;
     calls.push(op);
     if (op==='courts') return reply(courts.map((c,i)=>({...c,active:i!==2||config.active})));
     if (config.fail) return new Response(null,{status:429,headers:{'retry-after':'60'}});
-    const item={...row,placeholder:config.placeholder};
+    const item={...row,updatedAt:config.version,placeholder:config.placeholder,
+      status:config.cancelled?'CANCELLED':row.status};
     if (op==='changes') return reply({items:config.empty?[]:[item],hasNext:false,nextCursor:cursor});
     if (op==='bookings') return reply({items:[{...item,totalPrice:config.price}],hasNext:false});
     assert.equal(op,'load');
@@ -108,6 +115,147 @@ async function monitor() {
     [1,1,2,2,1,2]);
 }
 
+async function comparison() {
+  const {writer,reader,config,calls}=fixture();
+  function counts(club:typeof writer|typeof reader=writer) {
+    club.flushCounts();
+    return JSON.parse(logs.at(-1)!.split(' ')[1]);
+  }
+  const first=await writer.read(date);
+  assert.equal(counts().shadowNew,1);
+  await reader.observedDay(date);
+  assert.equal(counts(reader).shadowNew,1,'separate reader history');
+  calls.length=0;
+  assert.deepEqual(await writer.read(date),first);
+  assert.deepEqual(calls,['courts','bookings','load'],'a predicted hit still loads');
+  const match=counts();
+  assert.deepEqual([match.shadowMatch,match.shadowDays,match.shadowDifferentDays,match.detailHits],[1,1,0,0]);
+  config.court=1;
+  assert.equal((await writer.read(date))[0].slots[0].courtId,'court-2');
+  const drift=counts();
+  assert.deepEqual([drift.shadowMismatch,drift.shadowDifferentDays,drift.shadowMatch],[1,1,0]);
+  assert.equal((await reader.observedDay(date))[0].outsideCourt,true);
+  assert.equal(counts(reader).shadowMismatch,1,'compare before projection to the review court');
+  await writer.read(date);
+  assert.equal(counts().shadowNew,1,'discard a divergent candidate');
+  config.version='2030-01-08T05:10:00.001000001Z';
+  await writer.read(date);
+  assert.equal(counts().shadowChanged,1,'preserve sub-millisecond versions');
+  config.price++;
+  await writer.read(date);
+  assert.equal(counts().shadowChanged,1);
+  config.price--;
+  await writer.read(date);
+  assert.equal(counts().shadowNew,1,'different list and load prices cannot seed a comparison');
+  config.cancelled=true;
+  assert.equal((await writer.read(date))[0].cancelled,true);
+  assert.equal(counts().shadowForced,1);
+  config.cancelled=false;config.version=cursor;
+  await writer.read(date);
+  assert.equal(counts().shadowNew,1);
+  await writer.frame(date,await writer.changes(cursor));
+  const handed=counts();
+  assert.deepEqual([handed.detailHits,handed.shadowMatch,handed.shadowDays],[1,0,0]);
+  await writer.read(date);
+  assert.equal(counts().shadowNew,1,'a feed row invalidates the older card');
+  now+=600000;
+  await writer.read(date);
+  assert.equal(counts().shadowMatch,1);
+  now+=300000;
+  await writer.read(date);
+  assert.equal(counts().shadowExpired,1,'matches cannot refresh age');
+  config.court=12;
+  await assert.rejects(writer.read(date));
+  assert.equal(counts().shadowAborted,1);
+  config.court=0;
+  await writer.read(date);
+  assert.equal(counts().shadowNew,1,'incomplete mappings invalidate predictions');
+  config.blocked=true;
+  await assert.rejects(writer.changes(cursor));
+  config.blocked=false;
+  await writer.read(date);
+  assert.equal(counts().shadowNew,1,'discard predictions after feed failures');
+}
+
+async function reviewQuota() {
+  const {reader,config,calls}=fixture();
+  let failures=0,applied=0;
+  const registry={horizon:183,feedState:()=>({binding:reader.observationBinding,cursor,pending:[]}),
+    retryRemovals(){},dueRecovery(){},trackedDates(){return [];},feedFailure(){failures++;},applyChanges(){applied++;},
+    ingest(){return true;},close(){}} as unknown as SimulationRegistry;
+  const viva={simulationDay:async()=>({observations:[],snapshot:{checkedAt:new Date(now).toISOString(),
+    slots:[],closures:[],offers:[],unverifiedCourts:[]}})} as unknown as ZavidovoSchedule;
+  const monitor=new SimulationMonitor(registry,viva,async()=>[],reader);
+  config.busy=true;
+  await assert.rejects(monitor.poll());
+  assert.equal(failures,1);
+  assert.equal(calls.length,0);
+  config.busy=false;now+=8500;
+  await monitor.poll();
+  assert.equal(applied,1,'the next normal tick can retry a local admission failure');
+  assert.equal(calls.filter(n=>n==='changes').length,1);
+  config.blocked=true;
+  now+=30000;
+  await assert.rejects(monitor.poll());
+  assert.equal(failures,2);
+  now+=10000;
+  await assert.rejects(monitor.poll());
+  assert.equal(failures,3,'first ordinary delay remains ten seconds');
+  now+=10000;
+  config.blocked=false;
+  await monitor.poll();
+  assert.equal(applied,1);
+  now+=10000;
+  await monitor.poll();
+  assert.equal(applied,2,'second ordinary delay remains twenty seconds');
+  await monitor.close();
+}
+
+async function shadowSafety() {
+  const hold={...row,uid:'private-hold',externalId:'private-origin',status:'NOT_PAID',
+    totalPrice:0,payedSum:0,placeholder:true};
+  let version=cursor,proof=true,partial=false;
+  const methods:string[]=[];
+  const club=new LundaClub('observe','private-key',new Map(uids.map((u,i)=>['court-'+(i+1),u])),
+    'Zavidovo',async()=>{now+=200;},async(target,opts)=>{
+      assert.equal(opts?.method,'GET');
+      const url=new URL(String(target)),name=url.pathname.split('/').pop()!;
+      methods.push(name);
+      if(name==='courts') return reply(courts);
+      if(name==='bookings') return reply({items:partial?[hold,{...row,uid:'private-other'}]:[hold],hasNext:false});
+      if(url.searchParams.get('uid')!==hold.uid) return new Response(null,{status:404});
+      return reply({...hold,updatedAt:version,customer:{name:'private-name',phone:'private-phone'},forSplitGame:false,
+        payments:proof?[]:[{}],extraServices:[],slots:[{courtUid:uids[4],begin:hold.begin,duration:60}]});
+    });
+  const last=()=>{club.flushCounts();return JSON.parse(logs.at(-1)!.split(' ')[1]);};
+  await club.observedDay(date);
+  await club.observedDay(date);
+  assert.equal(last().shadowTechnicalMatch,1);
+  assert.equal(methods.filter(m=>m==='load').length,2);
+  proof=false;
+  assert.equal((await club.observedDay(date))[0].slots[0].technical,true);
+  assert.equal(last().shadowMismatch,1,'eligibility lost even though interval stayed the same');
+  proof=true;
+  await club.observedDay(date);
+  version='2030-01-08T05:10:01Z';
+  assert.equal((await club.observedDay(date))[0].updatedAt,version);
+  assert.equal(last().shadowMismatch,1,'stale summary cannot hide a newer card');
+  version=cursor;partial=true;
+  await assert.rejects(club.observedDay(date));
+  assert.equal(last().shadowAborted,1);
+  partial=false;
+  await club.observedDay(date);
+  assert.equal(last().shadowNew,1,'do not publish part of a failed day');
+  const original=club['fingerprint'];
+  let i=0;
+  club['fingerprint']=value=>{
+    if (++i===3) throw Error('private-fault');
+    return original.call(club,value);
+  };
+  assert.equal((await club.observedDay(date))[0].slots[0].courtId,'court-5');
+  assert.equal(last().shadowAborted,1,'comparison failure is isolated');
+}
+
 async function traffic() {
   const {writer,config,calls}=fixture();
   const start=logs.length;
@@ -160,7 +308,7 @@ async function removal() {
 (async()=>{
   Date.now=()=>now;
   console.info=(line:string)=>{logs.push(line);};
-  try {await pass();await monitor();await traffic();await removal();}
+  try {await pass();await monitor();await comparison();await reviewQuota();await shadowSafety();await traffic();await removal();}
   finally {Date.now=realNow;console.info=info;}
   console.log('Lunda one-pass reads, independent checks, quotas, metrics and paged removal OK');
 })().catch(error=>{console.error(error);process.exitCode=1;});

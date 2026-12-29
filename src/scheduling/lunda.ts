@@ -53,7 +53,15 @@ type Reservation = {
 // Only decoded scheduling fields cross from a feed page into its first day read.
 // Never persist provider responses, customers or evidence of placeholder ownership.
 type FeedCard = { item: Reservation; begin: string; end: string; totalPrice: number; at: number };
-type DayRead = { cards?: Map<string, FeedCard>; reused: Reservation[] };
+type DayRead = { cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: ReadProbe[] };
+
+// Compare scheduling inputs only. These fingerprints cannot supply a booking,
+// a customer, a placeholder proof or any evidence for a command.
+type ShadowCard = { version:string; summary:string; shape:string; at:number };
+type ReadProbe = {
+  key:string; at:number; summary?:string; previous?:ShadowCard; fresh?:ShadowCard; technical?:boolean;
+  failed?:boolean;
+};
 
 function sameSummary(row: any, card: FeedCard) {
   const { item } = card;
@@ -63,7 +71,9 @@ function sameSummary(row: any, card: FeedCard) {
 }
 
 function emptyCounts() {
-  return {courts:0,changes:0,bookings:0,load:0,create:0,update:0,cancel:0,courtHits:0,detailHits:0};
+  return {courts:0,changes:0,bookings:0,load:0,create:0,update:0,cancel:0,courtHits:0,detailHits:0,
+    shadowNew:0,shadowChanged:0,shadowExpired:0,shadowForced:0,shadowMatch:0,shadowMismatch:0,
+    shadowTechnicalMatch:0,shadowDays:0,shadowDifferentDays:0,shadowAborted:0};
 }
 
 export class ChangeReadError extends Error {
@@ -332,6 +342,7 @@ export class LundaClub {
   private handoff?: {page:ChangePage;cards:Map<string,FeedCard>};
   private countStart = Date.now();
   private counts = emptyCounts();
+  private readonly shadow = new Map<string,ShadowCard>();
   private readonly details = new Map<string, { revision: string; item: Reservation; until: number }>();
   private readonly reads = new Map<string, Promise<Reservation[]>>();
 
@@ -400,7 +411,10 @@ export class LundaClub {
       this.authorizeSend();
       this.authorizeSend=undefined;
     }
-    if (parameters) this.handoff=undefined;
+    if (parameters) {
+      this.handoff=undefined;
+      this.shadow.clear();
+    }
     const move=this.pinnedMirror && path==='bookings/update';
     const started=Date.now();
     let businessError=false;
@@ -605,7 +619,10 @@ export class LundaClub {
             detail=hit.item;
             pass!.reused.push(detail);
             this.counts.detailHits++;
-          } else detail=await this.observedDetail(row,trace);
+          } else {
+            const probe=pass?.probes && this.predictRead(row,pass);
+            detail=await this.observedDetail(row,trace,probe);
+          }
           if (trace) trace.phase='LIST';
           if (detail.cancelled) cancelled.push(detail);
           else found.set(detail.uid, detail);
@@ -674,7 +691,71 @@ export class LundaClub {
     return this.binding;
   }
 
-  private async observedDetail(row: any,trace?:LundaDayTrace): Promise<Reservation> {
+  private fingerprint(value:string) {
+    return createHmac('sha256',this.binding).update(value).digest('hex');
+  }
+
+  // Decide before /load, using only the list and an earlier complete pass.
+  // A feed handoff already saved that call, so it never enters this comparison.
+  private predictRead(row:any,pass:DayRead):ReadProbe|undefined {
+    try {
+      const key=this.fingerprint(row.uid);
+      const probe:ReadProbe={key,at:Date.now(),previous:this.shadow.get(key)};
+      const ordinary=row.placeholder===false && row.externalId==null;
+      const technical=row.placeholder===true && identifier(row.externalId) &&
+        row.status==='NOT_PAID' && row.totalPrice===0 && row.payedSum===0;
+      if ((ordinary || technical) && ['NOT_PAID','PAID','DEPOSIT','OVERPAYMENT'].includes(row.status) &&
+          typeof row.updatedAt==='string' && typeof row.begin==='string' && typeof row.end==='string' &&
+          Number.isFinite(row.totalPrice) && row.totalPrice>=0 && Number.isFinite(row.payedSum) && row.payedSum>=0) {
+        probe.summary=this.fingerprint(JSON.stringify([row.updatedAt,row.begin,row.end,row.status,
+          row.placeholder,row.externalId,row.totalPrice,row.payedSum]));
+      }
+      pass.probes!.push(probe);
+      return probe;
+    } catch { this.abortComparison(pass); }
+  }
+
+  private abortComparison(pass:DayRead) {
+    if (pass.probes) this.counts.shadowAborted++;
+    pass.probes=undefined;
+    this.shadow.clear();
+  }
+
+  private compareDay(pass:DayRead) {
+    if (!pass.probes) return;
+    try {
+      if (pass.probes.some(p=>p.failed)) return this.abortComparison(pass);
+      let compared=false,different=false;
+      for (const {key,at,summary,previous,fresh,technical} of pass.probes) {
+        if (!summary) this.counts.shadowForced++;
+        else if (!previous) this.counts.shadowNew++;
+        else if (at<previous.at || at-previous.at>=900000) this.counts.shadowExpired++;
+        else if (summary!==previous.summary) this.counts.shadowChanged++;
+        else {
+          compared=true;
+          if (fresh && fresh.version===previous.version && fresh.shape===previous.shape) {
+            this.counts.shadowMatch++;
+            if (technical) this.counts.shadowTechnicalMatch++;
+            // A simulated hit cannot extend the lifetime of the earlier read.
+            continue;
+          }
+          different=true;
+          this.counts.shadowMismatch++;
+          this.shadow.delete(key);
+          continue;
+        }
+        this.shadow.delete(key);
+        if (fresh) {
+          if (this.shadow.size>=2048) this.shadow.delete(this.shadow.keys().next().value!);
+          this.shadow.set(key,fresh);
+        }
+      }
+      if (compared) this.counts.shadowDays++;
+      if (different) this.counts.shadowDifferentDays++;
+    } catch { this.abortComparison(pass); }
+  }
+
+  private async observedDetail(row: any,trace?:LundaDayTrace,probe?:ReadProbe): Promise<Reservation> {
     ensure(identifier(row?.uid));
     const raw = await this.loadRaw('uid=' + row.uid);
     const current = raw === null ? null : this.decode(raw);
@@ -698,6 +779,15 @@ export class LundaClub {
           (row.payedSum === undefined || row.payedSum === current.payedSum) &&
           (current.cancelled || sameInterval(row, current.slots)));
       }
+    }
+    if (probe?.summary && current.updatedAt && current.updatedAt===row.updatedAt && !current.listedAt &&
+        !current.cancelled && current.slots.length===1 && raw.totalPrice===row.totalPrice &&
+        (current.placeholder===false ? raw.externalId==null : !!current.placeholderProof)) {
+      try {
+        probe.technical=current.placeholder;
+        probe.fresh={at:probe.at,summary:probe.summary,version:current.updatedAt,
+          shape:this.fingerprint(JSON.stringify(current.slots))};
+      } catch { probe.failed=true; }
     }
     return current;
   }
@@ -736,7 +826,8 @@ export class LundaClub {
 
   private async observedFrame(date:string,trace?:LundaDayTrace,page?:ChangePage) {
     ensure(this.observationBinding);
-    const pass:DayRead={reused:[],cards:page && this.handoff?.page===page ? this.handoff.cards : undefined};
+    const pass:DayRead={reused:[],cards:page && this.handoff?.page===page ? this.handoff.cards : undefined,
+      probes:this.standalone ? [] : undefined};
     this.handoff=undefined;
     const cancelled:Reservation[]=[];
     if (trace) trace.phase='COURTS';
@@ -745,6 +836,7 @@ export class LundaClub {
       if (trace) trace.phase='MAPPING';
       const bookings=[...rows,...cancelled].map(item=>this.observed(item))
         .filter(b=>b.cancelled || b.outsideCourt || b.slots.some(s=>s.date===date));
+      this.compareDay(pass);
       // Reused details are sufficient for comparison only. Revalidate before
       // changing either system, even for an apparently unrelated court.
       let checkedJournal=false;
@@ -758,6 +850,7 @@ export class LundaClub {
       };
       return {bookings,beforeWrite};
     } catch (error) {
+      this.abortComparison(pass);
       this.catalogAt=undefined;
       throw error;
     }
@@ -769,6 +862,7 @@ export class LundaClub {
     this.handoff=undefined;
     try { return await this.readChanges(cursor); }
     catch (error) {
+      this.shadow.clear();
       this.catalogAt=undefined;
       throw error;
     }
@@ -810,6 +904,10 @@ export class LundaClub {
     const cards=new Map<string,FeedCard>();
     for (const row of rows.values()) {
       ensure(Date.now()<deadline);
+      if (this.shadow.size) {
+        try { this.shadow.delete(this.fingerprint(row.uid)); }
+        catch { this.shadow.clear(); this.counts.shadowAborted++; }
+      }
       try {
         const item=await this.observedDetail(row);
         bookings.push(this.observed(item));

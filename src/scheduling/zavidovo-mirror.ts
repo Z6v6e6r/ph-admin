@@ -76,7 +76,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
   const club=LundaClub.zavidovoMirror(settings.apiKey,settings.courts,store.governLunda.bind(store),deps.transport);
   const journal=openMirrorJournal(settings.file,club.binding);
   const governor=new VivaRequestGovernorService();
-  let running=false,closed=false,transientRead=false;
+  let running=false,closed=false,transientRead=false,quotaWait=false;
   let command:{link:Link;sentAt:number}|undefined;
   function markSent(seq:number,link:Link) {
     const position=journal.append(seq,'SENT',link);
@@ -554,6 +554,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
   return Object.freeze({
     readPauseUntil:club.pauseUntil,
     transientRead:()=>transientRead,
+    quotaWait:()=>quotaWait,
     pendingDate() {
       const link=journal.snapshot().pending?.link;
       return link && (link.slot ?? link.previous)!.date;
@@ -563,6 +564,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       if (running) return 'BUSY';
       running=true;
       transientRead=false;
+      quotaWait=false;
       const started=Date.now();
       let state:State='UNKNOWN';
       try {
@@ -574,6 +576,9 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
           if (journal.snapshot().pending) return 'UNKNOWN';
           const {reason,retryable}=classifyLundaFeedError(error);
           transientRead=retryable;
+          // A denied admission never sent this request. A pending command,
+          // recovery or a write in this step must never take the fast path.
+          quotaWait=reason==='QUOTA_WAIT' && !recoverOnly && !command;
           if (retryable) console.warn('MIRROR_DAY '+JSON.stringify({date,reason,
             waitMs:Math.max(0,club.pauseUntil()-Date.now())}));
           return 'UNAVAILABLE';
@@ -670,6 +675,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   const pollMs=Math.max(100,Math.floor(options.pollMs??5000));
   const allowed=new Set(days);
   const pending:string[]=[];
+  const expedited=new Set<string>();
   let stopped=false,cursor=options.cursor,index=0,failures=0,feedFailures=0,transientOnly=true,pageSignature='';
   let timer:ReturnType<typeof setTimeout>|undefined;
   let running:Promise<void>|undefined;
@@ -683,11 +689,27 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
     days.splice(0,days.length,...mirrorDays(at));
     allowed.clear();
     for(const day of days) allowed.add(day);
+    for (const day of expedited) if (!allowed.has(day)) expedited.delete(day);
     index=0;
   };
   // A shared provider pause is one incident, not a series of failed polls.
   // Never run a reconciliation, consume a retry or advance the cursor inside it.
   const delay=(ms:number)=>Math.min(2147483647,Math.max(ms,(worker.readPauseUntil?.()??0)-Date.now()));
+  // Re-enter through the feed and shared governor. Keep the date/index and
+  // the existing failure limits, including backoff on a second denial.
+  const retryDay=(date:string)=>{
+    failures++;
+    if(failures>=3){stop();return;}
+    // Completing a different priority date must not fast-track this one again.
+    const fast=failures===1 && worker.quotaWait?.()===true && !expedited.has(date);
+    const retryMs=delay(fast?500:15000*(2**failures));
+    if(fast) {
+      expedited.add(date);
+      try { console.warn('MIRROR_QUOTA_RETRY '+JSON.stringify({retryMs})); }
+      catch { /* Diagnostics cannot stop the feed. */ }
+    }
+    timer=setTimeout(run,retryMs);
+  };
   const tick=async()=>{
     if(stopped)return;
     const started=Date.now();
@@ -716,7 +738,8 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           const {reason,retryable}=classifyLundaFeedError(error);
           transientOnly=transientOnly && retryable;
           const willStop=feedFailures>=(transientOnly?12:3);
-          const retryMs=willStop?0:delay(Math.min(60000,pollMs*2**feedFailures));
+          const fast=feedFailures===1 && reason==='QUOTA_WAIT';
+          const retryMs=willStop?0:delay(fast?500:Math.min(60000,pollMs*2**feedFailures));
           console.warn('MIRROR_READ '+JSON.stringify({reason,attempt:feedFailures,
             elapsedMs:Math.max(0,Date.now()-readStarted),retryMs}));
           options.onFeedError?.(error,willStop,transientOnly && !willStop);
@@ -742,12 +765,8 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
         if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}
-        if(state==='UNAVAILABLE') {
-          failures++;
-          if(failures>=3){stop();return;}
-          timer=setTimeout(run,delay(15000*(2**failures)));
-          return;
-        }
+        if(state==='UNAVAILABLE') return retryDay(date);
+        expedited.delete(date);
         failures=0;
         if(state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP') pending.shift();
       }
@@ -765,12 +784,8 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
         if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}
-        if(state==='UNAVAILABLE') {
-          failures++;
-          if(failures>=3){stop();return;}
-          timer=setTimeout(run,delay(15000*(2**failures)));
-          return;
-        }
+        if(state==='UNAVAILABLE') return retryDay(date);
+        expedited.delete(date);
         failures=0;
         if(state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP') index=(index+1)%days.length;
       }

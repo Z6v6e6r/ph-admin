@@ -124,7 +124,10 @@ export class SimulationMonitor {
       return page;
     } catch (error) {
       if (this.stopped) return;
-      this.nextChanges=Date.now()+Math.min(300000,10000*2**Math.min(5,this.changeFailures++));
+      // Permit the next normal poll even if admission consumed part of this tick.
+      const attempt=this.changeFailures++;
+      const fast=attempt===0 && classifyLundaFeedError(error).reason==='QUOTA_WAIT';
+      this.nextChanges=Date.now()+(fast?500:Math.min(300000,10000*2**Math.min(5,attempt)));
       this.registry.feedFailure(error instanceof ChangeReadError ? error.reason :
         error instanceof LundaError && error.status===429 ? 'LIMIT' : 'PROVIDER');
       this.readFailure('LUNDA_CHANGES',started,error);
