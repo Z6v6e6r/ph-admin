@@ -2,6 +2,8 @@ import { matchesUnpaidObservation } from '../integrations/lunda-observation';
 import { ChangePage, cursorValue, ObservedBooking } from './simulation/observed';
 import { isDeepStrictEqual } from 'node:util';
 import { createHmac, randomUUID } from 'node:crypto';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute } from 'node:path';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { ScheduleOccurrence } from './scheduling.types';
 
@@ -53,7 +55,9 @@ type Reservation = {
 // Only decoded scheduling fields cross from a feed page into its first day read.
 // Never persist provider responses, customers or evidence of placeholder ownership.
 type FeedCard = { item: Reservation; begin: string; end: string; totalPrice: number; at: number };
-type DayRead = { cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: ReadProbe[] };
+type DayRead = { cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: ReadProbe[];
+  control?:Map<string,CardStamp>; stamps:CardStamp[];
+  verified:Map<string,{item:Reservation;at:number;dual:boolean}> };
 
 // Compare scheduling inputs only. These fingerprints cannot supply a booking,
 // a customer, a placeholder proof or any evidence for a command.
@@ -61,7 +65,7 @@ type DayRead = { cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: 
 type ShadowCard = { detailVersion:string; lagged:boolean; summary:string; shape:string; at:number };
 type ReadProbe = {
   key:string; at:number; summary?:string; previous?:ShadowCard; fresh?:ShadowCard; technical?:boolean;
-  failed?:boolean;
+  failed?:boolean; shared?:boolean;
 };
 
 function sameSummary(row: any, card: FeedCard) {
@@ -75,7 +79,99 @@ function emptyCounts() {
   return {courts:0,changes:0,bookings:0,load:0,create:0,update:0,cancel:0,courtHits:0,detailHits:0,
     shadowNew:0,shadowChanged:0,shadowExpired:0,shadowForced:0,shadowMatch:0,shadowMismatch:0,
     shadowTechnicalMatch:0,shadowLagMatch:0,shadowLagMismatch:0,
-    shadowDays:0,shadowDifferentDays:0,shadowAborted:0};
+    shadowDays:0,shadowDifferentDays:0,shadowAborted:0,
+    currentHoldHits:0,currentExternalHits:0,sharedPages:0,sharedFallbacks:0,deltaHits:0};
+}
+
+// The standalone writer owns this sidecar. It is not the command journal:
+// only opaque booking keys, validated schedule fields and pending dates leave
+// the adapter. The reader cannot authorize or acknowledge a command.
+type CardStamp = { summary:string; shape:string; version:string; at:number; booking:ObservedBooking };
+type InboxState = {
+  pending:string[];
+  feed?:{at:number;page:ChangePage};
+  days:Record<string,CardStamp[]>;
+};
+
+class LundaInbox {
+  private state:InboxState={pending:[],days:{}};
+  private staged?:{source:ChangePage;feed:NonNullable<InboxState['feed']>};
+  private readonly max=4*1024*1024;
+  constructor(private readonly file:string,private readonly secret:string,private readonly reader=false) {
+    if (reader) return;
+    const dir=dirname(file), stat=lstatSync(dir);
+    ensure(isAbsolute(file) && realpathSync(dir)===dir && stat.isDirectory() &&
+      stat.uid===process.getuid?.() && !(stat.mode&0o077));
+    this.state=this.read() ?? this.state;
+  }
+
+  private sign(body:string) {return createHmac('sha256',this.secret).update(body).digest('hex');}
+  private read():InboxState|undefined {
+    let fd:number;
+    try { fd=openSync(this.file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK); }
+    catch(error) { if ((error as NodeJS.ErrnoException).code==='ENOENT') return; throw error; }
+    try {
+      const st=fstatSync(fd);
+      ensure(st.isFile() && st.nlink===1 && st.uid===process.getuid?.() &&
+        (st.mode&0o777)===0o600 && st.size<=this.max);
+      const data=readFileSync(fd,'utf8'), body=data.slice(64);
+      ensure(data.slice(0,64)===this.sign(body));
+      return JSON.parse(body);
+    } finally { closeSync(fd); }
+  }
+
+  private store() {
+    ensure(!this.reader);
+    const body=JSON.stringify(this.state);
+    ensure(Buffer.byteLength(body)+64<=this.max);
+    const tmp=this.file+'.'+randomUUID();
+    writeFileSync(tmp,this.sign(body)+body,{flag:'wx',mode:0o600,flush:true});
+    renameSync(tmp,this.file);
+    const fd=openSync(dirname(this.file),'r');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  }
+
+  // The host exports its legacy cursor only AFTER this durable enqueue.
+  // On interrupted export the older cursor may replay a page. Dates deduplicate.
+  restore() { return [...this.state.pending]; }
+  stage(source:ChangePage,bookings:ObservedBooking[],at:number) {
+    this.staged={source,feed:{at,page:{...source,bookings}}};
+  }
+  accept(source:ChangePage,pending:string[]) {
+    ensure(this.staged?.source===source);
+    const {feed}=this.staged;
+    this.staged=undefined;
+    this.state.feed=feed;
+    this.state.pending=[...pending];
+    const dirty=new Set(feed.page.bookings.map(b=>b.key));
+    for (const [date,cards] of Object.entries(this.state.days)) {
+      if (cards.some(c=>dirty.has(c.booking.key))) delete this.state.days[date];
+    }
+    this.store();
+  }
+  finish(pending:string[]) {
+    this.state.pending=[...pending];
+    this.store();
+  }
+  remember(date:string,cards:CardStamp[]) {
+    // All versions are from one completed snapshot. Omission is not a cancellation.
+    delete this.state.days[date];
+    if (cards.length) this.state.days[date]=cards;
+    for (const day of Object.keys(this.state.days).slice(0,-14)) delete this.state.days[day];
+  }
+  invalidate() {
+    this.state.days={};
+    delete this.state.feed;
+    this.store();
+  }
+  evidence() {
+    try {
+      const state=this.read(), now=Date.now();
+      if (state?.feed && !state.feed.page.more && !state.pending.length &&
+          now>=state.feed.at && now-state.feed.at<8000) return state;
+    } catch { /* Missing, replaced or malformed evidence always costs a direct read. */ }
+    return undefined;
+  }
 }
 
 export class ChangeReadError extends Error {
@@ -238,16 +334,33 @@ export class LundaClub {
   private authorizeSend?:()=>void;
 
   // Separate worker. Neither configuredClubs nor the read-only review creates it.
-  static zavidovoMirror(key:string, uids:readonly string[], govern:Governor, transport:typeof fetch) {
+  static zavidovoMirror(key:string, uids:readonly string[], govern:Governor, transport:typeof fetch,
+    deltaFile?:string) {
     ensure(typeof key==='string' && /^[!-~]{1,2048}$/.test(key) && Array.isArray(uids) &&
       uids.length===6 && uids.every(identifier) && new Set(uids).size===6 &&
       typeof govern==='function' && typeof transport==='function');
     const club=new LundaClub('mirror',key,new Map(uids.map((uid,i)=>['court-'+(i+1),uid])),
       'Zavidovo',govern,transport);
     club.pinnedMirror=true;
+    const inbox=deltaFile ? new LundaInbox(deltaFile,club.inboxKey()) : undefined;
+    club.writer=inbox;
     const target=(s:NonNullable<Link['slot']>)=>club.target(s);
     return Object.freeze({
       binding:club.observationBinding,
+      inbox:inbox && Object.freeze({
+        restore:()=>inbox.restore(),
+        accept:(page:ChangePage,pending:string[])=>inbox.accept(page,pending),
+        finish:(pending:string[])=>inbox.finish(pending),
+        invalidate:()=>inbox.invalidate(),
+        takeProbe:()=>{
+          // Spend at most one extra GET per two already eliminated. An idle
+          // station with no savings must never double its poll traffic.
+          if (club.saved<2) return false;
+          club.saved-=2;
+          return true;
+        }
+      }),
+      probe:(cursor:string,trace:LundaDayTrace)=>club.readChanges(cursor,trace,true),
       pauseUntil:()=>club.readPauseUntil,
       flushCounts:()=>club.flushCounts(),
       read:(date:string)=>club.observedDay(date),
@@ -345,6 +458,10 @@ export class LundaClub {
   private countStart = Date.now();
   private counts = emptyCounts();
   private readonly shadow = new Map<string,ShadowCard>();
+  private writer?:LundaInbox;
+  private saved=0;
+  private shared?:LundaInbox;
+  private directAt?:number;
   private readonly details = new Map<string, { revision: string; item: Reservation; until: number }>();
   private readonly reads = new Map<string, Promise<Reservation[]>>();
 
@@ -354,9 +471,16 @@ export class LundaClub {
     readonly courts: Map<string, string>,
     private readonly station: string,
     private readonly govern?: Governor,
-    private readonly transport: typeof fetch = fetch
+    private readonly transport: typeof fetch = fetch,
+    reviewFile?:string
   ) {
     this.binding = createHmac('sha256', key).update(JSON.stringify([station, base, [...courts].sort()])).digest('hex');
+    if (reviewFile && this.standalone && mode==='observe')
+      this.shared=new LundaInbox(reviewFile,this.inboxKey(),true);
+  }
+
+  private inboxKey() {
+    return createHmac('sha256',this.key).update('Zavidovo/inbox/v1/'+this.binding).digest('hex');
   }
 
   private get standalone() {
@@ -385,7 +509,7 @@ export class LundaClub {
     }
   }
 
-  private async request(path: string, parameters?: object): Promise<any> {
+  private async request(path: string, parameters?: object, deadline?:number): Promise<any> {
     if (parameters && this.mode !== 'mirror') blocked();
     const now = Date.now();
     const start = Math.max(now, this.next);
@@ -415,6 +539,7 @@ export class LundaClub {
     }
     if (parameters) {
       this.handoff=undefined;
+      this.boundary=undefined;
       this.shadow.clear();
     }
     const move=this.pinnedMirror && path==='bookings/update';
@@ -426,7 +551,7 @@ export class LundaClub {
         method: parameters ? 'POST' : 'GET',
         headers: { 'X-Api-Key': this.key, 'X-Correlation-ID': randomUUID(), 'Content-Type': 'application/json' },
         body: parameters ? JSON.stringify({ parameters }) : undefined,
-        signal: AbortSignal.timeout(3500), redirect: 'error'
+        signal: AbortSignal.timeout(deadline===undefined ? 3500 : Math.max(1,Math.min(3500,deadline-Date.now()))), redirect: 'error'
       });
       if (this.pinnedMirror && path==='bookings/cancel')
         console.info('MIRROR_REMOVE '+JSON.stringify({event:'response',status:response.status}));
@@ -629,7 +754,29 @@ export class LundaClub {
             this.counts.detailHits++;
           } else {
             const probe=pass?.probes && this.predictRead(row,pass);
+            const at=Date.now();
+            const stamp=probe && pass?.control?.get(probe.key);
+            // Read-only control, never a writer or the one-court pilot. Both
+            // independent observations must agree, including the actual court.
+            if (stamp && probe?.previous && row.placeholder===true &&
+                probe.summary===stamp.summary && probe.previous.summary===stamp.summary &&
+                probe.previous.shape===stamp.shape && probe.previous.detailVersion===stamp.version &&
+                stamp.at>probe.previous.at && at>=stamp.at && at-stamp.at<8000 && at-probe.previous.at<110000 &&
+                stamp.booking.slots.length===1 && stamp.booking.slots[0].technical) {
+              probe.shared=true;
+              pass!.stamps.push(stamp);
+              this.counts.deltaHits++;
+              continue;
+            }
             detail=await this.observedDetail(row,trace,probe);
+            if (this.writer && pass && probe?.fresh) {
+              const {summary,shape,detailVersion:version}=probe.fresh;
+              pass.stamps.push({summary,shape,version,at,booking:this.observed(detail,this.binding)});
+            }
+            if (pass && this.pinnedMirror && detail.placeholderProof && !detail.cancelled) {
+              const dual=!!detail.listedAt && Date.parse(detail.listedAt)-Date.parse(detail.updatedAt!)>5;
+              pass.verified.set(detail.uid,{item:detail,at,dual});
+            }
           }
           if (trace) trace.phase='LIST';
           if (detail.cancelled) cancelled.push(detail);
@@ -734,7 +881,8 @@ export class LundaClub {
     try {
       if (pass.probes.some(p=>p.failed)) return this.abortComparison(pass);
       let compared=false,different=false;
-      for (const {key,at,summary,previous,fresh,technical} of pass.probes) {
+      for (const {key,at,summary,previous,fresh,technical,shared} of pass.probes) {
+        if (shared) continue;
         if (!summary) this.counts.shadowForced++;
         else if (!previous) this.counts.shadowNew++;
         else if (at<previous.at || at-previous.at>=900000) this.counts.shadowExpired++;
@@ -745,6 +893,8 @@ export class LundaClub {
             this.counts.shadowMatch++;
             if (technical) this.counts.shadowTechnicalMatch++;
             if (previous.lagged) this.counts.shadowLagMatch++;
+            // Only independent direct audits can renew a review sample.
+            if (this.shared) this.shadow.set(key,fresh);
             // A simulated hit cannot extend the lifetime of the earlier read.
             continue;
           }
@@ -804,8 +954,8 @@ export class LundaClub {
     return current;
   }
 
-  private observed(item:Reservation):ObservedBooking {
-    const key=createHmac('sha256',this.observationBinding).update(item.uid).digest('hex');
+  private observed(item:Reservation,binding=this.observationBinding):ObservedBooking {
+    const key=createHmac('sha256',binding).update(item.uid).digest('hex');
     ensure(item.slots.length<=100);
     if ((this.singleCourtPilot || this.pinnedMirror) && !item.cancelled) ensure(typeof item.placeholder === 'boolean');
     const slots=item.slots.flatMap(s=>{
@@ -832,13 +982,17 @@ export class LundaClub {
       ...(item.updatedAt !== undefined ? {updatedAt:item.updatedAt} : {})};
   }
 
-  async observedDay(date:string,trace?:LundaDayTrace,page?:ChangePage) {
-    return (await this.observedFrame(date,trace,page)).bookings;
+  async observedDay(date:string,trace?:LundaDayTrace,page?:ChangePage,controlCursor?:string) {
+    return (await this.observedFrame(date,trace,page,controlCursor)).bookings;
   }
 
-  private async observedFrame(date:string,trace?:LundaDayTrace,page?:ChangePage) {
+  private async observedFrame(date:string,trace?:LundaDayTrace,page?:ChangePage,controlCursor?:string) {
     ensure(this.observationBinding);
-    const pass:DayRead={reused:[],cards:page && this.handoff?.page===page ? this.handoff.cards : undefined,
+    const evidence=controlCursor ? this.shared?.evidence() : undefined;
+    const pass:DayRead={reused:[],verified:new Map(),stamps:[],
+      control:evidence && evidence.feed?.page.next===controlCursor ?
+        new Map(evidence.days[date]?.map(s=>[s.booking.key,s])) : undefined,
+      cards:page && this.handoff?.page===page ? this.handoff.cards : undefined,
       probes:this.standalone ? [] : undefined};
     this.handoff=undefined;
     const cancelled:Reservation[]=[];
@@ -847,12 +1001,19 @@ export class LundaClub {
       const rows=await this.fetchDay(date,{fresh:true},cancelled,trace,pass);
       if (trace) trace.phase='MAPPING';
       const bookings=[...rows,...cancelled].map(item=>this.observed(item))
+        .concat(this.shared ? pass.stamps.map(s=>s.booking) : [])
         .filter(b=>b.cancelled || b.outsideCourt || b.slots.some(s=>s.date===date));
       this.compareDay(pass);
+      this.writer?.remember(date,pass.stamps);
       // Reused details are sufficient for comparison only. Revalidate before
       // changing either system, even for an apparently unrelated court.
       let checkedJournal=false;
+      const compared:Reservation[]=[];
       const beforeWrite=async (target:'VIVA'|'LUNDA'|'JOURNAL')=>{
+        for (const prior of compared) {
+          const valid=(r:Reservation|null)=>r && isDeepStrictEqual({...prior,listedAt:undefined},{...r,listedAt:undefined});
+          ensure(valid(await this.load('externalId='+prior.externalId)) && valid(await this.load('uid='+prior.uid)));
+        }
         if (target==='JOURNAL' && checkedJournal) return;
         if (target!=='LUNDA' && pass.cards) await this.verifyCourts(true);
         for (const prior of pass.reused) ensure(isDeepStrictEqual(prior,await this.load('uid='+prior.uid)));
@@ -860,7 +1021,24 @@ export class LundaClub {
         // That command must still obtain its own fresh evidence.
         if (target==='JOURNAL') checkedJournal=true;
       };
-      return {bookings,beforeWrite};
+      // Only a no-op comparison may use this frame. Never hand this evidence
+      // to prewrite, receipt, removal, move or crash recovery checks.
+      const currentHold=async(link:Link):Promise<boolean|undefined>=>{
+        if (!this.writer || !link.slot || !link.remote || !link.proof || !identifier(link.origin)) return;
+        const hit=pass.verified.get(link.remote);
+        if (!hit || Date.now()<hit.at || Date.now()-hit.at>=8000) return;
+        pass.verified.delete(link.remote);
+        const valid=(r:Reservation|null)=>!!r && r.uid===link.remote && r.externalId===link.origin &&
+          !r.cancelled && this.isTechnical(r,link.proof) && matches(r,this.target(link.slot!));
+        if (!valid(hit.item)) return false;
+        compared.push(hit.item);
+        this.counts.currentHoldHits++;
+        if (hit.dual) this.counts.currentExternalHits++;
+        else if (!valid(await this.load('externalId='+link.origin))) return false;
+        this.saved=Math.min(28,this.saved+(hit.dual ? 2 : 1));
+        return true;
+      };
+      return {bookings,beforeWrite,currentHold};
     } catch (error) {
       this.abortComparison(pass);
       this.catalogAt=undefined;
@@ -872,24 +1050,52 @@ export class LundaClub {
   // over a newer move or turn an absent /load response into a cancellation.
   async changes(cursor?:string,trace?:LundaDayTrace):Promise<ChangePage> {
     this.handoff=undefined;
-    try { return await this.readChanges(cursor,trace); }
+    try {
+      if (this.shared && cursor && this.directAt!==undefined && Date.now()>=this.directAt &&
+          Date.now()-this.directAt<300000 && !this.singleCourtPilot && Date.now()>=this.pauseUntil) {
+        const page=this.shared.evidence()?.feed?.page;
+        if (page && page.cursor===cursor && !page.more && page.bookings.length<10) {
+          for (const b of page.bookings) this.shadow.delete(b.key);
+          this.counts.sharedPages++;
+          return page;
+        }
+        this.counts.sharedFallbacks++;
+      }
+      const page=await this.readChanges(cursor,trace);
+      if (this.shared) this.directAt=page.more ? undefined : Date.now();
+      return page;
+    }
     catch (error) {
+      this.directAt=undefined;
       this.shadow.clear();
       this.catalogAt=undefined;
       throw error;
     }
   }
 
-  private async readChanges(cursor?:string,trace?:LundaDayTrace):Promise<ChangePage> {
+  private boundary?:string;
+  private readChanges(cursor?:string,trace?:LundaDayTrace):Promise<ChangePage>;
+  private readChanges(cursor:string,trace:LundaDayTrace,probe:true):Promise<ChangePage|undefined>;
+  private async readChanges(cursor?:string,trace?:LundaDayTrace,probe=false):Promise<ChangePage|undefined> {
     ensure(this.observationBinding);
     if (cursor!==undefined) cursorValue(cursor);
     if (trace) trace.phase='COURTS';
     await this.verifyCourts(true,true);
     if (trace) trace.phase='LIST';
-    const query=new URLSearchParams({limit:'10'});
+    const readAt=Date.now();
+    const limit=this.writer && this.expandPage ? 20 : 10;
+    const query=new URLSearchParams({limit:String(limit)});
     if (cursor) query.set('cursor',cursor);
-    const page=await this.request('bookings/changes?'+query);
-    ensure(Array.isArray(page?.items) && page.items.length<=10 && typeof page.hasNext==='boolean');
+    let page;
+    this.expandPage=false;
+    try { page=await this.request('bookings/changes?'+query,undefined,probe ? readAt+2500 : undefined); }
+    catch(error) {
+      if (limit!==20 || !(error instanceof LundaHttpError) || error.status!==400 || error.retryAfter) throw error;
+      this.smallPages=true;
+      query.set('limit','10');
+      page=await this.request('bookings/changes?'+query);
+    }
+    ensure(Array.isArray(page?.items) && page.items.length<=Number(query.get('limit')) && typeof page.hasNext==='boolean');
     try {
       const next=cursorValue(page.nextCursor);
       // Zavidovo repeats the boundary row on a terminal page. Validate its
@@ -900,6 +1106,15 @@ export class LundaClub {
         (next===cursorValue(cursor) && !page.hasNext && (!page.items.length || terminal)));
       ensure(!page.hasNext || page.items.length);
     } catch { throw new ChangeReadError('CURSOR'); }
+    // An EXTRA poll between two normal checks may suppress a byte-identical
+    // boundary. It cannot authorize sync, move the cursor or delay a full check.
+    const boundary=this.writer && !page.hasNext && page.nextCursor===cursor
+      ? this.fingerprint(JSON.stringify([cursor,page.items])) : undefined;
+    if (probe && boundary && boundary===this.boundary) {
+      this.counts.deltaHits+=page.items.length;
+      return;
+    }
+    this.boundary=undefined;
     const bookings:ObservedBooking[]=[];
     const rows = new Map<string, any>();
     for (const row of page.items) {
@@ -916,6 +1131,7 @@ export class LundaClub {
     }
     const deadline=Date.now()+22000;
     const cards=new Map<string,FeedCard>();
+    const review:ObservedBooking[]=[];
     for (const row of rows.values()) {
       if (trace) trace.phase='DETAIL';
       ensure(Date.now()<deadline);
@@ -927,6 +1143,7 @@ export class LundaClub {
         const item=await this.observedDetail(row);
         if (trace) trace.phase='MAPPING';
         bookings.push(this.observed(item));
+        if (this.writer) review.push(this.observed(item,this.binding));
         if (this.standalone && !item.cancelled && item.placeholder===false && !item.externalId &&
             !item.listedAt && typeof row.begin==='string' && typeof row.end==='string' &&
             Number.isFinite(row.totalPrice) && Number.isFinite(row.payedSum)) {
@@ -939,9 +1156,15 @@ export class LundaClub {
       }
     }
     const result={cursor,next:page.nextCursor,more:page.hasNext,bookings};
+    this.expandPage=!this.smallPages && page.hasNext && page.items.length>=10;
+    this.writer?.stage(result,review,readAt);
+    this.boundary=boundary;
     if (this.standalone && !page.hasNext) this.handoff={page:result,cards};
     return result;
   }
+
+  private expandPage=false;
+  private smallPages=false;
 
   private target(item: Pick<ScheduleOccurrence,'date'|'courtId'|'startMinute'|'durationMinutes'>): Slot {
     const courtUid = this.courts.get(item.courtId);
@@ -1173,7 +1396,8 @@ export function configuredClubs(env = process.env, govern?: Governor) {
       const courts = new Map<string,string>(Object.entries(value.courts));
       ensure(courts.size && new Set(courts.values()).size === courts.size && !Array.isArray(value.courts));
       for (const [id, uid] of courts) ensure(identifier(id) && identifier(uid));
-      clubs.set(station, new LundaClub(value.mode, key, courts, station, govern));
+      clubs.set(station, new LundaClub(value.mode, key, courts, station, govern,fetch,
+        env.ZAVIDOVO_REVIEW_DELTA==='1' ? '/var/lib/phab-zavidovo-mirror/lunda-inbox.json' : undefined));
     }
     return clubs;
   } catch { throw new Error('SCHEDULING_LUNDA_CONFIG_INVALID'); }

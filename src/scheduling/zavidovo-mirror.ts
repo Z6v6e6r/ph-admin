@@ -9,7 +9,7 @@ import { cursorValue, operationalDay, type ChangePage, type ObservedBooking } fr
 import { breakMarker, eligible, matchesBreak, MirrorSlot, prepareBreak, BreakChange } from './viva-break-command';
 import { Interval, overlaps } from './viva-grid';
 
-type Settings={mode:'ZAVIDOVO_MIRROR';file:string; apiKey:string; courts:readonly string[]};
+type Settings={mode:'ZAVIDOVO_MIRROR';file:string; apiKey:string; courts:readonly string[];deltaFile?:string};
 type Dependencies={
   rollingDateMoves?:boolean;
   viva:Pick<ZavidovoSchedule,'simulationDay'>;
@@ -111,7 +111,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
   check(settings.mode==='ZAVIDOVO_MIRROR');
   check(typeof deps.authorize==='function' && deps.store instanceof MongoSchedulingStore);
   const {admin,store,viva}=deps;
-  const club=LundaClub.zavidovoMirror(settings.apiKey,settings.courts,store.governLunda.bind(store),deps.transport);
+  const club=LundaClub.zavidovoMirror(settings.apiKey,settings.courts,store.governLunda.bind(store),deps.transport,settings.deltaFile);
   const journal=openMirrorJournal(settings.file,club.binding);
   const governor=new VivaRequestGovernorService();
   let running=false,closed=false,transientRead=false,quotaWait=false;
@@ -162,7 +162,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     trace.partialViva=!snapshot.closures || !!snapshot.rentalFailures?.panoramic ||
       snapshot.unverifiedCourts.some(id=>mapped({courtId:id,startMinute:0,durationMinutes:1}));
     trace.phase='LUNDA_DAY';
-    const {bookings,beforeWrite}=await club.frame(date,page,trace.lunda);
+    const {bookings,beforeWrite,currentHold}=await club.frame(date,page,trace.lunda);
     trace.phase='CUP_DAY';
     const local=await store.listByDay('Zavidovo',date);
     trace.phase='VALIDATE';
@@ -201,7 +201,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     check(new Set(inputs.map(o=>o.source+o.key)).size===inputs.length);
     fresh(started);
     trace.phase='RECONCILE';
-    return {started,inputs,observations,snapshot,occupied,bookings,beforeWrite,lunda:bookings.flatMap(b=>b.slots)};
+    return {started,inputs,observations,snapshot,occupied,bookings,beforeWrite,currentHold,lunda:bookings.flatMap(b=>b.slots)};
   }
 
   // No day lock or write capability is needed for independent observations.
@@ -369,6 +369,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     const current=await inspectMove(link,false);
     if (typeof current!=='function') return current;
     if (!canMoveHold(previous,desired,Date.now())) return 'ACTIVE_GAP';
+    club.inbox?.invalidate();
     const lockStart=Date.now();
     const days=[previous,desired].sort((a,b)=>a.date.localeCompare(b.date));
     let position=seq;
@@ -510,7 +511,9 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
               (source==='VIVA' ? !('technical' in matches[0] && matches[0].technical) :
                 !('kind' in matches[0] && matches[0].kind==='closure'))) return 'REVIEW';
           if (unchanged) {
-            const current=source==='VIVA' ? await club.verify(old!,true) : await verify(old!,false);
+            const current=source==='VIVA'
+              ? (await frame.currentHold(old!)) ?? await club.verify(old!,true)
+              : await verify(old!,false);
             if (!current) return 'REVIEW';
             if (old && source==='LUNDA' && (old.version!==input.version || old.listed!==input.listed)) {
               await frame.beforeWrite('JOURNAL');
@@ -539,6 +542,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       }
       trace.phase='PREWRITE';
       await frame.beforeWrite(source==='VIVA'?'LUNDA':'VIVA');
+      club.inbox?.invalidate();
       const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
         revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
       const windowClosed=()=>moveHold && previous && desired ? !canMoveHold(previous,desired,Date.now()) :
@@ -623,6 +627,8 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return issue;
   }
   return Object.freeze({
+    inbox:club.inbox,
+    probe:club.probe,
     readPauseUntil:club.pauseUntil,
     transientRead:()=>transientRead,
     quotaWait:()=>quotaWait,
@@ -751,6 +757,9 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   const rolling=options.rolling14===true;
   if(rolling) check(days.length===14 && mirrorDays(now).every((day,i)=>days[i]===day));
   const pollMs=Math.max(100,Math.floor(options.pollMs??5000));
+  // Avoid increasing 14-day sweeps by 60% when enabling the 5s change poll.
+  const sweepMs=worker.inbox && pollMs===5000 ? 8000 : pollMs;
+  let sweepDue=0;
   const allowed=new Set(days);
   const pending:string[]=[];
   const expedited=new Set<string>();
@@ -761,6 +770,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   const stop=()=>{if(stopped)return;stopped=true;if(timer)clearTimeout(timer);};
   const add=(dates:readonly string[])=>{for(const date of dates) if(allowed.has(date)&&
     date>=operationalDay(Date.now())&&!pending.includes(date)) pending.push(date);};
+  if (worker.inbox) add(worker.inbox.restore());
   // Midnight can occur inside an awaited feed page or a pending-day sync.
   // Never splice an expired day out of a rolling window without replacing it.
   const refreshWindow=(at:number)=>{
@@ -815,7 +825,19 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         let page;
         const readStarted=Date.now();
         const part:LundaDayTrace={phase:'COURTS'};
-        try { page=await worker.changes(cursor,part); }
+        try {
+          if (cursor && !pending.length && !feedFailures && !failures && !recovery &&
+              started<sweepDue && worker.inbox) {
+            page=await worker.probe(cursor,part);
+            if (stopped) return;
+            if (!page) {
+              timer=setTimeout(run,Math.max(0,sweepDue-Date.now()));
+              sweepDue=0;
+              return;
+            }
+          } else page=await worker.changes(cursor,part);
+          sweepDue=0;
+        }
         catch(error) {
           if(stopped)return;
           feedFailures++;
@@ -846,6 +868,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         const signature=JSON.stringify([page.next,page.more,page.bookings.map(b=>[
           b.key,b.updatedAt??null,b.listedAt??null,b.cancelled,b.outsideCourt??false,b.slots])]);
         if(signature!==pageSignature){pageSignature=signature;add(worker.changeDates(page.bookings));}
+        worker.inbox?.accept(page,pending);
         if(page.next!==cursor){cursor=page.next;options.onCursor?.(cursor);}
         if(!page.more) {lastPage=page;break;}
       }
@@ -861,7 +884,10 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         if(state==='UNAVAILABLE') return retryDay(date);
         expedited.delete(date);
         failures=0;
-        if(state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP') pending.shift();
+        if(state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP') {
+          pending.shift();
+          worker.inbox?.finish(pending);
+        }
       }
       if(stopped)return;
       if(!pending.length) {
@@ -880,9 +906,17 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         if(state==='UNAVAILABLE') return retryDay(date);
         expedited.delete(date);
         failures=0;
-        if(state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP') index=(index+1)%days.length;
+        if(state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP') {
+          worker.inbox?.finish(pending);
+          index=(index+1)%days.length;
+        }
       }
-      timer=setTimeout(run,Math.max(0,pollMs-(Date.now()-started)));
+      const end=Date.now();
+      sweepDue=started+sweepMs;
+      const early=sweepMs>pollMs && end<=started+pollMs && cursor && worker.inbox?.takeProbe();
+      const next=early ? started+pollMs : sweepDue;
+      if (!early) sweepDue=0;
+      timer=setTimeout(run,Math.max(0,next-end));
     } catch(error) {
       stop();
       options.onFeedError?.(error,true);
