@@ -1337,16 +1337,69 @@ async function transientFeedTest() {
     assert.deepEqual(flags,[true,true,false]);assert(!tick);
     assert.deepEqual(delays.slice(-2),[30000,60000],'ordinary read failures keep their backoff');
     await stop();writes.length=0;
-    // Admission failed locally. Re-enter the feed with the same cursor. A
-    // second denial must still back off, and a shared pause always wins.
-    calls.length=0;delays.length=0;
-    worker.changes=async(cursor:string)=>{calls.push(cursor);throw busy;};
+    // Only the first two consecutive local denials get short retries.
+    for(const [first,second,expected] of [
+      [busy,busy,[500,1000]], [busy,timeout,[500,32000]], [timeout,busy,[16000,32000]],
+      [new LundaError(429),busy,[16000,32000]], [busy,new LundaError(503),[500,32000]],
+      [new ChangeReadError('CURSOR'),busy,[16000,32000]]
+    ] as const) {
+      calls.length=delays.length=0;
+      worker.changes=async(cursor:string)=>{calls.push(cursor);throw calls.length===1?first:second;};
+      stop=runZavidovoMirrorFeed(worker,[date],()=>assert.fail(),{...options,pollMs:8000});
+      await drive();
+      assert.deepEqual(delays,expected);
+      assert.deepEqual(calls,['before','before']);
+      assert.deepEqual(writes,[]);
+      await stop();tick=undefined;
+    }
+    delays.length=stops.length=0;
+    worker.changes=async()=>{throw busy;};
+    stop=runZavidovoMirrorFeed(worker,[date],()=>assert.fail(),{...options,pollMs:8000});
+    for(let i=1;i<12;i++)await drive();
+    assert.deepEqual(delays,[500,1000,...Array(9).fill(60000)]);
+    assert.deepEqual(stops,[...Array(11).fill(false),true]);
+    assert(!tick && writes.length===0);
+    await stop();
+
+    // A pause appearing after the second denial wins even on early wake-up.
+    calls.length=delays.length=0;
+    worker.changes=async(cursor:string)=>{
+      calls.push(cursor);
+      if(calls.length===2)pause=clock+90000;
+      throw busy;
+    };
     stop=runZavidovoMirrorFeed(worker,[date],()=>assert.fail(),options);
     await drive();
-    assert.deepEqual(delays,[500,20000]);
+    assert.deepEqual(delays,[500,90000]);
+    pause+=30000;
+    await drive();
+    assert.deepEqual(delays,[500,90000,30000]);
     assert.deepEqual(calls,['before','before']);
-    assert.deepEqual(writes,[]);
+    await stop();tick=undefined;pause=0;
+
+    // An accepted page resets both counters. On retries keep its checkpoint
+    // and priority day until the subsequent page is complete.
+    const queued=[timeout,undefined,busy,busy,undefined];
+    const order:string[]=[];
+    calls.length=delays.length=0;
+    worker.changes=async(cursor:string)=>{
+      calls.push(cursor);
+      const err=queued.shift();
+      if(err)throw err;
+      return queued.length?{next:'p2',more:true,bookings:[{}]}:{next:'end',more:false,bookings:[]};
+    };
+    worker.changeDates=(b:unknown[])=>b.length?['2030-12-25']:[];
+    worker.syncNext=async(d:string)=>{order.push(d);return 'CURRENT';};
+    stop=runZavidovoMirrorFeed(worker,[date,'2030-12-25'],()=>{},
+      {...options,pollMs:8000,onCursor:v=>order.push(v)});
+    await drive();await drive();
+    assert.deepEqual(delays,[16000,500,1000]);
+    assert.deepEqual(order,['p2']);
+    await drive();
+    assert.deepEqual(calls,['before','before','p2','p2','p2']);
+    assert.deepEqual(order,['p2','end','2030-12-25',date]);
     await stop();tick=undefined;
+
     const visited:string[]=[];
     let loop=0;
     worker.quotaWait=()=>true;
