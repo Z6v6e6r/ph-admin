@@ -19,6 +19,7 @@ const files = [
   'admin-panel-message.wav',
   'phab-admin-panel.js',
   'phab-pilot-finance.js',
+  ...['phab-pilot-desk.js', 'phab-pilot-reports.js'].filter(file => existsSync(join(sourceDir, file))),
   ...(existsSync(join(sourceDir, 'phab-pilot-catalog.js')) ? ['phab-pilot-catalog.js'] : []),
   'phab-customers.js',
   'phab-scheduling-admin.js',

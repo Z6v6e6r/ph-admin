@@ -16,6 +16,7 @@ import { bindCatalog } from '../src/pilot-admin/catalog-adapter';
 import type { FinanceOwner } from '../src/pilot-admin/finance-adapter';
 import type { FinanceRefund } from '../src/pilot-finance/finance-queue';
 import { UiController } from '../src/ui/ui.controller';
+import type { WorkplaceServices } from '../src/pilot-admin/workplace';
 
 const id = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const tenantId = id(2), stationId = id(3), orderId = id(8), differenceId = id(9), refundId = id(10);
@@ -33,7 +34,7 @@ const profile = {
 };
 const approve = { action: 'approve', differenceId, orderId, refundId, expectedVersion: 1 };
 
-function fixture(role = Role.STATION_ADMIN) {
+function fixture(role = Role.STATION_ADMIN, services?: WorkplaceServices) {
   const global = role === Role.SUPER_ADMIN;
   const stationIds = global ? [] : [cupStationKey];
   const permissions = global ? ['*'] : role === Role.MANAGER ? ['schedule:write'] : financeKeys;
@@ -136,7 +137,7 @@ function fixture(role = Role.STATION_ADMIN) {
     } })
   };
   const route: PilotBinding = { ...station, stationName: 'Тестовая станция', enabled: true, origin, open: async () => session };
-  const service = new PilotAdminService(auth, persistence, { current: () => state.disabled ? undefined : route });
+  const service = new PilotAdminService(auth, persistence, { current: () => state.disabled ? undefined : route },services);
   const headers: Record<string, string> = {
     Origin: origin, 'X-Game-Sales-Version': '1', 'Idempotency-Key': testIdempotencyKey
   };
@@ -157,7 +158,7 @@ test('global admin sees a redacted prepared revision, with no inherited finance 
   const manifest = await preview();
   assert.ok(manifest?.seller && manifest.catalog && !manifest.finance);
   const view = await run('seller');
-  assert.ok('review' in view);
+  assert.ok('review' in view && 'expectedRevision' in view);
   assert.doesNotMatch(JSON.stringify(view), /RouteId|sellerId|tenantId|fiscal|merchant|credentials/);
   const command = { review: view.review, expectedRevision: view.expectedRevision };
   await assert.rejects(run('seller', { ...command, profile }), /INVALID/);
@@ -176,7 +177,7 @@ test('revocation while verifying the merchant prevents even the local journal ap
   const { preview, run, state, session, records, writes } = fixture(Role.SUPER_ADMIN);
   await preview();
   const view = await run('seller');
-  assert.ok('review' in view);
+  assert.ok('review' in view && 'expectedRevision' in view);
   session.seller!.routes.isApproved = async () => { state.active = false; return true; };
   await assert.rejects(run('seller', { review: view.review, expectedRevision: view.expectedRevision }));
   assert.equal(records.length, 0);
@@ -342,4 +343,220 @@ test('legacy UI loads no pilot code by default, enabled UI only includes its mod
   assert.doesNotMatch(allowed, /pilot-catalog|acquiringRouteId/);
   state.revoked = true;
   assert.doesNotMatch(await render(service), /gameSalesPilot|pilot-finance/);
+});
+
+const workDay = '2030-01-15', serviceDay = '2030-01-16', sellerId = id(5);
+type Local = NonNullable<PilotSession['workplace']>;
+type DeskSource = NonNullable<Local['desk']>;
+type ReportsSource = NonNullable<Local['reports']>;
+type ShiftSubject = Parameters<DeskSource['load']>[0];
+type SellerSubject = Parameters<ReportsSource['read']>[0];
+type ShiftScope = Omit<ShiftSubject, 'actorId'> & { user: RequestUser };
+type SellerScope = ShiftScope & { sellerId: string };
+const subject = (s: ShiftScope) => ({ day:s.day, stationId:s.stationId, tenantId:s.tenantId, actorId:s.user.id });
+
+// The composition root supplies these substitutes only in the isolated C08
+// build. The station can supply source rows, never its own response projector.
+const modules: WorkplaceServices = {
+  PilotDeskService: class {
+    constructor(private port: DeskSource) {}
+    async list(s: ShiftScope) {
+      const loaded = await this.port.load(subject(s));
+      return { stationId: loaded.stationId, day: loaded.day, orders: loaded.orders.map(({orderId,version})=>({orderId,version})) };
+    }
+    async order(s: ShiftScope, key: string) {
+      const view = await this.list(s);
+      return { stationId:view.stationId, day:view.day, orderId:key, version:2, asOf };
+    }
+    async handoff(s: ShiftScope) {
+      return { stationId, day: s.day, orderId, differenceId, destination: 'finance' };
+    }
+    async submit(s: ShiftScope, _: unknown, key: string) {
+      await this.port.load(subject(s));
+      await this.port.lookup!(subject(s),key);
+      await this.port.record!({...subject(s), orderId, idempotencyKey:key, body:{reason:'initial'}});
+      return { replayed:false, reviewCredit:false };
+    }
+  },
+  PilotReportsService: class {
+    constructor(private port: ReportsSource) {}
+    target(s: SellerScope): SellerSubject { return { ...subject(s),sellerId:s.sellerId }; }
+    async read(s: SellerScope) {
+      const target = this.target(s);
+      const data = await this.port.read(target) as { sellerId:string };
+      return { stationId, day:s.day, sellerId:data.sellerId, canExport:true, review:'a'.repeat(64), canOpen:true };
+    }
+    async order(s: SellerScope) { return { stationId, day:s.day, sellerId, orderId, serviceDay }; }
+    async exportRegister(s: SellerScope, review: string, correlationId: string) {
+      const target = this.target(s);
+      await this.port.read(target);
+      await this.port.auditExport!({ ...target, correlationId, batchId:'d'.repeat(64),digest:review,asOf,entries:1 });
+      return { register:{ stationId, sellerId, day:s.day, schema:'game-sales-day-v1' }, digest:'c'.repeat(64) };
+    }
+  }
+};
+
+function workplace() {
+  const f = fixture(Role.STATION_ADMIN,modules);
+  const extra = ['attendance.write', 'attendance.correct', 'reports.read', 'reports.export'].map(key => 'game_sales.' + key);
+  const permissions = [...financeKeys, ...extra];
+  f.staff.permissions = f.roles[0].permissions = permissions;
+  f.session.grants = permissions;
+  f.staff.permissionStationScopes = Object.fromEntries(permissions.map(k => [k, [cupStationKey]]));
+  const order = { orderId, version: 2, stationId, paymentStatus:'captured', bookingStatus:'confirmed',
+    refundStatus:'none',amountMinor:250000,currency:'RUB',saleScope:'NEW_SALE_PREBLOCKED',payerId:'private' };
+  const enabled = { desk: true, finance: true, reports: true };
+  const review = 'a'.repeat(64);
+  const owner: NonNullable<PilotSession['workplace']> = {
+    contractVersion: 1, sellerId,
+    current: s => s.tenantId === tenantId && s.stationId === stationId && s.actorId === f.staff.id &&
+      [workDay, serviceDay].includes(s.day) && enabled[s.feature],
+    desk: {
+      load: async s => ({...s,asOf, orders:[order],differences:[]}),
+      lookup:async()=>null, record:async dispatch=>{f.writes.push(dispatch);return {};}
+    },
+    reports: {
+      current:()=>true, read:async s=>({...s,privateField:'private'}),
+      auditExport:async event=>{f.writes.push(event);return true;}
+    }
+  };
+  f.session.workplace = owner;
+  return { ...f, owner, enabled, review, order };
+}
+
+test('C08 opens the right service date, same-version payment and a single independently authorized refund case', async () => {
+  const { preview, run, writes, enabled, order } = workplace();
+  const menu = await preview();
+  assert.ok(menu?.desk && menu.reports && menu.finance && !menu.attendance && !menu.canExport);
+  assert.equal(menu.sellerId, sellerId);
+  assert.doesNotMatch(JSON.stringify(menu), /tenantId|actorId|merchant|grantId|sellerProfileId/);
+  const link = await run('reports', { op: 'order', day: workDay, orderId });
+  assert.ok('serviceDay' in link && link.serviceDay === serviceDay);
+  for (let count = 0; count < 2; count++) {
+    const detail = await run('desk', { op: 'order', day: link.serviceDay, orderId });
+    assert.ok('payment' in detail);
+    assert.deepEqual(detail.payment, { paymentStatus: 'captured', amountMinor: 250000 });
+  }
+  const task = { day: serviceDay, orderId, differenceId };
+  const handoff = await run('desk', { ...task, op: 'handoff' });
+  assert.ok('destination' in handoff && handoff.destination === 'finance');
+  const view = await run('desk', { ...task, op: 'case', destination: 'finance' });
+  assert.ok('cases' in view && view.day === serviceDay && view.cases.length === 1);
+  assert.equal(view.cases[0].refunds[0].refundId, refundId);
+  await assert.rejects(run('desk', { ...task, op: 'case', destination: 'operations' }), /RECHECK/);
+  await assert.rejects(run('desk', { ...task, op: 'caseSubmit', command: { ...approve, orderId: id(34) } }), /FORBIDDEN/);
+  assert.equal(writes.length, 0);
+  const envelope = { ...task, op: 'caseSubmit', command: approve };
+  assert.deepEqual(await run('desk', envelope), { replayed: false });
+  assert.deepEqual(await run('desk', envelope), { replayed: true });
+  assert.equal(writes.length, 1);
+  enabled.finance = false;
+  await assert.rejects(run('desk', envelope), /FORBIDDEN/);
+  await assert.rejects(run('finance'), /FORBIDDEN/);
+  const hidden = await run('desk', {op:'order',day:serviceDay,orderId});
+  assert.ok('payment' in hidden && hidden.payment===null);
+  enabled.finance = true;
+  order.version=7;
+  await assert.rejects(run('desk', { op: 'order', day: serviceDay, orderId }), /FORBIDDEN/);
+});
+
+test('C08 switches for export, attendance and corrections are independent and require their own station permissions', async () => {
+  const { preview, run, owner, review, writes, staff } = workplace();
+  const mark = { op: 'submit', day: serviceDay, command: { orderId, expectedVersion: 2, action: 'present' } };
+  const file = { op: 'export', day: workDay, review };
+  await preview();
+  const report = await run('reports', { op: 'read', day: workDay });
+  assert.ok('canExport' in report && !report.canExport && report.review === null);
+  await assert.rejects(run('reports', file), /FORBIDDEN/);
+  await assert.rejects(run('desk', mark), /FORBIDDEN/);
+  owner.attendanceEnabled = true;
+  await assert.rejects(run('desk', mark), /FORBIDDEN/);
+  await preview();
+  await run('desk', mark);
+  await assert.rejects(run('desk', { ...mark, command: { ...mark.command, action: 'correct' } }), /FORBIDDEN/);
+  await assert.rejects(run('reports', file), /FORBIDDEN/);
+  owner.exportEnabled = true;
+  await preview();
+  await run('reports', file);
+  assert.equal(writes.length, 2);
+  staff.permissionStationScopes!['game_sales.reports.export'] = ['unrelated'];
+  assert.equal((await preview())?.canExport, false);
+  await assert.rejects(run('reports', file), /FORBIDDEN/);
+  assert.equal(writes.length, 2);
+});
+
+test('C08 refuses malformed dates, extra authority, foreign bindings, version drift and revoked readbacks', async () => {
+  const { preview, run, owner, session, enabled, writes, state } = workplace();
+  const read = { op: 'read', day: workDay };
+  await preview();
+  for (const patch of [{ day: '2030-02-30' }, { actorId: 'other' }, { sellerId }, { stationId }, { permission: '*' }]) {
+    await assert.rejects(run('reports', { ...read, ...patch }), /INVALID/);
+  }
+  await assert.rejects(run('reports', { ...read, day: '2030-02-03' }), /FORBIDDEN/);
+  const original = owner.reports!.read;
+  owner.reports!.read = async s => ({ ...s, sellerId: id(44) });
+  await assert.rejects(run('reports', read), /FORBIDDEN/);
+  owner.reports!.read = async s => { enabled.reports = false; return original(s); };
+  await assert.rejects(run('reports', read), /FORBIDDEN/);
+  enabled.reports = true;
+  session.workplace = { ...owner, contractVersion: 2 as 1 };
+  const old = await preview();
+  assert.ok(old?.finance && !old.reports && !old.desk && !old.sellerId);
+  await assert.rejects(run('desk', { op: 'list', day: serviceDay }), /FORBIDDEN/);
+  session.workplace = owner;
+  session.grants = ['game_sales.shift.read'];
+  const shift = await preview();
+  assert.ok(shift?.desk && !shift.finance && !shift.reports && !shift.sellerId);
+  const detail = await run('desk', { op: 'order', day: serviceDay, orderId });
+  assert.ok('payment' in detail && detail.payment === null);
+  await assert.rejects(run('desk', { op: 'handoff', day: serviceDay, orderId, differenceId }), /FORBIDDEN/);
+  state.revoked = true;
+  assert.equal(await preview(), undefined);
+  assert.equal(writes.length, 0);
+});
+
+test('C08 does not record attendance or audit an export after a mid-request revocation', async () => {
+  for (const disable of ['session', 'flag', 'grant']) {
+    const { owner, enabled, preview, run, state, writes } = workplace();
+    owner.attendanceEnabled = true;
+    owner.desk!.lookup = async () => {
+      if (disable === 'session') state.active = false;
+      if (disable === 'flag') delete owner.attendanceEnabled;
+      if (disable === 'grant') enabled.desk = false;
+      return null;
+    };
+    await preview();
+    await assert.rejects(run('desk', { op: 'submit', day: serviceDay,
+      command: { orderId, expectedVersion: 2, action: 'present' } }), /FORBIDDEN/);
+    assert.deepEqual(writes, []);
+  }
+  const { owner, preview, run, review, writes } = workplace();
+  owner.exportEnabled = true;
+  owner.reports!.read = async s => { delete owner.exportEnabled; return s; };
+  await preview();
+  await assert.rejects(run('reports', { op: 'export', day: workDay, review }), /FORBIDDEN/);
+  assert.deepEqual(writes, []);
+});
+
+test('C08 never labels refunds, uncertainty, or cancelled bookings paid and omits private source fields', async () => {
+  const { owner, preview, run, order } = workplace();
+  const read = () => run('desk', { op: 'order', day: serviceDay, orderId });
+  await preview();
+  const report = await run('reports', { op: 'read', day: workDay });
+  const list = await run('desk', { op: 'list', day: serviceDay });
+  assert.doesNotMatch(JSON.stringify([report, list, await read()]), /payerId|privateField|private|actorId|tenantId/);
+  for (const state of ['refunded', 'partial', 'pending', 'unknown']) {
+    order.refundStatus = state;
+    const value = await read();
+    assert.ok('payment' in value && value.payment && value.payment.paymentStatus !== 'captured');
+  }
+  order.refundStatus = 'none';
+  order.bookingStatus = 'cancelled';
+  const cancelled = await read();
+  assert.ok('payment' in cancelled && cancelled.payment?.paymentStatus === 'unknown');
+  order.bookingStatus = 'confirmed';
+  const load = owner.desk!.load;
+  owner.desk!.load = async s => ({ ...await load(s), differences: [{ orderId, reason: 'UNKNOWN_ATTEMPT' }] });
+  const ambiguous = await read();
+  assert.ok('payment' in ambiguous && ambiguous.payment?.paymentStatus === 'unknown');
 });

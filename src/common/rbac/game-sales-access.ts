@@ -4,8 +4,9 @@ import { LEGAL_ENTITIES_SCOPE } from '../../legal-entities/seller-profile';
 import type { RequestUser } from './request-user.interface';
 import { Role, STAFF_ROLES } from './role.enum';
 
-const financeKeys = ['shift.read', 'refund.read', 'refund.request', 'refund.decide',
-  'refund.record', 'refund.verify'].map(key => 'game_sales.' + key);
+const stationKeys = ['shift.read', 'refund.read', 'refund.request', 'refund.decide',
+  'refund.record', 'refund.verify', 'attendance.write', 'attendance.correct',
+  'reports.read', 'reports.export'].map(key => 'game_sales.' + key);
 
 export interface StationAuthority {
   cupStationKey: string;
@@ -40,7 +41,7 @@ export function gameSalesAccess(staff: RequestUser, roles: readonly AdminRoleDef
     scopes['schedule:write'] === null && staff.permissions.includes('*') &&
     assigned.some(role => role.id === Role.SUPER_ADMIN && role.isSystem === true &&
       role.permissions.includes('*') && role.stationIds.length === 0);
-  const permissions = financeKeys.filter(key => permits(key) && grants.includes(key));
+  const permissions = stationKeys.filter(key => permits(key) && grants.includes(key));
   const finance = permissions.includes('game_sales.shift.read') && permissions.includes('game_sales.refund.read');
   const user: RequestUser = {
     id: staff.id, roles: staff.roles, roleIds: staff.roleIds, stationIds: staff.stationIds,

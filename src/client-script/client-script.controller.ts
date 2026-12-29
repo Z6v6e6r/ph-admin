@@ -31,6 +31,16 @@ export class ClientScriptController {
     response.sendFile(filePath);
   }
 
+  @Get('pilot-desk.js')
+  streamPilotDesk(@Res() response: Response): void {
+    this.streamPilot('phab-pilot-desk.js', response);
+  }
+
+  @Get('pilot-reports.js')
+  streamPilotReports(@Res() response: Response): void {
+    this.streamPilot('phab-pilot-reports.js', response);
+  }
+
   @Get('pilot-finance.js')
   streamPilotFinance(@Res() response: Response): void {
     this.streamPilot('phab-pilot-finance.js', response);
