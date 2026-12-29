@@ -9,6 +9,7 @@ async function run() {
   const locks=new Map<string,Row>(),granted:number[]=[];
   const key='lunda-rate/Zavidovo';
   const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
+  const leases:number[]=[],expiry:number[]=[],admitted:number[]=[];
   let offline=false,network=0,delayAck=0,extend=0;
   // Simulate unique _id, CAS, and legacy updates which know only expiresAt.
   const collection={
@@ -34,7 +35,10 @@ async function run() {
       const next=patch.$set;
       locks.set(filter._id,next);
       if (!prior || +next.expiresAt!==+prior.expiresAt) {
-        granted.push(+next.expiresAt-200);
+        const sent=Date.now();
+        leases.push(+next.expiresAt-sent);
+        granted.push(sent);
+        expiry.push(+next.expiresAt);
         if (delayAck) { const lag=delayAck;delayAck=0;await sleep(lag); }
       }
       return prior ? {matchedCount:1} : {upsertedCount:1};
@@ -47,7 +51,10 @@ async function run() {
   const instance=()=>{
     const store=new MongoSchedulingStore();
     Object.defineProperty(store,'locks',{value:async()=>collection});
-    return store.governLunda.bind(store);
+    return async(station:string,pause?:number)=>{
+      await store.governLunda(station,pause);
+      if (station==='Zavidovo' && !pause) admitted.push(Date.now());
+    };
   };
   const one=instance(),two=instance();
   await Promise.all([one('Zavidovo'),two('Zavidovo'),one('Zavidovo'),two('Zavidovo')]);
@@ -61,8 +68,7 @@ async function run() {
   };
   await Promise.all([stream(one,1),stream(two,2)]);
   assert.deepEqual(order,[1,2,1,2,1,2,1,2,1,2]);
-  assert(granted.slice(1).every((t,i)=>t-granted[i]>=200));
-  assert(granted.every(t=>granted.filter(a=>a>=t && a<t+1000).length<=6));
+  assert(expiry.slice(1).every((t,i)=>t-expiry[i]>=200));
   assert.deepEqual(locks.get(key)?.lundaQueue,[]);
   // An abandoned ticket cannot strand the live worker.
   locks.set(key,{expiresAt:new Date(0),lundaQueue:[{id:'gone',until:new Date(Date.now()+60)}]});
@@ -77,18 +83,39 @@ async function run() {
   const count=granted.length;
   await one('Zavidovo');
   assert.equal(granted.length,count+2,'discard late grant');
+  assert(leases.at(-2)!<=200 && leases.at(-1)!>350,'only a new reservation may extend the window');
+  delayAck=248;
+  await one('Zavidovo');
+  assert.equal(granted.length,count+3,'accept measured lag with a longer reservation');
+  assert(+locks.get(key)!.expiresAt-Date.now()>=50);
+  // A normal peer must still wait for the extended reservation.
+  const gate=+locks.get(key)!.expiresAt;
+  await two('Zavidovo');
+  assert(granted.at(-1)!>=gate);
+  assert(leases.at(-1)!<=200);
+  delayAck=380;
+  const beforeStale=granted.length;
+  await one('Zavidovo');
+  assert.equal(granted.length,beforeStale+2,'stale even in slow mode');
+  assert(admitted.every(t=>admitted.filter(a=>a>=t && a<t+1000).length<=6));
   const held=two('Zavidovo');
   await sleep(20);
   assert.equal(locks.get(key)?.lundaQueue?.length,1);
   const pause=Date.now()+10000;
   await one('Zavidovo',pause);
   await assert.rejects(held,(e:any)=>e.lundaPauseUntil===pause);
-  assert.equal(granted.length,count+2);
+  assert.equal(granted.length,beforeStale+2);
+  await sleep(5050);
+  locks.clear();
+  await one('Zavidovo');
+  assert(leases.at(-1)!<=200,'recover normal pacing after storage recovers');
+  const afterRecovery=granted.length;
   // A legacy writer extends the gate after findOne, before updateOne.
   locks.set(key,{expiresAt:new Date(0)});
-  extend=pause;
-  await assert.rejects(one('Zavidovo'),(e:any)=>e.lundaPauseUntil===pause);
-  assert.equal(granted.length,count+2);
+  const extension=Date.now()+10000;
+  extend=extension;
+  await assert.rejects(one('Zavidovo'),(e:any)=>e.lundaPauseUntil===extension);
+  assert.equal(granted.length,afterRecovery);
   locks.clear();
   const other=Date.now();
   await two('Lyubertsy');

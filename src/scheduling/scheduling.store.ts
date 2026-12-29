@@ -501,11 +501,16 @@ export class MongoSchedulingStore implements SchedulingStore {
 
   // The two standalone processes share one FIFO. Keep expiresAt as the actual
   // gate so older workers and Retry-After can still push the next grant back.
+  private zavidovoSlowUntil = 0;
   private async zavidovoQuota(locks:Collection<Record<string,unknown>>, key:string) {
     const _id=key as never;
-    // Six reservations span >=1000 ms. Even if the first acknowledgement
-    // lags by 150 ms, a seventh cannot be admitted in a rolling second.
-    const interval=200, maxAck=150, started=Date.now(), deadline=started+1500;
+    // Pick the lease before CAS. An acknowledgement must leave >=50 ms
+    // before the next reservation. A seventh admission takes >=50+5*200 ms,
+    // including mixed workers using the fixed 200 ms lease.
+    const normal=200, extended=400, margin=50, started=Date.now(), deadline=started+1500;
+    const noteLatency=(before:number,after:number)=>{
+      if (after-before>normal-margin) this.zavidovoSlowUntil=after+5000;
+    };
     const id=randomUUID();
     let discarded=0,maxAckMs=0,depth=0,collisions=0;
     const busy=()=>{
@@ -516,13 +521,16 @@ export class MongoSchedulingStore implements SchedulingStore {
     const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
     type Ticket={id:string;until:Date};
     while (Date.now()<deadline) {
+      const readAt=Date.now();
       const row=await locks.findOne({_id});
       const now=Date.now();
+      noteLatency(readAt,now);
+      const interval=now<this.zavidovoSlowUntil ? extended : normal;
       if (now<started || now>=deadline) break;
       if (row && !(row.expiresAt instanceof Date)) throw this.storageError();
       const next=row ? (row.expiresAt as Date).getTime() : 0;
       if (!Number.isSafeInteger(next)) throw this.storageError();
-      if (next>=deadline && next-now>interval)
+      if (next>=deadline && next-now>extended)
         throw Object.assign(this.storageError(),{lundaPauseUntil:next});
 
       const list=row?.lundaQueue ?? [];
@@ -546,6 +554,7 @@ export class MongoSchedulingStore implements SchedulingStore {
             expiresAt:grant ? new Date(now+interval) : new Date(next),
             lundaRevision:randomUUID(),lundaQueue:grant ? queue.slice(1) : queue
           }},{upsert:!row});
+          noteLatency(now,Date.now());
           if (!result.matchedCount && !result.upsertedCount) {collisions++;continue;}
         } catch (e) {
           if (!row && e instanceof MongoServerError && e.code===11000) {collisions++;continue;}
@@ -554,14 +563,14 @@ export class MongoSchedulingStore implements SchedulingStore {
         if (grant) {
           const at=Date.now();
           maxAckMs=Math.max(maxAckMs,at-now);
-          if (at>=now && at<deadline && at-now<=maxAck) return;
+          if (at>=now && at<deadline && at-now<=interval-margin) return;
           discarded++;
           // A slow database acknowledgement cannot be spent next to a later
           // grant. Discard this turn before the caller can authorize a send.
           continue;
         }
       }
-      const wait=index===0 ? next-now : Math.min(interval,queue[0].until.getTime()-now,next>now ? next-now+10 : 20);
+      const wait=index===0 ? next-now : Math.min(normal,queue[0].until.getTime()-now,next>now ? next-now+10 : 20);
       await sleep(Math.max(1,Math.min(deadline-Date.now(),now+wait-Date.now())));
     }
     throw busy();
