@@ -54,6 +54,7 @@ export interface ScheduleOccurrence {
 export type ScheduleIssueType = 'payment' | 'roster';
 
 export interface ScheduleOccurrenceView extends ScheduleOccurrence {
+  deskConflict?: boolean;
   vivaOverlap?: boolean;
   issue: string | null;
   issueType: ScheduleIssueType | null;
@@ -84,6 +85,7 @@ export interface ScheduleDayView {
   workday: { startMinute: number; endMinute: number; slotMinutes: number };
   resources: ScheduleResource[];
   occurrences: ScheduleOccurrenceView[];
+  deskWindows?: import('./preblocked-desk').DeskWindow[];
   summary: ScheduleDaySummary;
   permissions: { read: boolean; write: boolean; cancel: boolean };
   serverTime: string;
