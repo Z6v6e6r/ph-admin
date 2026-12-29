@@ -149,7 +149,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return !afterWrite || !link.previous || !evidence.intervals.some(s=>overlaps(s,link.previous!));
   }
 
-  async function read(date:string,page?:ChangePage,initial=false) {
+  async function read(date:string,page?:ChangePage,initial=false,sweep=0,links:Link[]=[]) {
     const started=Date.now();
     trace.phase='VALIDATE';
     check(date>=operationalDay(started) && date<=operationalDay(started,13) &&
@@ -162,7 +162,15 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     trace.partialViva=!snapshot.closures || !!snapshot.rentalFailures?.panoramic ||
       snapshot.unverifiedCourts.some(id=>mapped({courtId:id,startMinute:0,durationMinutes:1}));
     trace.phase='LUNDA_DAY';
-    const {bookings,beforeWrite,currentHold}=await club.frame(date,page,trace.lunda);
+    // A changed/missing Viva source or a Lunda origin needs a direct frame
+    // before discovery, coverage pinning or any potential provider command.
+    if (sweep) {
+      const expected=links.filter(l=>l.slot?.date===date);
+      const active=observations.filter(o=>o.slot && mapped(o.slot) && o.slot.kind!=='closure');
+      if (trace.partialViva || active.length!==expected.length || expected.some(l=>
+          l.source!=='VIVA' || l.coverage || !active.some(o=>o.key===l.key && same(o.slot!,l.slot!)))) sweep=0;
+    }
+    const {bookings,beforeWrite,currentHold}=await club.frame(date,page,trace.lunda,sweep);
     trace.phase='CUP_DAY';
     const local=await store.listByDay('Zavidovo',date);
     trace.phase='VALIDATE';
@@ -421,7 +429,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     return blocked ?? settleMove(position,link,false);
   }
 
-  async function step(date:string,recoverOnly:boolean,checkedCancel?:{key:string;start:number},page?:ChangePage):Promise<State> {
+  async function step(date:string,recoverOnly:boolean,checkedCancel?:{key:string;start:number},page?:ChangePage,sweep=0):Promise<State> {
     let {seq,links,pending}=journal.snapshot();
     if (pending) {
       trace.phase='RECOVERY';
@@ -441,7 +449,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       return 'SYNCED';
     }
     if (recoverOnly) return 'CURRENT';
-    const frame=await read(date,page,!checkedCancel);
+    const frame=await read(date,page,!checkedCancel,sweep,links);
     const {inputs,snapshot,lunda,occupied,started,bookings}=frame;
     const targets={VIVA:lunda,LUNDA:[...snapshot.slots,...snapshot.closures!]};
     let issue:State='CURRENT';
@@ -670,7 +678,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       const link=journal.snapshot().pending?.link;
       return link && (link.slot ?? link.previous)!.date;
     },
-    async syncNext(date:string,recoverOnly=false,page?:ChangePage):Promise<State> {
+    async syncNext(date:string,recoverOnly=false,page?:ChangePage,sweep=0):Promise<State> {
       if (closed) return 'UNAVAILABLE';
       if (running) return 'BUSY';
       running=true;
@@ -680,7 +688,7 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       const started=Date.now();
       let state:State='UNKNOWN';
       try {
-        state=await step(date,recoverOnly,undefined,page);
+        state=await step(date,recoverOnly,undefined,page,sweep);
         return state;
       }
       catch (error) {
@@ -848,6 +856,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
       if(recovery) {
         if(!allowed.has(recovery)) {report(recovery,'UNKNOWN');stop();return;}
         const state=await worker.syncNext(recovery,true);
+        if (worker.inbox) add(worker.inbox.restore());
         report(recovery,state);
         if(stopped || (state!=='SYNCED' && state!=='CURRENT')) {stop();return;}
       }
@@ -909,6 +918,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         refreshWindow(at);
         if(!allowed.has(date)||date<operationalDay(at)){pending.shift();continue;}
         const state=await worker.syncNext(date,false,lastPage);
+        if (worker.inbox) add(worker.inbox.restore());
         lastPage=undefined;
         report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
@@ -931,7 +941,12 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           index%=days.length;
         }
         const date=days[index];
-        const state=await worker.syncNext(date,false,lastPage);
+        // Never prefetch beyond the approved rolling window. Priority work,
+        // retries and crash recovery continue to use individual direct reads.
+        const span=rolling && worker.inbox && !failures && !recovery && lastPage
+          ? (index+2<days.length ? 2 : 1) : 0;
+        const state=await worker.syncNext(date,false,lastPage,span);
+        if (worker.inbox) add(worker.inbox.restore());
         report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
         if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}
