@@ -1,4 +1,5 @@
 import * as assert from 'node:assert/strict';
+import { ServiceUnavailableException } from '@nestjs/common';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +13,7 @@ const realNow=Date.now, timer=global.setTimeout, warn=console.warn;
 const courts=Array.from({length:6},(_,n)=>'test-court-'+n);
 const directory=mkdtempSync(join(realpathSync(tmpdir()),'mirror-reads-'));
 let serial=0;
-type Fault={at:'viva'|'bookings'|'load'|'local'|'single'|'changes'; error?:unknown; status?:number;
+type Fault={at:'viva'|'bookings'|'load'|'local'|'single'|'changes'|'quotaBurst'; error?:unknown; status?:number;
   retryAfter?:string; repeat?:boolean; brokenLog?:boolean; partial?:boolean; early?:boolean};
 
 async function run(fault:Fault, expectedMs:number, phase:string, reason:string) {
@@ -23,15 +24,18 @@ async function run(fault:Fault, expectedMs:number, phase:string, reason:string) 
   const loads:string[]=[];
   const rows=['private-first','private-second'].map(uid=>({uid,status:'CANCELLED',updatedAt:cursor}));
   const settings={mode:'ZAVIDOVO_MIRROR' as const,file:join(directory,String(++serial)+'.sqlite'),apiKey:'fixture',courts};
-  let failures=0,sharedPauses=0;
+  let failures=0,sharedPauses=0,denied=0;
   const fail=(at:string)=>at===fault.at && (failures===0 || fault.repeat) && ++failures;
   const store=Object.assign(new MongoSchedulingStore(),{
     async governLunda(_station:string,until?:number){
       if (until) {
         sharedPauses++;
         assert.equal(until,now+1000*Number(fault.retryAfter));
-      }
-      else now+=200;
+      } else if (fault.at==='quotaBurst' && loads.length===1 && denied<3) {
+        // Deny the second card, then both attempts to re-enter via the feed.
+        now+=[1732,1513,1500][denied++];
+        throw Object.assign(new ServiceUnavailableException(),{lundaQueueBusy:true});
+      } else now+=200;
     },
     async listByDay(){if (fail('local')) throw fault.error;return [];},
     async withDayLocks():Promise<never>{throw Error('no locks expected');}
@@ -58,7 +62,7 @@ async function run(fault:Fault, expectedMs:number, phase:string, reason:string) 
     }
     const result=op==='courts'?courts.map((uid,i)=>({uid,active:true,number:i+1,name:i===5?'Сингл корт №1':'Корт №'+(i+1)})):
       op==='changes'?{items:[],hasNext:false,nextCursor:cursor}:
-      op==='bookings'?{items:fault.at==='load'?rows:[],hasNext:false}:rows.find(r=>r.uid===id);
+      op==='bookings'?{items:fault.at==='load' || fault.at==='quotaBurst'?rows:[],hasNext:false}:rows.find(r=>r.uid===id);
     return Response.json({result});
   };
   prepareZavidovoMirror(settings);
@@ -85,6 +89,18 @@ async function run(fault:Fault, expectedMs:number, phase:string, reason:string) 
       assert.deepEqual(timers,[expectedMs,5000]);
       assert.deepEqual(calls,firstPass,'an early wake-up cannot consume a retry or access the feed');
     }
+    if (fault.at==='quotaBurst') {
+      const before=calls.slice();
+      for (const ms of [500,1000]) {
+        await drive();
+        assert.equal(timers.at(-1),ms);
+        assert.deepEqual(calls,before,'denied admission must never send a request');
+        assert.deepEqual(states,['UNAVAILABLE']);
+      }
+      const feed=log.filter(l=>l.startsWith('MIRROR_READ ')).map(l=>JSON.parse(l.slice(l.indexOf('{'))));
+      assert.deepEqual(feed.map(e=>[e.part,e.reason,e.attempt,e.retryMs,e.willStop]),[
+        ['COURTS','QUOTA_WAIT',1,500,false],['COURTS','QUOTA_WAIT',2,1000,false]]);
+    }
     await drive();
     if (fault.repeat) {
       assert.deepEqual(timers,[expectedMs,60000]);
@@ -94,6 +110,11 @@ async function run(fault:Fault, expectedMs:number, phase:string, reason:string) 
     } else {
       assert.deepEqual(states,fault.at==='changes'?['CURRENT']:['UNAVAILABLE','CURRENT']);
       assert.deepEqual(cursors,[cursor,cursor]);
+    }
+    if (fault.at==='quotaBurst') {
+      assert.equal(denied,3);
+      assert.deepEqual(loads,[rows[0].uid,...rows.map(r=>r.uid)],'reread the entire day after admission');
+      assert.equal(calls.filter(s=>s==='GET bookings').length,2);
     }
     if (fault.at==='load') {
       assert.deepEqual(loads,[...rows,...rows].map(r=>r.uid),'failed partial day must reread every card');
@@ -127,6 +148,7 @@ const socket=Object.assign(new TypeError('private-network'),{cause:{code:'UND_ER
   await run({at:'viva',error:server(503),repeat:true},1000,'VIVA_DAY','SERVER');
   await run({at:'viva',error:Object.assign(Error('VIVA_SCHEDULE_NETWORK'),{status:503})},1000,'VIVA_DAY','NETWORK');
   await run({at:'viva',error:new VivaClosureReadError('TIMEOUT')},1000,'VIVA_CLOSURES','TIMEOUT');
+  await run({at:'quotaBurst'},500,'LUNDA_DETAIL','QUOTA_WAIT');
   await run({at:'single'},1000,'VIVA_SINGLE','TIMEOUT');
   await run({at:'viva',error:new VivaClosureReadError('private' as never)},30000,'VIVA_CLOSURES','FAILED');
   await run({at:'viva',error:new VivaClosureReadError('SERVER')},30000,'VIVA_CLOSURES','SERVER');

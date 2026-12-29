@@ -754,7 +754,8 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   const allowed=new Set(days);
   const pending:string[]=[];
   const expedited=new Set<string>();
-  let stopped=false,cursor=options.cursor,index=0,failures=0,feedFailures=0,transientOnly=true,pageSignature='';
+  let stopped=false,cursor=options.cursor,index=0,failures=0,pageSignature='';
+  let feedFailures=0,transientOnly=true,quotaOnly=true;
   let timer:ReturnType<typeof setTimeout>|undefined;
   let running:Promise<void>|undefined;
   const stop=()=>{if(stopped)return;stopped=true;if(timer)clearTimeout(timer);};
@@ -823,9 +824,14 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           const {reason,retryable}=classifyLundaFeedError(error);
           transientOnly=transientOnly && retryable;
           const willStop=feedFailures>=(transientOnly?12:3);
-          const fast=feedFailures===1 && reason==='QUOTA_WAIT';
-          const retryMs=willStop?0:delay(fast?500:Math.min(60000,pollMs*2**feedFailures));
-          warnRead('MIRROR_READ',{phase:'LUNDA_CHANGES',part:part.phase,reason,attempt:feedFailures,
+          // Two local denials can occur while both readers wait for admission.
+          // Never shorten a mixed failure sequence or bypass a shared pause.
+          quotaOnly=quotaOnly && reason==='QUOTA_WAIT';
+          let backoff=Math.min(60000,pollMs*2**feedFailures);
+          if(quotaOnly && feedFailures===1) backoff=500;
+          if(quotaOnly && feedFailures===2) backoff=Math.min(backoff,1000);
+          const retryMs=willStop?0:delay(backoff);
+          warnRead('MIRROR_READ',{phase:'LUNDA_CHANGES',part:part.phase,reason,attempt:feedFailures,quotaOnly,
             elapsedMs:Math.max(0,Date.now()-readStarted),retryMs,willStop});
           options.onFeedError?.(error,willStop,transientOnly && !willStop);
           if(willStop){stop();return;}
@@ -833,7 +839,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           return;
         }
         if(stopped)return;
-        feedFailures=0;transientOnly=true;
+        feedFailures=0;transientOnly=true;quotaOnly=true;
         refreshWindow(Date.now());
         const signature=JSON.stringify([page.next,page.more,page.bookings.map(b=>[
           b.key,b.updatedAt??null,b.listedAt??null,b.cancelled,b.outsideCourt??false,b.slots])]);
