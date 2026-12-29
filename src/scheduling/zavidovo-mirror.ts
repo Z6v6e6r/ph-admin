@@ -1,4 +1,6 @@
 import { createHmac, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { VivaCircuitOpenError, VivaRequestGovernorService, VivaRequestTimeoutError } from '../integrations/viva/viva-request-governor.service';
 import { closureSlots, scheduleFailure, type ScheduleFailure, VivaClosureReadError, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
@@ -768,7 +770,112 @@ export function mirrorDays(now:number) {
   return Array.from({length:14},(_,i)=>operationalDay(now,i));
 }
 
+type PriorityHint={date:string;source:'VIVA'|'LUNDA'|'BOTH';at:number};
+type Sample=PriorityHint & {received:number;candidate?:number};
+type CheckKind='SWEEP'|'FEED'|'RESERVED'|'RECOVERY';
+
+// This observer of the loop has no worker, cursor, journal or provider handles.
+// Compare starts of date checks, never infer an earlier SENT or a saved write.
+export class MirrorPriorityShadow {
+  private readonly since=Date.now();
+  private readonly samples=new Map<string,Sample>();
+  private readonly seen=new Map<string,number>();
+  private readonly checked=new Map<string,{start:number;end:number;ok:boolean}>();
+  private reading?:Promise<void>;
+  private failed?:boolean;
+  private reserveSweep=false;
+
+  constructor(private readonly file:string) {}
+
+  // Start concurrently with the normal feed read. A slow file can only delay
+  // a sample until a later turn. There is no await in the scheduling loop.
+  refresh() {
+    if (!this.reading) this.reading=this.read().catch(()=>{
+      if (!this.failed) warnRead('MIRROR_PRIORITY',{event:'READ_FAILED'});
+      this.failed=true;
+      this.samples.clear();
+      this.reserveSweep=false;
+    }).finally(()=>{this.reading=undefined;});
+    return this.reading;
+  }
+
+  private async read() {
+    const fd=await open(this.file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    let batch:PriorityHint[];
+    try {
+      const info=await fd.stat();
+      check(info.isFile() && info.uid===process.getuid?.() && (info.mode&0o777)===0o600 &&
+        info.nlink===1 && info.size>0 && info.size<=2048);
+      const bytes=Buffer.alloc(info.size);
+      check((await fd.read(bytes)).bytesRead===bytes.length);
+      batch=JSON.parse(bytes.toString());
+    } finally { await fd.close(); }
+    const now=Date.now(),first=operationalDay(now),last=operationalDay(now,13);
+    check(Array.isArray(batch) && batch.length<=14 && batch.every(h=>
+      h && Object.keys(h).length===3 && typeof h.date==='string' && /^\d{4}-\d\d-\d\d$/.test(h.date) &&
+      new Date(h.date).toISOString().startsWith(h.date) && ['VIVA','LUNDA','BOTH'].includes(h.source) &&
+      Number.isSafeInteger(h.at) && h.at<=now) && new Set(batch.map(h=>h.date)).size===batch.length);
+    if (this.failed!==false) warnRead('MIRROR_PRIORITY',{event:'READ_OK'});
+    this.failed=false;
+    if (!batch.length) { this.samples.clear(); this.reserveSweep=false; }
+    for (const {date,source,at} of batch) {
+      if (date<first || date>last || now-at>=180000 || at<=this.since || at<=(this.seen.get(date)??0)) continue;
+      this.seen.set(date,at);
+      const previous=this.checked.get(date);
+      if (previous && at<=previous.end) {
+        const event=previous.ok && at<=previous.start ? 'ALREADY_CHECKED' : 'INCONCLUSIVE';
+        warnRead('MIRROR_PRIORITY',{event,date,source});
+        continue;
+      }
+      // Never transfer a projected gain to a newer change on the same day.
+      if (this.samples.has(date)) warnRead('MIRROR_PRIORITY',{event:'SUPERSEDED',date});
+      this.samples.set(date,{date,source,at,received:now});
+    }
+  }
+
+  record(date:string,start:number,kind:CheckKind,state:State) {
+    try {
+      const end=Date.now(),first=operationalDay(end),last=operationalDay(end,13);
+      const ok=kind!=='RECOVERY' && ['CURRENT','COVERED','SYNCED'].includes(state);
+      this.checked.set(date,{start,end,ok});
+      for (const map of [this.checked,this.seen])
+        for (const d of map.keys()) if (d<first || d>last) map.delete(d);
+      for (const [d,h] of this.samples) {
+        if (d<first || d>last || start-h.at>=180000 || end<start || end<h.received || (h.candidate??0)>start) {
+          this.samples.delete(d);
+          warnRead('MIRROR_PRIORITY',{event:'EXPIRED',date:d,source:h.source});
+        }
+      }
+      const hit=this.samples.get(date);
+      if (hit) {
+        this.samples.delete(date);
+        const context={date,source:hit.source,kind,state};
+        if (hit.at>start || hit.received>start || !ok) {
+          warnRead('MIRROR_PRIORITY',{...context,event:'INCONCLUSIVE'});
+        } else {
+          const candidate=hit.candidate??start;
+          warnRead('MIRROR_PRIORITY',{...context,event:'COMPARED',waitMs:start-hit.at,
+            priorityMs:candidate-hit.at,leadMs:start-candidate});
+        }
+      }
+      // Only a completed routine slot is interchangeable. Preserve a regular
+      // turn after each proposed priority and never displace a retry or write.
+      if (kind!=='SWEEP' || (state!=='CURRENT' && state!=='COVERED')) return;
+      if (this.reserveSweep) { this.reserveSweep=false; return; }
+      if (hit) return; // A slot already checking a hinted date cannot also serve a second date.
+      const next=[...this.samples.values()].filter(h=>h.received<=start && h.candidate===undefined)
+        .sort((a,b)=>a.at-b.at)[0];
+      if (!next) return;
+      next.candidate=start;
+      this.reserveSweep=true;
+      warnRead('MIRROR_PRIORITY',{event:'CANDIDATE',date:next.date,source:next.source,
+        scheduled:date,priorityMs:start-next.at});
+    } catch { /* The actual date and result are independent of diagnostics. */ }
+  }
+}
+
 export type MirrorFeedOptions = {
+  priorityShadow?:MirrorPriorityShadow;
   rolling14?:boolean;
   pollMs?:number;
   cursor?:string;
@@ -789,6 +896,8 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   const rolling=options.rolling14===true;
   if(rolling) check(days.length===14 && mirrorDays(now).every((day,i)=>days[i]===day));
   const pollMs=Math.max(100,Math.floor(options.pollMs??5000));
+  const shadow=rolling && worker.inbox ? options.priorityShadow : undefined;
+  let reserved=false;
   // Avoid increasing 14-day sweeps by 60% when enabling the 5s change poll.
   const sweepMs=worker.inbox && pollMs===5000 ? 8000 : pollMs;
   let sweepDue=0;
@@ -844,10 +953,12 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
       const wait=delay(0);
       if (wait>0) {timer=setTimeout(run,wait);return;}
       refreshWindow(started);
+      void shadow?.refresh();
       const recovery=worker.pendingDate?.();
       if(recovery) {
         if(!allowed.has(recovery)) {report(recovery,'UNKNOWN');stop();return;}
         const state=await worker.syncNext(recovery,true);
+        shadow?.record(recovery,started,'RECOVERY',state);
         report(recovery,state);
         if(stopped || (state!=='SYNCED' && state!=='CURRENT')) {stop();return;}
       }
@@ -909,6 +1020,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         refreshWindow(at);
         if(!allowed.has(date)||date<operationalDay(at)){pending.shift();continue;}
         const state=await worker.syncNext(date,false,lastPage);
+        shadow?.record(date,at,'FEED',state);
         lastPage=undefined;
         report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
@@ -932,6 +1044,8 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         }
         const date=days[index];
         const state=await worker.syncNext(date,false,lastPage);
+        shadow?.record(date,at,reserved || recovery ? 'RESERVED' : 'SWEEP',state);
+        reserved=state==='SYNCED' || state==='UNAVAILABLE';
         report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
         if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}
