@@ -1,5 +1,5 @@
 import { matchesUnpaidObservation } from '../integrations/lunda-observation';
-import { ChangePage, cursorValue, ObservedBooking } from './simulation/observed';
+import { ChangePage, cursorValue, ObservedBooking, operationalDay } from './simulation/observed';
 import { isDeepStrictEqual } from 'node:util';
 import { createHmac, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
@@ -721,13 +721,15 @@ export class LundaClub {
   }
 
   private async fetchDay(date: string, joint?: { fresh: boolean }, cancelled?: Reservation[],
-    trace?: LundaDayTrace, pass?: DayRead): Promise<Reservation[]> {
+    trace?: LundaDayTrace, pass?: DayRead, span=1): Promise<Reservation[]> {
+    if (span!==1) ensure(Number.isInteger(span) && span>=2 && span<=4 && this.shared &&
+      this.mode==='observe' && this.standalone && !this.singleCourtPilot && joint?.fresh && cancelled && !pass);
     const deadline = Date.now() + 22000;
     await this.verifyCourts(!!joint,!!pass && (!this.pinnedMirror || !!pass.cards));
     const day = Date.parse(date + 'T00:00:00Z');
     // Include the previous operational day for slots crossing midnight.
     const from = new Date(day - 86400000).toISOString().slice(0,19);
-    const to = new Date(day + 86400000).toISOString().slice(0,19);
+    const to = new Date(day + span * 86400000).toISOString().slice(0,19);
     const found = new Map<string, Reservation>();
     const listed = new Set<string>();
     for (let offset = 0; offset < 1000;) {
@@ -779,6 +781,13 @@ export class LundaClub {
             }
           }
           if (trace) trace.phase='LIST';
+          if (span>1) {
+            // Validate original starts before splitting overnight slots. Only
+            // the tail of the final night may lie on the exclusive end date.
+            ensure(cursorValue(row.updatedAt)===cursorValue(detail.listedAt ?? detail.updatedAt));
+            cursorValue(detail.updatedAt);
+            ensure(detail.slots.every(s=>s.begin>=from && s.begin<to));
+          }
           if (detail.cancelled) cancelled.push(detail);
           else found.set(detail.uid, detail);
           continue;
@@ -980,6 +989,43 @@ export class LundaClub {
       ...(outside ? {outsideCourt:true as const} : {}),
       ...(item.listedAt !== undefined ? {listedAt:item.listedAt} : {}),
       ...(item.updatedAt !== undefined ? {updatedAt:item.updatedAt} : {})};
+  }
+
+  // Compare a simultaneous range with independent controls. No registry update,
+  // feed handoff, shadow cache, or payload usable as authority for a write.
+  // This is not scheduled. The isolated observer's network policy stays intact.
+  async compareControlRange(samples:readonly {date:string; bookings:readonly ObservedBooking[]}[]) {
+    ensure(this.shared && this.mode==='observe' && this.standalone && !this.singleCourtPilot);
+    ensure(samples.length>=2 && samples.length<=4);
+    const started=Date.now();
+    const first=samples[0].date;
+    const offset=Array.from({length:14},(_,i)=>operationalDay(started,i)).indexOf(first);
+    ensure(offset>=0 && offset+samples.length<=14);
+    const ordered=(rows:readonly ObservedBooking[])=>[...rows].sort((a,b)=>a.key.localeCompare(b.key));
+    const baseline=Array.from(samples,({date,bookings},i)=>{
+      ensure(date===operationalDay(started,offset+i));
+      ensure(bookings.every(b=>!b.cancelled && !b.outsideCourt && /^[a-f0-9]{64}$/.test(b.key) &&
+        b.slots.some(s=>s.date===date)));
+      for (const b of bookings) {
+        const version=cursorValue(b.updatedAt);
+        if (b.listedAt!==undefined) ensure(cursorValue(b.listedAt)>version);
+      }
+      ensure(new Set(bookings.map(b=>b.key)).size===bookings.length);
+      return {date,bookings:structuredClone(ordered(bookings))};
+    });
+    const cancelled:Reservation[]=[];
+    const rows=await this.fetchDay(first,{fresh:true},cancelled,{phase:'COURTS'},undefined,baseline.length);
+    // A partial answer or ambiguous departure must not count as a match.
+    ensure(!cancelled.length);
+    const observations=rows.map(item=>this.observed(item));
+    ensure(observations.every(b=>b.slots.length));
+    const mismatches=baseline.filter(({date,bookings})=>{
+      const actual=observations.filter(b=>b.slots.some(s=>s.date===date));
+      return !isDeepStrictEqual(ordered(actual),bookings);
+    }).length;
+    const finished=Date.now();
+    ensure(finished>=started && finished-started<22000 && operationalDay(started)===operationalDay(finished));
+    return {days:baseline.length,mismatches};
   }
 
   async observedDay(date:string,trace?:LundaDayTrace,page?:ChangePage,controlCursor?:string) {
