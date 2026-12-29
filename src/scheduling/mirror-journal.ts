@@ -127,6 +127,28 @@ export function openMirrorJournal(file:string,binding:string) {
     return data.reason as string;
   };
   return {
+    // An operator may have closed a failed MOVE by recording the actual,
+    // unchanged hold. This never grants write authority or proves the move.
+    retainedTarget:(link:Link)=>{
+      if (!('operatorResolution' in link)) return;
+      const r=link.operatorResolution as {kind:string;sentSeq:number;previousSeq:number;sentDigest:string;
+        providerAcknowledgement:boolean;targetConfirmed:boolean};
+      check(r?.kind==='RETAIN_PREVIOUS' && r.providerAcknowledgement===false && r.targetConfirmed===false &&
+        Number.isSafeInteger(r.sentSeq) && Number.isSafeInteger(r.previousSeq) && r.sentSeq>r.previousSeq);
+      const sent=db.prepare('SELECT * FROM transitions WHERE seq=?').get(r.sentSeq);
+      const prior=db.prepare('SELECT * FROM transitions WHERE seq=?').get(r.previousSeq);
+      check(sent?.phase==='SENT' && prior?.phase==='SYNCED' && sent.attempt===link.attempt &&
+        createHash('sha256').update(sent.data).digest('hex')===r.sentDigest);
+      const move=decode(sent), saved=decode(prior);
+      check(move.slot && link.slot && move.slot.date===link.slot.date && /^court-[1-6]$/.test(move.slot.courtId) &&
+        Number.isSafeInteger(move.slot.startMinute) && Number.isSafeInteger(move.slot.durationMinutes) &&
+        move.slot.startMinute>=0 && move.slot.durationMinutes>0 && move.slot.startMinute+move.slot.durationMinutes<=1440 &&
+        move.revision===link.revision && saved.revision+1===link.revision &&
+        isDeepStrictEqual(move.previous,link.slot) && isDeepStrictEqual(saved.slot,link.slot) &&
+        [move,saved].every(l=>l.source==='VIVA' && l.key===link.key && l.proof===link.proof &&
+          l.origin===link.origin && l.remote===link.remote));
+      return move.slot;
+    },
     allowReadback:(seq:number,link:Link,reason:string)=>transaction(()=>{
       check(reasons.includes(reason));
       const hash=removal(seq,link),tmp=marker+'.'+randomUUID();

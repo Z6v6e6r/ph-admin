@@ -56,13 +56,14 @@ type Reservation = {
 // Never persist provider responses, customers or evidence of placeholder ownership.
 type FeedCard = { item: Reservation; begin: string; end: string; totalPrice: number; at: number };
 type DayRead = { cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: ReadProbe[];
-  control?:Map<string,CardStamp>; stamps:CardStamp[];
+  heartbeat?:number; control?:Map<string,CardStamp>; stamps:CardStamp[];
+  padding:Array<()=>Promise<void>>;
   verified:Map<string,{item:Reservation;at:number;dual:boolean}> };
 
 // Compare scheduling inputs only. These fingerprints cannot supply a booking,
 // a customer, a placeholder proof or any evidence for a command.
 // The list revision is part of summary. Compare the detail revision independently.
-type ShadowCard = { detailVersion:string; lagged:boolean; summary:string; shape:string; at:number };
+type ShadowCard = { technicalEnd?:number; detailVersion:string; lagged:boolean; summary:string; shape:string; at:number };
 type ReadProbe = {
   key:string; at:number; summary?:string; previous?:ShadowCard; fresh?:ShadowCard; technical?:boolean;
   failed?:boolean; shared?:boolean;
@@ -758,12 +759,34 @@ export class LundaClub {
             const probe=pass?.probes && this.predictRead(row,pass);
             const at=Date.now();
             const stamp=probe && pass?.control?.get(probe.key);
+            // The same placeholder appears again in the following day's
+            // midnight padding. Skip only a previously verified single slot
+            // wholly before this day, on the first frame after a terminal page.
+            // No cached detail or ownership evidence enters the frame.
+            const prior=probe?.previous;
+            if (this.writer && pass?.cards && !this.writer.restore().length && probe && prior?.technicalEnd && prior.technicalEnd<=day &&
+                probe.summary===prior.summary && at>=prior.at && at-prior.at<110000) {
+              probe.shared=true;
+              pass.padding.push(async()=>{
+                const check:ReadProbe={key:probe.key,summary:probe.summary,at:Date.now()};
+                await this.observedDetail(row,undefined,check);
+                ensure(check.fresh?.technicalEnd===prior.technicalEnd && check.fresh &&
+                  check.fresh.detailVersion===prior.detailVersion && check.fresh.shape===prior.shape);
+              });
+              this.counts.deltaHits++;
+              continue;
+            }
             // Read-only control, never a writer or the one-court pilot. Both
-            // independent observations must agree, including the actual court.
+            // independent direct observations must agree, including the actual
+            // court. Neither clock is refreshed by a hit. Check the heartbeat
+            // again here because the list and earlier rows may have taken time.
             if (stamp && probe?.previous && row.placeholder===true &&
                 probe.summary===stamp.summary && probe.previous.summary===stamp.summary &&
                 probe.previous.shape===stamp.shape && probe.previous.detailVersion===stamp.version &&
-                stamp.at>probe.previous.at && at>=stamp.at && at-stamp.at<8000 && at-probe.previous.at<110000 &&
+                at>=stamp.at && at>=probe.previous.at && at-probe.previous.at<110000 &&
+                ((stamp.at>probe.previous.at && at-stamp.at<8000) ||
+                 (probe.previous.technicalEnd && probe.previous.technicalEnd<=day && at-stamp.at<110000)) &&
+                pass?.heartbeat!==undefined && at>=pass.heartbeat && at-pass.heartbeat<8000 &&
                 stamp.booking.slots.length===1 && stamp.booking.slots[0].technical) {
               probe.shared=true;
               pass!.stamps.push(stamp);
@@ -903,7 +926,7 @@ export class LundaClub {
             if (technical) this.counts.shadowTechnicalMatch++;
             if (previous.lagged) this.counts.shadowLagMatch++;
             // Only independent direct audits can renew a review sample.
-            if (this.shared) this.shadow.set(key,fresh);
+            if (this.shared || this.writer) this.shadow.set(key,fresh);
             // A simulated hit cannot extend the lifetime of the earlier read.
             continue;
           }
@@ -958,6 +981,11 @@ export class LundaClub {
         probe.technical=current.placeholder;
         probe.fresh={at:probe.at,summary:probe.summary,detailVersion:current.updatedAt,lagged:current.listedAt!==undefined,
           shape:this.fingerprint(JSON.stringify(current.slots))};
+        if (current.placeholderProof && current.placeholder && row.placeholder===true &&
+            row.externalId===current.externalId && sameInterval(row,current.slots)) {
+          const slot=current.slots[0];
+          probe.fresh.technicalEnd=Date.parse(slot.begin+'Z')+slot.duration*60000;
+        }
       } catch { probe.failed=true; }
     }
     return current;
@@ -1035,7 +1063,7 @@ export class LundaClub {
   private async observedFrame(date:string,trace?:LundaDayTrace,page?:ChangePage,controlCursor?:string) {
     ensure(this.observationBinding);
     const evidence=controlCursor ? this.shared?.evidence() : undefined;
-    const pass:DayRead={reused:[],verified:new Map(),stamps:[],
+    const pass:DayRead={reused:[],padding:[],heartbeat:evidence?.feed?.at,verified:new Map(),stamps:[],
       control:evidence && evidence.feed?.page.next===controlCursor ?
         new Map(evidence.days[date]?.map(s=>[s.booking.key,s])) : undefined,
       cards:page && this.handoff?.page===page ? this.handoff.cards : undefined,
@@ -1060,6 +1088,7 @@ export class LundaClub {
           const valid=(r:Reservation|null)=>r && isDeepStrictEqual({...prior,listedAt:undefined},{...r,listedAt:undefined});
           ensure(valid(await this.load('externalId='+prior.externalId)) && valid(await this.load('uid='+prior.uid)));
         }
+        for (const recheck of pass.padding) await recheck();
         if (target==='JOURNAL' && checkedJournal) return;
         if (target!=='LUNDA' && pass.cards) await this.verifyCourts(true);
         for (const prior of pass.reused) ensure(isDeepStrictEqual(prior,await this.load('uid='+prior.uid)));
