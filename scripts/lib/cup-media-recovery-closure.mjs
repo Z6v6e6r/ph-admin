@@ -76,6 +76,8 @@ export const MEDIA_STATION_DIALOGS_CANDIDATE_SDK_SHA256 = '413817d664be6190de948
 // Same organizer-only changes on the repository and server 147 panels. Recovery stays historical.
 export const MEDIA_ORGANIZER_CANDIDATE_SDK_SHA256 = 'dd14eb0c1f112c167bfbba236121d12b5e777069b9de97bc3f260f49f71ac8c8';
 export const MEDIA_ORGANIZER_147_SDK_SHA256 = '2b815a09461b99661b78133bdebe590edbcfc6a2631ba0ee7dca9ad2b289775d';
+// Only the candidate panel adds the Lyubertsy and Zavidovo schedule filters.
+export const MEDIA_TOURNAMENT_CLUBS_CANDIDATE_SDK_SHA256 = '19617f098e70521ab8a6482d7583ac83bb2f0ba28b07f20a9d2aa8ce3629c7a5';
 const digest = body => createHash('sha256').update(body).digest('hex');
 
 export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recoverySha256) {
@@ -112,6 +114,7 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
       MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256,
       MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256,
       MEDIA_COMMUNITY_POINTS_CANDIDATE_SDK_SHA256,
+      MEDIA_TOURNAMENT_CLUBS_CANDIDATE_SDK_SHA256,
       MEDIA_CUSTOMER_SHIFT_CANDIDATE_SDK_SHA256
     ].includes(candidateSha256), 'Unreviewed candidate SDK drift');
     return;
