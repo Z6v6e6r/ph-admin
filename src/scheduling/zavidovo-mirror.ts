@@ -12,7 +12,7 @@ import { Interval, overlaps } from './viva-grid';
 type Settings={mode:'ZAVIDOVO_MIRROR';file:string; apiKey:string; courts:readonly string[];deltaFile?:string};
 type Dependencies={
   rollingDateMoves?:boolean;
-  viva:Pick<ZavidovoSchedule,'simulationDay'>;
+  viva:Pick<ZavidovoSchedule,'simulationDay'> & Partial<Pick<ZavidovoSchedule,'excludesExercise'>>;
   admin:ReturnType<typeof VivaAdminService.zavidovoBreakWorker>;
   store:Required<Pick<SchedulingStore,'governLunda'|'listByDay'|'withDayLocks'>>;
   transport:typeof fetch;
@@ -302,13 +302,25 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
     const now=Date.now();
     check(now>=start && now-start<90000 && operationalDay(start)===operationalDay(now));
   }
-  async function discover(old:Link,start:number) {
+  async function discover(old:Link,start:number,excludeOnly=false) {
     const previous=old.slot!;
     if (!deps.rollingDateMoves || old.source!=='VIVA' || old.coverage ||
         !old.remote || !old.proof || !eligible(previous,Date.now())) return;
+    const dates=mirrorDays(start).filter(d=>d!==previous.date);
+    if (excludeOnly && viva.excludesExercise) {
+      // Only a positive exclusion on every other date can reach the fresh source read.
+      check(dates.length===13);
+      for (let i=0;i<dates.length;i+=3) {
+        trace.phase='VIVA_DISCOVERY';
+        const clear=await viva.excludesExercise(dates.slice(i,i+3),old.key);
+        trace.phase='RECONCILE';
+        sameWindow(start);
+        if (clear!==true) return;
+      }
+      return null;
+    }
     let desired:MirrorSlot|undefined;
-    for (const date of mirrorDays(start)) {
-      if (date===previous.date) continue;
+    for (const date of dates) {
       trace.phase='VIVA_DISCOVERY';
       const {observations}=await viva.simulationDay(date);
       trace.phase='RECONCILE';
@@ -544,7 +556,10 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
       // same key must block removal too. Re-read the day after discovery.
       if (deps.rollingDateMoves && source==='VIVA' && !desired && old && checkedCancel?.key!==key) {
         const start=Date.now();
-        if (checkedCancel || await discover(old,start)!==null) return 'REVIEW';
+        if (checkedCancel || await discover(old,start,true)!==null) return 'REVIEW';
+        try {
+          console.info('MIRROR_REMOVE '+JSON.stringify({event:'discovery',date,elapsedMs:Date.now()-start}));
+        } catch { /* Diagnostics cannot decide whether to release a hold. */ }
         return step(date,false,{key,start});
       }
       trace.phase='PREWRITE';
@@ -574,14 +589,24 @@ export function openZavidovoMirror(settings:Settings, deps:Dependencies) {
               throw Error('MIRROR_EXPIRED');
             }
           };
+          const checkRemoval=(lockBudget:number)=>{
+            if (source!=='VIVA' || !previous || desired) return;
+            fresh(started);
+            fresh(Date.parse(snapshot.checkedAt));
+            if (checkedCancel) sameWindow(checkedCancel.start);
+            const at=Date.now();
+            check(!closed && at>=lockStart && at-lockStart<lockBudget && eligible(previous,at));
+          };
           checkExpiry();
           check(!closed && position===seq && now>=lockStart && now-lockStart<7500 &&
             (moveHold || ((!previous || eligible(previous,now)) && (!desired || allowedTarget(desired,now)))));
           check(deps.authorize(Object.freeze({target:source==='VIVA'?'LUNDA':'VIVA',action:change(link).action,
             previous:previous && Object.freeze({...previous}),desired:desired && Object.freeze({...desired})}))===true);
           checkExpiry();
+          checkRemoval(7500);
           position=markSent(position,link);
           // After SENT even an overrun during SQLite commit needs review.
+          checkRemoval(9000);
           check(Date.now()-lockStart<9000 && !windowClosed());
         };
         if (source==='LUNDA') {

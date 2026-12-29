@@ -96,16 +96,19 @@ function readSlot(row: Row, date: string): VivaSlot | null {
     return null;
   }
   const statuses = [row.status, row.exerciseStatus, row.state].filter(x => x != null);
-  const isCancelled = (s: unknown) => ['CANCELLED', 'CANCELED', 'DELETED'].includes(String(s).toUpperCase());
+  valid(statuses.every(x => typeof x === 'string'));
+  const isCancelled = (s: string) => ['CANCELLED', 'CANCELED', 'DELETED'].includes(s.toUpperCase());
   const flags = [row.canceled, row.cancelled, row.isCancelled, row.deleted].filter(x => x != null);
   valid(flags.every(x => typeof x === 'boolean'));
+  // This spelling can contradict an established signal, never grant a new release on its own.
+  valid(row.isCanceled == null || typeof row.isCanceled === 'boolean');
   const cancelled = statuses.some(isCancelled);
   if (flags.includes(true) || cancelled) {
     valid(statuses.every(isCancelled));
-    valid(![row.canceled, row.cancelled, row.isCancelled].includes(false));
+    valid(![row.canceled, row.cancelled, row.isCancelled, row.isCanceled].includes(false));
     return null;
   }
-  valid(!row.cancellationDate && !row.cancelledAt && !row.canceledAt && !row.deletedAt);
+  valid(!row.isCanceled && !row.cancellationDate && !row.cancelledAt && !row.canceledAt && !row.deletedAt);
   valid(row.date == null || row.date === date);
   valid(row.roomPartGroup == null && row.roomPartGroupId == null);
   for (const key of ['rooms','courts','roomIds','courtIds','allocations','resources']) {
@@ -223,6 +226,23 @@ async function readDate(date: string, fetchPage: (date: string, page: number) =>
   throw new Error('VIVA_SCHEDULE_INCOMPLETE');
 }
 
+// A public listing is a lower bound. Never splice fields from it into the admin snapshot.
+function checkPublished(administrative: VivaSlot[], published: VivaSlot[], carryOnly = false) {
+  const counts = new Map<string, number>();
+  const fingerprint = (s: VivaSlot) => [s.courtId, s.startMinute, s.durationMinutes].join('/');
+  for (const slot of administrative) {
+    const id = fingerprint(slot);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  for (const slot of published) {
+    if (carryOnly && slot.startMinute + slot.durationMinutes <= 1440) continue;
+    const id = fingerprint(slot);
+    const remaining = counts.get(id) ?? 0;
+    valid(remaining > 0);
+    counts.set(id, remaining - 1);
+  }
+}
+
 export type RentalStart = Pick<VivaSlot, 'courtId' | 'startMinute' | 'durationMinutes'>;
 type RentalFormat = keyof typeof ZAVIDOVO_RENTALS;
 // Only fixed reason codes cross the adapter boundary. Never propagate response bodies or error text.
@@ -335,17 +355,65 @@ export class ZavidovoSchedule {
     return {snapshot, observations};
   }
 
-  private async readDay(date: string, actor: string, fresh: boolean, publicOnly: boolean,
-    observations?: VivaObservation[]) {
+  private admit(actor: string, dates: readonly string[]) {
     const now = Date.now();
-    const distance = Date.parse(date + 'T00:00:00+03:00') - now;
-    valid(distance >= -32 * 86400000 && distance < 183 * 86400000);
+    for (const date of dates) {
+      const distance = Date.parse(date + 'T00:00:00+03:00') - now;
+      valid(distance >= -32 * 86400000 && distance < 183 * 86400000);
+    }
     for (const [id, entry] of this.limits) {
       if (now - entry.since >= 60000) this.limits.delete(id);
     }
     const limit = this.limits.get(actor) ?? { since: now, count: 0 };
     valid((this.limits.has(actor) || this.limits.size < 1000) && ++limit.count <= 30);
     this.limits.set(actor, limit);
+    return now;
+  }
+
+  private async pace(signal: AbortSignal) {
+    const start = Math.max(this.nextRead, Date.now());
+    this.nextRead = start + 500;
+    const delay = start - Date.now();
+    if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+    signal.throwIfAborted();
+  }
+
+  // Only for excluding a cross-date move after an explicit cancellation.
+  // Charge up to three dates (normally six pages) as one logical read. Each
+  // date still has its own deadline so pagination can't consume the next one.
+  async excludesExercise(dates: readonly string[], key: string): Promise<boolean> {
+    valid(dates.length > 0 && dates.length <= 3 && /^[a-f0-9]{64}$/.test(key));
+    this.admit('zavidovo-simulation', dates);
+    for (const date of dates) {
+      const clear = await this.governor.run({
+        bucket: 'viva:zavidovo:schedule', key: 'viva:zavidovo:simulation:' + randomUUID(), timeoutMs: 8500,
+        execute: async signal => {
+          if (this.reading >= 2) throw new Error('VIVA_SCHEDULE_BUSY');
+          this.reading++;
+          try {
+            const observations: VivaObservation[] = [];
+            const load = async (publicOnly: boolean) => {
+              const fetchPage = await this.admin.scheduleExercisesReader(signal, publicOnly);
+              return readDate(date, async (day, page) => {
+                await this.pace(signal);
+                return fetchPage(day, page);
+              }, observations);
+            };
+            const slots = await load(false);
+            checkPublished(slots, await load(true));
+            signal.throwIfAborted();
+            return !observations.some(item => item.key === key);
+          } finally { this.reading--; }
+        }
+      });
+      if (!clear) return false;
+    }
+    return true;
+  }
+
+  private async readDay(date: string, actor: string, fresh: boolean, publicOnly: boolean,
+    observations?: VivaObservation[]) {
+    const now = this.admit(actor, [date]);
     const key = (observations ? 'observed:' : publicOnly ? 'public:' : 'admin:') + date;
     const cached = this.cache.get(key);
     if (!fresh && cached && now - Date.parse(cached.checkedAt) < 5000) return cached;
@@ -359,13 +427,7 @@ export class ZavidovoSchedule {
         try {
           const checkedAt = new Date().toISOString();
           let fetchPage = await this.admin.scheduleExercisesReader(signal, publicOnly);
-          const pace = async () => {
-            const start = Math.max(this.nextRead, Date.now());
-            this.nextRead = start + 500;
-            const delay = start - Date.now();
-            if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
-            signal.throwIfAborted();
-          };
+          const pace = () => this.pace(signal);
           const read = async (target: string, page: number) => {
             await pace();
             return fetchPage(target, page);
@@ -374,24 +436,14 @@ export class ZavidovoSchedule {
           const prior = await readDate(previous, read);
           const today = await readDate(date, read, observations);
           if (!publicOnly) {
-            // The public feed can omit studios without studioId. Use it as a lower bound,
-            // never splice individual fields from it into the administrative snapshot.
             fetchPage = await this.admin.scheduleExercisesReader(signal, true);
-            for (const [day, administrative] of [[previous, prior], [date, today]] as const) {
-              const published = await readDate(day, read);
-              const counts = new Map<string, number>();
-              const fingerprint = (s: VivaSlot) => [s.courtId, s.startMinute, s.durationMinutes].join('/');
-              for (const slot of administrative) {
-                const id = fingerprint(slot);
-                counts.set(id, (counts.get(id) ?? 0) + 1);
-              }
-              for (const slot of published) {
-                if (day === previous && slot.startMinute + slot.durationMinutes <= 1440) continue;
-                const id = fingerprint(slot);
-                const remaining = counts.get(id) ?? 0;
-                valid(remaining > 0);
-                counts.set(id, remaining - 1);
-              }
+            checkPublished(prior, await readDate(previous, read), true);
+            // A different exercise occupying the same time can mask a still-published cancellation.
+            const cancelled = new Set(observations?.filter(item => !item.slot).map(item => item.key));
+            const visible: VivaObservation[] = [];
+            checkPublished(today, await readDate(date, read, cancelled.size ? visible : undefined));
+            for (const item of visible) {
+              if (item.slot) valid(!cancelled.has(item.key));
             }
           }
           const carry = prior.flatMap(item => {
