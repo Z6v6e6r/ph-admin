@@ -26067,18 +26067,51 @@
       return 'Без станции';
     }
 
+    // Keep these clubs selectable even when the current period has no tournaments.
+    var tournamentScheduleClubs = [
+      { studioId: '0ee051b1-53e2-443f-941c-9168e7b22245', studioName: 'Люберцы', key: 'Lyubertsy' },
+      { studioId: '35a83a42-cf68-4c1c-ba1a-7fb5f1c744e9', studioName: 'Завидово', key: 'Zavidovo' }
+    ];
+
+    function tournamentScheduleStation(tournament) {
+      var id = String(tournament && tournament.studioId || '').trim().toLowerCase();
+      var name = String(tournament && tournament.studioName || '').trim().toLowerCase();
+      return tournamentScheduleClubs.find(function (club) {
+        return id ? id === club.studioId || id === club.key.toLowerCase() : name === club.studioName.toLowerCase();
+      }) || tournament;
+    }
+
+    function visibleTournamentScheduleClubs() {
+      if (!canAccessTournaments(cfg)) return [];
+      var scopes = cfg.permissionStationScopes || {};
+      var scope = Object.prototype.hasOwnProperty.call(scopes, 'tournaments:read')
+        ? scopes['tournaments:read'] : (cfg.stationIds.length ? cfg.stationIds : null);
+      if (scope === null) return tournamentScheduleClubs;
+      var ids = normalizeArray(scope).map(function (value) {
+        return String(value || '').trim().toLowerCase();
+      });
+      return tournamentScheduleClubs.filter(function (club) {
+        return ids.includes(club.studioId) || ids.includes(club.studioName.toLowerCase()) ||
+          ids.includes(club.key.toLowerCase());
+      });
+    }
+
     function getTournamentStationFilterOptions(sourceItems) {
       var byValue = Object.create(null);
       var items = [];
-      normalizeArray(sourceItems || state.tournaments).forEach(function (tournament) {
-        var value = buildTournamentStationFilterValue(tournament);
+      // Export filters must retain the exact station keys of the result rows.
+      var stations = sourceItems || visibleTournamentScheduleClubs().concat(
+        normalizeArray(state.tournaments).map(tournamentScheduleStation)
+      );
+      normalizeArray(stations).forEach(function (station) {
+        var value = buildTournamentStationFilterValue(station);
         if (byValue[value]) {
           return;
         }
         byValue[value] = true;
         items.push({
           value: value,
-          label: buildTournamentStationFilterLabel(tournament)
+          label: buildTournamentStationFilterLabel(station)
         });
       });
 
@@ -26292,7 +26325,7 @@
       return normalizeArray(state.tournaments).filter(function (tournament) {
         if (
           stationFilter !== 'ALL' &&
-          buildTournamentStationFilterValue(tournament) !== stationFilter
+          buildTournamentStationFilterValue(tournamentScheduleStation(tournament)) !== stationFilter
         ) {
           return false;
         }
@@ -26614,7 +26647,7 @@
         [
           tournament.name,
           formatTournamentStatusLabel(tournament.rawStatus || tournament.status),
-          tournament.studioName || tournament.studioId || '-',
+          tournamentScheduleStation(tournament).studioName || tournament.studioId || '-',
           tournament.trainerName || tournament.trainerId || '-',
           tournament.tournamentType || tournament.exerciseTypeId || tournament.gameId || '-',
           formatTournamentAccessLevels(tournament),

@@ -22,6 +22,7 @@ async function main(): Promise<void> {
       url.pathname.includes('/end-user/api/v1/iSkq6G/exercises')
       && url.searchParams.has('studioId')
     ) {
+      if (url.searchParams.get('studioId') !== '1ea77cbf-bc36-49a1-96d6-f35c216a409b') return jsonResponse([]);
       if (failPiterRequest) {
         return new Response('Unavailable', { status: 503 });
       }
@@ -112,7 +113,8 @@ async function main(): Promise<void> {
     assert.ok(
       requestedUrls.some((url) => url.includes('/end-user/api/v1/widget-b/exercises?date=2026-06-07'))
     );
-    assert.equal(requestedUrls.length, 3, 'date loading should add one Piter request globally');
+    assert.equal(requestedUrls.length, 5, 'each supplemental club must be read only on the network widget');
+    assert.equal(requestedUrls.filter((url) => url.includes('/widget-b/')).length, 1);
     assert.equal(
       requestedUrls.filter((url) =>
         url.includes('studioId=1ea77cbf-bc36-49a1-96d6-f35c216a409b')
@@ -127,7 +129,7 @@ async function main(): Promise<void> {
       null,
       'a failed widget leg must not expose a partial multi-widget date snapshot'
     );
-    assert.equal(requestedUrls.length, 3);
+    assert.equal(requestedUrls.length, 5);
   } finally {
     globalThis.fetch = originalFetch;
     restoreEnv('VIVA_END_USER_API_BASE_URL', originalApiBaseUrl);

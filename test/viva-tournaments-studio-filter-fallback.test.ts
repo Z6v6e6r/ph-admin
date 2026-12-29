@@ -29,6 +29,7 @@ async function main(): Promise<void> {
       return jsonResponse([]);
     }
     if (url.pathname.endsWith('/exercises/dates')) {
+      if (url.searchParams.has('studioId')) return jsonResponse({ availableDates: [] });
       const studioIds = url.searchParams.getAll('studioIds');
       if (studioIds.length > 0) {
         return jsonResponse([scopedDate]);
@@ -76,15 +77,16 @@ async function main(): Promise<void> {
     );
 
     const datesRequests = requestedUrls.filter((url) => url.includes('/exercises/dates?'));
-    assert.equal(datesRequests.length, 2);
+    assert.equal(datesRequests.filter((url) => !new URL(url).searchParams.has('studioId')).length, 2);
+    assert.equal(datesRequests.length, 4);
     assert.ok(datesRequests.some((url) => url.includes('studioIds=studio-moscow')));
-    assert.ok(datesRequests.some((url) => !url.includes('studioIds=')));
+    assert.ok(datesRequests.some((url) => !url.includes('studioIds=') && !url.includes('studioId=')));
     assert.equal(
       requestedUrls.filter((url) =>
         url.includes('/exercises?') && url.includes('studioId=')
       ).length,
       0,
-      'background range loading should not fan out per studio'
+      'empty supplemental calendars must not fan out per day'
     );
   } finally {
     globalThis.fetch = originalFetch;

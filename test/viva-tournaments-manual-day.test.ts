@@ -18,9 +18,13 @@ async function main(): Promise<void> {
     const url = new URL(String(input));
     requestedUrls.push(url.toString());
     requestedUserAgents.push(new Headers(init?.headers).get('user-agent'));
+    const studioId = url.searchParams.get('studioId');
+    const station = studioId === '0ee051b1-53e2-443f-941c-9168e7b22245' ? 'Люберцы'
+      : studioId === '35a83a42-cf68-4c1c-ba1a-7fb5f1c744e9' ? 'Завидово' : null;
     return new Response(JSON.stringify([
       {
-        id: 'manual-day-tournament',
+        id: station || 'manual-day-tournament',
+        ...(station ? { studio: { id: studioId, name: station } } : {}),
         name: 'Турнир Американо',
         startsAt: '2026-08-04T19:00:00+03:00',
         endsAt: '2026-08-04T21:00:00+03:00'
@@ -38,8 +42,8 @@ async function main(): Promise<void> {
       includePast: true
     });
 
-    assert.deepEqual(tournaments?.map((item) => item.id), ['manual-day-tournament']);
-    assert.equal(requestedUrls.length, 2, 'manual day refresh must make two bounded requests per widget');
+    assert.deepEqual(tournaments?.map((item) => item.id).sort(), ['manual-day-tournament', 'Завидово', 'Люберцы']);
+    assert.equal(requestedUrls.length, 4, 'one network day and one request per supplemental club');
     const requestUrls = requestedUrls.map((url) => new URL(url));
     assert.ok(requestUrls.every((url) =>
       url.pathname === '/end-user/api/v1/iSkq6G/exercises'
@@ -53,10 +57,7 @@ async function main(): Promise<void> {
       ).length,
       1
     );
-    assert.deepEqual(requestedUserAgents, [
-      'PadlHub-LK-Tournament-Refresh/1.0',
-      'PadlHub-LK-Tournament-Refresh/1.0'
-    ]);
+    assert.deepEqual(requestedUserAgents, Array(4).fill('PadlHub-LK-Tournament-Refresh/1.0'));
   } finally {
     globalThis.fetch = originalFetch;
     restoreEnv('VIVA_END_USER_API_BASE_URL', originalApiBaseUrl);
