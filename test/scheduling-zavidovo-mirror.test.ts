@@ -4,7 +4,7 @@ import { chmodSync,renameSync,statSync,writeFileSync,mkdtempSync,realpathSync,re
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MongoSchedulingStore,MemorySchedulingStore } from '../src/scheduling/scheduling.store';
-import { Logger } from '@nestjs/common';
+import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import { VivaAdminService,ZAVIDOVO_STUDIO_ID as studioId } from '../src/integrations/viva/viva-admin.service';
 import { closureSlots,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
 import { ChangeReadError, classifyLundaFeedError, LundaClub, LundaError } from '../src/scheduling/lunda';
@@ -1253,6 +1253,10 @@ async function transientFeedTest() {
     assert.fail('failure expected');
   };
   const timeout=await errorOf(async()=>{throw new DOMException('private-test','TimeoutError');});
+  const deny=()=>{throw Object.assign(new ServiceUnavailableException(),{lundaQueueBusy:true});};
+  const denied=LundaClub.zavidovoMirror('fixture-mirror',courts,deny,async()=>assert.fail('no admission'));
+  const busy=await denied.changes().then(()=>assert.fail('expected denial'),e=>e);
+  assert.equal(classifyLundaFeedError(busy).reason,'QUOTA_WAIT');
   const transport=await errorOf(async()=>{throw new TypeError('private-test');});
   const primitive=await errorOf(async()=>Response.json(true));
   const malformed=await errorOf(async()=>new Response('private-test',{headers:{'content-type':'application/json'}}));
@@ -1324,7 +1328,45 @@ async function transientFeedTest() {
     stop=runZavidovoMirrorFeed(worker,[date],(_d,_state,temporary)=>flags.push(!!temporary),options);
     await drive();await drive();
     assert.deepEqual(flags,[true,true,false]);assert(!tick);
+    assert.deepEqual(delays.slice(-2),[30000,60000],'ordinary read failures keep their backoff');
     await stop();writes.length=0;
+    // Admission failed locally. Re-enter the feed with the same cursor. A
+    // second denial must still back off, and a shared pause always wins.
+    calls.length=0;delays.length=0;
+    worker.changes=async(cursor:string)=>{calls.push(cursor);throw busy;};
+    stop=runZavidovoMirrorFeed(worker,[date],()=>assert.fail(),options);
+    await drive();
+    assert.deepEqual(delays,[500,20000]);
+    assert.deepEqual(calls,['before','before']);
+    assert.deepEqual(writes,[]);
+    await stop();tick=undefined;
+    const visited:string[]=[];
+    let loop=0;
+    worker.quotaWait=()=>true;
+    worker.changes=async()=>({more:false,next:'before',bookings:[{updatedAt:String(++loop)}]});
+    worker.changeDates=()=>loop===2?['2030-12-25']:[];
+    worker.syncNext=async(d:string)=>{
+      visited.push(d);
+      return d===date?'UNAVAILABLE':'CURRENT';
+    };
+    stop=runZavidovoMirrorFeed(worker,[date,'2030-12-25'],()=>{},options);
+    await drive();
+    assert.deepEqual(visited,[date,'2030-12-25',date]);
+    assert.deepEqual(delays.slice(-2),[500,30000],'other day cannot renew the fast retry');
+    await stop();tick=undefined;
+    worker.changeDates=()=>[date];
+    worker.syncNext=async()=>{pause=clock+90000;return 'UNAVAILABLE';};
+    stop=runZavidovoMirrorFeed(worker,[date],()=>{},options);
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.equal(delays.at(-1),90000);
+    await stop();tick=undefined;pause=0;
+    worker.syncNext=async()=> 'UNAVAILABLE';
+    stop=runZavidovoMirrorFeed(worker,[date],()=>{},options);
+    await drive();await drive();
+    assert.deepEqual(delays.slice(-2),[500,60000]);
+    assert(!tick,'sustained contention retains the existing stop limit');
+    await stop();
+    assert.deepEqual(writes,[]);
     // A failed second page must retain the first page's priority date and cursor.
     const pages:string[]=[], reconciled:string[]=[];
     worker.changes=async(cursor:string)=>{
