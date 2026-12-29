@@ -259,6 +259,19 @@ def ledger(now):
     return path, raw, events, decisions(events, now)
 
 
+def payment_rechecks(events):
+    # Revoke and review change decision authority, never the obligation to read Viva.
+    return sorted({event["case"]["purchase"] for event in events})
+
+
+def check_settlements(scan, events):
+    skipped = scan.get("settledPayments", 0)  # Legacy full scans have no shortcut.
+    require(type(skipped) is int and type(scan.get("activeRights")) is int
+            and 0 <= skipped <= scan["activeRights"], "SETTLEMENT_COUNT")
+    if skipped:
+        require(scan.get("paymentRecheckDigest") == digest(payment_rechecks(events)), "PAYMENT_RECHECK_DRIFT")
+
+
 def encode_events(events):
     return (json.dumps(events, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
@@ -359,6 +372,7 @@ def read_runtime_scan(tenant):
             and type(latest.get("paidWithoutRights")) is int
             and latest["paidWithoutRights"] >= 0,
             "WORKER_SCAN_ANOMALY")
+    check_settlements(latest, ledger(now_utc())[2])
     require(service_identity(pid)[0] == invocation, "RUNTIME_GENERATION_DRIFT")
     latest["workerGeneration"] = digest([invocation, MANIFEST_SHA, AUDITOR_SHA])
     return pid, source, latest
@@ -500,6 +514,8 @@ def main():
     action.add_argument("--enable-continuous", action="store_true",
                         help="Convert an approved, valid tenant window after full acceptance")
     action.add_argument("--stop", action="store_true", help="Stop this admission under the shared operator lock")
+    action.add_argument("--export-payment-rechecks", action="store_true",
+                        help="Private list of purchases requiring detail reads under STOP. Does not install it.")
     action.add_argument("--review-expired", action="store_true", help="Private candidate inventory under STOP")
     action.add_argument("--record-decision", action="store_true", help="Append an operator decision from stdin under STOP")
     action.add_argument("--check-stopped", action="store_true", help="Read-only reconciliation under STOP, no grant")
@@ -535,6 +551,17 @@ def main():
             print(json.dumps({"type": "residency_commercial_admission", "state": "operator_stop", "at": utc(now_utc())}))
             return
         state, admission, previous_expiry = prepare(seed, current, now_utc())
+        if args.export_payment_rechecks:
+            require(state == "operator_stop", "EXCEPTION_STOP_REQUIRED")
+            approved = json.loads(seed)
+            require(approved["version"] == 1 and approved["scope"] == "tenant"
+                    and approved["mode"] == "autoactivate-paid", "INVALID_TENANT_SEED")
+            purchases = payment_rechecks(ledger(now_utc())[2])
+            document = json.dumps(dict(version=1, tenantId=approved["tenantId"], purchases=purchases),
+                                  separators=(",", ":"), ensure_ascii=False)
+            require(len(document.encode()) + 1 <= 65536, "PAYMENT_RECHECK_SIZE")
+            print(document)
+            return
         if args.review_expired or args.record_decision or args.check_stopped:
             require(state == "operator_stop", "EXCEPTION_STOP_REQUIRED")
             approved = json.loads(seed)

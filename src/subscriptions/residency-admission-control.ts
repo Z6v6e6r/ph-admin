@@ -291,14 +291,30 @@ export async function residentDayEventAdmissionOpen(filename: string, scope: {
   }
 }
 
-async function readTrustedControl(filename: string): Promise<{ contents: string; ownerOnly: boolean; rootOnly: boolean } | null> {
+// Only a veto on the local shortcut. This file is never payment or issuance authority.
+export async function residencyPaymentRechecks(tenantId: string): Promise<string[] | null> {
+  const filename = process.env.SUBSCRIPTIONS_RESIDENCY_ADMISSION_CONTROL_FILE;
+  if (filename === undefined) return []; // Unmanaged mode has no operator exception ledger.
+  const source = await readTrustedControl(filename + '.payment-rechecks', 65536);
+  if (!source?.rootOnly || !tenantId) return null;
+  try {
+    const { purchases } = JSON.parse(source.contents);
+    if (!Array.isArray(purchases) || !purchases.every((p, i) =>
+      typeof p === 'string' && fingerprintPattern.test(p) && (!i || purchases[i - 1] < p))) return null;
+    // The guard emits a canonical document. Reject duplicate keys, wrong tenants and extra fields.
+    const expected = JSON.stringify({ version: 1, tenantId, purchases }) + '\n';
+    return expected === source.contents ? purchases : null;
+  } catch { return null; }
+}
+
+async function readTrustedControl(filename: string, limit = maxControlBytes): Promise<{ contents: string; ownerOnly: boolean; rootOnly: boolean } | null> {
   if (!isAbsolute(filename)) return null;
   const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
   if (!file) return null;
   try {
     const stat = await file.stat();
     if (!stat.isFile() || (stat.uid !== 0 && stat.uid !== process.geteuid?.())
-      || (stat.mode & 0o022) !== 0 || stat.size < 4 || stat.size > maxControlBytes) return null;
+      || (stat.mode & 0o022) !== 0 || stat.size < 4 || stat.size > limit) return null;
     const bytes = Buffer.alloc(stat.size + 1);
     const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
     if (bytesRead !== stat.size) return null;

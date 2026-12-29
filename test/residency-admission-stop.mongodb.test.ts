@@ -8,7 +8,7 @@ import { compileFunction } from 'node:vm';
 import { Db, MongoClient, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { legacyZeroBindingDigest, residencyAdmissionOpen, residencyAutoactivationOrderFingerprint, residencyPaidRecoveryFingerprint,
-  residencyPublicPaymentAdmitted, residentDayEventAdmissionOpen } from '../src/subscriptions/residency-admission-control';
+  residencyPublicPaymentAdmitted, residencyPaymentRechecks, residentDayEventAdmissionOpen } from '../src/subscriptions/residency-admission-control';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { ResidencyObservationRepository } from '../src/subscriptions/residency-observation.repository';
 import { normalizeResidencyProviderFacts, RESIDENCY_OBSERVATION_COLLECTION,
@@ -187,6 +187,32 @@ async function main() {
       SUBSCRIPTIONS_INSTANCE_PROJECTOR_READINESS_ENABLED: 'false'
     });
     assert.equal(await residencyAdmissionOpen(), false, 'missing file closes admission');
+    // A private recheck document can only force detail reads. It cannot grant an admission.
+    const rechecks = control + '.payment-rechecks';
+    const list = [fingerprint(paid), fingerprint(pending)].sort();
+    const document = (purchases: string[]) => JSON.stringify({ version: 1, tenantId: actor.tenantId, purchases }) + '\n';
+    const readList = () => residencyPaymentRechecks(actor.tenantId);
+    assert.equal(await readList(), null);
+    await writeFile(rechecks, document(list), { mode: 0o600 });
+    assert.deepEqual(await readList(), list);
+    assert.equal(await residencyPaymentRechecks('other'), null);
+    assert.equal(await residencyAdmissionOpen(fingerprint(paid)), false);
+    for (const bad of [document([...list].reverse()), document([list[0], list[0]]), document(['invalid']),
+      document(list).replace('{', '{"purchases":[],'), recoveryManifest(list), ' '.repeat(65537)]) {
+      await writeFile(rechecks, bad);
+      assert.equal(await readList(), null);
+    }
+    await writeFile(rechecks, document([]));
+    assert.deepEqual(await readList(), []);
+    await chmod(rechecks, 0o644);
+    assert.equal(await readList(), null);
+    await chmod(rechecks, 0o600);
+    await chown(rechecks, 65534, 65534);
+    assert.equal(await readList(), null);
+    await rm(rechecks);
+    await symlink('/dev/null', rechecks);
+    assert.equal(await readList(), null);
+    await rm(rechecks);
     await symlink('/dev/null', control);
     assert.equal(await residencyAdmissionOpen(), false, 'symlink closes admission');
     await publishControl('OPEN');

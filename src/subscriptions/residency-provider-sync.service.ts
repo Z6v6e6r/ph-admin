@@ -335,7 +335,8 @@ export class ResidencyProviderSyncService {
   }
 
   // This is coverage for the activation sweep only, never booking, admission or issuance authority.
-  async settledPublicPayments(references: ResidencyPaymentReference[], deadline: number) {
+  async settledPublicPayments(references: ResidencyPaymentReference[], deadline: number,
+    rechecks: ReadonlySet<string>) {
     const settled = new Map<string, string>();
     if (!references.length) return settled;
     this.readConfig();
@@ -355,6 +356,9 @@ export class ResidencyProviderSyncService {
       if (!ref?.listed || !this.validPaymentIds({ providerTransactionId: id, providerClientId: ref.clientId,
         clientSubscriptionId })) continue;
       const actor = this.identity.residencyBackgroundIdentity(ref.clientId);
+      // Even a valid saved ACTIVE receipt can predate an early closure in Viva.
+      if (rechecks.has(residencyPaidRecoveryFingerprint({ tenantId, providerClientId: ref.clientId,
+        providerTransactionId: id, clientSubscriptionId }))) continue;
       const { listed } = ref;
       if (actor.tenantId !== tenantId || !this.matchesStoredRight(saved, actor, clientSubscriptionId, id)
         || facts.paymentStatus !== 'PAID' || !['NEW', 'ACTIVE'].includes(facts.providerStatus)
