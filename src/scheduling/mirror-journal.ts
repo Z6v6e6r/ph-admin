@@ -3,6 +3,7 @@ import { readFileSync, renameSync, writeFileSync, closeSync, fsyncSync, lstatSyn
 import { isDeepStrictEqual } from 'node:util';
 import { dirname, isAbsolute } from 'node:path';
 import { cursorValue } from './simulation/observed';
+import { isMirrorCourt, type MirrorStation } from '../integrations/viva/mirror-stations';
 import type { MirrorSlot } from './viva-break-command';
 
 export type Coverage = {key:string;slot:MirrorSlot};
@@ -80,7 +81,7 @@ export function prepareMirrorJournal(file:string,binding:string) {
   try {fsyncSync(fd);} finally {closeSync(fd);}
 }
 
-export function openMirrorJournal(file:string,binding:string) {
+export function openMirrorJournal(file:string,binding:string,station:MirrorStation='Zavidovo') {
   const db=connect(file), original=lstatSync(file,{bigint:true});
   const guard=()=>{
     const stat=lstatSync(file,{bigint:true});
@@ -140,7 +141,7 @@ export function openMirrorJournal(file:string,binding:string) {
       check(sent?.phase==='SENT' && prior?.phase==='SYNCED' && sent.attempt===link.attempt &&
         createHash('sha256').update(sent.data).digest('hex')===r.sentDigest);
       const move=decode(sent), saved=decode(prior);
-      check(move.slot && link.slot && move.slot.date===link.slot.date && /^court-[1-6]$/.test(move.slot.courtId) &&
+      check(move.slot && link.slot && move.slot.date===link.slot.date && isMirrorCourt(move.slot.courtId,station) &&
         Number.isSafeInteger(move.slot.startMinute) && Number.isSafeInteger(move.slot.durationMinutes) &&
         move.slot.startMinute>=0 && move.slot.durationMinutes>0 && move.slot.startMinute+move.slot.durationMinutes<=1440 &&
         move.revision===link.revision && saved.revision+1===link.revision &&

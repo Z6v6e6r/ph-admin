@@ -28,16 +28,20 @@ let clock=Date.parse('2030-12-29T04:00:00Z');
 const stamp=()=>new Date(clock).toISOString();
 let locked=false, competing=false, authorized=true, exercise=false, cancelled=false, wrong=false;
 let customer=false, lost=false, delayed=false, stale=false, moved=false, details=0;
-let record:any, breaks:any[]=[];
+let record:any, older:any, dailyLookup=false, breaks:any[]=[];
+let exerciseDate=date, courtIndex=5, exerciseCourt=5, duplicate=false, denyRemove=false, loseUpdate=false;
+let loseCancel=false, rejectAfterRemove=false, changedAtSend=false, removePending=false;
+const excluded=new Set<string>();
+const keyFor=(day:string)=>station+':'+day;
 const writes:string[]=[], logs:string[]=[];
 const store=Object.assign(new MongoSchedulingStore(),{
   async withDayLocks<T>(keys:string[],fn:()=>Promise<T>){
-    assert.deepEqual(keys,[station+':'+date]);
+    assert.deepEqual(keys,exerciseDate===date ? [keyFor(date)] : [keyFor(date),keyFor(next)]);
     locked=true;try{return await fn();}finally{locked=false;}
   },
   async governLunda(id:string){assert.equal(id,station);clock+=250;},
   async listByDay(id:string,d:string){
-    assert.equal(id,station);assert.equal(d,date);
+    assert.equal(id,station);assert([date,next].includes(d));
     return competing && locked ? [{stationId:station,date,status:'CONFIRMED',courtId:'court-7',
       startMinute:1380,durationMinutes:60} as import('../src/scheduling/scheduling.types').ScheduleOccurrence] : [];
   }
@@ -58,18 +62,22 @@ const http:typeof fetch=async (target,init)=>{
   assert.equal(headers.has('authorization'),!publicRead);
   if (url.pathname.endsWith('/timeslots')) {
     assert.equal(url.pathname,'/end-user/api/v1/iSkq6G/products/master-services/'+profile.master+'/timeslots');
-    const {subServiceIds}=JSON.parse(String(init.body));
+    const {subServiceIds,date:searched}=JSON.parse(String(init.body));
     assert.deepEqual(subServiceIds.length,1);
     assert([profile.rentals.panoramic,profile.rentals.single].includes(subServiceIds[0]));
-    return Response.json(offer(subServiceIds[0]===profile.rentals.single ? slots : []));
+    return Response.json(offer(searched===date && subServiceIds[0]===profile.rentals.single ? slots : []));
   }
   if (init.method==='GET') {
     assert.equal(url.searchParams.get('studioId'),profile.studio);
     if (url.pathname==='/api/v1/breaks') return Response.json(breaks);
     assert(url.pathname.endsWith('/exercises'));
-    const current=exercise && url.searchParams.get('date')===date && (!cancelled || !publicRead);
-    return Response.json(current?[{id:'my-exercise',studioId:profile.studio,roomId:profile.rooms[5],
-      date,timeFrom:moved?'09:00':'07:00',timeTo:moved?'10:00':'08:00',canceled:cancelled,status:cancelled?'CANCELED':'ACTIVE'}]:[]);
+    const day=url.searchParams.get('date')!;
+    if (cancelled && !publicRead && day!==date) excluded.add(day);
+    const copy=duplicate && day===next;
+    const current=exercise && (copy || (day===exerciseDate && (!cancelled || !publicRead)));
+    const off=cancelled && !copy;
+    return Response.json(current?[{id:'my-exercise',studioId:profile.studio,roomId:profile.rooms[exerciseCourt],
+      date:day,timeFrom:moved?'09:00':'07:00',timeTo:moved?'10:00':'08:00',canceled:off,status:off?'CANCELED':'ACTIVE'}]:[]);
   }
   assert(locked && headers.get('idempotency-key')===headers.get('x-correlation-id'));
   writes.push('VIVA '+init.method);
@@ -94,20 +102,43 @@ const transport:typeof fetch=async(target,init)=>{
   assert.equal(init.redirect,'error');
   if (init.method==='GET') {
     if (url.pathname==='/v1/courts') return provider(wrong ? catalogue.map((r,i)=>i?r:{...r,uid:'wrong'}) : catalogue);
-    if (url.pathname==='/v1/bookings' || url.pathname==='/v1/bookings/changes')
+    if (url.pathname==='/v1/bookings' || url.pathname==='/v1/bookings/changes') {
+      dailyLookup=!!record;
       return provider({items:record?[{...record,updatedAt:stale?stamp():record.updatedAt}]:[],hasNext:false,nextCursor:stamp()});
+    }
     assert.equal(url.pathname,'/v1/bookings/load');
     details++;
+    if (older && !dailyLookup) return provider(older);
+    dailyLookup=false;
     if (delayed && record) return provider({},503);
+    if (rejectAfterRemove && removePending) return provider({},503);
+    if (changedAtSend && locked && url.searchParams.has('uid')) return provider({...record,payedSum:100});
     if (record && (url.searchParams.get('uid')===record.uid || url.searchParams.get('externalId')===record.externalId))
       return provider(record);
     return provider({},404);
   }
   writes.push(url.pathname);
-  assert(locked && !record);
-  assert.equal(url.pathname,'/v1/bookings/create');
+  assert(locked);
   const {parameters}=JSON.parse(String(init.body));
-  assert.deepEqual(parameters.slots,[{courtUid:courts[5],begin:date+'T07:00:00',duration:60}]);
+  if (url.pathname==='/v1/bookings/update') {
+    const begin=exerciseDate+(moved?'T09:00:00':'T07:00:00');
+    assert.deepEqual(parameters,{uid:'owned-block',slots:[{courtUid:courts[exerciseCourt],begin,duration:60}]});
+    record={...record,slots:parameters.slots,begin,end:exerciseDate+(moved?'T10:00:00':'T08:00:00'),updatedAt:stamp()};
+    if (loseUpdate) { delayed=true;throw Error('private-update'); }
+    return provider(record);
+  }
+  if (url.pathname==='/v1/bookings/cancel') {
+    assert.deepEqual(parameters,{uid:'owned-block'});
+    assert.equal(excluded.size,13);
+    const removed=record;
+    record=undefined;
+    removePending=true;
+    if (loseCancel) throw Error('private-cancel');
+    return provider(removed);
+  }
+  assert(!record);
+  assert.equal(url.pathname,'/v1/bookings/create');
+  assert.deepEqual(parameters.slots,[{courtUid:courts[courtIndex],begin:date+'T07:00:00',duration:60}]);
   assert(parameters.placeholder && !parameters.payments.length && !parameters.extraServices.length);
   record={...parameters,uid:'owned-block',customer:customer?{name:'private-name',phone:'private-phone'}:null,
     status:'NOT_PAID',totalPrice:0,payedSum:0,forSplitGame:false,cancellation:null,updatedAt:stamp(),
@@ -147,7 +178,7 @@ async function run(){
   process.env.VIVA_ADMIN_API_BASE_URL='https://api.vivacrm.ru';
   assert.throws(()=>VivaAdminService.lyubertsyBreakWorker('ZAVIDOVO_MIRROR' as never));
   const admin=VivaAdminService.lyubertsyBreakWorker(mode);
-  const deps={store,admin,transport,authorize:()=>authorized};
+  const deps={store,admin,transport,authorize:(op:{action:string})=>authorized && !(denyRemove && op.action==='REMOVE')};
   const discover=()=>LundaClub.lyubertsyCourts(apiKey,store.governLunda.bind(store),transport);
   await assert.rejects(discover());
   assert.throws(()=>prepareLyubertsyMirror(settings('unpinned')));
@@ -217,11 +248,88 @@ async function run(){
   assert(!record);authorized=true;
   assert.equal(await worker.syncNext(date),'SYNCED');
   assert.equal(await worker.syncNext(date),'CURRENT');
-  moved=true;
+  const createPath='/v1/bookings/create', updatePath='/v1/bookings/update', cancelPath='/v1/bookings/cancel';
+  moved=true;exerciseCourt=6;
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  assert.deepEqual(writes.slice(2),[createPath,updatePath]);
+  cancelled=true;duplicate=true;
   assert.equal(await worker.syncNext(date),'REVIEW');
-  moved=false;cancelled=true;
-  assert.equal(await worker.syncNext(date),'REVIEW');
-  assert.equal(writes.length,3);worker.close();cancelled=false;
+  duplicate=false;denyRemove=true;
+  assert.equal(await worker.syncNext(date),'UNAVAILABLE');
+  assert.equal(worker.pendingDate(),undefined);
+  denyRemove=false;
+  assert.deepEqual(writes.slice(2),[createPath,updatePath]);
+  excluded.clear();
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  assert.deepEqual(writes.slice(2),[createPath,updatePath,cancelPath]);
+  assert(!record);
+  worker.close();
+  cancelled=false;moved=false;removePending=false;
+  courtIndex=exerciseCourt=6;
+  worker=create('date-move');
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  exerciseDate=next;
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.equal(record.begin,next+'T07:00:00');
+  worker.close();exerciseDate=date;
+
+  for (let i=0;i<7;i++) {
+    record=undefined;cancelled=moved=removePending=false;
+    courtIndex=exerciseCourt=i;
+    const initial:number=writes.length;
+    worker=create('court-'+(i+1));
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    moved=true;
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    excluded.clear();cancelled=true;
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.deepEqual(writes.slice(initial),[createPath,updatePath,cancelPath]);
+    worker.close();
+  }
+  // Payments, a customer and changed ownership all invalidate a previous receipt.
+  for (const reason of ['paid','customer','other','replacement','missing','locked','locked-move',
+      'stale-paid','stale-customer','stale-version','stale-date','lost-update','lost-cancel']) {
+    record=undefined;cancelled=false;moved=false;removePending=false;
+    worker=create('protect-'+reason);
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    const beforeWrites:number=writes.length;
+    if (reason.startsWith('stale-')) {
+      // The list and the detail show newer data. All later lookups agree
+      // with one another but return a stale, empty block under the old UID.
+      older=record;
+      record={...record,updatedAt:stamp()};
+      if (reason==='stale-date') exerciseDate=next;
+    }
+    if (reason==='paid' || reason==='stale-paid' || reason==='stale-date')
+      record={...record,payedSum:100,status:'PAID'};
+    if (reason==='customer' || reason==='stale-customer') record={...record,customer:{name:'private-name',phone:'private-phone'}};
+    if (reason==='other') record={...record,externalId:'another-origin'};
+    if (reason==='replacement') record={...record,uid:'new-holder'};
+    if (reason==='missing') exercise=false;
+    changedAtSend=reason==='locked' || reason==='locked-move';
+    loseUpdate=reason==='lost-update';
+    loseCancel=rejectAfterRemove=reason==='lost-cancel';
+    moved=loseUpdate || reason==='paid' || reason==='locked-move' || reason==='stale-customer';
+    cancelled=!moved && exerciseDate===date;
+    excluded.clear();
+    const result=await worker.syncNext(date);
+    if (loseUpdate || loseCancel) {
+      assert.equal(result,'UNKNOWN');
+      assert.deepEqual(writes.slice(beforeWrites),[loseUpdate?updatePath:cancelPath]);
+      worker.close();worker=open('protect-'+reason);
+      delayed=rejectAfterRemove=false;
+      assert.equal(await worker.syncNext(date,true),'SYNCED');
+      assert.equal(writes.length,beforeWrites+1);
+    } else {
+      assert.equal(result,'REVIEW',reason);
+      assert.equal(writes.length,beforeWrites);
+    }
+    worker.close();
+    exercise=true;exerciseDate=date;older=undefined;changedAtSend=false;loseUpdate=false;loseCancel=false;
+  }
+  cancelled=moved=removePending=false;
   for (const reason of ['lost','customer','delayed']) {
     record=undefined;lost=reason==='lost';customer=reason==='customer';delayed=reason==='delayed';
     worker=create(reason);
@@ -236,7 +344,7 @@ async function run(){
   }
   assert(!/private-|fixture-only|owned-block|foreign-booking/.test(logs.join('')));
 }
-run().then(()=>info('Lyubertsy mirror: seven courts, midnight, isolation, both directions, recovery OK'))
+run().then(()=>info('Lyubertsy mirror: seven courts, midnight, isolation, automatic moves and cancellation, recovery OK'))
   .catch(e=>{console.error(e,logs.slice(-3));process.exitCode=1;})
   .finally(()=>{
     pin.lyubertsyCatalogDigest=originalPin;

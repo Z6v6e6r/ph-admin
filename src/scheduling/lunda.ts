@@ -401,8 +401,7 @@ export class LundaClub {
       read:(date:string)=>club.observedDay(date),
       frame:(date:string,page?:ChangePage,trace?:LundaDayTrace)=>club.observedFrame(date,trace,page),
       changes:(cursor?:string,trace?:LundaDayTrace)=>club.changes(cursor,trace),
-      async remove(link:Link, sent:()=>void) {
-        if (station==='Lyubertsy') return 'REVIEW' as const;
+      async remove(link:Link, sent:()=>void, observedVersion?:string) {
         ensure(link.source==='VIVA' && link.previous && !link.slot && identifier(link.origin) &&
           identifier(link.remote) && link.proof && !club.authorizeSend);
         await club.verifyCourts(true);
@@ -410,6 +409,11 @@ export class LundaClub {
         const previous=target(link.previous);
         if (!before || before.uid!==link.remote || before.externalId!==link.origin ||
             !club.isTechnical(before,link.proof) || !matches(before,previous)) return 'REVIEW' as const;
+        // The Lyubertsy worker also rechecks the UID targeted by cancel
+        // inside the lock. A stale externalId lookup cannot release a changed hold.
+        if (station==='Lyubertsy' && (!observedVersion || before.updatedAt!==observedVersion ||
+            !isDeepStrictEqual(before,await club.load('uid='+link.remote))))
+          return 'REVIEW' as const;
         let dispatched=false;
         club.authorizeSend=()=>{sent();dispatched=true;};
         club.details.clear();
@@ -431,7 +435,7 @@ export class LundaClub {
           return 'NO_RECEIPT' as const;
         } finally {club.authorizeSend=undefined;}
       },
-      async apply(link:Link, sent:()=>void) {
+      async apply(link:Link, sent:()=>void, observedVersion?:string) {
         ensure(link.source==='VIVA' && link.slot && (!link.previous || identifier(link.remote)));
         const job:LundaJob={binding:club.binding,attempts:0,due:Date.now(),
           previous:link.previous && target(link.previous),target:link.slot && target(link.slot),
@@ -440,7 +444,7 @@ export class LundaClub {
         club.authorizeSend=sent;
         try {
           return await club.reconcile({id:link.origin,stationId:station,version:link.revision,
-            lundaJob:job,lundaSync:'PENDING',lundaUid:link.remote},async()=>true);
+            lundaJob:job,lundaSync:'PENDING',lundaUid:link.remote},async()=>true,observedVersion);
         } finally {club.authorizeSend=undefined;}
       },
       async verify(link:Link,current=false) {
@@ -547,7 +551,7 @@ export class LundaClub {
 
   private async request(path: string, parameters?: object, deadline?:number): Promise<any> {
     if (parameters && (this.mode !== 'mirror' ||
-        (this.station==='Lyubertsy' && path!=='bookings/create'))) blocked();
+        (this.station==='Lyubertsy' && !this.pinnedMirror && path!=='bookings/create'))) blocked();
     const now = Date.now();
     const start = Math.max(now, this.next);
     if (this.pauseUntil > now) throw new LundaCooldown(0,this.pauseUntil);
@@ -1173,7 +1177,15 @@ export class LundaClub {
         this.saved=Math.min(28,this.saved+(hit.dual ? 2 : 1));
         return true;
       };
-      return {bookings,beforeWrite,currentHold};
+      // A contradictory day detail vetoes a later stale lookup. The version
+      // never replaces either of the fresh reads under the day lock.
+      const holdVersion=(link:Link)=>{
+        if (!link.remote || !link.slot || !link.proof) return;
+        const item=pass.verified.get(link.remote)?.item;
+        if (item && item.externalId===link.origin && this.isTechnical(item,link.proof) &&
+            matches(item,this.target(link.slot))) return item.updatedAt;
+      };
+      return {bookings,beforeWrite,currentHold,holdVersion};
     } catch (error) {
       this.abortComparison(pass);
       this.catalogAt=undefined;
@@ -1401,12 +1413,14 @@ export class LundaClub {
   }
 
   // Persist dispatch before POST. Expired claims and uncertain responses may only read back.
-  async reconcile(claim: Claim, markSent: () => Promise<boolean>): Promise<Resolution> {
+  async reconcile(claim: Claim, markSent: () => Promise<boolean>, observedVersion?:string): Promise<Resolution> {
     const job = claim.lundaJob;
     const externalId = claim.id;
     const review = { state: 'REVIEW' } as const;
     if ((!job.previous && !job.target) || this.mode !== 'mirror' || claim.stationId !== this.station || job.binding !== this.binding || !identifier(externalId)) return review;
-    if (this.station === 'Lyubertsy' && job.previous && job.target && !job.sent) return review;
+    // Only the standalone worker has the signed court binding, journal and
+    // synchronous send fence. The local CUP queue retains its existing policy.
+    if (this.station === 'Lyubertsy' && !this.pinnedMirror && job.previous && job.target && !job.sent) return review;
     const requireCreateUid = (this.pinnedMirror || this.station === 'Lyubertsy') && !job.previous && !!job.target;
     let proof = job.placeholderProof;
     let createdUid = (requireCreateUid || proof !== undefined) && job.sent && !job.previous ? claim.lundaUid : undefined;
@@ -1449,6 +1463,9 @@ export class LundaClub {
       // The public cancel command cannot atomically require an unchanged, unpaid placeholder.
       // Keep the hold for manual verification. Previously sent operations remain readback-only.
       if (this.station === 'Lyubertsy' && !job.target) return review;
+      if (this.station==='Lyubertsy' && this.pinnedMirror && job.previous &&
+          (!observedVersion || before?.updatedAt!==observedVersion ||
+            !isDeepStrictEqual(before,await this.load('uid='+claim.lundaUid)))) return review;
       if (!await markSent()) return review;
       this.details.clear();
       let deletionAcknowledged = false;

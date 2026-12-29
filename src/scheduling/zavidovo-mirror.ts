@@ -115,7 +115,7 @@ export function openLyubertsyMirror(settings:LyubertsySettings,
   check(settings.mode==='LYUBERTSY_MIRROR' && deps.admin.station==='Lyubertsy');
   const viva=new LyubertsySchedule(deps.admin,new VivaRequestGovernorService());
   return openMirror('Lyubertsy',{...settings,deltaFile:settings.file+'.inbox'},
-    {...deps,rollingDateMoves:false,viva});
+    {...deps,rollingDateMoves:true,viva});
 }
 
 function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
@@ -140,7 +140,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     return runningSlot(desired,now) && (previous.date===desired.date
       ? eligible(previous,Date.parse(previous.date+'T00:00:00+03:00')) : eligible(previous,now));
   }
-  const journal=openMirrorJournal(settings.file,club.binding);
+  const journal=openMirrorJournal(settings.file,club.binding,station);
   const governor=new VivaRequestGovernorService();
   let running=false,closed=false,transientRead=false,quotaWait=false;
   // One trace per serial syncNext. Only the initial snapshot precedes every
@@ -196,7 +196,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     trace.partialViva=!snapshot.closures || !!snapshot.rentalFailures?.panoramic ||
       snapshot.unverifiedCourts.some(id=>mapped({courtId:id,startMinute:0,durationMinutes:1}));
     trace.phase='LUNDA_DAY';
-    const {bookings,beforeWrite,currentHold}=await club.frame(date,page,trace.lunda);
+    const {bookings,beforeWrite,currentHold,holdVersion}=await club.frame(date,page,trace.lunda);
     trace.phase='CUP_DAY';
     const local=await store.listByDay(station,date);
     trace.phase='VALIDATE';
@@ -235,7 +235,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     check(new Set(inputs.map(o=>o.source+o.key)).size===inputs.length);
     fresh(started);
     trace.phase='RECONCILE';
-    return {started,inputs,observations,snapshot,occupied,bookings,beforeWrite,currentHold,lunda:bookings.flatMap(b=>b.slots)};
+    return {started,inputs,observations,snapshot,occupied,bookings,beforeWrite,currentHold,holdVersion,lunda:bookings.flatMap(b=>b.slots)};
   }
 
   // No day lock or write capability is needed for independent observations.
@@ -389,17 +389,19 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
           !holds[0].slots[0].technical || !same(holds[0].slots[0],s) :
           frame.bookings.some(b=>b.key===key)) return 'REVIEW';
     }
-    if (!await verify(after?link:{...link,slot:previous},false)) return 'REVIEW';
+    const held=after?link:{...link,slot:previous};
+    const observedVersion=station==='Lyubertsy' ? (after?to:from).holdVersion(held) : undefined;
+    if ((station==='Lyubertsy' && !observedVersion) || !await verify(held,false)) return 'REVIEW';
     const current=()=>{
       fresh(from.started);fresh(to.started);
       fresh(Date.parse(from.snapshot.checkedAt));fresh(Date.parse(to.snapshot.checkedAt));
     };
     current();
-    return current;
+    return {current,observedVersion};
   }
 
   async function settleMove(seq:number,link:Link,sent:boolean):Promise<State> {
-    if (!deps.rollingDateMoves || typeof await inspectMove(link,true)!=='function') return 'UNKNOWN';
+    if (!deps.rollingDateMoves || typeof await inspectMove(link,true)==='string') return 'UNKNOWN';
     if (sent) seq=journal.append(seq,'ACK',link);
     journal.append(seq,'SYNCED',link);
     return 'SYNCED';
@@ -416,8 +418,9 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     if (retained && retained.date===desired.date && same(retained,desired)) return 'REVIEW';
     const {source,key,origin,remote,proof}=old;
     const link:Link={source,key,origin,remote,proof,slot:desired,previous,attempt:randomUUID(),revision:old.revision+1};
-    const current=await inspectMove(link,false);
-    if (typeof current!=='function') return current;
+    const inspected=await inspectMove(link,false);
+    if (typeof inspected==='string') return inspected;
+    const {current,observedVersion}=inspected;
     if (!canMoveHold(previous,desired,Date.now())) return 'ACTIVE_GAP';
     club.inbox?.invalidate();
     const lockStart=Date.now();
@@ -446,7 +449,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         checkWindow();
         position=markSent(position,link);
         check(Date.now()-lockStart<9000 && canMoveHold(previous,desired,Date.now()));
-      });
+      },observedVersion);
       if (expired && position===seq) return 'ACTIVE_GAP';
       if (position!==seq+1) return 'REVIEW';
       if (result.state!=='SYNCED' || result.uid!==old.remote || result.placeholderProof!==old.proof) return 'UNKNOWN';
@@ -506,9 +509,6 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       if (previous && desired && previous.date!==date) return moveDate(seq,old!,desired);
       if (old && (!previous || previous.date!==date)) return 'REVIEW';
       const unchanged=!!(desired && previous && same(desired,previous));
-      // A standalone mirror must not bypass Lyubertsy's provider restrictions.
-      // Keep the original hold until an operator verifies moves and removals.
-      if (station==='Lyubertsy' && source==='VIVA' && previous && !unchanged && !elapsed(previous)) return 'REVIEW';
       if (old && source==='LUNDA') {
         const detail=cursorValue(input.version), listed=cursorValue(input.listed);
         const prior=cursorValue(old.version), high=cursorValue(old.listed);
@@ -527,6 +527,9 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         continue;
       }
       const conflicts=(s:Interval)=>occupied.some(o=>overlaps(o,s));
+      const checkDayHold=station==='Lyubertsy' && source==='VIVA' && old && previous && !unchanged;
+      const observedVersion=checkDayHold ? frame.holdVersion(old) : undefined;
+      if (checkDayHold && !observedVersion) return 'REVIEW';
       // Inspect the union, even for disjoint times or a change of court.
       // Only the exact owned placeholder may occupy either interval.
       const moveHold=source==='VIVA' && !!previous && !!desired && !unchanged;
@@ -659,7 +662,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
             execute:signal=>admin.commitScheduleBreak(change(link),evidence,link.attempt,signal,sent)});
         } else if (previous && !desired) {
           trace.phase='COMMAND';
-          const reason=await club.remove(link,sent);
+          const reason=await club.remove(link,sent,observedVersion);
           console.info('MIRROR_REMOVE '+JSON.stringify({event:'receipt',date,reason}));
           if (position===seq) return 'REVIEW';
           if (reason==='REJECTED' || reason==='MISMATCH' || reason==='REVIEW') return 'UNKNOWN';
@@ -670,7 +673,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
           }
         } else {
           trace.phase='COMMAND';
-          const result=await club.apply(link,sent);
+          const result=await club.apply(link,sent,observedVersion);
           if (expiredBeforeSend && position===seq) return;
           // A validated creation receipt survives a temporarily unavailable
           // readback. Recovery may only verify both identifiers, never resend.
