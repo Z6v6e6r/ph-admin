@@ -182,6 +182,57 @@ async function run(){
   const info=console.info, syncLogs:string[]=[];
   console.info=(line:string)=>{if (line.startsWith('MIRROR_SYNC ')) syncLogs.push(line);};
   assert.throws(()=>open('missing'));
+  // Drive the real scheduler, journal and worker. A new row appears after
+  // prefetch but before consumption, without a corresponding feed update.
+  {
+    const cfg={...settings('rolling-pair'),deltaFile:join(dir,'rolling-inbox')};
+    prepareZavidovoMirror(cfg);
+    const start=clock,days=mirrorDays(clock),cursor=stamp();
+    const seen:string[]=[],lists:string[]=[];
+    const row={...booking('12:00'),status:'NOT_PAID',totalPrice:0,externalId:'unrelated',placeholder:true,
+      forSplitGame:false,extraServices:[],begin:days[2]+'T12:00:00',end:days[2]+'T13:00:00',
+      slots:[{courtUid:courts[0],begin:days[2]+'T12:00:00',duration:60}]};
+    let inserted=false;
+    const rolling=openZavidovoMirror(cfg,{store,admin,authorize:()=>assert.fail('read only'),
+      viva:{async simulationDay(d:string){
+        seen.push(d);
+        if(d===days[2])inserted=true;
+        return {observations:[],snapshot:{slots:[],closures:[],checkedAt:stamp(),unverifiedCourts:[],offers:[]}};
+      }},
+      transport:async(target,init)=>{
+        const u=new URL(String(target)),q=u.searchParams;
+        assert.equal(init?.method,'GET');
+        if(u.pathname.endsWith('/changes'))return provider({items:[],nextCursor:cursor,hasNext:false});
+        if(u.pathname.endsWith('/bookings')){
+          lists.push(q.get('dateFrom')!.slice(0,10));
+          return provider({items:inserted && row.begin>=q.get('dateFrom')! && row.begin<q.get('dateTo')!?[row]:[],hasNext:false});
+        }
+        if(u.pathname.endsWith('/load'))return provider(row);
+        return transport(target,init);
+      }});
+    const timer=global.setTimeout;
+    let next:(()=>void)|undefined;
+    global.setTimeout=((fn:()=>void,ms:number)=>{
+      if(fn.name!=='run')return timer(fn,ms);
+      next=()=>{clock+=ms;fn();};
+      return 1;
+    }) as unknown as typeof setTimeout;
+    const states:string[]=[];
+    const stop=runZavidovoMirrorFeed(rolling,days,(_d,state)=>states.push(state),{cursor,rolling14:true});
+    try {
+      for(let n=0;n<4;n++){
+        await new Promise(resolve=>setImmediate(resolve));
+        assert(next);
+        if(n===3)assert.deepEqual(rolling.inbox!.restore(),[days[2]]);
+        next();
+      }
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.deepEqual(seen,[...days.slice(0,4),days[2],days[4]]);
+      assert.equal(lists.length,5);
+      assert.deepEqual(states,seen.map(()=> 'CURRENT'));
+      assert.deepEqual(rolling.inbox!.restore(),[]);
+    } finally {await stop();rolling.close();global.setTimeout=timer;clock=start;}
+  }
   let worker=create('direct');
   assert.throws(()=>openZavidovoMirror(settings('direct'),{store:Object.assign(new MemorySchedulingStore(),{governLunda:store.governLunda}),admin,viva,
     transport,authorize:()=>true}));

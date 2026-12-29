@@ -239,6 +239,144 @@ async function unsafePadding() {
   }
 }
 
+async function terminalHolds() {
+  const {writer,calls,config,links,rows}=setup(1,join(root,'held'));
+  const mirror=writer(),inbox=mirror.inbox!;
+  config.feed=rows;
+  const read=async(pending:string[]=[],age=0)=>{
+    const page=await mirror.changes(cursor);
+    inbox.accept(page,pending);
+    calls.length=0;
+    now+=age;
+    return mirror.frame(day,page,undefined,2);
+  };
+  const frame=await read();
+  assert.equal(await frame.currentHold(links[0]),true);
+  assert.deepEqual(calls,['bookings'],'the same dual-checked hold needs no third or fourth load');
+  config.owner=true;
+  for (const target of ['JOURNAL','VIVA','LUNDA'] as const) await assert.rejects(frame.beforeWrite(target));
+  config.owner=false;
+  await read([day]);
+  assert.equal(calls.filter(c=>c==='load').length,2,'priority never trusts the cached hold');
+  inbox.finish([]);
+  await read([],8000);
+  assert.equal(calls.filter(c=>c==='load').length,2,'feed age is measured from the first request');
+  const stale=await mirror.changes(cursor);
+  inbox.accept(stale,[]);
+  rows[0].externalId='new-origin';
+  assert.equal(await (await mirror.frame(day,stale)).currentHold(links[0]),false);
+  config.move=true;
+  assert.equal((await read()).bookings[0].slots[0].courtId,'court-2','same boundary still reads the actual court');
+}
+
+async function pairLists() {
+  const dates=Array.from({length:5},(_,i)=>new Date(Date.parse(day)+i*86400000).toISOString().slice(0,10));
+  for (const mode of ['ok','invalidated','pending','expire','duplicate','paged','changed','overnight','cancelled','rate','restart','ordinary','hidden','midnight','removed','inserted','interruptedPair']) {
+    now=Date.parse(day+'T06:00:00Z');
+    const file=join(root,'pair-'+mode);
+    const lists:string[]=[],loads:string[]=[];
+    const rows=dates.map((d,i)=>({uid:'r'+i,externalId:'e'+i,updatedAt:cursor,begin:d+'T11:00:00',
+      end:d+'T12:00:00',placeholder:true,status:'NOT_PAID',totalPrice:0,payedSum:0}));
+    if (mode==='overnight') Object.assign(rows[1],{begin:dates[1]+'T23:30:00',end:dates[2]+'T00:30:00'});
+    if (mode==='cancelled') rows[1].status='CANCELLED';
+    if (mode==='ordinary') Object.assign(rows[1],{placeholder:false,externalId:undefined});
+    let changed=false,hidden=false;
+    const transport:typeof fetch=async (input,init)=>{
+      assert.equal(init?.method,'GET');
+      const u=new URL(String(input)),q=u.searchParams;
+      if(u.pathname.endsWith('/courts')) return reply(named);
+      if(u.pathname.endsWith('/changes'))return reply({items:changed?[rows[2]]:[],hasNext:false,nextCursor:cursor});
+      if(u.pathname.endsWith('/load')){
+        const uid=q.get('uid')!;
+        if (mode==='interruptedPair' && uid==='r3') throw new DOMException('late','TimeoutError');
+        loads.push(uid);
+        const r=rows.find(x=>x.uid===uid);
+        if (!r) return new Response(null,{status:404});
+        return reply({...r,customer,forSplitGame:false,payments:[],extraServices:[],
+          slots:[{courtUid:courts[hidden?1:0],begin:r.begin,duration:60}]});
+      }
+      assert.equal(u.pathname,'/v1/bookings');
+      const from=q.get('dateFrom')!,to=q.get('dateTo')!;
+      assert.equal(Date.parse(to+'Z')-Date.parse(from+'Z'),172800000,'never rely on a wider provider window');
+      assert.equal(q.get('offset'),'0');
+      lists.push(from.slice(0,10));
+      const items=rows.filter(r=>r.begin>=from && r.begin<to);
+      if(lists.length===2){
+        if(mode==='duplicate') items.push(items[0]);
+        if(mode==='paged') return reply({items,hasNext:true});
+        if(mode==='rate') return new Response(null,{status:429,headers:{'retry-after':'30'}});
+      }
+      return reply({items,hasNext:false});
+    };
+    const open=()=>LundaClub.zavidovoMirror(secret,courts,async()=>{now+=200;},transport,file);
+    let club=open();
+    const run=async(i:number,pending:string[]=[])=>{
+      const page=await club.changes(cursor);
+      club.inbox!.accept(page,pending);
+      const frame=await club.frame(dates[i],page,{phase:'COURTS'},2);
+      club.inbox!.finish(club.inbox!.restore().filter(d=>d!==dates[i]));
+      return frame;
+    };
+    await run(0);
+    now+=6000;
+    if(mode==='rate'){
+      await assert.rejects(run(1));
+      assert.equal(lists.length,2,'no fallback around a provider pause');
+      continue;
+    }
+    const second=await run(1);
+    assert.equal(second.bookings.length,1,mode);
+    if(['ordinary','overnight','duplicate','paged','cancelled'].includes(mode)) {
+      assert.equal(lists.at(-1),day,mode+' needs the full padded list');
+      assert.equal(lists.length,3,mode);
+      if(mode==='overnight') assert.equal((await run(2)).bookings.length,2);
+      if(mode==='cancelled') assert(second.bookings[0].cancelled);
+      continue;
+    }
+    assert.deepEqual(lists,['2030-01-07',dates[1]]);
+    if(mode==='removed') {
+      rows.splice(2,1);
+      const direct=await run(2);
+      assert.deepEqual(direct.bookings,[],'no synthetic cancellation on a stale UID');
+      assert.equal(lists.length,3,'404 in cached frame needs a direct list');
+      continue;
+    }
+    if(mode==='inserted' || mode==='interruptedPair') {
+      rows.push({...rows[2],uid:'late',externalId:'late-origin',begin:dates[2]+'T14:00:00',end:dates[2]+'T15:00:00'});
+      await run(2);
+      if (mode==='interruptedPair') await assert.rejects(run(3,[dates[3]]));
+      else await run(3);
+      club=open();
+      assert.deepEqual(club.inbox!.restore(),mode==='interruptedPair'?[dates[3],dates[2]]:[dates[2]],
+        'persist the late date before requesting the next detail, including during priority checks');
+      if (mode==='interruptedPair') continue;
+      assert.equal((await run(2,[dates[2]])).bookings.length,2);
+      continue;
+    }
+    if(mode==='expire')now+=12000;
+    if(mode==='invalidated')club.inbox!.invalidate();
+    if(mode==='changed')changed=true;
+    if(mode==='restart')club=open();
+    if(mode==='midnight')now=Date.parse(day+'T21:00:00Z');
+    if(mode==='hidden')hidden=true;
+    const third=await run(2,mode==='pending'?[dates[2]]:[]);
+    assert.equal(third.bookings.length,1,mode);
+    assert.equal(third.bookings[0].slots[0].date,dates[2]);
+    if (mode==='hidden')assert.equal(third.bookings[0].slots[0].courtId,'court-2');
+    if (mode==='ok') {
+      assert.deepEqual(loads,['r0','r1','r2']);
+      assert.equal(lists.length,2,'three checks use two lists');
+      await third.beforeWrite('LUNDA');
+      assert.equal(lists.length,3,'no cached list is sufficient for a command');
+      hidden=true;
+      await assert.rejects(third.beforeWrite('JOURNAL'));
+      await assert.rejects(third.beforeWrite('VIVA'));
+      assert(!/private-|fixture-delta|placeholderProof|customer|externalId/.test(readFileSync(file,'utf8')));
+    } else if (mode!=='hidden') assert.equal(lists.length,3,mode);
+  }
+  now=Date.parse(day+'T06:00:00Z');
+}
+
 async function paging(reject:boolean,advance=false) {
   const file=join(root,'pages-'+reject+'-'+advance);
   const limits:string[]=[];
@@ -340,6 +478,7 @@ async function replay(count:number,delta:boolean) {
 async function main(){
   Date.now=()=>now;
   try {
+    await terminalHolds();await pairLists();
     await safety();await adjacent();await repeatedBoundary();await unsafePadding();
     await paging(false); await paging(true); await paging(false,true);
     await interrupted();

@@ -54,8 +54,10 @@ type Reservation = {
 
 // Only decoded scheduling fields cross from a feed page into its first day read.
 // Never persist provider responses, customers or evidence of placeholder ownership.
-type FeedCard = { item: Reservation; begin: string; end: string; totalPrice: number; at: number };
-type DayRead = { cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: ReadProbe[];
+type FeedCard = { readMs:number; item: Reservation; begin: string; end: string; totalPrice: number; at: number };
+type BatchRow = {uid:string;externalId:string;updatedAt:string;begin:string;end:string;
+  placeholder:true;status:'NOT_PAID';totalPrice:0;payedSum:0};
+type DayRead = { feed?:string; sweep?:number; batched?:boolean; cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: ReadProbe[];
   heartbeat?:number; control?:Map<string,CardStamp>; stamps:CardStamp[];
   paddingControl?:Map<string,CardStamp>; padding:Array<()=>Promise<void>>;
   verified:Map<string,{item:Reservation;at:number;dual:boolean}> };
@@ -71,8 +73,9 @@ type ReadProbe = {
 
 function sameSummary(row: any, card: FeedCard) {
   const { item } = card;
-  return row.uid === item.uid && row.updatedAt === item.updatedAt && row.status === item.status &&
-    row.placeholder === false && row.externalId == null && row.begin === card.begin && row.end === card.end &&
+  return row.uid === item.uid && row.updatedAt === (item.listedAt ?? item.updatedAt) && row.status === item.status &&
+    (item.placeholderProof ? row.placeholder===true && row.externalId===item.externalId :
+      row.placeholder === false && row.externalId == null) && row.begin === card.begin && row.end === card.end &&
     row.payedSum === item.payedSum && row.totalPrice === card.totalPrice;
 }
 
@@ -81,7 +84,8 @@ function emptyCounts() {
     shadowNew:0,shadowChanged:0,shadowExpired:0,shadowForced:0,shadowMatch:0,shadowMismatch:0,
     shadowTechnicalMatch:0,shadowLagMatch:0,shadowLagMismatch:0,
     shadowDays:0,shadowDifferentDays:0,shadowAborted:0,
-    currentHoldHits:0,currentExternalHits:0,sharedPages:0,sharedFallbacks:0,deltaHits:0};
+    currentHoldHits:0,currentExternalHits:0,sharedPages:0,sharedFallbacks:0,deltaHits:0,
+    rangeReads:0,rangeHits:0,rangeFallbacks:0,rangeRechecks:0,terminalHolds:0};
 }
 
 // The standalone writer owns this sidecar. It is not the command journal:
@@ -135,6 +139,12 @@ class LundaInbox {
   // The host exports its legacy cursor only AFTER this durable enqueue.
   // On interrupted export the older cursor may replay a page. Dates deduplicate.
   restore() { return [...this.state.pending]; }
+  recheck(date:string) {
+    if (this.state.pending.includes(date)) return;
+    this.state.pending.push(date);
+    delete this.state.days[date];
+    this.store();
+  }
   stage(source:ChangePage,bookings:ObservedBooking[],at:number) {
     this.staged={source,feed:{at,page:{...source,bookings}}};
   }
@@ -354,9 +364,13 @@ export class LundaClub {
       binding:club.observationBinding,
       inbox:inbox && Object.freeze({
         restore:()=>inbox.restore(),
-        accept:(page:ChangePage,pending:string[])=>inbox.accept(page,pending),
+        accept:(page:ChangePage,pending:string[])=>{
+          inbox.accept(page,pending);
+          if (club.handoff?.page===page && !pending.length) club.handoff.accepted=true;
+          else club.clearSweep();
+        },
         finish:(pending:string[])=>inbox.finish(pending),
-        invalidate:()=>inbox.invalidate(),
+        invalidate:()=>{club.clearSweep();club.handoff=undefined;inbox.invalidate();},
         takeProbe:()=>{
           // Spend at most one extra GET per two already eliminated. An idle
           // station with no savings must never double its poll traffic.
@@ -365,11 +379,14 @@ export class LundaClub {
           return true;
         }
       }),
-      probe:(cursor:string,trace:LundaDayTrace)=>club.readChanges(cursor,trace,true),
+      probe:async(cursor:string,trace:LundaDayTrace)=>{
+        try {return await club.readChanges(cursor,trace,true);}
+        catch(error) {club.clearSweep();throw error;}
+      },
       pauseUntil:()=>club.readPauseUntil,
       flushCounts:()=>club.flushCounts(),
       read:(date:string)=>club.observedDay(date),
-      frame:(date:string,page?:ChangePage,trace?:LundaDayTrace)=>club.observedFrame(date,trace,page),
+      frame:(date:string,page?:ChangePage,trace?:LundaDayTrace,sweep=0)=>club.observedFrame(date,trace,page,undefined,sweep),
       changes:(cursor?:string,trace?:LundaDayTrace)=>club.changes(cursor,trace),
       async remove(link:Link, sent:()=>void) {
         ensure(link.source==='VIVA' && link.previous && !link.slot && identifier(link.origin) &&
@@ -459,7 +476,7 @@ export class LundaClub {
   private pauseUntil = 0;
   private failures = 0;
   private catalogAt?: number;
-  private handoff?: {page:ChangePage;cards:Map<string,FeedCard>};
+  private handoff?: {page:ChangePage;cards:Map<string,FeedCard>;accepted?:boolean};
   private countStart = Date.now();
   private counts = emptyCounts();
   private readonly shadow = new Map<string,ShadowCard>();
@@ -543,6 +560,7 @@ export class LundaClub {
       this.authorizeSend=undefined;
     }
     if (parameters) {
+      this.clearSweep();
       this.handoff=undefined;
       this.boundary=undefined;
       this.shadow.clear();
@@ -725,6 +743,99 @@ export class LundaClub {
     }
   }
 
+  // The API already returns two calendar dates. For contiguous rolling checks
+  // use the previous verified date as padding and request the next pair. Only
+  // whitelisted schedule fields survive one tick, never provider responses.
+  private range?:{at:number;boundary:string;feed:string;next:string;pair:boolean;rows:BatchRow[]};
+  private overlap?:{date:string;hash:string};
+  private clearSweep() {this.range=undefined;}
+
+  private partHash(rows:BatchRow[],date:string) {
+    return this.fingerprint(JSON.stringify(rows.filter(r=>r.begin.startsWith(date)).map(r=>JSON.stringify(r)).sort()));
+  }
+
+  private project(items:any[],from:string,to:string):BatchRow[]|undefined {
+    const rows:BatchRow[]=[];
+    const seen=new Set<string>(),origins=new Set<string>();
+    for (const r of items) {
+      if (!identifier(r?.uid) || seen.has(r.uid) || !identifier(r.externalId) || origins.has(r.externalId) ||
+          r.placeholder!==true || r.status!=='NOT_PAID' || r.totalPrice!==0 || r.payedSum!==0 ||
+          typeof r.updatedAt!=='string' || typeof r.begin!=='string' || typeof r.end!=='string' ||
+          !/^\d{4}-\d\d-\d\dT\d\d:\d\d:00$/.test(r.begin) ||
+          !/^\d{4}-\d\d-\d\dT\d\d:\d\d:00$/.test(r.end) ||
+          r.begin<from || r.begin>=to || r.end<=r.begin || r.begin.slice(0,10)!==r.end.slice(0,10)) return;
+      seen.add(r.uid);origins.add(r.externalId);
+      rows.push({uid:r.uid,externalId:r.externalId,updatedAt:r.updatedAt,begin:r.begin,end:r.end,
+        placeholder:true,status:'NOT_PAID',totalPrice:0,payedSum:0});
+    }
+    return rows;
+  }
+
+  private async sweepList(date:string,from:string,to:string,query:URLSearchParams,pass:DayRead) {
+    const now=Date.now(), boundary=this.boundary, feed=pass.feed;
+    const batch=this.range;
+    this.range=undefined;
+    const today=operationalDay(now);
+    if (!boundary || !feed || date<today || date>operationalDay(now,13))
+      return this.request('bookings?'+query);
+    const next=to.slice(0,10);
+    const fresh=()=>batch && batch.boundary===boundary && batch.feed===feed && batch.next===date &&
+      today===operationalDay(batch.at) && Date.now()>=batch.at && Date.now()-batch.at<12000;
+    if (batch && fresh()) {
+      if (batch.pair) {
+        this.overlap={date,hash:this.partHash(batch.rows,date)};
+        pass.batched=true;
+        this.counts.rangeHits++;
+        return {items:batch.rows,hasNext:false};
+      }
+      if (pass.sweep===2 && next<=operationalDay(now,13)) {
+        const start=date+'T00:00:00';
+        const end=new Date(Date.parse(start+'Z')+172800000).toISOString().slice(0,19);
+        const pair=new URLSearchParams(query);
+        pair.set('dateFrom',start);
+        pair.set('dateTo',end);
+        this.counts.rangeReads++;
+        const page=await this.request('bookings?'+pair);
+        const rows=page?.hasNext===false && Array.isArray(page.items) && page.items.length<100
+          ? this.project(page.items,start,end) : undefined;
+        if (rows && fresh() && batch.rows.length+rows.length<100 &&
+            !rows.some(r=>batch.rows.some(p=>p.uid===r.uid || p.externalId===r.externalId))) {
+          this.range={at:now,boundary,feed,next,pair:true,rows};
+          pass.batched=true;
+          return {items:batch.rows.concat(rows.filter(r=>r.begin.startsWith(date))),hasNext:false};
+        }
+        // Never slice an ordinary, overnight, cancelled, ambiguous or paged
+        // response. Resume the complete padded request including pagination.
+        this.counts.rangeFallbacks++;
+      }
+    }
+    const page=await this.request('bookings?'+query);
+    const rows=page?.hasNext===false && Array.isArray(page.items) && page.items.length<100
+      ? this.project(page.items,from,to) : undefined;
+    if (rows) this.range={at:now,boundary,feed,next,pair:false,rows:rows.filter(r=>r.begin.startsWith(date))};
+    return page;
+  }
+
+  private fitsSweep(date:string,items:any[],pass:DayRead) {
+    const active=items.filter(r=>r?.placeholder===true && typeof r.begin==='string' && r.begin.startsWith(date));
+    for (const row of active) {
+      const sample=pass.cards?.get(row.uid);
+      if (sample?.item.placeholderProof && Date.now()-sample.at+active.length*sample.readMs>=8000) return false;
+    }
+    return true;
+  }
+
+  private rememberHold(pass:DayRead,item:Reservation,at:number,probe?:ReadProbe) {
+    if (this.writer && probe?.fresh) {
+      const {summary,shape,detailVersion:version}=probe.fresh;
+      pass.stamps.push({summary,shape,version,at,booking:this.observed(item,this.binding)});
+    }
+    if (this.pinnedMirror && item.placeholderProof && !item.cancelled) {
+      const dual=!!item.listedAt && Date.parse(item.listedAt)-Date.parse(item.updatedAt!)>5;
+      pass.verified.set(item.uid,{item,at,dual});
+    }
+  }
+
   private async fetchDay(date: string, joint?: { fresh: boolean }, cancelled?: Reservation[],
     trace?: LundaDayTrace, pass?: DayRead, span=1): Promise<Reservation[]> {
     if (span!==1) ensure(Number.isInteger(span) && span>=2 && span<=4 && this.shared &&
@@ -741,10 +852,40 @@ export class LundaClub {
       if (trace) trace.phase='LIST';
       ensure(Date.now() < deadline);
       const query = new URLSearchParams({ dateFrom: from, dateTo: to, offset: String(offset), limit: '100' });
-      const page = await this.request('bookings?' + query);
+      const page = pass?.sweep && !offset ? await this.sweepList(date,from,to,query,pass) :
+        await this.request('bookings?' + query);
       ensure(Array.isArray(page?.items) && typeof page.hasNext === 'boolean' && page.items.length <= 100);
       ensure(offset === 0 || page.items.length > 0);
-      for (const row of page.items) {
+      // The next padded list overlaps the prefetched day. Catch additions
+      // between polls even when the change feed is late. A difference only
+      // schedules a fresh check, it never creates a cancellation.
+      const prior=this.overlap;
+      if (this.writer && pass && !offset && prior && prior.date===from.slice(0,10)) {
+        const rows=!page.hasNext && this.project(page.items.filter((r:any)=>
+          typeof r?.begin!=='string' || !r.begin.startsWith(date)),from,to);
+        if (!rows || this.partHash(rows,prior.date)!==prior.hash) {
+          // Persist before any detail, lock or retry can interrupt this day.
+          this.writer.recheck(prior.date);
+          this.counts.rangeRechecks++;
+        }
+        this.overlap=undefined;
+      }
+      // Finish the previous day's padding first so that a slow list does
+      // not expire today's verified holds before currentHold can use them.
+      // Keep the provider's order for reconciliation and dispatch.
+      const order=new Map<string,number>();
+      let items=page.items;
+      // On a slow provider an early handoff can expire before validation.
+      // Keep direct reads and their original order if the observed cost of
+      // checking today's holds alone already exceeds the freshness budget.
+      const fit=pass?.sweep && !offset && !page.hasNext && this.fitsSweep(date,items,pass);
+      if (fit) {
+        const priority=(row:any)=>pass.cards?.has(row?.uid) ? 2 :
+          Number(typeof row?.end==='string' && row.end<=date+'T00:00:00');
+        items.forEach((row:any,i:number)=>order.set(row?.uid,i));
+        items=[...items].sort((a,b)=>priority(b)-priority(a));
+      }
+      for (const row of items) {
         ensure(identifier(row?.uid) && Date.now() < deadline);
         if (cancelled) {
           // A stale summary (including yesterday's slot or a cancellation) must not
@@ -755,9 +896,24 @@ export class LundaClub {
           const hit=pass?.cards?.get(row.uid);
           const age=hit ? Date.now()-hit.at : -1;
           let detail:Reservation;
-          if (hit && age>=0 && age<8000 && sameSummary(row,hit)) {
+          if (hit && age>=0 && age<8000 && (!hit.item.placeholderProof || fit) && sameSummary(row,hit)) {
             detail=hit.item;
             pass!.reused.push(detail);
+            if (detail.placeholderProof) {
+              // Preserve the actual time of the feed read. A reused booking
+              // never grants a later inspection time to the observer.
+              const probe=pass!.probes && this.predictRead(row,pass!);
+              if (probe?.summary && detail.updatedAt) {
+                probe.at=hit.at;
+                probe.technical=true;
+                const slot=detail.slots[0];
+                probe.fresh={at:hit.at,summary:probe.summary,detailVersion:detail.updatedAt,
+                  lagged:!!detail.listedAt,shape:this.fingerprint(JSON.stringify(detail.slots)),
+                  technicalEnd:Date.parse(slot.begin+'Z')+slot.duration*60000};
+              }
+              this.rememberHold(pass!,detail,hit.at,probe);
+              this.counts.terminalHolds++;
+            }
             this.counts.detailHits++;
           } else {
             const probe=pass?.probes && this.predictRead(row,pass);
@@ -800,14 +956,7 @@ export class LundaClub {
               continue;
             }
             detail=await this.observedDetail(row,trace,probe);
-            if (this.writer && pass && probe?.fresh) {
-              const {summary,shape,detailVersion:version}=probe.fresh;
-              pass.stamps.push({summary,shape,version,at,booking:this.observed(detail,this.binding)});
-            }
-            if (pass && this.pinnedMirror && detail.placeholderProof && !detail.cancelled) {
-              const dual=!!detail.listedAt && Date.parse(detail.listedAt)-Date.parse(detail.updatedAt!)>5;
-              pass.verified.set(detail.uid,{item:detail,at,dual});
-            }
+            if (pass) this.rememberHold(pass,detail,at,probe);
           }
           if (trace) trace.phase='LIST';
           if (span>1) {
@@ -869,7 +1018,15 @@ export class LundaClub {
           }
         }
       }
-      if (!page.hasNext) return [...found.values()];
+      if (!page.hasNext) {
+        const result=[...found.values()];
+        if (order.size) {
+          const original=(a:Reservation,b:Reservation)=>order.get(a.uid)!-order.get(b.uid)!;
+          result.sort(original);
+          cancelled!.sort(original);
+        }
+        return result;
+      }
       ensure(page.items.length);
       offset += page.items.length;
     }
@@ -1066,7 +1223,11 @@ export class LundaClub {
     return (await this.observedFrame(date,trace,page,controlCursor)).bookings;
   }
 
-  private async observedFrame(date:string,trace?:LundaDayTrace,page?:ChangePage,controlCursor?:string) {
+  private async observedFrame(date:string,trace?:LundaDayTrace,page?:ChangePage,controlCursor?:string,sweep=0):Promise<{
+    bookings:ObservedBooking[];
+    beforeWrite:(target:'VIVA'|'LUNDA'|'JOURNAL')=>Promise<void>;
+    currentHold:(link:Link)=>Promise<boolean|undefined>;
+  }> {
     ensure(this.observationBinding);
     const evidence=controlCursor ? this.shared?.evidence() : undefined;
     const days=evidence && evidence.feed?.page.next===controlCursor ? evidence.days : undefined;
@@ -1088,6 +1249,12 @@ export class LundaClub {
       paddingControl,control:days && new Map(days[date]?.map(s=>[s.booking.key,s])),
       cards:page && this.handoff?.page===page ? this.handoff.cards : undefined,
       probes:this.standalone ? [] : undefined};
+    if (this.writer && sweep && pass.cards && this.handoff?.accepted && page && !page.more && page.next===page.cursor &&
+        this.boundary && !this.writer.restore().length) {
+      pass.sweep=sweep;
+      pass.feed=this.fingerprint(JSON.stringify(page.bookings));
+    }
+    else this.clearSweep();
     this.handoff=undefined;
     const cancelled:Reservation[]=[];
     if (trace) trace.phase='COURTS';
@@ -1097,6 +1264,12 @@ export class LundaClub {
       const bookings=[...rows,...cancelled].map(item=>this.observed(item))
         .concat(this.shared ? pass.stamps.map(s=>s.booking) : [])
         .filter(b=>b.cancelled || b.outsideCourt || b.slots.some(s=>s.date===date));
+      const previous=new Date(Date.parse(date)-86400000).toISOString().slice(0,10);
+      if (pass.sweep && (cancelled.length || rows.some(r=>!r.placeholderProof || r.slots.length!==1 ||
+          ![previous,date].includes(r.slots[0].begin.slice(0,10))))) {
+        this.clearSweep();
+        if (pass.batched) return this.observedFrame(date,trace);
+      }
       this.compareDay(pass);
       this.writer?.remember(date,pass.stamps);
       // Reused details are sufficient for comparison only. Revalidate before
@@ -1104,6 +1277,12 @@ export class LundaClub {
       let checkedJournal=false;
       const compared:Reservation[]=[];
       const beforeWrite=async (target:'VIVA'|'LUNDA'|'JOURNAL')=>{
+        if (pass.batched) {
+          this.clearSweep();
+          const direct=await this.observedFrame(date,trace);
+          const byKey=(a:ObservedBooking,b:ObservedBooking)=>a.key.localeCompare(b.key);
+          ensure(isDeepStrictEqual([...bookings].sort(byKey),direct.bookings.sort(byKey)));
+        }
         for (const prior of compared) {
           const valid=(r:Reservation|null)=>r && isDeepStrictEqual({...prior,listedAt:undefined},{...r,listedAt:undefined});
           ensure(valid(await this.load('externalId='+prior.externalId)) && valid(await this.load('uid='+prior.uid)));
@@ -1111,7 +1290,12 @@ export class LundaClub {
         for (const recheck of pass.padding) await recheck();
         if (target==='JOURNAL' && checkedJournal) return;
         if (target!=='LUNDA' && pass.cards) await this.verifyCourts(true);
-        for (const prior of pass.reused) ensure(isDeepStrictEqual(prior,await this.load('uid='+prior.uid)));
+        for (const prior of pass.reused) {
+          if (compared.includes(prior)) continue;
+          const valid=(r:Reservation|null)=>r && isDeepStrictEqual({...prior,listedAt:undefined},{...r,listedAt:undefined});
+          if (prior.placeholderProof) ensure(valid(await this.load('externalId='+prior.externalId)));
+          ensure(valid(await this.load('uid='+prior.uid)));
+        }
         // The metadata check may precede an unrelated command on the same day.
         // That command must still obtain its own fresh evidence.
         if (target==='JOURNAL') checkedJournal=true;
@@ -1135,8 +1319,16 @@ export class LundaClub {
       };
       return {bookings,beforeWrite,currentHold};
     } catch (error) {
+      this.clearSweep();
       this.abortComparison(pass);
       this.catalogAt=undefined;
+      // A prefetched UID may have disappeared in the meantime. Only a
+      // complete direct frame can resolve it. Never retry transport or quota
+      // failures here, and never turn a missing card into a cancellation.
+      if (pass.batched && trace?.phase==='DETAIL' && error instanceof LundaError && error.status===404) {
+        this.counts.rangeFallbacks++;
+        return this.observedFrame(date,trace);
+      }
       throw error;
     }
   }
@@ -1161,6 +1353,7 @@ export class LundaClub {
       return page;
     }
     catch (error) {
+      this.clearSweep();
       this.directAt=undefined;
       this.shadow.clear();
       this.catalogAt=undefined;
@@ -1209,6 +1402,7 @@ export class LundaClub {
       this.counts.deltaHits+=page.items.length;
       return;
     }
+    if (!boundary || boundary!==this.boundary) this.clearSweep();
     this.boundary=undefined;
     const bookings:ObservedBooking[]=[];
     const rows = new Map<string, any>();
@@ -1235,14 +1429,18 @@ export class LundaClub {
         catch { this.shadow.clear(); this.counts.shadowAborted++; }
       }
       try {
+        const at=Date.now();
         const item=await this.observedDetail(row);
         if (trace) trace.phase='MAPPING';
         bookings.push(this.observed(item));
         if (this.writer) review.push(this.observed(item,this.binding));
-        if (this.standalone && !item.cancelled && item.placeholder===false && !item.externalId &&
-            !item.listedAt && typeof row.begin==='string' && typeof row.end==='string' &&
+        const technical=this.writer && !page.hasNext && page.nextCursor===cursor && item.placeholderProof && row.totalPrice===0 && row.payedSum===0 &&
+          row.placeholder===true && sameInterval(row,item.slots);
+        if (this.standalone && !item.cancelled &&
+            (technical || (item.placeholder===false && !item.externalId && !item.listedAt)) &&
+            typeof row.begin==='string' && typeof row.end==='string' &&
             Number.isFinite(row.totalPrice) && Number.isFinite(row.payedSum)) {
-          const card={item,begin:row.begin,end:row.end,totalPrice:row.totalPrice,at:Date.now()};
+          const card={item,begin:row.begin,end:row.end,totalPrice:row.totalPrice,at,readMs:Date.now()-at};
           if (sameSummary(row,card)) cards.set(row.uid,card);
         }
       } catch (error) {
