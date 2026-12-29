@@ -663,7 +663,8 @@ export class LundaClub {
     if (this.station !== 'Zavidovo' || !raw || item.uid !== row.uid) return false;
     const known = (uid: string) => [...this.courts.values()].includes(uid);
     if (!item.placeholderProof) return matchesUnpaidObservation(row, raw, known);
-    const ms = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
+    // Whole seconds may omit .000. Never round a sub-millisecond version into the lag window.
+    const ms = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/;
     if (typeof row.updatedAt !== 'string' || typeof item.updatedAt !== 'string' ||
         !ms.test(row.updatedAt) || !ms.test(item.updatedAt)) return false;
     cursorValue(row.updatedAt);

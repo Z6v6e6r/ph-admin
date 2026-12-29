@@ -24,6 +24,7 @@ PINS = {
     },
 }
 REGISTRY = '82f85e6df572c032d1975fb5365acdc6af09d3f4739d1ba17936bf083001ca13'
+LUNDA = '105266a61d3b4211abe2e085aee151eafe71c6cb9848f311eae3fc78dc366a30'
 BUILDS = {
     'mirror': ('zavidovo-mirror.js', 'f985910c4f2d5b2916d5a07c1d3ffd6486581f5553917a502fcfadcbfea728de'),
     'review': ('simulation/registry.js', '54ea4af44702a80e9c2a4954fc7166aafbbeaddf01baf1e994c2dc559545bd0e'),
@@ -41,6 +42,11 @@ def compose(role, previous):
     unit, script = (UNIT, SCRIPT) if mirror else (REVIEW, 'start.py')
     service = files[unit].decode().replace(old, new)
     launcher = files[script].decode().replace(old, new)
+    # Both processes validate the same technical booking in the feed and day lists.
+    files['lunda.js'] = Path('dist/scheduling/lunda.js').read_bytes()
+    if digest(files['lunda.js']) != LUNDA:
+        raise ValueError('Unexpected Lunda build')
+    launcher = once(launcher, pins['lunda.js'], LUNDA)
     path, expected = BUILDS[role]
     name = Path(path).name
     data = (Path('dist/scheduling') / path).read_bytes()
