@@ -77,6 +77,51 @@ test('projection orders deadlines, preserves amounts and hides actor, evidence a
   assert.doesNotMatch(JSON.stringify(queue), /original-operator|private-details|recorder|actorId|evidenceId/);
 });
 
+test('one refund belongs to exactly one order across the whole snapshot', async () => {
+  const { snapshot, service, submit, writes } = fixture();
+  const otherOrder = id(71);
+  const page = snapshot.refundsByOrder.get(orderId)!;
+  snapshot.orders.push({ ...snapshot.orders[0], orderId: otherOrder });
+  snapshot.refundsByOrder = new Map([
+    [orderId, page],
+    [otherOrder, { nextCursor: null, refunds: [{ ...page.refunds[0], orderId: otherOrder }] }]
+  ]);
+  // Even an order with no difference cannot share an audit trail.
+  await assert.rejects(service.list(actor()), /INCOMPLETE/);
+  snapshot.differences.push({ ...snapshot.differences[0], orderId: otherOrder, differenceId: id(72) });
+  await assert.rejects(service.list(actor()), /INCOMPLETE/);
+  await assert.rejects(submit(approve), /INCOMPLETE/);
+  assert.equal(writes.length, 0);
+});
+
+test('multiple reasons for one order may share its single refund, duplicate rows cannot', async () => {
+  const { snapshot, service, submit, writes } = fixture();
+  snapshot.differences.push({ ...snapshot.differences[0], reason: 'REFUND_UNVERIFIED', differenceId: id(73) });
+  const queue = await service.list(actor());
+  assert.deepEqual(queue.cases.map(item => item.refunds[0].refundId), [refundId, refundId]);
+  const page = snapshot.refundsByOrder.get(orderId)!;
+  page.refunds.push({ ...page.refunds[0] });
+  await assert.rejects(submit(approve), /INCOMPLETE/);
+  assert.equal(writes.length, 0);
+});
+
+test('rejects calendar rollover and invalid clock times in snapshot, deadlines and history', async () => {
+  for (const invalid of ['2030-02-31T12:00:00Z', '2030-02-29T00:00:00+03:00',
+    '2030-01-15T24:00:00Z', '2030-01-15T12:00:00+24:00', '2030-01-15T12:60:00+03:00']) {
+    const { snapshot, service, submit, writes } = fixture();
+    snapshot.asOf = invalid;
+    await assert.rejects(service.list(actor()), /INCOMPLETE/);
+    snapshot.asOf = at;
+    snapshot.differences[0].dueAt = invalid;
+    await assert.rejects(submit(approve), /INCOMPLETE/);
+    snapshot.differences[0].dueAt = '2032-02-29T00:15:00.001+03:00';
+    snapshot.historyByRefund.get(refundId)![0].at = invalid;
+    assert.equal((await service.list(actor())).cases[0].refunds[0].history, null);
+    await assert.rejects(submit(approve), /SEPARATION_REQUIRED/);
+    assert.equal(writes.length, 0);
+  }
+});
+
 test('exact grants, current session, tenant and station are required on reads and writes', async () => {
   const { service, submit, writes, snapshot } = fixture();
   for (const change of [

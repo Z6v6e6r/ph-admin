@@ -60,18 +60,24 @@ export function allowed(scope: FinanceScope, action: FinanceAction | 'shift' | '
     Array.isArray(user.stationIds) && (!user.stationIds.length || user.stationIds.includes(scope.stationId));
 }
 
+function calendarDay(value: string) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+}
+
 export function requireFinance(scope: FinanceScope): void {
   if (!scope || !isUuid(scope.tenantId) || !isUuid(scope.stationId) ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(scope.day) || !Number.isFinite(Date.parse(scope.day)) ||
-      new Date(scope.day).toISOString().slice(0, 10) !== scope.day ||
+      !calendarDay(scope.day) ||
       !allowed(scope, 'shift') || !allowed(scope, 'refunds')) {
     throw new ForbiddenException('SALE_FINANCE_FORBIDDEN');
   }
 }
 
 function timestamp(value: string) {
-  return typeof value === 'string' &&
-    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value) &&
+  // Date.parse alone accepts e.g. February 31 and 24:00. Check the original
+  // calendar day before timezone conversion, including on the local midnight boundary.
+  return typeof value === 'string' && calendarDay(value.slice(0, 10)) &&
+    /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value) &&
     Number.isFinite(Date.parse(value));
 }
 
@@ -122,6 +128,18 @@ export function financeQueue(scope: FinanceScope, snapshot: FinanceSnapshot) {
     o.saleScope !== 'NEW_SALE_PREBLOCKED' || !isVersion(o.amountMinor) || o.amountMinor > 10_000_000 ||
     o.currency !== 'RUB')) throw unavailable();
 
+  // The LK2 decision path and history are keyed by refundId alone. Validate
+  // every page once, before projecting possibly several reasons per order.
+  const refundIds = new Set<string>();
+  for (const [orderId, page] of snapshot.refundsByOrder) {
+    if (!orders.has(orderId) || page.nextCursor !== null) throw unavailable();
+    for (const refund of page.refunds) {
+      if (refund.orderId !== orderId || !isUuid(refund.refundId) || refundIds.has(refund.refundId)) {
+        throw unavailable();
+      }
+      refundIds.add(refund.refundId);
+    }
+  }
   const seen = new Set<string>();
   const cases = snapshot.differences.map(d => {
     const order = orders.get(d.orderId);
@@ -130,14 +148,11 @@ export function financeQueue(scope: FinanceScope, snapshot: FinanceSnapshot) {
         !['finance', 'operations'].includes(d.assigneeRole) || typeof d.blockNewSale !== 'boolean') throw unavailable();
     seen.add(d.differenceId);
     const page = snapshot.refundsByOrder.get(d.orderId);
-    if (!page || page.nextCursor !== null) throw unavailable();
+    if (!page) throw unavailable();
     let balance = order.amountMinor;
-    const ids = new Set<string>();
     const refunds = page.refunds.map(r => {
-      if (r.orderId !== order.orderId || !isUuid(r.refundId) || ids.has(r.refundId) ||
-          !isVersion(r.amountMinor) || r.amountMinor > order.amountMinor || !isVersion(r.version) ||
+      if (!isVersion(r.amountMinor) || r.amountMinor > order.amountMinor || !isVersion(r.version) ||
           r.currency !== 'RUB' || !Object.prototype.hasOwnProperty.call(sequences, r.status)) throw unavailable();
-      ids.add(r.refundId);
       if (r.status !== 'rejected') balance -= r.amountMinor;
       return presentRefund(scope, r, snapshot.historyByRefund.get(r.refundId));
     });
