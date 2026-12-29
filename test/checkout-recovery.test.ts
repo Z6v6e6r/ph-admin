@@ -2,7 +2,8 @@ import { monthlyCheckout } from '../src/subscriptions/monthly-checkout';
 import { createHash } from 'node:crypto';
 
 import { strict as assert } from 'node:assert';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
+import { ResidencyPublicPaymentWorker } from '../src/subscriptions/residency-public-payment.worker';
 import { randomUUID } from 'node:crypto';
 import { evaluate, products, Lookup, validBody } from '../src/subscriptions/checkout-policy';
 import { legacyRelease } from '../src/subscriptions/legacy-checkout';
@@ -774,7 +775,9 @@ test('authenticated active invoice starts the same durable check before or witho
       assert.deepEqual(where.$or[0], { residencyWatch: { $exists: false } });
       const now = where.$or[1]['residencyWatch.until'].$lte;
       assert.ok(now instanceof Date);
-      assert.deepEqual(where, { _id: tx, offer: 'residency', open: true, $or: [where.$or[0],
+      assert.deepEqual(where, { _id: tx, offer: 'residency', open: true,
+        $and: [{ $or: [{ residencyReviewUntil: { $exists: false } }, { residencyReviewUntil: { $lte: now } }] }],
+        $or: [where.$or[0],
         { 'residencyWatch.until': { $lte: now }, 'residencyWatch.due': { $lte: now } }] });
       assert.equal(patch.$set.residencyWatch.attempt, 0);
       assert.ok(!JSON.stringify(patch).includes(customer));
@@ -789,4 +792,196 @@ test('authenticated active invoice starts the same durable check before or witho
     if (mode === undefined) delete process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE;
     else process.env.SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE = mode;
   }
+});
+
+test('LK lookup and dispute settle by exact ID with both studio scans and another invoice stalled', async () => {
+  const prior = { ...process.env };
+  const env = {
+    SUBSCRIPTION_CHECKOUT_RECOVERY: 'true', SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE: 'activate',
+    SUBSCRIPTIONS_RESIDENCY_SYNC_STUDIO_ID: 'test-studio', SUBSCRIPTIONS_RESIDENCY_PUBLIC_EXPECTED_STUDIOS: '28',
+    SUBSCRIPTIONS_RESIDENCY_PUBLIC_ALERT_GRACE_MINUTES: '5'
+  };
+  Object.assign(process.env, env);
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const flush = async (ms: number) => {
+    mock.timers.tick(ms);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  const id = randomUUID(), slow = randomUUID(), sub = randomUUID(), otherSub = randomUUID();
+  const ref = 'zero-' + randomUUID();
+  const known = { revision: 2, attempts: [{ ref: createHash('sha256').update(ref).digest('hex'), amount, transactionId: id }] };
+  const dispute = fixture('residency');
+  Object.assign(dispute.transaction, { status: 'PAID', paymentDate: new Date(now - 1000).toISOString(),
+    cardPaymentInfo: { status: 'CONFIRMED' } });
+  dispute.rights.push({ subscriptionId: otherSub, status: 'NEW', productId: products.residency, transactionId: tx, cost: amount });
+  const events: string[] = [], grants: string[] = [], updates: any[] = [];
+  let release!: () => void, releaseSlow!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  const stalled = new Promise<void>(resolve => { releaseSlow = resolve; });
+  const viva = {
+    async scanResidencyTransactions() { events.push('full'); await delayed; throw Error('timeout'); },
+    async recentCheckoutIds() { events.push('history'); await delayed; throw Error('timeout'); },
+    async checkoutEvidence(key: string) { events.push('dispute:' + key); return dispute; },
+    async readWatchedResidencyPayment(key: string, match: (owner: string) => boolean) {
+      events.push('watch:' + key);
+      if (!match(customer) || match(randomUUID())) throw Error('wrong owner');
+      if (key === slow) await stalled;
+      return { clientId: customer, receiptPaid: true,
+        candidate: { paidAt: now - 1000, eligible: true, clientSubscriptionId: sub } };
+    }
+  };
+  const owner = {
+    async reconcilePublicPayment(dto: any, activate: boolean, immediate: boolean) {
+      assert.ok(activate && immediate);
+      assert.equal(dto.providerClientId, customer);
+      assert.equal(dto.clientSubscriptionId, dto.providerTransactionId === id ? sub : otherSub);
+      grants.push(dto.providerTransactionId);
+      return { active: true };
+    }
+  };
+  const watches = new Map<string, any>();
+  let claimed = false;
+  const queue = {
+    find() { return { sort() { return this; }, limit() { return this; }, async toArray() { return []; } }; },
+    findOne: async () => ({ _id: id }),
+    async updateOne(where: any, patch: any) {
+      if (patch.$set?.residencyWatch) watches.set(where._id, patch.$set.residencyWatch);
+      if (patch.$set?.state) updates.push([where._id, patch.$set.state, patch.$set.open]);
+      return { modifiedCount: 1 };
+    },
+    async findOneAndUpdate(where: any, patch: any) {
+      if (where._id) {
+        const job = watches.get(where._id);
+        return { _id: where._id, offer: 'residency', open: true, state: 'pending', at: new Date(now),
+          residencyWatch: { ...job, lease: patch.$set['residencyWatch.lease'] } };
+      }
+      if (claimed) return null;
+      claimed = true;
+      return { _id: tx, offer: 'residency', open: true, state: 'paid-review', started: new Date(now),
+        at: new Date(now), ...patch.$set };
+    }
+  };
+  const svc = new CheckoutRecovery(viva as never, { appendAudit: async () => {} } as never, owner as never);
+  const logs: string[] = [], log = (v: string) => logs.push(v), logger = { warn: log, log, error: log };
+  Object.assign(svc, { profile: async () => actor, queue: () => queue, logger, loadedHistory: true,
+    db: () => ({ collection: (name: string) => ({ findOne: async () => name === 'lk_storefront_invoice_v1' ? known : null }) }) });
+  const worker = new ResidencyPublicPaymentWorker(viva as never, owner as never, svc);
+  Object.assign(worker, { logger });
+  try {
+    worker.onModuleInit();
+    svc.onModuleInit();
+    const discovery = svc.sweep();
+    await svc['watchResidency'](customer, slow, 'created');
+    const lookup = (paymentRef: string) => svc.invoice('Bearer ' + 'x'.repeat(32), paymentRef, 'https://padlhub.ru',
+      { action: 'lookup', version: 1, offer: 'residency', amountMinor: amount, paymentRef });
+    await lookup('zero-' + randomUUID());
+    assert.equal(watches.size, 1, 'a caller-supplied reference cannot start a watch');
+    const result = await lookup(ref);
+    assert.ok('transactionId' in result && result.transactionId === id);
+    assert.equal(+watches.get(id).due, now);
+    await flush(0);
+    assert.ok(['history', 'full', 'watch:' + slow, 'watch:' + id, 'dispute:' + tx].every(event => events.includes(event)));
+    assert.deepEqual(grants.sort(), [id, tx].sort());
+    assert.deepEqual(updates.sort(), [[id, 'paid', false], [tx, 'paid', false]].sort());
+    assert.equal(svc.residencyWatchReady(), true);
+    assert.ok(logs.every(v => !v.includes('residency_public_viva')));
+    await flush(8001);
+    assert.equal(svc.residencyWatchReady(), false);
+    assert.ok(logs.includes('RESIDENCY_RECENT_CHECK_INCOMPLETE'));
+    releaseSlow();
+    release();
+    await discovery;
+    await flush(0);
+    assert.equal(grants.length, 2, 'late reader cannot grant');
+    assert.ok(logs.some(v => v.includes('INCOMPLETE_SCAN')));
+    assert.ok(logs.every(v => !v.includes(customer) && !v.includes(tx) && !v.includes(id)));
+  } finally {
+    releaseSlow(); release();
+    worker.onModuleDestroy();
+    await svc.onModuleDestroy();
+    mock.timers.reset();
+    for (const key of Object.keys(env)) {
+      if (prior[key] === undefined) delete process.env[key]; else process.env[key] = prior[key];
+    }
+  }
+});
+
+test('reserved ID keeps its claim until a started grant returns, even past the reader deadline', async () => {
+  const prior = { ...process.env };
+  const enabled = { SUBSCRIPTION_CHECKOUT_RECOVERY: 'true', SUBSCRIPTIONS_RESIDENCY_PUBLIC_SCAN_MODE: 'activate' };
+  Object.assign(process.env, enabled);
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const flush = async (ms: number) => {
+    mock.timers.tick(ms);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  const f = fixture('residency'), subscriptionId = randomUUID();
+  Object.assign(f.transaction, { status: 'PAID', paymentDate: new Date(now - 1000).toISOString(),
+    cardPaymentInfo: { status: 'CONFIRMED' } });
+  f.rights.push({ subscriptionId, status: 'NEW', productId: products.residency, transactionId: tx, cost: amount });
+  let release!: () => void, claims = 0, grants = 0;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const saved: string[] = [];
+  const service = new CheckoutRecovery({ checkoutEvidence: async () => f } as never, {} as never, {
+    async reconcilePublicPayment() { grants++; await gate; return { active: true }; }
+  } as never);
+  const queue = {
+    findOneAndUpdate: async (_query: unknown, update: any) => ++claims === 1 ? {
+      _id: tx, open: true, offer: 'residency', state: 'pending', at: new Date(now), started: new Date(now), ...update.$set
+    } : null,
+    findOne: async () => ({ _id: tx }),
+    updateOne: async (filter: any, update: any) => {
+      assert.equal(+filter.residencyReviewUntil, now + 60_000);
+      saved.push(update.$set.state);
+      return { modifiedCount: 1 };
+    }
+  };
+  Object.assign(service, { queue: () => queue, db: () => ({ collection: () => ({ findOne: async () => null }) }),
+    restoreRecent: async () => {} });
+  try {
+    service.onModuleInit();
+    await flush(0);
+    assert.equal(grants, 1);
+    await flush(15_000);
+    assert.deepEqual(saved, [], 'read deadline must not detach a started grant');
+    await flush(5_000);
+    assert.equal(claims, 2, 'new review batch cannot overtake the first one');
+    release();
+    await flush(0);
+    assert.deepEqual(saved, ['paid']);
+  } finally {
+    release();
+    await service.onModuleDestroy();
+    mock.timers.reset();
+    for (const key of Object.keys(enabled)) {
+      if (prior[key] === undefined) delete process.env[key]; else process.env[key] = prior[key];
+    }
+  }
+});
+
+test('the exact reader requires a unique checkout link before closing the receipt', async () => {
+  const sub = randomUUID(), when = new Date(Date.now() - 15000).toISOString();
+  const transaction = fixture('residency').transaction;
+  Object.assign(transaction, { status: 'PAID', paymentDate: when, createDate: when, sum: amount, discount: 0,
+    cardPaymentInfo: { status: 'CONFIRMED' }, promoUsageOverLimit: false });
+  Object.assign(transaction.products[0], { cost: amount, discount: 0 });
+  const owned = new Map<string, Record<string, unknown>>([[sub, { subscriptionId: sub, transactionId: tx,
+    product: { id: products.residency }, status: 'NEW', purchaseDate: when, activationDate: null, expirationDate: null,
+    visitsLeft: 30, cost: amount }]]);
+  const viva = new VivaAdminService();
+  let requests = 0;
+  Object.assign(viva, {
+    residencyAdminReader: async () => async (path: string) => {
+      assert.equal(path, '/api/v1/transactions/' + tx);
+      requests++;
+      return transaction;
+    },
+    residencyOwnedSubscriptions: async () => owned
+  });
+  const read = () => viva.readWatchedResidencyPayment(tx, id => id === customer, Date.now() + 4000);
+  assert.equal((await read()).receiptPaid, true);
+  assert.equal(requests, 1);
+  owned.set(randomUUID(), { purchaseTransactionId: tx });
+  assert.equal((await read()).receiptPaid, false);
+  assert.equal(requests, 2);
 });

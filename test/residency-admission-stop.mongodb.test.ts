@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { compileFunction } from 'node:vm';
 import { Db, MongoClient, MongoServerError } from 'mongodb';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
-import { legacyZeroBindingDigest, residencyAdmissionOpen, residencyAutoactivationOrderFingerprint, residencyPaidRecoveryFingerprint,
+import { continuousResidencyScanKey, legacyZeroBindingDigest, residencyAdmissionOpen, residencyAutoactivationOrderFingerprint, residencyPaidRecoveryFingerprint,
   residencyPublicPaymentAdmitted, residencyPaymentRechecks, residentDayEventAdmissionOpen } from '../src/subscriptions/residency-admission-control';
 import { RESIDENCY_PRODUCT_ID } from '../src/subscriptions/residency-booking-policy';
 import { ResidencyObservationRepository } from '../src/subscriptions/residency-observation.repository';
@@ -497,6 +497,8 @@ async function main() {
     const continuous = { version: 2, scope: 'tenant', expiresAt: null,
       issuedAt: timestamp(-172_800_000), paidFrom: timestamp(-172_801_000) };
     await setAuto(continuous);
+    assert.match((await continuousResidencyScanKey(actor.tenantId))!, /^sha256:[a-f0-9]{64}$/);
+    assert.equal(await continuousResidencyScanKey(randomUUID()), null);
     assert.equal(await residencyPublicPaymentAdmitted(exactPurchase, { phase: 'preflight' }, true), true);
     assert.equal(await preflight(), true, 'explicit tenant authorization survives the old 24h maximum');
     assert.equal(await residencyAdmissionOpen(), false, 'ordinary callers still have no grant');
@@ -516,9 +518,11 @@ async function main() {
       { tenantId: randomUUID() }, { paidFrom: timestamp(-2001) }, { extra: 'unexpected' }
     ]) {
       await setAuto(invalid);
+      assert.equal(await continuousResidencyScanKey(actor.tenantId), null);
       assert.equal(await preflight(), false);
     }
     await setAuto();
+    assert.equal(await continuousResidencyScanKey(actor.tenantId), null);
     await chmod(control, 0o644);
     assert.equal(await preflight(), false);
     await setAuto();

@@ -28,6 +28,7 @@ jobs:
       - run: npx ts-node test/residency-quote-context.test.ts
       - run: npx ts-node test/residency-financial-window.test.ts
       - run: npx ts-node test/residency-viva-reader.test.ts
+      - run: npx ts-node test/checkout-recovery.test.ts
       - run: npx ts-node test/residency-7291-viva-reader.test.ts
       - run: npx ts-node test/residency-7291-pilot.test.ts
       - run: npx ts-node test/residency-7291-booking-review.test.ts
@@ -49,6 +50,10 @@ jobs:
         run: node -r ts-node/register --test test/residency-fpr-v5.mongodb.test.ts
         env:
           R3_ISOLATED_MONGO: mongodb://127.0.0.1:27017/?replicaSet=residency_test
+      - name: Verify transaction watches and concurrent review on isolated MongoDB
+        run: node -r ts-node/register --test test/residency-watch.mongodb.test.ts
+        env:
+          RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test
       - run: npx ts-node test/residency-provider-sync.mongodb.test.ts
         env:
           RESIDENCY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=residency_test

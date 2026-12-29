@@ -1,7 +1,7 @@
 import { CheckoutRecovery } from './checkout-recovery';
 import { isDeepStrictEqual } from 'node:util';
 import { residencyDigest } from './residency-provider-observation';
-import { freeResidencyScope, residencyPaidRecoveryFingerprint, residencyPaymentRechecks } from './residency-admission-control';
+import { continuousResidencyScanKey, freeResidencyScope, residencyPaidRecoveryFingerprint, residencyPaymentRechecks } from './residency-admission-control';
 import { Injectable, Logger, ServiceUnavailableException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
@@ -12,6 +12,10 @@ const ACTIVE_SLICE_MS = 90_000;
 // A slow page plus its single retry can consume 32.3s of the refresh.
 const REFRESH_BUDGET_MS = ACTIVE_SLICE_MS - 10_000;
 const MAX_ADDITIONS_PER_SCAN = 16;
+// The independent checkout timer handles known IDs. Only a full pass counts
+// toward the eight-minute control heartbeat. Recheck local readiness every 30s.
+const FULL_INTERVAL_MS = 150_000;
+type AuditSchedule = { completed: number; policy: string; scope: string };
 type ScanStage = 'discovery' | 'refresh' | 'scope' | 'candidate' | 'binding' | 'free' | 'expired';
 type ScanSettings = { studios: number; studioId: string; graceMinutes: number; activate: boolean };
 class ScanInterrupted extends Error {}
@@ -56,6 +60,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   private pendingScan?: PaymentScan;
   private previousTransactions = new Set<string>();
   private previousBindings = new Map<string, BindingHint>();
+  private background?: AuditSchedule;
 
   constructor(private readonly viva: VivaAdminService, private readonly owner: ResidencyProviderSyncService,
     private readonly checkout?: CheckoutRecovery) {}
@@ -84,11 +89,18 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     }
     const scan = async () => {
       let delay = mode === 'activate' ? 30_000 : 120_000;
-      const publishBefore = Date.now() + SCAN_BUDGET_MS;
       try {
+        if (mode === 'activate' && this.background && !this.pendingScan && !this.outstandingReads) {
+          const wait = await this.backgroundDelay(this.background);
+          if (this.stopped) return;
+          if (wait > 0) { delay = Math.min(delay, wait); return; }
+        }
+        this.background = undefined;
+        const publishBefore = Date.now() + SCAN_BUDGET_MS;
         const result = await this.runCycle({ studios, studioId, graceMinutes, activate: mode === 'activate' });
         if (this.stopped) return;
         const metrics = Date.now() >= publishBefore ? this.interruptScan(true) : result;
+        if (metrics.sliceFailed || metrics.state === 'INCOMPLETE_SCAN') this.background = undefined;
         const log = JSON.stringify({ type: 'residency_public_viva', mode, ...metrics });
         if (metrics.state === 'CLEAR') this.logger.log(log);
         else this.logger.warn(log);
@@ -105,6 +117,23 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     };
     this.timer = setTimeout(() => void scan(), 0);
     this.timer.unref();
+  }
+
+  // No Viva calls or simulated full results between audits. On loss of the
+  // ID worker, change of authority or clock rollback, resume the ordinary scan.
+  private async backgroundDelay(previous: AuditSchedule): Promise<number> {
+    const start = Date.now(), due = previous.completed + FULL_INTERVAL_MS;
+    if (this.running || this.stopped || start < previous.completed || start >= due
+      || !this.checkout?.residencyWatchReady()) return 0;
+    const tenant = process.env.SUBSCRIPTIONS_RUNTIME_TENANT_ID ?? '';
+    try {
+      const unchanged = await this.readOnly('scope', Math.min(start + 3000, due), async () => {
+        const scope = { free: await freeResidencyScope(tenant), purchases: await residencyPaymentRechecks(tenant) };
+        return residencyDigest(scope) === previous.scope && await continuousResidencyScanKey(tenant) === previous.policy;
+      });
+      const now = Date.now();
+      return unchanged && now >= start && this.checkout.residencyWatchReady() ? due - now : 0;
+    } catch { return 0; }
   }
 
   onModuleDestroy() {
@@ -158,6 +187,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   async runCycle(settings: ScanSettings): Promise<ScanResult> {
     if (this.running || this.stopped) throw new ScanInterrupted();
     this.running = true;
+    this.background = undefined;
     this.stalled = false;
     const started = Date.now();
     const watchdog = setTimeout(() => {
@@ -211,6 +241,7 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
   private async scanSlice(settings: ScanSettings, started: number): Promise<ScanResult> {
     const deadline = started + SCAN_BUDGET_MS;
     let scan = this.pendingScan;
+    const firstSlice = !scan;
     const previousErrors = scan?.metrics.unverified ?? 0;
     if (!scan) {
       const metrics = emptyMetrics();
@@ -458,6 +489,18 @@ export class ResidencyPublicPaymentWorker implements OnModuleInit, OnModuleDestr
     this.previousTransactions = scan.verified;
     this.previousBindings = metrics.unverified ? new Map() : scan.bindings;
     this.pendingScan = undefined;
+    // A partial scan or an unexplained missing right never slows down recovery.
+    if (settings.activate && firstSlice && this.timer
+      && this.checkout?.residencyWatchReady() && scope?.purchases
+      && metrics.settledPayments > 0 && !metrics.unverified && !metrics.remainingPayments
+      && !metrics.noIssuedInstance && !metrics.withinGrace && !metrics.freeUnverified
+      && metrics.paidWithoutRights === scan.expired.length
+      && scan.expired.every(key => rechecks?.has(key.split('/')[0]))
+      && !this.outstandingReads) {
+      const policy = await this.readOnly('scope', Math.min(deadline, Date.now() + 1500),
+        () => continuousResidencyScanKey(tenantId)).catch(() => null);
+      if (policy) this.background = { completed: Date.now(), policy, scope: scopeDigest };
+    }
     return { ...metrics, expiredCandidates: scan.expired.length,
       ...(metrics.settledPayments ? { paymentRecheckDigest: residencyDigest(scope?.purchases) } : {}),
       expiredSet, sliceFailed: metrics.unverified > previousErrors };

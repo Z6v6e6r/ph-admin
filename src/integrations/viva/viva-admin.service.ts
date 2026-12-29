@@ -15,6 +15,7 @@ import { Collection, Db, MongoClient } from 'mongodb';
 import { DEFAULT_DIALOGS_MONGODB_DB } from '../../common/constants/dialogs-mongo.constants';
 import { ensureMongoIndex, isMongoIndexReadinessError } from '../../common/mongo-index.guard';
 import { RESIDENCY_PRODUCT_ID } from '../../subscriptions/residency-booking-policy';
+import { evaluate, identify } from '../../subscriptions/checkout-policy';
 import { confirmedResidencyPromos, residencyPromoAmount, type InvoiceJournal } from '../../subscriptions/direct-invoice';
 import { PAID_RESIDENCY_ORDER_AMOUNT_MINOR, confirmedFreeResidency, exactProviderId, hasConfirmedResidencyCard, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
   listedResidencyPayment, ResidencyPaymentReference, residencyFailure, residencyTransactionAliases, validateResidencyPublicPayment } from '../../subscriptions/residency-provider-observation';
@@ -1498,16 +1499,27 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     exactProviderId([tx.id, tx.uuid, tx.transactionId, tx.transactionUuid], transactionId);
     const clientId = exactProviderId(residencyClientAliases(tx));
     if (!matchesOwner(clientId)) residencyFailure('PROVIDER_IDENTITY');
-    return { clientId, candidate: await this.residencyCandidateFromTransaction(
-      { clientId, transactionId }, tx, read, deadline, false) };
+    // Reuse the same provider response for the checkout receipt. A grant alone
+    // cannot settle an ambiguous invoice or a second link to this purchase.
+    let receiptPaid = false;
+    const candidate = await this.residencyCandidateFromTransaction(
+      { clientId, transactionId }, tx, read, deadline, false, owned => {
+        receiptPaid = evaluate({
+          input: { version: 1, offer: 'residency', transactionId, resume: false },
+          actor: identify(tx), transaction: tx, rights: this.checkoutRights(owned, transactionId)
+        })?.state === 'paid';
+      });
+    return { clientId, candidate, receiptPaid };
   }
 
   private async residencyCandidateFromTransaction(input: { clientId: string; transactionId: string },
-    tx: ReturnType<typeof providerObject>, read: ResidencyAdminReader, deadline: number, includeFree: boolean) {
+    tx: ReturnType<typeof providerObject>, read: ResidencyAdminReader, deadline: number, includeFree: boolean,
+    observe?: (owned: Map<string, Record<string, unknown>>) => void) {
     const promoAmount = await this.paidResidencyPromo(tx, input.clientId, deadline);
     const payment = validateResidencyPublicPayment(tx, Date.now(), promoAmount);
     if (!payment && !(includeFree && confirmedFreeResidency(tx, Date.now()))) return null;
     const subscriptions = await this.residencyOwnedSubscriptions(read, input.clientId);
+    observe?.(subscriptions);
     const matches = this.residencyTransactionMatches(subscriptions, input.transactionId);
     if (matches.length > 1) residencyFailure('PAYMENT_INSTANCE_AMBIGUOUS');
     const match = matches[0];
@@ -1654,8 +1666,11 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     const clientId = exactProviderId(residencyClientAliases(transaction));
     if (transaction.id !== id || actorId && clientId !== actorId) residencyFailure('IDENTITY');
     const owned = await this.residencyOwnedSubscriptions(read, clientId);
-    const rights = [...owned.values()].filter(r => [...residencyTransactionAliases(r), r.purchaseTransactionId].includes(id));
-    return { transaction, rights };
+    return { transaction, rights: this.checkoutRights(owned, id) };
+  }
+
+  private checkoutRights(owned: Map<string, Record<string, unknown>>, id: string) {
+    return [...owned.values()].filter(r => [...residencyTransactionAliases(r), r.purchaseTransactionId].includes(id));
   }
 
   async recentCheckoutIds(from: number, deadline: number, products: string[]) {
