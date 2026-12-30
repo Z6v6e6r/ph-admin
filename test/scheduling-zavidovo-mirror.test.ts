@@ -1156,10 +1156,26 @@ async function run(){
       count=writes.length;await tick('SYNCED');await tick('CURRENT');
       assert.equal(writes.length,count);
     }
-    await setup('old-coverage',[row(1,720,120)]);
-    replacements=[row(1,0),row(2,720,120)];
-    const legacy=openZavidovoMirror(config,{store,admin,viva:reader,transport:multi,authorize:()=>false,isolateErrors:true});
-    assert.equal(await legacy.syncNext(date),'COVERED');legacy.close();
+    const pinned=async(name:string)=>{
+      await setup(name,[row(1,720,120)]);
+      replacements=[row(1,0),row(2,720,120)];
+      const legacy=openZavidovoMirror(config,{store,admin,viva:reader,transport:multi,authorize:()=>false,isolateErrors:true});
+      assert.equal(await legacy.syncNext(date),'COVERED');legacy.close();
+    };
+    await pinned('elapsed-coverage');
+    const beforePin=clock;
+    count=writes.length;
+    clock=Date.parse(date+'T12:15:00+03:00');
+    await tick('COVERED');
+    clock=Date.parse(date+'T14:00:00+03:00');
+    await tick('CURRENT');
+    assert.equal(writes.length,count);
+    replacements.push(row(3,1080));
+    await tick('SYNCED');await tick('CURRENT');
+    assert.deepEqual(writes.slice(count),['LUNDA create']);
+    assert.deepEqual(slots(),[['first','12:00',120],['first','18:00',60]]);
+    clock=beforePin;
+    await pinned('old-coverage');
     replacements=[row(1,0)];await tick('REVIEW');
     replacements.push(row(2,0));
     count=writes.length;

@@ -734,7 +734,11 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       } else if(from.coverage) {
         // Old exact pins can be retired. Never infer ownership of either
         // part of a consolidated multi-hold booking.
+        // An unchanged pin that has started belongs to coveredReplacements.
+        // It verifies running holds and retires elapsed checks without a write.
         const c=from.coverage, successor=get(c.key);
+        if(successor?.slot && same(previous,c.slot) && same(previous,successor.slot) &&
+            !eligible(previous,Date.now())) continue;
         if(!same(previous,c.slot) || !successor || c.key===from.key || original.slot ||
             owners.filter(l=>l.coverage?.key===c.key).length!==1 || candidates.some(i=>i!==successor)) continue;
         target=successor;desired=target.slot;
