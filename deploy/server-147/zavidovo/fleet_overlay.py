@@ -55,6 +55,8 @@ def dedicated(host, station, commit):
     if station == 'piter':
         host = once(host, "['SYNCED','OBSERVED'].includes(initial.phase)",
                     "['SYNCED','OBSERVED','ACK','SENT'].includes(initial.phase)")
+    host = once(host, '  permission=op;return true;',
+                '  permission=op.journalOnly===true?undefined:op;return true;')
     host = once(host, 'const {eligible,matchesBreak,breakMarker}', 'const {eligible,eligibleClosure,matchesBreak,breakMarker}')
     host = once(host, '  for(const s of [op.previous,op.desired].filter(Boolean)){', """  const technical=op.technical===true;
   if(technical && (op.target!=='LUNDA'||which!=='run'))return false;

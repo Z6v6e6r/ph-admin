@@ -1026,6 +1026,180 @@ async function run(){
   assert.equal(await nodelete.syncNext(date),'UNKNOWN');
   assert.equal(breaks.length,1);
   nodelete.close();fail='';
+  // Use real journals and the provider adapter. Keep every replacement
+  // across a restart, including the boundary between assignment and POST.
+  {
+    const row=(n:number,start:number,durationMinutes=60,court=1)=>({key:String(n).repeat(64),
+      slot:start?{...game(start),courtId:'court-'+court,durationMinutes}:null});
+    const pause=(id:string,start:string,end:string,canceled=false)=>({id,studioId,canceled,
+      roomId:mirrorRoom('court-1'),timeFrom:date+'T'+start+'+03:00',timeTo:date+'T'+end+'+03:00'});
+    let allow=true,excluded=true,denyCourt='',reads=0,drift=false;
+    const reader={
+      async excludesExercise(){return excluded;},
+      async simulationDay(d:string){
+        assert.equal(d,date);
+        const observations:VivaObservation[]=replacements!.map(x=>({...x}));
+        const slots=observations.flatMap(o=>o.slot?[o.slot]:[]);
+        const closures=closureSlots(breaks.filter(b=>!b.canceled),d,'Zavidovo',observations);
+        if(drift && ++reads===2) closures.push({...game(720),kind:'closure'});
+        return {observations,snapshot:{slots,closures,unverifiedCourts:[],checkedAt:stamp(),
+          offers:[{courtId,startMinute:840,durationMinutes:60}]}};
+      }
+    };
+    const multi:typeof fetch=async (url,init)=>{
+      if(init?.method!=='POST') {
+        if(fail==='old-detail' && String(url).includes('/load?') && new URL(String(url)).searchParams.has('externalId'))
+          return provider({...others[0],updatedAt:new Date(Date.parse(others[0].updatedAt)-1).toISOString()});
+        return transport(url,init);
+      }
+      const {parameters:p}=JSON.parse(String(init.body));
+      assert(locked);
+      if(!p.uid) {
+        const response=await transport(url,init);
+        others.push(record);record=undefined;
+        return response;
+      }
+      const i=others.findIndex(r=>r.uid===p.uid);
+      assert(i>=0);
+      const r=others[i];
+      if(p.slots) {
+        writes.push('LUNDA update');
+        r.slots=p.slots;r.updatedAt=stamp();
+      } else {
+        writes.push('LUNDA cancel');
+        others.splice(i,1);
+        if(fail==='empty') return provider({});
+      }
+      return provider(r);
+    };
+    let config=settings('temporary');
+    const connect=()=>openZavidovoMirror(config,{store,admin,viva:reader,transport:multi,
+      rollingDateMoves:true,isolateErrors:true,mirrorClosures:true,authorize:op=>{
+        if(!op.journalOnly) return true;
+        assert(locked && op.target==='LUNDA');
+        if(!allow) return Promise.resolve(false) as unknown as boolean;
+        return op.previous?.courtId!==denyCourt;
+      }});
+    const dbOpen=()=>new (require('node:sqlite').DatabaseSync)(config.file);
+    const setup=async(name:string,initial:ReturnType<typeof row>[],closures:any[]=[])=>{
+      config=settings(name);prepareZavidovoMirror(config);
+      const db=dbOpen();
+      db.exec("CREATE TABLE mirror_holds(seq INTEGER PRIMARY KEY,digest TEXT NOT NULL,reason TEXT) STRICT;"+
+        "UPDATE owner SET binding='v3:'||binding;PRAGMA user_version=3;");
+      db.close();
+      breaks=closures;others=[];record=undefined;replacements=initial;
+      const w=connect();
+      for(let i=0;i<initial.length+closures.length;i++) assert.equal(await w.syncNext(date),'SYNCED',name);
+      w.close();
+    };
+    const tick=async(expected:string)=>{
+      const w=connect();
+      try {assert.equal(await w.syncNext(date),expected,config.file.split('/').pop());}
+      finally {w.close();}
+    };
+    const slots=()=>others.map(r=>[r.slots[0].courtUid,r.slots[0].begin.slice(11,16),r.slots[0].duration]).sort();
+    await setup('reused',[row(1,720)]);
+    replacements=[row(1,780),row(2,720)];
+    let count=writes.length;
+    allow=false;await tick('REVIEW');allow=true;
+    fail='old-detail';await tick('REVIEW');fail='';
+    reads=0;drift=true;await tick('REVIEW');drift=false;
+    others[0].customer.name='changed';await tick('REVIEW');others[0].customer.name='sensitive-name';
+    const db=dbOpen();
+    db.exec("CREATE TRIGGER stop_assignment BEFORE INSERT ON transitions WHEN NEW.phase='OBSERVED' AND "+
+      "json_extract(NEW.data,'$.releasedTo') IS NOT NULL BEGIN SELECT RAISE(ABORT,'test'); END");
+    await tick('UNAVAILABLE');
+    assert.equal(db.prepare("SELECT count(*) n FROM transitions WHERE phase='OBSERVED'").get().n,0);
+    db.exec('DROP TRIGGER stop_assignment');db.close();
+    await tick('SYNCED');
+    assert.equal(writes.length,count);
+    await tick('SYNCED');await tick('CURRENT');
+    assert.deepEqual(slots(),[['first','12:00',60],['first','13:00',60]]);
+    await setup('shift-to-closed',[row(1,720),row(2,720,60,5)]);
+    replacements=[row(1,720,60,5),row(2,0)];
+    count=writes.length;
+    excluded=false;await tick('REVIEW');excluded=true;
+    denyCourt='court-1';await tick('REVIEW');denyCourt='';
+    await tick('SYNCED');fail='empty';await tick('SYNCED');fail='';
+    await tick('CURRENT');
+    assert.deepEqual(writes.slice(count),['LUNDA cancel']);
+    assert.deepEqual(slots(),[['fifth','12:00',60]]);
+    await setup('chain',[row(1,1050,90,4),row(2,1140,90,4),row(3,1140,60,6)]);
+    replacements=[row(3,1140,60,4),row(2,1050,90,4),row(1,960,90,4)];
+    count=writes.length;
+    for(let i=0;i<4;i++) await tick('SYNCED');
+    await tick('CURRENT');
+    assert.deepEqual(writes.slice(count),['LUNDA update','LUNDA update']);
+    assert.deepEqual(slots(),[['fourth','16:00',90],['fourth','17:30',90],['fourth','19:00',60]]);
+    await setup('closure-replaces-cancel',[row(1,1080,90)]);
+    replacements=[row(1,0)];breaks=[pause('pause','17:30','19:00')];
+    count=writes.length;
+    await tick('SYNCED');await tick('SYNCED');await tick('CURRENT');
+    assert.deepEqual(writes.slice(count),['LUNDA update']);
+    assert.deepEqual(slots(),[['first','17:30',90]]);
+    await setup('pair',[row(1,1140,90)]);
+    replacements=[row(1,1140,90,4),row(3,1200),row(2,1140)];
+    count=writes.length;
+    for(let i=0;i<3;i++) await tick('SYNCED');
+    await tick('CURRENT');
+    assert.deepEqual(slots(),[['first','19:00',120],['fourth','19:00',90]]);
+    assert(!writes.slice(count).includes('LUNDA cancel'));
+    replacements.pop();await tick('REVIEW');
+    replacements.push(row(2,0),row(4,1140));
+    await tick('SYNCED');await tick('CURRENT');
+    replacements=[row(1,1140,90,4),row(3,0),row(4,1140)];
+    await tick('SYNCED');await tick('SYNCED');await tick('CURRENT');
+    assert.deepEqual(slots(),[['first','19:00',60],['fourth','19:00',90]]);
+    for(const start of [720,780]) {
+      await setup('same-primary-'+start,[row(1,720,120)]);
+      replacements=[row(1,start),row(2,1500-start)];
+      count=writes.length;await tick('SYNCED');await tick('CURRENT');
+      assert.equal(writes.length,count);
+    }
+    await setup('old-coverage',[row(1,720,120)]);
+    replacements=[row(1,0),row(2,720,120)];
+    const legacy=openZavidovoMirror(config,{store,admin,viva:reader,transport:multi,authorize:()=>false,isolateErrors:true});
+    assert.equal(await legacy.syncNext(date),'COVERED');legacy.close();
+    replacements=[row(1,0)];await tick('REVIEW');
+    replacements.push(row(2,0));
+    count=writes.length;
+    await tick('SYNCED');await tick('SYNCED');await tick('CURRENT');
+    assert.deepEqual(writes.slice(count),['LUNDA cancel']);
+    const beforeElapsed=clock;
+    await setup('elapsed-version',[]);
+    others=[booking('14:00')];
+    await tick('SYNCED');
+    clock=Date.parse(date+'T15:10:00+03:00');
+    others[0].updatedAt=stamp();
+    replacements=[row(1,1080)];
+    count=writes.length;
+    await tick('SYNCED');await tick('CURRENT');
+    assert.deepEqual(writes.slice(count),['LUNDA create']);
+    clock=beforeElapsed;
+    await setup('watermark-first',[row(1,720)]);
+    const incoming=booking('14:00');
+    others.push(incoming);
+    await tick('SYNCED');
+    replacements=[row(1,960),row(2,720)];
+    others[1]={...incoming,updatedAt:stamp()};
+    count=writes.length;
+    await tick('SYNCED');
+    others[1]={...incoming,status:'CANCELLED',slots:[],updatedAt:new Date(Date.parse(incoming.updatedAt)+1).toISOString()};
+    await tick('SYNCED');await tick('SYNCED');await tick('REVIEW');
+    assert.deepEqual(writes.slice(count),['LUNDA create']);
+    global.fetch=async (url,init)=>{
+      const params=new URL(String(url)).searchParams;
+      const end=Date.parse(params.get('dateTo')!);
+      return Response.json(breaks.filter(b=>(params.get('includeCanceled')==='true' || !b.canceled) &&
+        [0,86400000].includes(end-Date.parse(b.timeFrom.slice(0,10)))));
+    };
+    await setup('cancelled-break-swap',[],[pause('a','12:00','13:00'),pause('b','14:00','15:00')]);
+    breaks=[pause('a','12:00','13:00',true),pause('b','12:00','13:00')];
+    await tick('SYNCED');await tick('SYNCED');await tick('CURRENT');
+    assert.deepEqual(slots(),[['first','12:00',60]]);
+    global.fetch=http;
+    breaks=[];replacements=undefined;others=[];record=undefined;
+  }
   // A closure is not a double booking, but it does need a zero-price
   // Lunda block. Long intervals are allowed only for a technical source.
   {
