@@ -34,6 +34,9 @@ class Rotation(unittest.TestCase):
         self.clock = stack.enter_context(patch.object(r.time, 'time', return_value=2000000000))
         self.clock.return_value = os.stat(self.root).st_ctime + 20 * r.DAY
         stack.enter_context(patch.object(r, 'references', return_value=set()))
+        self.read_dropins = r.cup_dropins
+        self.installed = []
+        stack.enter_context(patch.object(r, 'cup_dropins', return_value=self.installed))
         self.lock = self.root / '.lock'
         self.lock.touch(mode=0o600)
         stack.enter_context(patch.object(r, 'locks', return_value=[self.lock]))
@@ -153,6 +156,266 @@ class Rotation(unittest.TestCase):
         folder.rename(r.ECP / 'other')
         self.assertEqual(r.cup_predecessor(src), {old})
 
+    def window(self, n, before, after, rollback=False, start=None):
+        folder = r.HANDOFF / f'ecp178-{n}-window-1234abcd'
+        folder.mkdir(mode=0o700)
+        for sha in (before, after):
+            release = r.CUP / ('ph-admin-backend-' + sha)
+            release.mkdir(exist_ok=True)
+            dump(release / 'runtime-manifest.json', dict(sourceCommit=sha))
+        path = '/opt/ph-admin-releases/ph-admin-backend-' + before
+        (folder / 'old.unit').write_text(
+            f'[Service]\nWorkingDirectory={path}\nExecStart=\nExecStart=/opt/demo/runtime/node {path}/dist/main.js\n')
+        if not self.installed:
+            self.installed.append(before)
+        if not rollback:
+            self.installed.append(after)
+        dump(folder / 'stop.receipt', dict(type='residency_commercial_admission', state='operator_stop',
+                                           at='1970-01-01T00:00:01.000Z'))
+        start = start or 100 * n
+        old, new, restored = (f'{i:032x}' for i in range(n, n + 3))
+        dump(folder / 'switch.intent', dict(at=start, source=after, fromGeneration=old))
+        dump(folder / 'switch.receipt', dict(at=start + 1, gen=new, pid=str(100 + n)))
+        if rollback:
+            dump(folder / 'rollback.intent', dict(at=start + 2, restore=before, gen=new))
+            dump(folder / 'rollback.receipt', dict(at=start + 3, gen=restored, pid=str(101 + n)))
+            (folder / 'rollback.restart').write_text('recorded')
+        dump(folder / 'open.intent', dict(generation=restored if rollback else new, grant='e' * 64))
+        (folder / 'open.receipt').write_text('e' * 64)
+        return folder
+
+    def test_only_direct_loaded_dropins_confirm_adjacency(self):
+        root = self.root / 'overrides'
+        root.mkdir()
+        a, b = 'a' * 40, 'b' * 40
+        paths = [root / f'{i}.conf' for i in range(5)]
+        wd = 'WorkingDirectory=/opt/ph-admin-releases/ph-admin-backend-'
+        paths[0].write_text(wd + a)
+        paths[1].symlink_to(paths[0])
+        paths[2].write_text(wd + a + '\n' + wd + b)
+        paths[3].write_text('Restart=always')
+        paths[4].write_text(wd + b)
+        with patch.object(r, 'CUP_DROPINS', root), \
+                patch.object(r.subprocess, 'check_output', return_value=' '.join(map(str, paths))):
+            self.assertEqual(self.read_dropins(), [a, None, None, b])
+            paths[4].chmod(0o666)
+            with self.assertRaisesRegex(r.Hold, 'ownership-link-or-mode'):
+                self.read_dropins()
+
+    def test_window_chain_after_rollback_and_new_release(self):
+        a, b, c, d = (x * 40 for x in 'abcd')
+        self.window(1, a, b)
+        self.window(2, b, c, rollback=True)
+        proof, protected = r.cup_window_history(b, 103, f'{4:032x}')
+        self.assertEqual(r.cup_predecessor(b, proof), {a})
+        self.assertEqual(protected, {b, c})
+        self.window(4, b, d)
+        proof, protected = r.cup_window_history(d, 104, f'{5:032x}')
+        self.assertEqual(r.cup_predecessor(d, proof), {b})
+        self.assertIn(c, protected)
+        with self.assertRaisesRegex(r.Hold, 'stale-cup-window'):
+            r.cup_window_history(c, 102, f'{3:032x}')
+
+    def test_window_policy_protects_rollback_outside_recent_releases(self):
+        unused = self.complete_cup_release('e' * 40)
+        inventory = r.fileset(unused, 'cup')
+        a, b, c, d = (x * 40 for x in 'abcd')
+        self.window(1, a, b)
+        self.window(2, b, c, rollback=True)
+        self.window(4, b, d)
+        current = r.CUP / ('ph-admin-backend-' + d)
+        props = (f'ActiveState=active\nSubState=running\nJob=\nNeedDaemonReload=no\n'
+                 f'MainPID=104\nInvocationID={5:032x}\nWorkingDirectory={current}\n')
+        original = Path.resolve
+
+        def resolve(p, *args, **kwargs):
+            if p == Path('/proc/104/cwd'):
+                return current
+            if p == Path('/proc/105/cwd'):
+                return self.root
+            return original(p, *args, **kwargs)
+
+        with patch.object(r.subprocess, 'check_output', return_value=props), \
+                patch.object(Path, 'resolve', resolve), patch.object(r, 'KEEP', 1):
+            protected, possible, _ = r.choices('cup')
+            self.assertTrue({b, c, d} <= protected)
+            self.assertNotIn(r.CUP / ('ph-admin-backend-' + c), possible)
+            with patch.object(r, 'locked', return_value=contextlib.nullcontext()):
+                r.rotate('cup', False)
+                self.assertEqual(r.emit.call_args.kwargs['planned'], [(unused.name, 'archive')])
+                self.assertTrue(unused.is_dir())
+                r.rotate('cup', True)
+            self.assertFalse(unused.exists())
+            r.verify_archive(r.STATE / (unused.name + '.tar.gz'), inventory, unused.name)
+            self.assertTrue(all((r.CUP / ('ph-admin-backend-' + sha)).is_dir() for sha in (a, b, c, d)))
+            with patch.object(r.subprocess, 'check_output', return_value=props.replace('MainPID=104', 'MainPID=105')):
+                with self.assertRaisesRegex(r.Hold, 'cup-not-stable'):
+                    r.cup_policy()
+
+    def test_window_process_and_old_unit_must_agree(self):
+        src = 'b' * 40
+        folder = self.window(1, 'a' * 40, src)
+        for pid, gen in [(102, 2), (101, 3)]:
+            with self.assertRaisesRegex(r.Hold, 'cup-window-process-mismatch'):
+                r.cup_window_history(src, pid, f'{gen:032x}')
+        unit = folder / 'old.unit'
+        saved = unit.read_text()
+        for bad in [saved + 'WorkingDirectory=/other\n', saved.replace('a' * 40, 'f' * 40, 1)]:
+            unit.write_text(bad)
+            with self.assertRaisesRegex(r.Hold, 'ambiguous-cup-window-unit'):
+                r.cup_window_history(src, 101, f'{2:032x}')
+
+    def test_window_missing_or_untrusted_evidence(self):
+        src = 'b' * 40
+        folder = self.window(1, 'a' * 40, src)
+        for name in ['stop.receipt', 'switch.intent', 'switch.receipt', 'old.unit', 'open.intent', 'open.receipt']:
+            p = folder / name
+            p.rename(self.root / 'saved')
+            with self.assertRaisesRegex(r.Hold, 'incomplete-cup-window'):
+                r.cup_window_history(src, 101, f'{2:032x}')
+            p.symlink_to(self.root / 'saved')
+            with self.assertRaisesRegex(r.Hold, 'indirect-path'):
+                r.cup_window_history(src, 101, f'{2:032x}')
+            p.unlink()
+            (self.root / 'saved').rename(p)
+        (folder / 'open.receipt').write_text('f' * 64)
+        with self.assertRaisesRegex(r.Hold, 'unconfirmed-cup-window'):
+            r.cup_window_history(src, 101, f'{2:032x}')
+
+    def test_window_incomplete_or_wrong_rollback(self):
+        a, b, c = (x * 40 for x in 'abc')
+        self.window(1, a, b)
+        folder = self.window(2, b, c, rollback=True)
+        for name in ('rollback.intent', 'rollback.receipt'):
+            f = folder / name
+            f.rename(self.root / 'saved')
+            with self.assertRaisesRegex(r.Hold, 'incomplete-cup-rollback'):
+                r.cup_window_history(b, 103, f'{4:032x}')
+            (self.root / 'saved').rename(f)
+        intent = folder / 'rollback.intent'
+        data = r.read(intent)
+        for bad in [dict(restore=a), dict(gen='a' * 32), dict(at=200.5)]:
+            dump(intent, {**data, **bad})
+            with self.assertRaisesRegex(r.Hold, 'invalid-cup-rollback'):
+                r.cup_window_history(b, 103, f'{4:032x}')
+
+    def test_discontinuous_or_replayed_window_chain(self):
+        a, b, c = (x * 40 for x in 'abc')
+        self.window(1, a, b)
+        folder = self.window(2, b, c)
+        first = folder / 'switch.intent'
+        data = r.read(first)
+        for bad in [dict(at=101), dict(fromGeneration='a' * 32)]:
+            dump(first, {**data, **bad})
+            with self.assertRaisesRegex(r.Hold, 'discontinuous-cup-history'):
+                r.cup_window_history(c, 102, f'{3:032x}')
+        dump(first, data)
+        dump(folder / 'switch.receipt', dict(at=201, gen=f'{1:032x}', pid='102'))
+        dump(folder / 'open.intent', dict(generation=f'{1:032x}', grant='e' * 64))
+        with self.assertRaisesRegex(r.Hold, 'replayed-cup-generation'):
+            r.cup_window_history(c, 102, f'{1:032x}')
+
+    def test_window_and_legacy_conflict_or_missing_original(self):
+        src, old, _, _ = self.handoff()
+        self.window(1, 'c' * 40, src)
+        proof, _ = r.cup_window_history(src, 101, f'{2:032x}')
+        with self.assertRaisesRegex(r.Hold, 'unknown-cup-predecessor'):
+            r.cup_predecessor(src, proof)
+        self.assertEqual(r.cup_window_history('f' * 40, 1, 'unused'), (set(), set()))
+        self.window(2, src, old, rollback=True)
+        with self.assertRaisesRegex(r.Hold, 'stale-cup-window'):
+            r.cup_window_history(old, 102, f'{3:032x}')
+
+    def test_coherent_replacement_of_both_old_paths_is_not_proof(self):
+        a, b, c = (x * 40 for x in 'abc')
+        folder = self.window(1, a, b)
+        unit = folder / 'old.unit'
+        unit.write_text(unit.read_text().replace(a, c))
+        with self.assertRaisesRegex(r.Hold, 'cup-window-unit-drift'):
+            r.cup_window_history(b, 101, f'{2:032x}')
+        self.installed[:] = [c, b]
+        stop = folder / 'stop.receipt'
+        dump(stop, dict(type='residency_commercial_admission', state='operator_stop', at='2020-01-01T00:00:00Z'))
+        with self.assertRaisesRegex(r.Hold, 'invalid-cup-stop'):
+            r.cup_window_history(b, 101, f'{2:032x}')
+
+    def test_restart_between_rollback_and_switch_is_not_assumed_safe(self):
+        a, b, c, d = (x * 40 for x in 'abcd')
+        self.window(1, a, b)
+        self.window(2, b, c, rollback=True)
+        self.window(5, b, d)
+        with self.assertRaisesRegex(r.Hold, 'discontinuous-cup-history'):
+            r.cup_window_history(d, 105, f'{6:032x}')
+
+    def test_imported_evidence_requires_independent_source_and_protected_parent(self):
+        src, old, folder, _ = self.handoff()
+        prefix = src[:9]
+        state = folder / 'state.json'
+        state.chmod(0o600)
+        folder.chmod(0o700)
+        self.assertEqual(r.imported_vetoes(folder, prefix, [old, src]), ({src, old}, state.read_bytes()))
+        for installed in ([src], [old, src, src], ['c' * 40, src]):
+            with self.assertRaises(r.Hold):
+                r.imported_vetoes(folder, prefix, installed)
+        state.chmod(0o666)
+        with self.assertRaisesRegex(r.Hold, 'unsafe-imported-state'):
+            r.imported_vetoes(folder, prefix, [old, src])
+        state.chmod(0o600)
+        data = r.read(state)
+        dump(state, {**data, 'manifest': '0' * 64})
+        with self.assertRaisesRegex(r.Hold, 'imported-manifest-drift'):
+            r.imported_vetoes(folder, prefix, [old, src])
+        folder.chmod(0o777)
+        with self.assertRaisesRegex(r.Hold, 'unsafe-imported-handoff'):
+            r.imported_vetoes(folder, prefix, [old, src])
+
+    def test_imported_alias_pins_both_names_but_cannot_authenticate_switch(self):
+        src, old, folder, _ = self.handoff()
+        folder.chmod(0o700)
+        state = folder / 'state.json'
+        state.chmod(0o600)
+        original = 'f' * 40
+        manifest = r.CUP / ('ph-admin-backend-' + old) / 'runtime-manifest.json'
+        alias = r.CUP / ('ph-admin-backend-' + original) / manifest.name
+        alias.parent.mkdir()
+        dump(manifest, dict(sourceCommit=original))
+        dump(state, {**r.read(state), 'manifest': r.digest(manifest)})
+        installed = [old, src]
+        with self.assertRaisesRegex(r.Hold, 'imported-source-drift'):
+            r.imported_vetoes(folder, src[:9], installed)
+        os.link(manifest, alias)
+        with self.assertRaisesRegex(r.Hold, 'unsafe-imported-manifest'):
+            r.imported_vetoes(folder, src[:9], installed)
+        manifest.chmod(0o444)
+        pins, _ = r.imported_vetoes(folder, src[:9], installed)
+        self.assertEqual(pins, {src, old, original})
+        with self.assertRaisesRegex(r.Hold, 'ownership-link-or-mode'):
+            r.cup_predecessor(src)
+        alias.rename(self.root / 'wrong-link')
+        alias.write_bytes(manifest.read_bytes())
+        with self.assertRaisesRegex(r.Hold, 'unverified-imported-alias'):
+            r.imported_vetoes(folder, src[:9], installed)
+
+    def test_standalone_rollback_requires_other_proof_of_original_predecessor(self):
+        src, old, folder, _ = self.handoff()
+        rejected = 'c' * 40
+        self.window(1, src, rejected, rollback=True)
+        proof, pins = r.cup_window_history(src, 102, f'{3:032x}')
+        self.assertEqual(proof, set())
+        self.assertEqual(pins, {src, rejected})
+        self.assertEqual(r.cup_predecessor(src, proof), {old})
+        folder.rename(self.root / 'unavailable')
+        with self.assertRaisesRegex(r.Hold, 'unknown-cup-predecessor'):
+            r.cup_predecessor(src, proof)
+
+    def test_missing_rollback_window_breaks_generation_chain(self):
+        a, b, c, d = (x * 40 for x in 'abcd')
+        self.window(1, a, b)
+        self.window(2, b, c, rollback=True).rename(self.root / 'missing')
+        self.window(4, b, d)
+        with self.assertRaisesRegex(r.Hold, 'discontinuous-cup-history'):
+            r.cup_window_history(d, 104, f'{5:032x}')
+
     def test_roundtrip(self):
         d = self.ds[0]
         before = r.fileset(d, 'lk')
@@ -234,8 +497,7 @@ class Rotation(unittest.TestCase):
         self.assertTrue(all(d.exists() for d in self.ds))
         self.assertEqual(list(r.STATE.iterdir()), [])
 
-    def test_cup_mandatory_inventory(self):
-        src = 'a' * 40
+    def complete_cup_release(self, src):
         d = r.CUP / ('ph-admin-backend-' + src)
         d.mkdir()
         (d / 'dist').mkdir()
@@ -246,6 +508,10 @@ class Rotation(unittest.TestCase):
             files.append(dict(path=n, sha256=r.digest(d / n)))
         dump(d / 'runtime-manifest.json', dict(sourceCommit=src, configurationIncluded=False,
              databaseChanges=False, files=files, repository='Z6v6e6r/ph-admin', schema='PHAB_CUP_RUNTIME_RELEASE_V1'))
+        return d
+
+    def test_cup_mandatory_inventory(self):
+        d = self.complete_cup_release('a' * 40)
         self.assertTrue(r.CUP_REQUIRED <= set(r.fileset(d, 'cup')))
         (d / 'extra').touch()
         with self.assertRaises(r.Hold):

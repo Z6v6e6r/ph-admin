@@ -12,6 +12,8 @@ import subprocess
 import tarfile
 import time
 from collections import Counter
+from datetime import datetime
+from typing import NamedTuple
 
 WEB = Path('/var/www/html')
 LK = WEB / 'lk-frontend-releases'
@@ -21,12 +23,14 @@ BACKUPS = NR / '.padlhub-reviewed-flow-backups'
 STATE = Path('/var/lib/phab-release-rotation')
 PINS = Path('/etc/phab-release-rotation/keep')
 HANDOFF = Path('/var/lib/phab-cup206-handoff')
+CUP_DROPINS = Path('/etc/systemd/system/phab-api-cup206.service.d')
 ECP = Path('/root')
 ECP_ID = re.compile(r'ecp-\d+-([a-f0-9]{7,40})(?:-[a-zA-Z0-9._-]+)?')
 DAY, MIB = 86400, 1048576
 MIN_AGE, KEEP = 14 * DAY, 10
 LK_ID = re.compile(r'[0-9a-f]{40}-[0-9a-f]{16}')
 CUP_ID = re.compile(r'ph-admin-backend-([0-9a-f]{40})')
+CUP_WINDOW = re.compile(r'ecp178-[0-9]+-window-[a-f0-9]{8}')
 STAGE = re.compile(r'\.padlhub-reviewed-flow-stage-\d{8}T\d{6}[+-]\d{4}-\d+')
 STATIC = {s + '.js' for s in (
     'bundle games tournaments tournament-signup group-schedule padel-day-schedule '
@@ -255,8 +259,124 @@ def ecp_handoffs():
             yield folder, match[1]
 
 
-def cup_predecessor(src):
+def cup_dropins():
+    """Only loaded, root-owned, direct service overrides can corroborate an old cwd."""
+    paths = subprocess.check_output(['systemctl', 'show', 'phab-api-cup206.service',
+                                     '-p', 'DropInPaths', '--value'], text=True, timeout=8)
+    trusted(CUP_DROPINS, True)
+    releases = []
+    for path in map(Path, paths.split()):
+        if path.parent != CUP_DROPINS or path.suffix != '.conf' or path.is_symlink():
+            releases.append(None)  # cannot prove adjacency across an indirect override
+            continue
+        trusted(path)
+        matches = re.findall(r'^[ \t]*WorkingDirectory[ \t]*=(.*)$', path.read_text(), re.MULTILINE)
+        if matches:
+            match = re.fullmatch('/opt/ph-admin-releases/ph-admin-backend-([a-f0-9]{40})', matches[-1])
+            releases.append(match[1] if match and len(matches) == 1 else None)
+    return releases
+
+
+class CupStep(NamedTuple):
+    start: float
+    end: float
+    before: str
+    after: str
+    from_gen: str
+    gen: str
+    pid: str
+    rollback: bool
+
+
+def window_step(folder, before, rollback=False):
+    action = 'rollback' if rollback else 'switch'
+    intent = read(folder / (action + '.intent'))
+    receipt = read(folder / (action + '.receipt'))
+    start, end = intent['at'], receipt['at']
+    after = intent['restore' if rollback else 'source']
+    origin = intent['gen' if rollback else 'fromGeneration']
+    gen, pid = receipt['gen'], receipt['pid']
+    require(type(start) in (float, int) and type(end) in (float, int)
+            and 0 < start < end <= time.time(), 'invalid-cup-window-time')
+    require(re.fullmatch('[a-f0-9]{40}', after) and before != after
+            and all(re.fullmatch('[a-f0-9]{32}', g) for g in (origin, gen))
+            and origin != gen and re.fullmatch('[1-9][0-9]*', pid), 'invalid-cup-window')
+    return CupStep(start, end, before, after, origin, gen, pid, rollback)
+
+
+def cup_window(folder):
+    trusted(folder, True)
+    files = {f.name for f in entries(folder)}
+    require({'old.unit', 'stop.receipt', 'switch.intent', 'switch.receipt', 'open.intent', 'open.receipt'}
+            <= files, 'incomplete-cup-window')
+    unit = folder / 'old.unit'
+    trusted(unit)
+    # The saved drop-in must reset ExecStart and launch the same release as its cwd.
+    match = re.fullmatch(
+        r'\[Service\]\nWorkingDirectory=(/opt/ph-admin-releases/ph-admin-backend-([a-f0-9]{40}))\n'
+        r'ExecStart=\nExecStart=/[a-zA-Z0-9_./-]+/node \1/dist/main\.js\n?', unit.read_text())
+    require(match, 'ambiguous-cup-window-unit')
+    switch = window_step(folder, match[2])
+    stop = read(folder / 'stop.receipt')
+    require(stop['type'] == 'residency_commercial_admission' and stop['state'] == 'operator_stop'
+            and stop['at'].endswith('Z') and datetime.fromisoformat(stop['at']).timestamp() < switch.start,
+            'invalid-cup-stop')
+    steps = [switch]
+    if any(name.startswith('rollback.') for name in files):
+        require({'rollback.intent', 'rollback.receipt'} <= files, 'incomplete-cup-rollback')
+        rollback = window_step(folder, switch.after, True)
+        require(rollback.after == switch.before and rollback.from_gen == switch.gen
+                and switch.end < rollback.start, 'invalid-cup-rollback')
+        steps.append(rollback)
+    opened = read(folder / 'open.intent')
+    receipt = folder / 'open.receipt'
+    trusted(receipt)
+    require(opened['generation'] == steps[-1].gen and re.fullmatch('[0-9a-f]{64}', opened['grant'])
+            and receipt.read_text().strip() == opened['grant'], 'unconfirmed-cup-window')
+    return steps
+
+
+def cup_window_history(src, pid, invocation):
+    trusted(HANDOFF, True)
+    steps = []
+    for folder in entries(HANDOFF):
+        if folder.name.startswith('ecp178-') and '-window-' in folder.name:
+            require(CUP_WINDOW.fullmatch(folder.name), 'unknown-cup-window')
+            steps.extend(cup_window(folder))
+    if not steps:
+        return set(), set()
+    steps.sort(key=lambda step: step.start)
+    installed = [steps[0].before]
+    seen = {steps[0].from_gen}
+    protected = set()
     prior = set()
+    for i, step in enumerate(steps):
+        if i:
+            prev = steps[i - 1]
+            require(prev.end < step.start and prev.after == step.before
+                    and prev.gen == step.from_gen, 'discontinuous-cup-history')
+        require(step.gen not in seen, 'replayed-cup-generation')
+        seen.add(step.gen)
+        if step.rollback:
+            # Keep both ends of a rollback, but do not promote the rejected
+            # release to predecessor of the version restored by that rollback.
+            protected.update((step.before, step.after))
+            installed.pop()
+        else:
+            installed.append(step.after)
+            if step.after == src:
+                prior = {step.before}
+    last = steps[-1]
+    if last.after != src:
+        require(all(src not in (s.before, s.after) for s in steps), 'stale-cup-window')
+        return set(), protected  # unrelated legacy handoff needs its own proof
+    require(last.pid == str(pid) and last.gen == invocation, 'cup-window-process-mismatch')
+    require(cup_dropins()[-len(installed):] == installed, 'cup-window-unit-drift')
+    return prior, protected
+
+
+def cup_predecessor(src, window_prior=()):
+    prior = set(window_prior)
     for folder in entries(HANDOFF):
         if src[:12] not in folder.name or not folder.is_dir():
             continue
@@ -298,7 +418,7 @@ def cup_policy():
     trusted(CUP, True)
     unit = subprocess.check_output(['systemctl', 'show', 'phab-api-cup206.service',
         '-p', 'ActiveState', '-p', 'MainPID', '-p', 'WorkingDirectory', '-p', 'SubState', '-p', 'Job',
-        '-p', 'NeedDaemonReload'], text=True, timeout=8)
+        '-p', 'NeedDaemonReload', '-p', 'InvocationID'], text=True, timeout=8)
     props = dict(s.split('=', 1) for s in unit.splitlines())
     require(not props['Job'] and props['SubState'] == 'running'
             and props['NeedDaemonReload'] == 'no', 'cup-transition')
@@ -308,7 +428,9 @@ def cup_policy():
             and CUP_ID.fullmatch(current.name) and current.resolve(strict=True) == current
             and Path('/proc', str(pid), 'cwd').resolve(strict=True) == current, 'cup-not-stable')
     src = current.name[-40:]
-    prior = cup_predecessor(src)
+    window_prior, rollbacks = cup_window_history(src, pid, props['InvocationID'])
+    prior = cup_predecessor(src, window_prior)
+    prior.update(rollbacks)
     recent = sorted([d for d in entries(CUP) if CUP_ID.fullmatch(d.name)],
                     key=lambda p: p.lstat().st_ctime_ns, reverse=True)
     return prior | {src} | {d.name[-40:] for d in recent[:KEEP]}, list(reversed(recent[KEEP:]))
@@ -373,6 +495,56 @@ def source(kind, name):
     return name[:40] if kind == 'lk' else name[-40:] if kind == 'cup' else name
 
 
+def imported_vetoes(folder, prefix, installed):
+    """Imported evidence can add exclusions only. It never authenticates a switch."""
+    owner = folder.lstat().st_uid
+    require(stat.S_IMODE(trusted(ECP, True).st_mode) == 0o700 and folder.parent == ECP
+            and folder.resolve(strict=True) == folder and stat.S_IMODE(folder.stat().st_mode) == 0o700,
+            'unsafe-imported-handoff')
+    info = read(folder / 'info.json')
+    src = info['source']
+    require(re.fullmatch('[a-f0-9]{40}', src) and src.startswith(prefix), 'invalid-imported-source')
+    # Bind the previous SHA independently, without relying on the imported owner's state.json.
+    require(installed.count(src) == 1 and installed.index(src) > 0, 'unverified-imported-handoff')
+    previous = installed[installed.index(src) - 1]
+    require(previous and previous != src, 'unverified-imported-predecessor')
+    path = folder / 'state.json'
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        st = os.fstat(stream.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid in (OWNER, owner)
+                and stat.S_IMODE(st.st_mode) == 0o600 and st.st_size <= MIB, 'unsafe-imported-state')
+        data = stream.read(MIB + 1)
+        require(len(data) == st.st_size and os.path.samestat(path.lstat(), st)
+                and os.fstat(stream.fileno()).st_ctime_ns == st.st_ctime_ns, 'changed-imported-state')
+    state = json.loads(data)
+    require(state['old'] == 'ph-admin-backend-' + previous, 'imported-predecessor-drift')
+    pins = {src, previous}
+    for sha, record in ((src, info), (previous, state)):
+        release = CUP / ('ph-admin-backend-' + sha)
+        trusted(release, True)
+        manifest = release / 'runtime-manifest.json'
+        st = manifest.lstat()
+        if sha == previous and st.st_nlink == 2:
+            # One legacy rollback directory shares its manifest with the original
+            # build. Pin both names only if these are exactly the two read-only links.
+            require(stat.S_ISREG(st.st_mode) and st.st_uid == OWNER and not st.st_mode & 0o222,
+                    'unsafe-imported-manifest')
+            raw = manifest.read_bytes()
+            original = json.loads(raw)['sourceCommit']
+            require(re.fullmatch('[a-f0-9]{40}', original) and original not in pins,
+                    'invalid-imported-alias')
+            other = CUP / ('ph-admin-backend-' + original)
+            trusted(other, True)
+            require(os.path.samestat((other / manifest.name).lstat(), st), 'unverified-imported-alias')
+            pins.add(original)
+        else:
+            trusted(manifest)
+            raw = manifest.read_bytes()
+            require(json.loads(raw)['sourceCommit'] == sha, 'imported-source-drift')
+        require(hashlib.sha256(raw).hexdigest() == record['manifest'], 'imported-manifest-drift')
+    return pins, data
+
+
 def references(kind, names, deep):
     """Match identifiers rather than evaluating scripts or sourcing environment files."""
     if not names:
@@ -419,9 +591,20 @@ def references(kind, names, deep):
              '/usr/local/bin', '/usr/local/sbin', '/opt/ph-admin-ops', '/opt/ph-admin-deployments']
     if kind == 'cup':
         roots.extend([str(HANDOFF), '/var/lib/ph-admin'])
-        for folder, _ in ecp_handoffs():
-            trusted(folder, True)
-            for name in ('old-unit.before', 'info.json', 'state.json'):
+        installed = None
+        for folder, prefix in ecp_handoffs():
+            if folder.lstat().st_uid != OWNER:
+                if installed is None:
+                    installed = cup_dropins()
+                pins, data = imported_vetoes(folder, prefix, installed)
+                for sha in pins:
+                    scan(sha.encode())
+                scan(data)
+                evidence = ('old-unit.before', 'info.json')
+            else:
+                trusted(folder, True)
+                evidence = ('old-unit.before', 'info.json', 'state.json')
+            for name in evidence:
                 path = folder / name
                 if path.is_file():
                     trusted(path)
