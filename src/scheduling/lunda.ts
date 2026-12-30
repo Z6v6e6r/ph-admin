@@ -507,7 +507,7 @@ export class LundaClub {
             lundaJob:job,lundaSync:'PENDING',lundaUid:link.remote},async()=>true,observedVersion);
         } finally {club.authorizeSend=undefined;}
       },
-      async verify(link:Link,current=false) {
+      async verify(link:Link,current=false,expectedVersion?:string) {
         ensure(link.source==='VIVA' && identifier(link.remote) && identifier(link.origin));
         const started=Date.now();
         try {
@@ -517,7 +517,7 @@ export class LundaClub {
           if (!link.slot) return !!(!byExternal && !byUid && link.previous && link.proof) &&
             club.absentFromDay(target(link.previous!),link.remote,link.origin);
           const matched=[byExternal,byUid].every(r=>r && r.uid===link.remote && r.externalId===link.origin &&
-            club.isTechnical(r,link.proof) && !!link.slot && !r.cancelled && matches(r,target(link.slot)));
+            (!expectedVersion || r.updatedAt===expectedVersion) && club.isTechnical(r,link.proof) && !!link.slot && !r.cancelled && matches(r,target(link.slot)));
           if (link.previous && !matched) reportMove('VERIFY','MISMATCH',started);
           return matched;
         } catch (error) {

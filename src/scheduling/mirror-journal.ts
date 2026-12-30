@@ -13,6 +13,12 @@ export type Link = {
   closure?:'BREAK'|'EXERCISE'|'CARRY';
   closureStart?:number;
   coverage?:Coverage;
+  // A local handover preserves the physical hold (origin, uid and proof).
+  // Only the latest assignment for a given Viva key is effective.
+  reassignedFrom?:string;
+  releasedTo?:string;
+  cancelledAt?:MirrorSlot;
+  pair?:string;
   source:'LUNDA'|'VIVA'; key:string; origin:string; revision:number;
   slot?:MirrorSlot; previous?:MirrorSlot; remote?:string; proof?:string;
   version?:string; listed?:string; attempt:string;
@@ -30,7 +36,18 @@ function decode(row:Row):Link {
     Number.isInteger(link.closureStart) && link.closureStart>=0 && link.closureStart<link.slot.startMinute);
   if (row.phase!=='SENT' || link.previous) check(link.remote &&
     (link.source==='LUNDA' || (link.proof && /^[a-f0-9]{64}$/.test(link.proof))));
-  if (row.phase==='OBSERVED' && link.source==='VIVA') check(link.coverage);
+  if (link.cancelledAt!==undefined) check(link.reassignedFrom && link.closure==='BREAK' &&
+    link.slot && link.cancelledAt.date===link.slot.date && Number.isInteger(link.cancelledAt.startMinute) &&
+    Number.isInteger(link.cancelledAt.durationMinutes) && link.cancelledAt.durationMinutes>0);
+  if (link.pair!==undefined) check(link.source==='VIVA' && link.slot && !link.closure && !link.coverage &&
+    /^[a-f0-9]{64}$/.test(link.pair) && link.pair!==link.key);
+  if (link.reassignedFrom!==undefined || link.releasedTo!==undefined) {
+    check(row.phase==='OBSERVED' && link.source==='VIVA' && !link.coverage && !('operatorResolution' in link));
+    if (link.releasedTo!==undefined) check(!link.reassignedFrom && !link.slot && !link.pair &&
+      link.previous && link.releasedTo!==link.key && /^[a-f0-9]{64}$/.test(link.releasedTo));
+    else check(link.slot && !link.previous && /^[a-f0-9]{64}$/.test(link.reassignedFrom!));
+  }
+  if (row.phase==='OBSERVED' && link.source==='VIVA') check(link.coverage || link.reassignedFrom || link.releasedTo);
   if (link.coverage!==undefined) {
     const c=link.coverage, s=link.slot;
     check(row.phase==='OBSERVED' && link.source==='VIVA' && s && c && /^[a-f0-9]{64}$/.test(c.key) &&
@@ -89,7 +106,7 @@ export function prepareMirrorJournal(file:string,binding:string) {
   try {fsyncSync(fd);} finally {closeSync(fd);}
 }
 
-type Place = Pick<Link,'source'|'key'|'slot'|'previous'|'coverage'|'remote'>;
+type Place = Pick<Link,'source'|'key'|'slot'|'previous'|'coverage'|'remote'|'pair'>;
 
 // Preserve every obstacle in the original provider grid. A held key follows
 // date/court edits, old/new intervals and consolidated Viva exercises.
@@ -103,6 +120,7 @@ export function heldScope(binding:string, seeds:readonly Place[], observations:r
   const names=(item:Place)=>{
     const ids=[item.source+':'+item.key];
     if(item.coverage) ids.push('VIVA:'+item.coverage.key);
+    if(item.pair) ids.push('VIVA:'+item.pair);
     if(item.remote) {
       ids.push(item.source+':remote:'+item.remote);
       if(item.source==='VIVA') ids.push('LUNDA:'+createHmac('sha256',binding).update(item.remote).digest('hex'));
@@ -156,10 +174,10 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
     check(row && row.seq===seq && row.phase==='SENT' && !parked(row) && link.source==='VIVA' &&
       link.previous && !link.slot && isDeepStrictEqual(decode(row),JSON.parse(JSON.stringify(link))));
     const prior=db.prepare(`SELECT * FROM transitions WHERE source=? AND identity=?
-      AND phase='SYNCED' ORDER BY seq DESC LIMIT 1`).get(link.source,link.key);
+      AND phase IN ('SYNCED','OBSERVED') ORDER BY seq DESC LIMIT 1`).get(link.source,link.key);
     check(prior);
     const saved=decode(prior);
-    check(saved.revision+1===link.revision && saved.remote===link.remote && saved.origin===link.origin &&
+    check(!saved.coverage && !saved.pair && saved.revision+1===link.revision && saved.remote===link.remote && saved.origin===link.origin &&
       saved.proof===link.proof && isDeepStrictEqual(saved.slot,link.previous));
     return createHash('sha256').update(JSON.stringify([binding,row.seq,row.data])).digest('hex');
   };
@@ -197,7 +215,7 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
   };
   const parked=(row:Row)=>v3() && !!db.prepare('SELECT 1 FROM mirror_holds WHERE seq=?').get(row.seq);
   const latest=()=>db.prepare(`SELECT * FROM transitions WHERE seq IN
-    (SELECT max(seq) FROM transitions WHERE phase IN ('SYNCED','OBSERVED') GROUP BY source,identity)`).all().map(decode);
+    (SELECT max(seq) FROM transitions WHERE phase IN ('SYNCED','OBSERVED') GROUP BY source,identity)`).all().map(decode).filter(l=>!l.releasedTo);
   const checkIndependent=(items:Place[])=>{
     if(!v3())return;
     const fence=heldScope(binding,held(),latest().map(settledPlace));
@@ -268,6 +286,43 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
         pending:tail && tail.phase!=='SYNCED' && tail.phase!=='OBSERVED' && !parked(tail)
           ? {phase:tail.phase,link:decode(tail)} : undefined};
     }),
+    // No synthetic provider receipt. Publish both sides of the permutation
+    // or neither. An older reader rejects a Viva OBSERVED without coverage.
+    canReassign:()=>isolate && v3(),
+    reassign:(seq:number,from:Link,target:Pick<Link,'key'|'closure'|'pair'>,other?:Link,cancelledAt?:MirrorSlot)=>transaction(()=>{
+      const tail=last();
+      check(isolate && v3() && tail && tail.seq===seq &&
+        (tail.phase==='SYNCED' || tail.phase==='OBSERVED' || parked(tail)));
+      const links=latest(), prior=other ? [from,other] : [from];
+      for(const row of prior) {
+        check(row.source==='VIVA' && row.slot && row.slot.date===from.slot?.date && row.remote && row.proof &&
+          row.closureStart===undefined && !('operatorResolution' in row) &&
+          links.some(l=>isDeepStrictEqual(row,l)) && links.filter(l=>l.source==='VIVA' &&
+            (l.origin===row.origin || l.remote===row.remote)).length===1);
+        if(row.coverage) check(row===from && row.coverage.key===target.key && isDeepStrictEqual(row.coverage.slot,row.slot));
+      }
+      check(other ? other.key===target.key && other.key!==from.key && !other.pair :
+        target.key===from.key || !links.some(l=>l.source==='VIVA' && l.key===target.key));
+      check(!links.some(l=>l.source==='VIVA' && l.key!==from.key && l.key!==other?.key &&
+        [l.coverage?.key,l.pair].some(k=>k && (k===target.key || k===from.key || k===target.pair))));
+      if(target.pair) check(!links.some(l=>l.source==='VIVA' && l.key===target.pair));
+      const assign=(old:Link,key:string,closure?:Link['closure'],pair?:string):Link=>({
+        source:'VIVA',key,closure,pair,attempt:randomUUID(),revision:old.revision+1,
+        slot:old.slot,remote:old.remote,origin:old.origin,proof:old.proof,reassignedFrom:old.key
+      });
+      const updates=[assign(from,target.key,target.closure,target.pair)];
+      if(other) updates.push({...assign(other,from.key,from.closure),cancelledAt});
+      else if(from.key!==target.key) updates.push({source:'VIVA',key:from.key,origin:from.origin,
+        revision:from.revision+1,attempt:randomUUID(),previous:from.slot,remote:from.remote,proof:from.proof,
+        releasedTo:target.key});
+      checkIndependent([...prior.map(settledPlace),...updates]);
+      for(const link of updates) {
+        const {key,attempt}=link,data=JSON.stringify(link);
+        decode({seq:++seq,source:'VIVA',identity:key,phase:'OBSERVED',attempt,data});
+        db.prepare("INSERT INTO transitions(at,attempt,source,identity,phase,data) VALUES(?,?,'VIVA',?,'OBSERVED',?)")
+          .run(Date.now(),attempt,key,data);
+      }
+    }),
     // Pin the entire verified group atomically. A v1-only worker must refuse
     // this file: it could otherwise treat a superseded cancellation as REMOVE.
     pinCoverage:(seq:number,pins:ReadonlyArray<{link:Link;coverage:Coverage}>)=>transaction(()=>{
@@ -278,6 +333,7 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
         const prior=db.prepare(`SELECT * FROM transitions WHERE source='VIVA' AND identity=?
           ORDER BY seq DESC LIMIT 1`).get(link.key);
         check(prior && prior.phase==='SYNCED' && isDeepStrictEqual(decode(prior),link));
+        check(!link.pair);
         const attempt=randomUUID(), data=JSON.stringify({...link,attempt,coverage});
         decode({seq:++seq,source:'VIVA',identity:link.key,phase:'OBSERVED',attempt,data});
         db.prepare("INSERT INTO transitions(at,attempt,source,identity,phase,data) VALUES(?,?,'VIVA',?,'OBSERVED',?)")
@@ -298,9 +354,9 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
         if (phase==='SENT' && link.source==='VIVA') {
           const prior=db.prepare(`SELECT * FROM transitions WHERE source='VIVA' AND identity=?
             ORDER BY seq DESC LIMIT 1`).get(link.key);
-          check(!link.coverage && (!prior || !decode(prior).coverage) &&
-            !db.prepare(`SELECT 1 FROM transitions WHERE source='VIVA' AND phase='OBSERVED'
-              AND json_extract(data,'$.coverage.key')=? LIMIT 1`).get(link.key));
+          check(!link.reassignedFrom && !link.releasedTo && (!prior || decode(prior).pair===link.pair) &&
+            !link.coverage && (!prior || !decode(prior).coverage) &&
+            !latest().some(l=>l.coverage?.key===link.key || l.pair===link.key));
         }
         if (phase==='OBSERVED') {
           const prior=db.prepare(`SELECT * FROM transitions WHERE source=? AND identity=?

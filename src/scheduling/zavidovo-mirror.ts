@@ -23,10 +23,10 @@ type Dependencies={
   transport:typeof fetch;
   // Server-side authorization is synchronous and rechecked immediately before
   // the journal fence. No implementation is installed by the API or reviewer.
-  authorize:(operation:Readonly<{target:'VIVA'|'LUNDA';action:BreakChange['action'];technical?:true;
+  authorize:(operation:Readonly<{journalOnly?:true;target:'VIVA'|'LUNDA';action:BreakChange['action'];technical?:true;
     previous?:Readonly<MirrorSlot>;desired?:Readonly<MirrorSlot>}>)=>boolean;
 };
-type Observation=Pick<Link,'closure'|'source'|'key'|'slot'|'version'|'listed'>;
+type Observation=Pick<Link,'pair'|'closure'|'source'|'key'|'slot'|'version'|'listed'>;
 type State='STARTED_UNLINKED'|'COVERED'|'ACTIVE_GAP'|'CURRENT'|'SYNCED'|'CONFLICT'|'REVIEW'|'UNKNOWN'|'UNAVAILABLE'|'BUSY';
 const same=(a:Interval,b:Interval)=>a.courtId===b.courtId && a.startMinute===b.startMinute && a.durationMinutes===b.durationMinutes;
 const slot=(s:Interval,date:string):MirrorSlot=>({date,courtId:s.courtId,startMinute:s.startMinute,durationMinutes:s.durationMinutes});
@@ -323,7 +323,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         closureSlots(evidence.breaks,date,station,rows);
         for (const item of rows) {
           const prior=missing.find(l=>l.key===item.key);
-          if (prior && item.cancelledSlot && same(item.cancelledSlot,originalSlot(prior)!)) observations.push(item);
+          if (prior && item.cancelledSlot && same(item.cancelledSlot,prior.cancelledAt ?? originalSlot(prior)!)) observations.push(item);
         }
         historyRetry.delete(date);
       } catch {
@@ -530,7 +530,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
   }
   async function discover(old:Link,start:number,excludeOnly=false) {
     const previous=old.slot!;
-    if ((!excludeOnly && old.closureStart!==undefined) || !deps.rollingDateMoves || old.source!=='VIVA' || old.coverage ||
+    if (old.pair || (!excludeOnly && old.closureStart!==undefined) || !deps.rollingDateMoves || old.source!=='VIVA' || old.coverage ||
         !old.remote || !old.proof || !eligible(previous,Date.now(),old.closure)) return;
     const carry=old.closure==='CARRY' && excludeOnly;
     // The original exercise, including a move without a midnight crossing,
@@ -664,7 +664,157 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     return blocked ?? settleMove(position,link,false);
   }
 
-  async function step(date:string,recoverOnly:boolean,checkedCancel?:{key:string;start:number},page?:ChangePage):Promise<State> {
+  type Frame=Awaited<ReturnType<typeof read>>;
+  type Checked={key:string;start:number;seq?:number};
+
+  // A single previously protected interval may be replaced by two adjacent
+  // one-hour rentals. Never shrink it between two separate provider calls.
+  function joined(items:Observation[],frame:Frame) {
+    if(items.length!==2 || items.some(i=>i.closure || i.slot?.durationMinutes!==60)) return;
+    const [a,b]=items.map(i=>i.slot!).sort((x,y)=>x.startMinute-y.startMinute);
+    if(a.courtId!==b.courtId || a.startMinute+60!==b.startMinute) return;
+    const union={...a,durationMinutes:120};
+    const grid=frame.vivaGrid.filter(s=>overlaps(s,union));
+    if(grid.length===2 && [a,b].every(t=>grid.some(s=>s.kind!=='closure' && same(s,t)))) return union;
+  }
+
+  // A handover is a journal-only operation. No free slot, matching time or
+  // placeholder flag alone proves ownership. Re-read before any later command.
+  async function reconcileOwned(date:string,seq:number,links:Link[],frame:Frame,checked?:Checked):Promise<State|undefined> {
+    const {inputs,bookings,occupied,vivaGrid,snapshot,started}=frame;
+    const sources=inputs.filter(i=>i.source==='VIVA');
+    const get=(key:string)=>sources.find(i=>i.key===key);
+    const owners=links.filter(l=>l.source==='VIVA');
+    const lookup=(key:string)=>owners.find(l=>l.key===key);
+    const here=owners.filter(l=>l.slot?.date===date && !scope?.touches(settledPlace(l)));
+    const mutable=(l:Link)=>l.slot?.date===date && l.remote && l.proof && l.closureStart===undefined &&
+      !('operatorResolution' in l) && !scope?.touches(settledPlace(l)) && eligible(l.slot,Date.now(),l.closure);
+    // Keep both identities fenced on other days and while either is missing.
+    for(const l of owners) if(l.pair && !scope?.touches(settledPlace(l))) {
+      const first=get(l.key),second=get(l.pair);
+      if(l.slot?.date!==date) {
+        if(first || second) {focus=first ?? second;return 'REVIEW';}
+        continue;
+      }
+      focus=settledPlace(l);
+      if(!first || !second || first.closure || second.closure) return 'REVIEW';
+      const union=joined([first,second],frame);
+      if(!union) continue;
+      // Preserve the raw snapshot for inbound conflict and cancellation checks.
+      const one=vivaGrid.find(s=>same(s,first.slot!))!,two=vivaGrid.find(s=>same(s,second.slot!))!;
+      vivaGrid.splice(vivaGrid.indexOf(two),1);
+      vivaGrid[vivaGrid.indexOf(one)]={...one,...union};
+      first.slot=union;
+      first.pair=second.key;
+      inputs.splice(inputs.indexOf(second),1);
+    }
+    for(const from of here) {
+      const previous=from.slot!, original=get(from.key);
+      if(checked && checked.seq===undefined || !original || original.pair || (checked?.seq!==undefined && checked.key!==from.key && checked.key!==from.pair)) continue;
+      const candidates=sources.filter(i=>i.slot && overlaps(i.slot,previous)).sort((a,b)=>a.slot!.startMinute-b.slot!.startMinute);
+      let target=candidates[0],pair:string|undefined,desired=target?.slot;
+      let retired=!original.slot ? original : undefined;
+      if(from.pair) {
+        // A split is safe only when both sides were explicitly observed.
+        const second=get(from.pair)!;
+        focus=settledPlace(from);
+        if(candidates.length>1) {
+          desired=joined(candidates,frame);
+          const survivor=candidates.find(i=>i===original || i===second);
+          const replacement=candidates.find(i=>i!==original && i!==second);
+          if(!desired || !survivor || !replacement || lookup(replacement.key)) return 'REVIEW';
+          target=survivor;pair=replacement.key;
+        } else {
+          if(target && target!==original && target!==second) return 'REVIEW';
+          target=target ?? (original.slot ? original : second);
+          desired=target.slot;
+        }
+        const leaving=target===original ? second : original;
+        retired=leaving.slot ? undefined : leaving;
+      } else if(from.coverage) {
+        // Old exact pins can be retired. Never infer ownership of either
+        // part of a consolidated multi-hold booking.
+        const c=from.coverage, successor=get(c.key);
+        if(!same(previous,c.slot) || !successor || c.key===from.key || original.slot ||
+            owners.filter(l=>l.coverage?.key===c.key).length!==1 || candidates.some(i=>i!==successor)) continue;
+        target=successor;desired=target.slot;
+      } else {
+        if(!target || candidates.length===1 && target===original) continue;
+        if(candidates.length>1) {
+          desired=joined(candidates,frame);
+          if(!desired || candidates.some(i=>i!==original && lookup(i.key))) continue;
+          if(candidates.includes(original)) target=original;
+          pair=candidates.find(i=>i!==target)!.key;
+        }
+      }
+      focus=settledPlace(from);
+      const other=target.key===from.key ? undefined : lookup(target.key);
+      if(!mutable(from) || from.closure && from.closure!=='BREAK' || original.slot && original.closure!==from.closure ||
+          target.closure && target.closure!=='BREAK' || scope?.touches(target) ||
+          other && (!mutable(other) || other.coverage || other.pair || other.closure!==target.closure ||
+            from.closure!==other.closure || !desired || overlaps(other.slot!,desired)) ||
+          !eligible(previous,Date.now(),target.closure)) return 'REVIEW';
+      if(retired && checked?.key!==retired.key) {
+        const start=Date.now();
+        const prior={...from,key:retired.key,coverage:undefined,pair:undefined};
+        if(checked || await checkLink(()=>discover(prior,start,true))!==null) return 'REVIEW';
+        return step(date,false,{key:retired.key,start,seq});
+      }
+      const physical=other ? [from,other] : [from];
+      const affected=[previous,...(other ? [other.slot!] : []),...(desired ? [desired] : []),
+        ...(other && original.slot ? [original.slot] : [])];
+      const touches=(s:Interval)=>affected.some(a=>overlaps(s,a));
+      const active=sources.filter(i=>i.slot && touches(i.slot));
+      const obstacles=vivaGrid.filter(touches);
+      const holds=bookings.filter(b=>b.slots.some(touches));
+      if(occupied.some(touches) || holds.length!==physical.length || active.length!==obstacles.length ||
+          active.some(i=>scope?.touches(i) || !eligible(i.slot!,Date.now(),i.closure) ||
+            obstacles.filter(s=>overlaps(s,i.slot!)).length!==1 ||
+            !obstacles.some(s=>same(s,i.slot!) && (s.kind==='closure')===!!i.closure)) ||
+          desired && !from.pair && !from.coverage && !overlaps(desired,previous)) return 'CONFLICT';
+      // Do not exchange a proven booking for an unobserved, duplicated or
+      // externally edited counterpart, even if the second court is empty.
+      for(const l of physical) {
+        const key=createHmac('sha256',club.binding).update(l.remote!).digest('hex');
+        const version=frame.holdVersion(l);
+        const matches=holds.filter(b=>b.slots.some(s=>overlaps(s,l.slot!)));
+        if(matches.length!==1 || matches[0].cancelled || matches[0].key!==key ||
+            matches[0].slots.length!==1 || !matches[0].slots[0].technical || !same(matches[0].slots[0],l.slot!) ||
+            !version || !await checkLink(()=>club.verify(l,false,version))) return 'REVIEW';
+      }
+      if(target.closure==='BREAK' && !await checkLink(()=>confirmBreak(target.key,previous,desired))) return 'REVIEW';
+      await frame.beforeWrite('JOURNAL');
+      const again=await checkLink(()=>stationDay(date));
+      if(!again.snapshot.closures || again.snapshot.unverifiedCourts.length || again.historyFailed ||
+          again.snapshot.rentalFailures?.panoramic || again.snapshot.rentalFailures?.single) return 'REVIEW';
+      const fingerprint=(rows:VivaObservation[])=>rows.map(i=>JSON.stringify([i.key,sourceKind(i),i.slot && slot(i.slot,date)])).sort().join('|');
+      const grid=(slots:VivaSlot[])=>slots.filter(touches).map(s=>JSON.stringify([s.kind,slot(s,date)])).sort().join('|');
+      if(fingerprint(frame.observations)!==fingerprint(again.observations) ||
+        grid([...snapshot.slots,...snapshot.closures!])!==grid([...again.snapshot.slots,...again.snapshot.closures])) return 'REVIEW';
+      const lockStart=Date.now();
+      return store.withDayLocks<State>([station+':'+date],async()=>{
+        for(const row of await store.listByDay(station,date)) {
+          check(row.stationId===station && row.date===date && ['CONFIRMED','CANCELLED'].includes(row.status));
+          if(row.status==='CONFIRMED' && touches(row)) return 'CONFLICT';
+        }
+        fresh(started);fresh(Date.parse(snapshot.checkedAt));fresh(Date.parse(again.snapshot.checkedAt));
+        if(checked) sameWindow(checked.start);
+        const allowed=(l:Link,source:Observation,to?:MirrorSlot)=>
+          (!to || eligible(to,Date.now(),source.closure)) &&
+          deps.authorize(Object.freeze({target:'LUNDA',journalOnly:true,action:to?'MOVE':'REMOVE',
+            ...technical(source),previous:Object.freeze({...l.slot!}),desired:to && Object.freeze({...to})}))===true;
+        if(closed || !allowed(from,target,desired) || other && !allowed(other,original,original.slot) ||
+            !physical.every(mutable) || Date.now()<lockStart || Date.now()-lockStart>=7500) return 'REVIEW';
+        journal.reassign(seq,from,{key:target.key,closure:target.closure,pair},other,
+          retired===original && from.closure==='BREAK' && other ? from.cancelledAt ?? previous : undefined);
+        return 'SYNCED';
+      });
+    }
+    if(checked?.seq!==undefined) return 'REVIEW';
+    focus=undefined;
+  }
+
+  async function step(date:string,recoverOnly:boolean,checkedCancel?:Checked,page?:ChangePage):Promise<State> {
     let {seq,links,pending,deferred}=journal.snapshot();
     if (pending) {
       trace.phase='RECOVERY';
@@ -684,6 +834,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       return 'SYNCED';
     }
     if (recoverOnly) return 'CURRENT';
+    if (checkedCancel?.seq!==undefined && seq!==checkedCancel.seq) return 'REVIEW';
     focus=undefined;
     const frame=await read(date,page,!checkedCancel);
     const {inputs,snapshot,vivaGrid,lunda,occupied,started,bookings}=frame;
@@ -699,7 +850,20 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     const impacted=scope?.affects(date) || inputs.some(item=>scope?.touches(item));
     const missing=links.find(l=>l.slot?.date===date && !elapsed(l.slot) &&
       !inputs.some(o=>find(o,l)) && !scope?.touches(settledPlace(l)));
-    const replacements=missing ? {covered:new Set<string>(),pins:[]} : await coveredReplacements(date,links,frame,elapsed);
+    // Complete the normal inbound watermark path before a journal-only
+    // change can terminate this pass, even when the new source is disputed.
+    const reassign=mirrorClosures && journal.canReassign();
+    const startSeq=seq;
+    const advance=reassign && inputs.some(i=>{
+      if(i.source!=='LUNDA' || !i.slot || elapsed(i.slot) || scope?.touches(i)) return false;
+      const l=links.find(l=>find(i,l));
+      return l?.slot?.date===date && same(l.slot,i.slot) && (l.version!==i.version || l.listed!==i.listed);
+    });
+    if(reassign && !advance) {
+      const handled=await reconcileOwned(date,seq,links,frame,checkedCancel);
+      if(handled) return handled;
+    }
+    const replacements=missing || advance ? {covered:new Set<string>(),pins:[]} : await coveredReplacements(date,links,frame,elapsed);
     if (!replacements) return 'REVIEW';
     const {covered,pins}=replacements;
     if(pins.some(({link,coverage})=>scope?.touches({...settledPlace(link),coverage}))) return 'REVIEW';
@@ -728,7 +892,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     }
     // Even when the last break has left this date, persist verified inbound
     // versions before discovery can dispatch a cross-date move and return.
-    for (const input of missing ? inputs.filter(i=>priority.get(i)===-1) : inputs) {
+    for (const input of missing || advance ? inputs.filter(i=>priority.get(i)===-1) : inputs) {
       const {source,key}=input;
       let desired=input.slot;
       check(/^[a-f0-9]{64}$/.test(key));
@@ -740,7 +904,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       // Cancelled exercises have no category in the reader. A known technical
       // source retains its original restrictions when Viva reports its cancellation.
       if (!desired && old?.closure==='EXERCISE') input.closure=old.closure;
-      if (old && old.closure!==input.closure) return 'REVIEW';
+      if (old && (old.closure!==input.closure || old.pair!==input.pair)) return 'REVIEW';
       const valid=(s:MirrorSlot,at:number)=>eligible(s,at,input.closure);
       // A cancellation from Lunda's padded query belongs only to its linked day.
       if (!desired && source==='LUNDA' && previous && previous.date!==date) continue;
@@ -977,6 +1141,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       journal.append(position,'SYNCED',link);
       return 'SYNCED';
     }
+    if (advance) return seq>startSeq ? 'SYNCED' : 'REVIEW';
     if (missing) {
       focus=settledPlace(missing);
       if (missing.closure==='BREAK' && frame.historyFailed) return 'REVIEW';
