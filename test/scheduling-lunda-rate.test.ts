@@ -5,6 +5,69 @@ import { ServiceUnavailableException } from '@nestjs/common';
 import { MongoSchedulingStore } from '../src/scheduling/scheduling.store';
 import { LundaClub, classifyLundaFeedError } from '../src/scheduling/lunda';
 
+// Two adjacent fully booked days. A 1 ms list skew still requires fresh
+// lookups by both identifiers, including every row of yesterday's padding.
+async function denseDay(ids:string[]) {
+  const now=Date.now,timer=global.setTimeout;
+  let at=Date.parse('2030-12-30T06:00:00Z');
+  const current='2031-01-01',prior='2030-12-31';
+  const rows=Array.from({length:67},(_,i)=>{
+    const start=Date.parse(i<38?prior:current)+(7+Math.floor(i/10))*3600000;
+    const iso=(n:number)=>new Date(n).toISOString().slice(0,19);
+    const begin=iso(start);
+    return {uid:'local-'+i,externalId:'paired-'+i,updatedAt:new Date(at).toISOString(),
+      status:'NOT_PAID',totalPrice:0,payedSum:0,placeholder:true,customer:null,cancellation:null,
+      forSplitGame:false,extraServices:[],payments:[],begin,end:iso(start+3600000),
+      slots:[{courtUid:ids[i%ids.length],begin,duration:60}]};
+  });
+  const calls:number[]=[],grants:number[]=[],seen=new Set<string>();
+  let deny=false,throttle=false,pause=0;
+  try {
+    Date.now=()=>at;
+    global.setTimeout=((fn:()=>void,delay:number)=>{at+=delay;queueMicrotask(fn);}) as unknown as typeof setTimeout;
+    const client=LundaClub.piterMirror('fixture-p',ids,async (station,until)=>{
+      assert.equal(station,'Piter');
+      if(until){pause=until;return;}
+      if(deny)throw new Error('grant refused');
+      grants.push(at);
+      // The admission round trip varies. A late reply cannot buy a burst.
+      at+=grants.length%13===0?175:grants.length%3===0?20:70;
+    },async (target,init)=>{
+      assert.equal(init?.method,'GET');
+      calls.push(at);
+      at+=30;
+      const url=new URL(String(target)),name=url.pathname.split('/').pop();
+      if(name==='courts')return Response.json({result:ids.map((uid,i)=>({uid,active:true,number:i+1,name:'Корт №'+(i+1)}))});
+      if(name==='bookings')return Response.json({result:{hasNext:false,
+        items:rows.map(r=>({...r,updatedAt:new Date(Date.parse(r.updatedAt)+1).toISOString()}))}});
+      assert.equal(name,'load');
+      if(throttle)return new Response(null,{status:429,headers:{'retry-after':'60'}});
+      seen.add(url.search);
+      return Response.json({result:rows.find(r=>url.searchParams.get('uid')===r.uid ||
+        url.searchParams.get('externalId')===r.externalId)});
+    });
+    const started=at;
+    assert.equal((await client.frame(current)).bookings.length,29);
+    assert(at-started<22000);
+    assert.equal(seen.size,134);
+    assert.equal(calls.length,136);
+    assert.equal(grants.length,calls.length);
+    for(const times of [grants,calls]){
+      assert(times.slice(1).every((t,i)=>t-times[i]>=125));
+      assert(times.every(t=>times.filter(u=>u>=t && u<t+1000).length<=8));
+    }
+    deny=true;
+    await assert.rejects(client.frame(current));
+    assert.equal(calls.length,136);
+    deny=false;throttle=true;
+    await assert.rejects(client.frame(current));
+    assert(pause>at);
+    const count=calls.length;
+    await assert.rejects(client.frame(current));
+    assert.equal(calls.length,count);
+  } finally {Date.now=now;global.setTimeout=timer;}
+}
+
 async function run() {
   type Row={expiresAt:Date;lundaRevision?:string;lundaQueue?:{id:string;until:Date}[]};
   const locks=new Map<string,Row>(),granted:number[]=[];
@@ -146,6 +209,7 @@ async function run() {
     await Promise.all(clients.map(client=>assert.rejects(client.changes(),
       e=>classifyLundaFeedError(e).reason==='HTTP_429')));
     assert(!expired,'three independent in-flight requests');
+    await denseDay(ids);
     assert.deepEqual(calls.sort(),['Lyubertsy','Piter','Zavidovo']);
     assert.deepEqual([...locks.keys()].sort(),calls.map(name=>'lunda-rate/'+name));
     for(const name of calls) assert(+locks.get('lunda-rate/'+name)!.expiresAt>Date.now()+80000);
