@@ -39,7 +39,7 @@ const proofName='SCHEDULING_LUNDA_'+station.toUpperCase()+'_CONTACT_PROOF';
 let clock=Date.parse('2030-12-29T04:00:00Z');
 const stamp=()=>new Date(clock).toISOString();
 let locked=false, competing=false, authorized=true, exercise=false, cancelled=false, wrong=false;
-let secondExercise=false, lateLock=false;
+let secondExercise=false, lateLock=false, firstOccupied=false;
 let assigned=false,skew=0,otherExternal=false;
 let listOverride:Record<string,unknown>={};
 const contact={name:'private-service',phone:'private-contact'};
@@ -60,6 +60,8 @@ const store=Object.assign(new MongoSchedulingStore(),{
   async governLunda(id:string){assert.equal(id,station);clock+=250;},
   async listByDay(id:string,d:string){
     assert.equal(id,station);assert([date,next].includes(d));
+    if(firstOccupied) return [{stationId:station,date,status:'CONFIRMED',courtId:'court-1',
+      startMinute:420,durationMinutes:60} as import('../src/scheduling/scheduling.types').ScheduleOccurrence];
     return competing && locked ? [{stationId:station,date,status:'CONFIRMED',courtId:'court-'+courts.length,
       startMinute:1380,durationMinutes:60} as import('../src/scheduling/scheduling.types').ScheduleOccurrence] : [];
   }
@@ -215,7 +217,7 @@ async function run(){
     for (const id of ['court-0','court-01','court-11','court-10a']) assert.throws(()=>mirrorRoom(id,station));
     assert.throws(()=>mirrorRoom('court-10','Lyubertsy'));
   }
-  const deps={store,admin,transport,authorize:(op:{action:string})=>authorized && !(denyRemove && op.action==='REMOVE')};
+  const deps={isolateErrors:false,store,admin,transport,authorize:(op:{action:string})=>authorized && !(denyRemove && op.action==='REMOVE')};
   const openWith=(config:ReturnType<typeof settings>,connection:ReturnType<typeof makeAdmin>=admin)=>{
     if (piter) {
       assert(connection.station==='Piter');
@@ -461,6 +463,32 @@ async function run(){
     assert.deepEqual(writes.slice(count),[createPath]);
     worker.close();
   }
+  // The full first court stays occupied. A different court on this
+  // same date still receives exactly one hold, even over a lost receipt.
+  deps.isolateErrors=true;
+  clock=Date.parse('2030-12-29T04:00:00Z');
+  exercise=secondExercise=moved=firstOccupied=lost=true;
+  cancelled=assigned=customer=delayed=removePending=false;
+  courtIndex=exerciseCourt=5;
+  record=undefined;
+  const countBefore=writes.length;
+  worker=create('isolation');
+  assert.equal(await worker.syncNext(date),'CONFLICT');
+  assert.equal(await worker.syncNext(date),'UNKNOWN');
+  assert.equal(worker.pendingDate(),date);
+  assert.equal(await worker.syncNext(date,true),'UNKNOWN');
+  worker.holdPending();
+  worker.close();
+  worker=open('isolation');
+  assert.equal(worker.heldCount(),1);
+  assert.equal(worker.pendingDate(),undefined);
+  assert.equal(await worker.syncNext(date),'CONFLICT');
+  assert.equal(await worker.syncNext(date),'CONFLICT');
+  firstOccupied=false;
+  secondExercise=false;
+  assert.equal(await worker.syncNext(date),'UNKNOWN');
+  assert.deepEqual(writes.slice(countBefore),[createPath]);
+  worker.close();
   delete process.env[proofName];
   assert(!logs.join('').includes(contactPin));
   assert(!/private-|fixture-only|owned-block|foreign-booking/.test(logs.join('')));

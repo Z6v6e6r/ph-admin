@@ -60,6 +60,8 @@ const transport:typeof fetch=async (target,init)=>{
       return provider({items:items.slice(offset,offset+limit),hasNext:offset+limit<items.length});
     }
     assert.equal(op,'load');
+    if (fail==='one-check' && u.searchParams.has('externalId') &&
+        u.searchParams.get('externalId')===others[0].externalId) return provider({},503);
     if (fail==='late-uid' && record && u.searchParams.has('uid')) throw Error('offline');
     const other=others.find(r=>u.searchParams.get('uid')===r.uid ||
       (r.externalId && u.searchParams.get('externalId')===r.externalId));
@@ -393,6 +395,38 @@ async function run(){
     assert.equal(expiredDates.pendingDate(),undefined);
     assert.equal(writes.length,sentCount);
     expiredDates.close();record=undefined;clock=saved;
+    for(const independent of [date,next]) {
+      const cfg=settings('move-lookup-'+independent),start:number=writes.length;
+      destination=date;desired=later;
+      const local=Object.assign(new MongoSchedulingStore(),{
+        governLunda:store.governLunda,listByDay:crossStore.listByDay,
+        async withDayLocks<T>(keys:string[],fn:()=>Promise<T>){
+          assert.deepEqual(keys,['Zavidovo:'+(others.length?independent:date)]);
+          locked=true;try{return await fn();}finally{locked=false;}
+        }
+      });
+      const twoDates={async simulationDay(d:string){
+        const frame=await dates.simulationDay(d);
+        if(others.length && d===independent) {
+          const slot={...later,startMinute:840};
+          return {...frame,observations:[...frame.observations,{key:'a'.repeat(64),slot}],
+            snapshot:{...frame.snapshot,slots:[...frame.snapshot.slots,slot]}};
+        }
+        return frame;
+      }};
+      prepareZavidovoMirror(cfg);
+      worker=openZavidovoMirror(cfg,{store:local,admin,viva:twoDates,transport:wrapper,rollingDateMoves:true,
+        isolateErrors:true,authorize:()=>true});
+      replacements=[];
+      assert.equal(await worker.syncNext(date),'SYNCED');
+      others.push(record);record=undefined;
+      destination=next;fail='one-check';
+      assert.equal(await worker.syncNext(independent),'UNAVAILABLE');
+      assert.equal(await worker.syncNext(independent),'SYNCED');
+      assert.equal(record.slots[0].begin,independent+'T14:00:00');
+      assert.deepEqual(writes.slice(start),['LUNDA create','LUNDA create']);
+      worker.close();clock=saved;others=[];record=undefined;fail='';replacements=undefined;
+    }
   }
   {
     const saved=clock,before=writes.length;
@@ -880,7 +914,37 @@ async function run(){
     assert.equal(observations(),3);
     assert.deepEqual(writes.slice(before),Array(4).fill('LUNDA create'));
     db.close();worker.close();
+    // A cancelled consolidated successor is not authority to touch either
+    // original hour. A fourth, independent interval can still be mirrored.
+    worker=openZavidovoMirror(settings(name),{store,admin,viva,transport,authorize:()=>true,isolateErrors:true});
+    others.push(record);record=undefined;
+    replacements=[next[0],next[1],row(2,0),next[3],row(5,1080),row(7,1140)];
+    assert.equal(await worker.syncNext(date),'REVIEW');
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.equal(record.slots[0].begin,date+'T19:00:00');
+    assert.equal(await worker.syncNext(date),'REVIEW');
+    assert.deepEqual(writes.slice(before),Array(5).fill('LUNDA create'));
+    worker.close();
     replacements=undefined;others=[];record=undefined;
+  }
+  {
+    const config=settings('offline-link');
+    prepareZavidovoMirror(config);
+    worker=openZavidovoMirror(config,{store,admin,viva,transport,authorize:()=>true,isolateErrors:true});
+    const before=writes.length;
+    replacements=[{key:'1'.repeat(64),slot:game(720)}];
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    others.push(record);record=undefined;
+    fail='one-check';
+    replacements.push({key:'2'.repeat(64),slot:game(840)});
+    assert.equal(await worker.syncNext(date),'UNAVAILABLE');
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.equal(record.slots[0].begin,date+'T14:00:00');
+    assert.equal(await worker.syncNext(date),'UNAVAILABLE');
+    fail='';
+    assert.equal(await worker.syncNext(date),'CURRENT');
+    assert.deepEqual(writes.slice(before),['LUNDA create','LUNDA create']);
+    worker.close();replacements=undefined;others=[];record=undefined;
   }
   // After the owner adds court 5 and Single, a Lunda booking on court-6 must use
   // the six-court map and the sixth Viva room.

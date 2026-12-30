@@ -38,6 +38,109 @@ class AlertsTest(unittest.TestCase):
 
         return a.process(self.path, NOW + offset, data, send)
 
+    def test_fixed_unit_tags_and_grace(self):
+        for unit, name in [(a.PITER, 'PITER'), (a.LYUBERTSY, 'LYUBERTSY')]:
+            day = name + '_MIRROR ' + json.dumps(dict(state='STARTED_UNLINKED', date=DAY, contact='private'))
+            self.assertEqual(a.parse(unit, day), ('STARTED_UNLINKED', DAY))
+            self.assertIsNone(a.parse(a.MIRROR, day))
+            for reason, kind in [('HTTP_401', 'FEED'), ('CURSOR', 'FEED'), ('HTTP_503', 'WAIT_FEED')]:
+                msg = name + '_FEED ' + json.dumps(dict(reason=reason, stopped=False))
+                self.assertEqual(a.parse(unit, msg), (kind, ''))
+            self.assertEqual(a.parse(unit, 'MIRROR_HELD {"count":1}'), ('HELD', '1'))
+            self.assertEqual(a.parse(unit, 'MIRROR_HELD {"count":false}'), ('CHECK', ''))
+            self.assertIsNone(a.parse(a.REVIEW, day))
+
+    def test_fleet_one_delivery_separate_recovery(self):
+        def step(t, p, l, delay=0):
+            def send(message):
+                self.messages.append(message)
+                return (delay, 'RATE_LIMIT') if delay else (0, 'ACCEPTED')
+
+            return a.fleet(self.path.parent, NOW + t, {
+                a.MIRROR: samples([event('CURRENT', t)], observed=NOW+t),
+                a.PITER: ((True, 'p', p), None, 0) if p is not None else None,
+                a.LYUBERTSY: ((True, 'l', l), None, 0)}, send)
+        p = [event('CONFLICT', generation='p')]
+        l = [event('HELD', day='', generation='l')]
+        self.assertEqual(step(0, p, l, 60), 'RATE_LIMIT')
+        self.assertEqual(step(30, p, l), 'BACKOFF')
+        self.assertEqual(step(60, p, l), 'ACCEPTED')
+        self.assertEqual(len(self.messages), 2)
+        for label in ('Питер', 'Люберцы', 'HELD', 'CONFLICT'):
+            self.assertIn(label, self.messages[-1])
+        self.assertNotIn('Завидово', self.messages[-1])
+        p.append(event('SYNCED', 70, generation='p'))
+        l.append(event('CURRENT', 70, generation='l'))
+        self.assertEqual(step(90, p, l), 'QUIET')
+        p.append(event('CURRENT', 100, generation='p'))
+        self.assertEqual(step(120, p, l), 'ACCEPTED')
+        self.assertIn('Питер', self.messages[-1])
+        self.assertIn('🟢', self.messages[-1])
+        self.assertNotIn('Люберцы', self.messages[-1])
+        l.append(event('CLEAR_HELD', 130, '', 'l'))
+        self.assertEqual(step(150, None, l), 'ACCEPTED')
+        self.assertIn('HELD', self.messages[-1])
+        self.assertIn('CHECK', self.messages[-1])
+        self.assertNotIn('REVIEW_DOWN', self.messages[-1])
+
+    def test_undelivered_open_events_survive_rotation(self):
+        incidents = [event('HELD', day='1'), event('UNKNOWN')]
+        self.assertEqual(self.step(0, samples(incidents), 60), 'UNKNOWN')
+        rotated = [event('CURRENT', 25, '2026-12-28', 'new')]
+        self.assertEqual(self.step(30, samples(rotated, generation='new')), 'BACKOFF')
+        self.assertEqual(self.step(60, samples(rotated, generation='new')), 'ACCEPTED')
+        state = json.loads(self.path.read_bytes())
+        self.assertEqual(state['active'], {'HELD': '1', 'UNKNOWN:'+DAY: DAY})
+        rotated.append(event('HELD', 70, '2', 'new'))
+        self.assertEqual(self.step(90, samples(rotated, generation='new')), 'ACCEPTED')
+        self.assertIn('HELD ×2', self.messages[-1])
+        self.assertEqual(self.step(120, samples(rotated, generation='new')), 'QUIET')
+
+    def test_one_state_write_failure_and_shared_retry(self):
+        original = a.save
+
+        def write(path, data):
+            if path.name == 'piter.json':
+                raise OSError('private')
+            original(path, data)
+        data = {a.PITER: samples(), a.MIRROR: samples(), a.LYUBERTSY: samples([event('CONFLICT')])}
+        with patch.object(a, 'save', side_effect=write):
+            a.fleet(self.path.parent, NOW, data, lambda text: (self.messages.append(text) or (90, 'RATE_LIMIT')))
+        self.assertIn('Люберцы', self.messages[0])
+        self.assertIn('Питер', self.messages[0])
+        self.assertNotIn('private', self.messages[0])
+        self.assertEqual(a.fleet(self.path.parent, NOW + 30, data, None), 'BACKOFF')
+
+    def test_independent_file_alerts(self):
+        original = a.save
+        data = {unit: samples() for unit in a.STATIONS}
+        for index, name in enumerate(('piter.json', 'lyubertsy.json')):
+            def write(path, state):
+                if path.name == name:
+                    raise OSError()
+                return original(path, state)
+            with patch.object(a, 'save', side_effect=write):
+                a.fleet(self.path.parent, NOW + index*30, data,
+                        lambda message: (self.messages.append(message) or (0, 'ACCEPTED')))
+        self.assertIn('Питер', self.messages[0])
+        self.assertIn('Люберцы', self.messages[1])
+
+    def test_fresh_mirror_status_for_release(self):
+        with patch.object(runner, 'alerts', a, create=True):
+            self.assertFalse(runner.fresh_status(samples(), NOW))
+            self.assertFalse(runner.fresh_status(samples([event('CURRENT', -181)]), NOW))
+            self.assertFalse(runner.fresh_status(samples([event('CURRENT', generation='other')]), NOW))
+            self.assertTrue(runner.fresh_status(samples([event('CURRENT')]), NOW))
+
+    def test_long_fleet_message_preserves_station_and_codes(self):
+        alerts = [event('UNKNOWN', day='2027-01-%02d' % i) for i in range(1, 15)]
+        data = {unit: samples(alerts) for unit in a.STATIONS}
+        a.fleet(self.path.parent, NOW, data, lambda text: (self.messages.append(text) or (0, 'ACCEPTED')))
+        self.assertLess(len(self.messages[0]), 4096)
+        for name, _ in a.STATIONS.values():
+            self.assertIn(name, self.messages[0])
+        self.assertEqual(self.messages[0].count('UNKNOWN'), 3)
+
     def test_conflict_stop_dedupe_and_recovery(self):
         data = samples([event('CONFLICT')], False)
         self.assertEqual(self.step(0, data), 'ACCEPTED')
@@ -129,7 +232,7 @@ class AlertsTest(unittest.TestCase):
         db.touch()
         with patch.object(runner, 'Path', return_value=db) as use_path, patch.object(
                 runner, 'alerts', a, create=True), patch.object(a, 'snapshot', return_value=(True, 'x', [])):
-            self.assertEqual(runner.collect()[2], db.stat().st_mtime)
+            self.assertEqual(runner.collect(a.MIRROR)[2], db.stat().st_mtime)
             use_path.assert_any_call(target + '/zavidovo-observed.sqlite')
 
     def test_recovery_survives_telegram_outage_between_day_checks(self):

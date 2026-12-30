@@ -1,9 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync, closeSync, fsyncSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { dirname, isAbsolute } from 'node:path';
 import { cursorValue } from './simulation/observed';
 import { isMirrorCourt, type MirrorStation } from '../integrations/viva/mirror-stations';
+import { overlaps } from './viva-grid';
 import type { MirrorSlot } from './viva-break-command';
 
 export type Coverage = {key:string;slot:MirrorSlot};
@@ -81,25 +82,63 @@ export function prepareMirrorJournal(file:string,binding:string) {
   try {fsyncSync(fd);} finally {closeSync(fd);}
 }
 
-export function openMirrorJournal(file:string,binding:string,station:MirrorStation='Zavidovo') {
+type Place = Pick<Link,'source'|'key'|'slot'|'previous'|'coverage'|'remote'>;
+
+// Preserve every obstacle in the original provider grid. A held key follows
+// date/court edits, old/new intervals and consolidated Viva exercises.
+export function settledPlace(link:Link):Place {
+  // A completed move has already released its previous interval.
+  return {...link,previous:undefined};
+}
+
+export function heldScope(binding:string, seeds:readonly Place[], observations:readonly Place[]) {
+  const keys=new Set<string>(), slots:MirrorSlot[]=[];
+  const names=(item:Place)=>{
+    const ids=[item.source+':'+item.key];
+    if(item.coverage) ids.push('VIVA:'+item.coverage.key);
+    if(item.remote) {
+      ids.push(item.source+':remote:'+item.remote);
+      if(item.source==='VIVA') ids.push('LUNDA:'+createHmac('sha256',binding).update(item.remote).digest('hex'));
+    }
+    return ids;
+  };
+  const places=(item:Place)=>[item.previous,item.slot,item.coverage?.slot].filter((s):s is MirrorSlot=>!!s);
+  const mark=(item:Place)=>{for(const id of names(item))keys.add(id);slots.push(...places(item));};
+  const touches=(item:Place)=>keys.size>0 && (names(item).some(id=>keys.has(id)) ||
+    places(item).some(a=>slots.some(b=>a.date===b.date && overlaps(a,b))));
+  for(const seed of seeds) mark(seed);
+  if(seeds.length){
+    const rest=new Set(observations);
+    let more=true;
+    while(more) {
+      more=false;
+      for(const row of rest) if(touches(row)){mark(row);rest.delete(row);more=true;}
+    }
+  }
+  return {touches,affects:(day:string)=>slots.some(s=>s.date===day)};
+}
+
+export function openMirrorJournal(file:string,binding:string,station:MirrorStation='Zavidovo',isolate=false) {
   const db=connect(file), original=lstatSync(file,{bigint:true});
+  const v3=()=>!!db.prepare('SELECT 1 FROM pragma_user_version WHERE user_version=3').get();
   const guard=()=>{
     const stat=lstatSync(file,{bigint:true});
     check(stat.ino===original.ino && stat.dev===original.dev && stat.nlink===1n &&
       (stat.mode&0o777n)===0o600n && db.prepare(`SELECT 1 FROM owner, pragma_user_version
-        WHERE (user_version=1 AND binding=?) OR (user_version=2 AND binding=?)`).get(binding,'v2:'+binding));
+        WHERE (user_version=1 AND binding=?) OR (user_version=2 AND binding=?)
+           OR (user_version=3 AND binding=? AND ?=1)`).get(binding,'v2:'+binding,'v3:'+binding,isolate?1:0));
   };
   try {
     guard();
     check(db.prepare('SELECT 1 FROM pragma_application_id WHERE application_id=1515408693').get() &&
-      db.prepare('SELECT 1 FROM pragma_user_version WHERE user_version IN (1,2)').get() &&
+      db.prepare('SELECT 1 FROM pragma_user_version WHERE user_version IN (1,2,3)').get() &&
       db.prepare("SELECT 1 FROM pragma_quick_check WHERE quick_check='ok'").get());
   } catch (e) {db.close();throw e;}
   const last=()=>db.prepare('SELECT * FROM transitions ORDER BY seq DESC LIMIT 1').get();
   const transaction=<T>(fn:()=>T)=>{
     guard();
     db.exec('BEGIN IMMEDIATE');
-    try {const value=fn();db.exec('COMMIT');return value;}
+    try {guard();const value=fn();db.exec('COMMIT');return value;}
     catch (e) {db.exec('ROLLBACK');throw e;}
   };
   // The journal is append-only. A sidecar records eligibility for read-only
@@ -107,7 +146,7 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
   const marker=file+'.remove-check';
   const removal=(seq:number,link:Link)=>{
     const row=last();
-    check(row && row.seq===seq && row.phase==='SENT' && link.source==='VIVA' &&
+    check(row && row.seq===seq && row.phase==='SENT' && !parked(row) && link.source==='VIVA' &&
       link.previous && !link.slot && isDeepStrictEqual(decode(row),JSON.parse(JSON.stringify(link))));
     const prior=db.prepare(`SELECT * FROM transitions WHERE source=? AND identity=?
       AND phase='SYNCED' ORDER BY seq DESC LIMIT 1`).get(link.source,link.key);
@@ -127,7 +166,56 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
     check(data.hash===hash && reasons.includes(data.reason));
     return data.reason as string;
   };
+  const digest=(r:Row,reason:string)=>createHash('sha256')
+    .update(JSON.stringify([binding,r.seq,r.phase,r.data,reason])).digest('hex');
+  const held=()=>{
+    if(!v3()) return [];
+    const rows=db.prepare(`SELECT t.*, h.digest, h.reason FROM mirror_holds h LEFT JOIN transitions t ON t.seq=h.seq
+      WHERE NOT EXISTS (SELECT 1 FROM transitions s WHERE s.attempt=t.attempt AND s.phase IN ('SYNCED','OBSERVED'))`).all();
+    const unfinished=db.prepare(`SELECT * FROM transitions WHERE seq IN (SELECT max(seq) FROM transitions
+      GROUP BY attempt HAVING sum(phase IN ('SYNCED','OBSERVED'))=0)`).all();
+    const tail=last();
+    check(unfinished.every(t=>rows.some(r=>r.seq===t.seq)||t.seq===tail?.seq));
+    return rows.map(raw=>{
+      const row=raw as Row & {digest:string;reason:string};
+      check((row.phase==='SENT'||row.phase==='ACK') && digest(row,row.reason)===row.digest &&
+        unfinished.some(t=>t.seq===row.seq));
+      const link=decode(row);
+      for(const slot of [link.previous,link.slot]) if(slot)
+        check(isMirrorCourt(slot.courtId,station) && /^\d{4}-\d\d-\d\d$/.test(slot.date) &&
+          Number.isInteger(slot.startMinute) && Number.isInteger(slot.durationMinutes) && slot.startMinute>=0 &&
+          slot.durationMinutes>0 && slot.startMinute+slot.durationMinutes<=1440);
+      return link;
+    });
+  };
+  const parked=(row:Row)=>v3() && !!db.prepare('SELECT 1 FROM mirror_holds WHERE seq=?').get(row.seq);
+  const latest=()=>db.prepare(`SELECT * FROM transitions WHERE seq IN
+    (SELECT max(seq) FROM transitions WHERE phase IN ('SYNCED','OBSERVED') GROUP BY source,identity)`).all().map(decode);
+  const checkIndependent=(items:Place[])=>{
+    if(!v3())return;
+    const fence=heldScope(binding,held(),latest().map(settledPlace));
+    check(!items.some(fence.touches));
+  };
   return {
+    // Opt-in cutover only on an unresolved provider operation, after readback.
+    // Keep the original transition and any removal evidence. No synthetic ACK.
+    hold:(seq:number)=>transaction(()=>{
+      const row=last();
+      check(isolate && row && row.seq===seq && (row.phase==='SENT'||row.phase==='ACK') && !parked(row));
+      const link=decode(row);
+      let reason:string|undefined;
+      if(row.phase==='SENT' && link.source==='VIVA' && link.previous && !link.slot){
+        try { reason=readReason(seq,link); } catch { /* No authority to retry or infer removal. */ }
+      }
+      if(!v3()){
+        db.exec('CREATE TABLE mirror_holds(seq INTEGER PRIMARY KEY, digest TEXT NOT NULL, reason TEXT) STRICT');
+        db.prepare('UPDATE owner SET binding=? WHERE binding IN (?,?)').run('v3:'+binding,binding,'v2:'+binding);
+        db.exec('PRAGMA user_version=3');
+        guard();
+      }
+      db.prepare('INSERT INTO mirror_holds(seq,digest,reason) VALUES(?,?,?)').run(seq,digest(row,reason??''),reason??'');
+      check(held().some(l=>l.attempt===row.attempt));
+    }),
     // An operator may have closed a failed MOVE by recording the actual,
     // unchanged hold. This never grants write authority or proves the move.
     retainedTarget:(link:Link)=>{
@@ -168,17 +256,17 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
     close:()=>db.close(),
     snapshot:()=>transaction(()=>{
       const tail=last();
-      const links:Link[]=db.prepare(`SELECT * FROM transitions WHERE seq IN
-        (SELECT max(seq) FROM transitions WHERE phase IN ('SYNCED','OBSERVED') GROUP BY source,identity)`).all()
-        .map(decode);
-      return {seq:tail?.seq ?? 0,links,
-        pending:tail && tail.phase!=='SYNCED' && tail.phase!=='OBSERVED' ? {phase:tail.phase,link:decode(tail)} : undefined};
+      const links=latest(),deferred=held();
+      return {seq:tail?.seq ?? 0,links,deferred,
+        pending:tail && tail.phase!=='SYNCED' && tail.phase!=='OBSERVED' && !parked(tail)
+          ? {phase:tail.phase,link:decode(tail)} : undefined};
     }),
     // Pin the entire verified group atomically. A v1-only worker must refuse
     // this file: it could otherwise treat a superseded cancellation as REMOVE.
     pinCoverage:(seq:number,pins:ReadonlyArray<{link:Link;coverage:Coverage}>)=>transaction(()=>{
       const tail=last();
-      check(tail && tail.seq===seq && (tail.phase==='SYNCED' || tail.phase==='OBSERVED') && pins.length);
+      check(tail && tail.seq===seq && (tail.phase==='SYNCED' || tail.phase==='OBSERVED' || parked(tail)) && pins.length);
+      checkIndependent(pins.map(({link,coverage})=>({...settledPlace(link),coverage})));
       for (const {link,coverage} of pins) {
         const prior=db.prepare(`SELECT * FROM transitions WHERE source='VIVA' AND identity=?
           ORDER BY seq DESC LIMIT 1`).get(link.key);
@@ -190,7 +278,7 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
       }
       // Also fence an already-open older worker at its next owner check.
       db.prepare('UPDATE owner SET binding=? WHERE binding=?').run('v2:'+binding,binding);
-      db.exec('PRAGMA user_version=2');
+      if(!v3()) db.exec('PRAGMA user_version=2');
       guard();
       return seq;
     }),
@@ -198,7 +286,8 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
       const tail=last();
       check((tail?.seq ?? 0)===seq);
       if (phase==='SENT' || phase==='OBSERVED') {
-        check(!tail || tail.phase==='SYNCED' || tail.phase==='OBSERVED');
+        check(!tail || tail.phase==='SYNCED' || tail.phase==='OBSERVED' || parked(tail));
+        checkIndependent([phase==='SENT'?link:settledPlace(link)]);
         if (phase==='SENT' && link.source==='VIVA') {
           const prior=db.prepare(`SELECT * FROM transitions WHERE source='VIVA' AND identity=?
             ORDER BY seq DESC LIMIT 1`).get(link.key);
@@ -218,7 +307,7 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
           check(isDeepStrictEqual({...saved,version,listed,attempt},JSON.parse(JSON.stringify(link))));
         }
       } else {
-        check(tail && tail.phase===(phase==='ACK'?'SENT':'ACK'));
+        check(tail && !parked(tail) && tail.phase===(phase==='ACK'?'SENT':'ACK'));
         const before=decode(tail);
         const after:Link=JSON.parse(JSON.stringify(link));
         check(after.remote && (after.source==='LUNDA' || after.proof));

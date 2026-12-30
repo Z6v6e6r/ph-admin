@@ -25,7 +25,7 @@ export async function provisionPiterMirror() {
   finally { await store.close(); }
 }
 
-export async function startPiterMirror(authorize:Authorize) {
+export async function startPiterMirror(authorize:Authorize,isolateErrors=false) {
   if (typeof authorize!=='function') throw Error('PITER_MIRROR_DISABLED');
   const store=new MongoSchedulingStore();
   const admin=VivaAdminService.piterBreakWorker(mode);
@@ -38,14 +38,14 @@ export async function startPiterMirror(authorize:Authorize) {
     const settings=await configuration(store);
     await admin.init();
     let stopping=false;
-    worker=openPiterMirror(settings,{admin,store,transport:fetch,authorize:op=>!stopping && authorize(op)});
+    worker=openPiterMirror(settings,{admin,store,transport:fetch,isolateErrors,authorize:op=>!stopping && authorize(op)});
     let closing:Promise<void>|undefined;
     const shutdown=()=>{
       stopping=true;
       return closing ??= stop().finally(close);
     };
     const stop=runZavidovoMirrorFeed(worker,mirrorDays(Date.now()),
-      (date,state)=>console.info('PITER_MIRROR '+JSON.stringify({date,state})),{
+      (date,state,transient)=>console.info('PITER_MIRROR '+JSON.stringify({date,state,transient})),{
         rolling14:true, cursor:worker.inbox?.cursor(), stopOnActiveGap:true,
         onHalt:()=>{
           // A stopped poller must not leave an apparently healthy process with open Mongo connections.

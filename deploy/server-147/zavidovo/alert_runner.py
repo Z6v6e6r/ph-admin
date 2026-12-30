@@ -12,7 +12,8 @@ import sys
 import time
 from pathlib import Path
 
-BASE = Path('/opt/phab-zavidovo-alerts')
+BASE = Path(__file__).parent
+ROUTE = Path('/opt/phab-zavidovo-alerts/route')
 STATE = Path('/var/lib/phab-zavidovo-alerts')
 
 # Replaced at packaging time with the exact two source digests.
@@ -58,15 +59,25 @@ def read_bot():
     return value.decode('ascii')
 
 
-def collect():
+def collect(unit):
     try:
-        mirror = alerts.snapshot(alerts.MIRROR)
+        mirror = alerts.snapshot(unit)
+        if unit != alerts.MIRROR:
+            return mirror, None, 0
         review = alerts.snapshot(alerts.REVIEW)
         db = Path('/run/phab-zavidovo-observed/zavidovo-observed.sqlite')
         stamp = max((f.stat().st_mtime for f in (db, Path(str(db) + '-wal')) if f.is_file() and not f.is_symlink()), default=0)
         return mirror, review, stamp
     except Exception:
         return None
+
+
+def fresh_status(sample, now):
+    if not sample or not sample[0][0] or not sample[0][1]:
+        return False
+    (_, invocation, events), _, _ = sample
+    return any(source == invocation and 0 <= now - stamp <= 180 and code in alerts.GOOD | alerts.DAY_ERRORS
+               for stamp, source, code, _ in events)
 
 
 def deliver(user, samples, chat, bot, mode):
@@ -85,21 +96,24 @@ def deliver(user, samples, chat, bot, mode):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if mode == '--test':
             # No retry of a manual smoke message with an uncertain receipt.
-            with (STATE / 'test-attempted').open('x') as marker:
+            with (STATE / 'test-three-attempted').open('x') as marker:
                 marker.write(str(int(now)))
                 marker.flush()
                 os.fsync(marker.fileno())
-            result = send('Завидово · Viva ↔ Лунда\nПроверка оповещений. Это тест, никаких действий не требуется.')[1]
+            result = send('Питер · Люберцы · Завидово · Viva ↔ Лунда\nПроверка оповещений. Это тест, никаких действий не требуется.')[1]
             if result == 'OFFLINE':
                 # connect() failed before any request bytes could be sent.
-                (STATE / 'test-attempted').unlink()
+                (STATE / 'test-three-attempted').unlink()
         elif mode == '--check':
-            require(samples and samples[0][0] and samples[1][0] and 0 <= now - samples[2] <= 180)
-            active, _, _ = alerts.assess(now, {}, *samples)
-            print('ALERT_CHECK', json.dumps(sorted(active)), 'review_age_s', int(now - samples[2]), flush=True)
+            for unit, sample in samples.items():
+                require(fresh_status(sample, now))
+                if unit == alerts.MIRROR:
+                    require(sample[1][0] and 0 <= now - sample[2] <= 180)
+                active, _, _ = alerts.assess(now, {}, *sample)
+                print('ALERT_CHECK', unit, json.dumps(sorted(active)), flush=True)
             return
         else:
-            result = alerts.process(STATE / 'state.json', now, samples, send)
+            result = alerts.fleet(STATE, now, samples, send)
         if result != 'QUIET':
             print('ALERT_DELIVERY', result, flush=True)
         if mode:
@@ -116,7 +130,7 @@ def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ''
     user = pwd.getpwnam('phabalerts')
     require(61184 <= user.pw_uid <= 65519 and user.pw_gid > 0)
-    route = json.loads(trusted(BASE / 'route').read_text())
+    route = json.loads(trusted(trusted(ROUTE.parent, True) / ROUTE.name).read_text())
     chat = route['chat']
     require(re.fullmatch(r'[1-9][0-9]{4,18}', chat))
     address = os.environ.pop('NOTIFY_SOCKET', '')
@@ -127,7 +141,7 @@ def main():
     first = True
     while True:
         started = time.monotonic()
-        samples = collect()
+        samples = {unit: collect(unit) for unit in alerts.STATIONS}
         child = os.fork()
         if child == 0:
             try:
