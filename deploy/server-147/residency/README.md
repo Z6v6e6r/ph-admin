@@ -72,6 +72,23 @@ Restore the previous runtime and guard only after compatibility checks. Restorin
 timed activation requires an independently approved valid v1 window. Never reuse
 an expired grant or replace a managed file with a generic open marker.
 
+## Continuous audit budget
+
+For the matched v2 guard and auditor, install a root-owned systemd drop-in for
+`phab-residency-commercial-renew.service` with `[Service]` and
+`TimeoutStartSec=275s`. Verify the effective timeout after daemon-reload before
+switching the pair. Keep the existing timers, watch and admission unchanged.
+The v2 audit allows 120 seconds for discovery within 235 seconds total, three
+detail readers, and a 245-second subprocess limit. Timed grants and stopped
+inventories retain 65/140/150 seconds. Each audit requires a complete result
+before the deadline and a fresh matching worker scan. STOP can interrupt
+acceptance without waiting for Viva. A changed control invalidates the proof.
+
+Keep the old pair and timeout configuration for recovery. A changed auditor
+requires a new successful timer receipt before watch can accept the generation.
+For a coordinated rollback follow the STOP procedure above and remove only the
+new timeout override once the prior matched pair is restored.
+
 ## Acceptance and monitoring
 
 Run the installed guard with `--accept` under the deployment lock after a fresh

@@ -71,15 +71,19 @@ const ref = value => createHash('sha256').update(value).digest('hex').slice(0, 2
     const identity = new SubscriptionRuntimeContextService(undefined,runtimeRepo);
     const owner = new ResidencyProviderSyncService(identity,repo,viva);
     if (!authority.publications.some(p=>p.policyDigest===gate.policyDigest)) throw Error('POLICY_NOT_OBSERVED');
-    const deadline = Date.now()+140000;
-    const references=await viva.scanResidencyTransactions(expectedStudios,studioId,Math.min(deadline,Date.now()+65000));
+    // Only the read-only continuous audit gets a longer budget. No extra reads or consumers.
+    const continuous = gate.version === 2 && !scope.stoppedSeed;
+    const deadline = Date.now() + (continuous ? 235000 : 140000);
+    const discovery = Math.min(deadline, Date.now() + (continuous ? 120000 : 65000));
+    const references=await viva.scanResidencyTransactions(expectedStudios,studioId,discovery);
+    if (Date.now() >= discovery) throw Error('AUDIT_DEADLINE');
     let cursor=0;
     const counts={references:references.length, confirmed:0, excluded:0, active:0, errors:0};
     const exact=[], verifiedRights=[], expired=[];
     async function consume() {
       while(cursor<references.length) {
         const input=references[cursor++];
-        if(Date.now()>deadline) throw Error('AUDIT_DEADLINE');
+        if(Date.now()>=deadline) throw Error('AUDIT_DEADLINE');
         try {
           const candidate=await viva.readResidencyPaymentCandidate(input,deadline);
           if(!candidate || candidate.reversed) { counts.excluded++; continue; }
@@ -122,7 +126,6 @@ const ref = value => createHash('sha256').update(value).digest('hex').slice(0, 2
         } catch { counts.errors++; }
       }
     }
-    // Keep the installed three read-only consumers within the shared 140 s audit budget.
     await Promise.all([consume(),consume(),consume()]);
     const byHolder=new Map();
     for(const entry of exact) {
@@ -135,6 +138,8 @@ const ref = value => createHash('sha256').update(value).digest('hex').slice(0, 2
       const overlaps=entries.flatMap((x,i)=>entries.slice(0,i).filter(previous=>previous.until>x.when).map(previous=>[previous,x]));
       overlapping.push(...overlaps);
     }
+    // The final in-flight read can finish after the cursor reaches the end.
+    if (Date.now() >= deadline) throw Error('AUDIT_DEADLINE');
     console.log(JSON.stringify({version:1,source:expectedRelease,startedAt:start.toISOString(),completedAt:new Date().toISOString(),
       paidFrom:gate.paidFrom,oldExpiry:gate.expiresAt,expectedStudios,counts,expired,overlapping,verifiedRights:verifiedRights.sort((a,b)=>a.ref.localeCompare(b.ref)),
       exactSetSha256:createHash('sha256').update(JSON.stringify(exact.sort((a,b)=>a.ref.localeCompare(b.ref)))).digest('hex')}));
