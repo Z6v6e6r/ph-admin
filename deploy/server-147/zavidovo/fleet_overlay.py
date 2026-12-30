@@ -34,7 +34,16 @@ def dedicated(host, station, commit):
     old, = re.findall(r"const sha='([0-9a-f]{40})';", host)
     host = once(host, old, commit)
     host = once(host, "['MIRROR_DAY',", "['MIRROR_PAUSE','MIRROR_HELD','MIRROR_DAY',")
-    host = once(host, "    line(tag,clean);", """    line(tag,clean);
+    host = once(host, "['MIRROR_PAUSE',", "['MIRROR_GRID','MIRROR_PAUSE',")
+    host = once(host, "    line(tag,clean);", """    if(tag==='MIRROR_GRID') {
+      const slots=d.conflicts;
+      if(clean.date && Array.isArray(slots) && slots.length<=1000 && slots.every(row=>
+        Array.isArray(row) && row.length===3 && row.every(Number.isSafeInteger) &&
+        row[0]>=1 && row[0]<=10 && row[1]>=0 && row[1]<row[2] && row[2]<=1440))
+        line(tag,{date:clean.date,conflicts:slots});
+      return;
+    }
+    line(tag,clean);
     if(tag==='MIRROR_PAUSE' && Number.isSafeInteger(d.retryMs) && d.retryMs>0) last=Date.now();""")
     host = once(host, "['state','direction'", "['count','transient','state','direction'")
     host = once(host, ' && d.attempt<12 &&', ' &&')

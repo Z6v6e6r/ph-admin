@@ -254,6 +254,51 @@ async function run(){
   competing=true;assert.equal(await worker.syncNext(date),'CONFLICT');competing=false;
   assert.equal(writes.length,6);
   worker.close();
+  {
+    const saved=clock,logger=console.info,logs:string[]=[];
+    console.info=(line:string)=>{if(line.startsWith('MIRROR_GRID '))logs.push(line);};
+    const config=settings('double-booking');
+    prepareZavidovoMirror(config);
+    const monitor=openZavidovoMirror(config,{store,admin,viva,transport,authorize:()=>false,isolateErrors:true});
+    const expected=(...conflicts:number[][])=>assert.equal(logs.pop(),
+      'MIRROR_GRID '+JSON.stringify({date,conflicts}));
+    try {
+      exercise=game(840);record=booking('14:00');
+      assert.equal(await monitor.syncNext(date),'CONFLICT');
+      expected([1,840,900]);
+      exercise=game(870);
+      await monitor.syncNext(date);
+      expected([1,870,900]);
+      unavailable=true;
+      assert.equal(await monitor.syncNext(date),'UNAVAILABLE');
+      unavailable=false;
+      assert.deepEqual(logs,[]);
+      for(const slot of [game(900),{...game(840),courtId:'court-2'},
+          {...game(840),kind:'closure' as const},{...game(840),kind:'busy' as const}]) {
+        exercise=slot;
+        await monitor.syncNext(date);
+        expected();
+      }
+      exercise={...game(840),kind:'busy',activity:'game'};
+      await monitor.syncNext(date);
+      expected([1,840,900]);
+      record.slots.push(...booking('16:00').slots);
+      assert.equal(await monitor.syncNext(date),'UNAVAILABLE','multi-slot command still prohibited');
+      expected([1,840,900]);
+      exercise=game(840);
+      for(const flag of [{placeholder:true},{externalId:'another-copy'},{status:'CANCELLED'}]) {
+        record={...booking('14:00'),...flag};
+        await monitor.syncNext(date);
+        expected();
+      }
+      record=booking('14:00');
+      clock=Date.parse(date+'T15:00:00+03:00');
+      await monitor.syncNext(date);
+      expected();
+      assert.equal(writes.length,6);
+      assert.deepEqual(logs,[]);
+    } finally {monitor.close();console.info=logger;clock=saved;record=undefined;exercise=undefined;}
+  }
   // Missing first or destination first, the only allowed command is a
   // same-owner update. A restart can settle through reads but never replay.
   {
