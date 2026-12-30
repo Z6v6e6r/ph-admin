@@ -522,6 +522,7 @@ export class LundaClub {
   get readPauseUntil() { return this.pauseUntil; }
 
   private next = 0;
+  private lastDispatch = 0;
   private pauseUntil = 0;
   private failures = 0;
   private catalogAt?: number;
@@ -581,11 +582,13 @@ export class LundaClub {
     }
   }
 
-  private async request(path: string, parameters?: object, deadline?:number): Promise<any> {
+  private async request(path: string, parameters?: object, deadline?:number, dayDetail=false): Promise<any> {
     if (parameters && (this.mode !== 'mirror' || (this.station==='Piter' && !this.pinnedMirror) ||
         (dedicated(this.station) && !this.pinnedMirror && path!=='bookings/create'))) blocked();
     const now = Date.now();
-    const start = Math.max(now, this.next);
+    const pinned=this.pinnedMirror && dedicated(this.station);
+    const card=pinned && dayDetail && !parameters && path.startsWith('bookings/load?');
+    const start = Math.max(now, this.next, pinned && !card ? this.lastDispatch+200 : 0);
     if (this.pauseUntil > now) throw new LundaCooldown(0,this.pauseUntil);
     if (start - now > 1500) throw new LundaError();
     this.next = start + 125;
@@ -605,9 +608,20 @@ export class LundaClub {
       }
       throw error;
     }
-    // Pace actual dispatches after the shared
-    // grant as well, so a delayed Mongo response cannot cause a burst.
-    if (this.pinnedMirror && dedicated(this.station)) this.next=Date.now()+200;
+    if (pinned) {
+      // The quota round trip can use the time between sequential card GETs.
+      // Independently bound dispatch after admission, including a late grant.
+      // All other traffic keeps the longer gap on both sides of the request.
+      const gap=card ? 125 : 200;
+      const wait=this.lastDispatch+gap-Date.now();
+      if (wait>1500) throw new LundaError();
+      if (wait>0) await new Promise(resolve=>setTimeout(resolve,wait+1));
+      const at=Date.now();
+      if (at<this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
+      ensure(at-this.lastDispatch>=gap);
+      this.lastDispatch=at;
+      if (!card) this.next=Math.max(this.next,at+200);
+    }
     if (parameters && this.pinnedMirror) {
       ensure(this.authorizeSend);
       this.authorizeSend();
@@ -736,7 +750,7 @@ export class LundaClub {
 
   // The list and the detail have distinct clocks. Accept only the observed
   // millisecond skew on a fully matched slot. This does not confer ownership.
-  private async matchesListLag(row: any, item: Reservation, raw: any) {
+  private async matchesListLag(row: any, item: Reservation, raw: any, dayDetail=false) {
     // In dedicated workers only a technical block with a validated proof may use
     // different clocks. Require both identifiers even for a 1 ms difference.
     const strict=dedicated(this.station) && this.pinnedMirror && !!item.placeholderProof;
@@ -759,7 +773,7 @@ export class LundaClub {
     // load. A wider skew requires two identical complete, zero-price reads.
     // The isolated observer permits uid only. The writer cross-checks both IDs.
     if (row.totalPrice !== 0 || !identifier(item.externalId)) return false;
-    const second = await this.loadRaw(this.pinnedMirror ? 'externalId='+item.externalId : 'uid='+item.uid);
+    const second = await this.loadRaw(this.pinnedMirror ? 'externalId='+item.externalId : 'uid='+item.uid,dayDetail);
     return isDeepStrictEqual(second,raw);
   }
 
@@ -795,9 +809,9 @@ export class LundaClub {
     return raw === null ? null : this.decode(raw);
   }
 
-  private async loadRaw(query: string) {
+  private async loadRaw(query: string, dayDetail=false) {
     try {
-      const raw = await this.request('bookings/load?' + query);
+      const raw = await this.request('bookings/load?' + query,undefined,undefined,dayDetail);
       ensure(raw && typeof raw === 'object');
       return raw;
     } catch (e) {
@@ -880,7 +894,7 @@ export class LundaClub {
               this.counts.deltaHits++;
               continue;
             }
-            detail=await this.observedDetail(row,trace,probe);
+            detail=await this.observedDetail(row,trace,probe,!!pass);
             if (this.writer && pass && probe?.fresh) {
               const {summary,shape,detailVersion:version}=probe.fresh;
               pass.stamps.push({summary,shape,version,at,booking:this.observed(detail,this.binding)});
@@ -1035,9 +1049,9 @@ export class LundaClub {
     } catch { this.abortComparison(pass); }
   }
 
-  private async observedDetail(row: any,trace?:LundaDayTrace,probe?:ReadProbe): Promise<Reservation> {
+  private async observedDetail(row: any,trace?:LundaDayTrace,probe?:ReadProbe,dayDetail=false): Promise<Reservation> {
     ensure(identifier(row?.uid));
-    const raw = await this.loadRaw('uid=' + row.uid);
+    const raw = await this.loadRaw('uid=' + row.uid,dayDetail);
     const current = raw === null ? null : this.decode(raw);
     if (!current && !dedicated(this.station) && row.status === 'CANCELLED') {
       cursorValue(row.updatedAt);
@@ -1066,7 +1080,7 @@ export class LundaClub {
       }
       if (this.pinnedMirror && current.placeholder && !current.cancelled && version <= listed &&
           row.totalPrice !== undefined) ensure(row.totalPrice === raw.totalPrice);
-      ensure(version >= listed || await this.matchesListLag(row, current, raw));
+      ensure(version >= listed || await this.matchesListLag(row, current, raw, dayDetail));
       if (version < listed) current.listedAt = row.updatedAt;
       if (version === listed) {
         ensure(current.status === row.status &&
