@@ -23,12 +23,17 @@ const review = { state: 'REVIEW' } as const;
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 
 export function eligible(slot: Slot, now: number, station:MirrorStation='Zavidovo') {
+  return [60,90,120].includes(slot.durationMinutes) && eligibleClosure(slot,now,station);
+}
+
+// Lunda placeholders for a technical closure only. Never used to authorize a Viva write.
+export function eligibleClosure(slot:Slot, now:number, station:MirrorStation) {
   const { date, courtId, startMinute, durationMinutes } = slot;
   const midnight = Date.parse(date+'T00:00:00+03:00');
   return isMirrorCourt(courtId,station) && Number.isFinite(midnight) && operationalDay(midnight)===date &&
     date>=operationalDay(now) && date<=operationalDay(now,13) && midnight+startMinute*60000>now &&
     Number.isInteger(startMinute) && startMinute>=mirrorStations[station].open &&
-    [60,90,120].includes(durationMinutes) && startMinute+durationMinutes<=mirrorStations[station].close;
+    Number.isSafeInteger(durationMinutes) && durationMinutes>0 && durationMinutes%30===0 && startMinute+durationMinutes<=mirrorStations[station].close;
 }
 
 function fields(slot: Slot, comment: string,station:MirrorStation): Fields {

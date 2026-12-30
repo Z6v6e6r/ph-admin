@@ -25,7 +25,7 @@ export async function provisionPiterMirror() {
   finally { await store.close(); }
 }
 
-export async function startPiterMirror(authorize:Authorize,isolateErrors=false) {
+export async function startPiterMirror(authorize:Authorize,isolateErrors=false,mirrorClosures=false) {
   if (typeof authorize!=='function') throw Error('PITER_MIRROR_DISABLED');
   const store=new MongoSchedulingStore();
   const admin=VivaAdminService.piterBreakWorker(mode);
@@ -38,7 +38,7 @@ export async function startPiterMirror(authorize:Authorize,isolateErrors=false) 
     const settings=await configuration(store);
     await admin.init();
     let stopping=false;
-    worker=openPiterMirror(settings,{admin,store,transport:fetch,isolateErrors,authorize:op=>!stopping && authorize(op)});
+    worker=openPiterMirror(settings,{admin,store,transport:fetch,isolateErrors,mirrorClosures,authorize:op=>!stopping && authorize(op)});
     let closing:Promise<void>|undefined;
     const shutdown=()=>{
       stopping=true;

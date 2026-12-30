@@ -46,6 +46,8 @@ const contact={name:'private-service',phone:'private-contact'};
 const contactPin=createHmac('sha256',apiKey).update(JSON.stringify([station+'/mirror/contact/v1',contact.name,contact.phone])).digest('hex');
 let customer=false, lost=false, delayed=false, stale=false, moved=false, details=0;
 let record:any, older:any, dailyLookup=false, breaks:any[]=[];
+let checkingBreaks=false,changedBreak=false,readBreaks=0;
+let hiddenActive=false,technicalName='',overnight=false,rescheduled=false,historyDown=false;
 let exerciseDate=date, courtIndex=5, exerciseCourt=5, duplicate=false, denyRemove=false, loseUpdate=false;
 let loseCancel=false, rejectAfterRemove=false, changedAtSend=false, removePending=false;
 const excluded=new Set<string>();
@@ -89,9 +91,31 @@ const http:typeof fetch=async (target,init)=>{
   }
   if (init.method==='GET') {
     assert.equal(url.searchParams.get('studioId'),profile.studio);
-    if (url.pathname==='/api/v1/breaks') return Response.json(breaks);
+    if (url.pathname==='/api/v1/breaks') {
+      if (!checkingBreaks) return Response.json(breaks);
+      const target=url.searchParams.get('dateTo')!;
+      if (target!==date) {excluded.add(target);return Response.json([]);}
+      if (url.searchParams.get('includeCanceled')==='true' && historyDown) return Response.json({}, {status:503});
+      if (url.searchParams.get('includeCanceled')==='false' && hiddenActive) return Response.json([{
+        ...breaks[0],canceled:false,comment:breakMarker(randomUUID(),station),
+        timeFrom:date+'T12:00+03:00',timeTo:date+'T13:00+03:00'}]);
+      if (changedBreak && ++readBreaks===2) return Response.json([]);
+      return Response.json(breaks.filter(b=>!b.canceled || url.searchParams.get('includeCanceled')==='true'));
+    }
     assert(url.pathname.endsWith('/exercises'));
     const day=url.searchParams.get('date')!;
+    if (technicalName) {
+      const shown=overnight?'2030-12-29':date;
+      if (rescheduled) {
+        const on=day===next;
+        return Response.json(on || (!publicRead && day===shown) ? [{id:'private-exercise',studioId:profile.studio,
+          roomId:profile.rooms[5],date:day,timeFrom:'10:00',timeTo:'11:00',
+          type:{name:technicalName},canceled:!on,status:on?'ACTIVE':'CANCELED'}] : []);
+      }
+      return Response.json(day===shown?[{id:'private-exercise',studioId:profile.studio,roomId:profile.rooms[5],
+        date:day,timeFrom:day+(overnight?'T22:00':'T07:00'),timeTo:date+(overnight?'T08:00':'T10:00'),
+        type:{name:technicalName},canceled:false,status:'ACTIVE'}]:[]);
+    }
     if (cancelled && !publicRead && day!==date) excluded.add(day);
     const copy=duplicate && day===next;
     const current=exercise && (copy || (day===exerciseDate && (!cancelled || !publicRead)));
@@ -217,7 +241,9 @@ async function run(){
     for (const id of ['court-0','court-01','court-11','court-10a']) assert.throws(()=>mirrorRoom(id,station));
     assert.throws(()=>mirrorRoom('court-10','Lyubertsy'));
   }
-  const deps={isolateErrors:false,store,admin,transport,authorize:(op:{action:string})=>authorized && !(denyRemove && op.action==='REMOVE')};
+  const deps={isolateErrors:false,mirrorClosures:false,store,admin,transport,
+    authorize:(op:{action:string;technical?:true;target:string})=>authorized && !(denyRemove && op.action==='REMOVE') &&
+      (!checkingBreaks || op.target==='LUNDA' && op.technical===true)};
   const openWith=(config:ReturnType<typeof settings>,connection:ReturnType<typeof makeAdmin>=admin)=>{
     if (piter) {
       assert(connection.station==='Piter');
@@ -488,6 +514,121 @@ async function run(){
   secondExercise=false;
   assert.equal(await worker.syncNext(date),'UNKNOWN');
   assert.deepEqual(writes.slice(countBefore),[createPath]);
+  worker.close();
+  // Real schedule reader, private break id and the same journal across closure edits.
+  record=undefined;
+  skew=0;exercise=lost=cancelled=moved=false;
+  checkingBreaks=true;
+  const manual={studioId:profile.studio,roomId:profile.rooms[5],id:'private-break',canceled:false,
+    title:'private-title',comment:'private-notes',timeFrom:date+'T07:00+03:00',timeTo:date+'T08:00+03:00'};
+  const beforeBreaks=writes.length;
+  breaks=[manual];
+  worker=create('disabled');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  worker.close();
+  deps.mirrorClosures=true;
+  breaks=[{...manual,comment:breakMarker(randomUUID(),station)}];
+  worker=create('ignore-inbound');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  worker.close();
+  // Even an edited marker on a real Lunda-origin break does not create an outgoing hold.
+  checkingBreaks=false;
+  record={uid:'foreign-booking',updatedAt:stamp(),status:'PAID',placeholder:false,totalPrice:100,payedSum:100,
+    slots:[{courtUid:courts[last],begin:date+'T23:00:00',duration:60}],begin:date+'T23:00:00',end:next+'T00:00:00'};
+  breaks=[];
+  worker=create('no-echo');
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  // A new closure must not preempt the watermark of an unchanged inbound booking.
+  const inbound=record;
+  record={...inbound,updatedAt:stamp()};
+  breaks.push(manual);
+  authorized=false;
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  authorized=true;
+  breaks.pop();
+  worker.close();
+  worker=open('no-echo');
+  const latest=record;
+  record={...inbound,status:'CANCELLED',slots:[],updatedAt:new Date(Date.parse(inbound.updatedAt)+1).toISOString()};
+  assert.equal(await worker.syncNext(date),'REVIEW','stale cancellation after independent break proposal');
+  worker.close();
+  record=latest;
+  worker=open('no-echo');
+  breaks[0].comment='';
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  assert.deepEqual(writes.slice(beforeBreaks),['VIVA POST']);
+  worker.close();
+  checkingBreaks=true;
+  record=undefined;
+  breaks=[manual];
+  worker=create('edited-before-send');
+  changedBreak=true;
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  assert.equal(readBreaks,2);
+  changedBreak=false;
+  worker.close();
+  worker=create('duplicated-slot');
+  breaks=[manual,{...manual,id:'second-break'}];
+  assert.equal(await worker.syncNext(date),'CONFLICT');
+  worker.close();
+  assert.equal(writes.length,beforeBreaks+1);
+  breaks=[manual];
+  worker=create('break-lifecycle');
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  worker.close();
+  worker=open('break-lifecycle');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  const movedBreak={...manual,roomId:profile.rooms[last],timeFrom:date+'T09:00+03:00',timeTo:date+'T10:00+03:00'};
+  breaks=[movedBreak];
+  moved=true;exerciseCourt=last;
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  worker.close();
+  for (const ambiguous of [[],[{...manual,canceled:true}]]) {
+    breaks=ambiguous;
+    worker=open('break-lifecycle');
+    assert.equal(await worker.syncNext(date),'REVIEW');
+    worker.close();
+    assert.deepEqual(writes.slice(beforeBreaks+1),[createPath,updatePath]);
+  }
+  breaks=[{...movedBreak,canceled:true}];
+  hiddenActive=true;
+  worker=open('break-lifecycle');
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  worker.close();
+  assert.deepEqual(writes.slice(beforeBreaks+1),[createPath,updatePath]);
+  hiddenActive=false;
+  historyDown=true;
+  worker=open('break-lifecycle');
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  assert.equal(worker.pendingDate(),undefined);
+  assert.deepEqual(writes.slice(beforeBreaks+1),[createPath,updatePath]);
+  historyDown=false;
+  worker.close();
+  excluded.clear();
+  worker=open('break-lifecycle');
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  assert.deepEqual(writes.slice(beforeBreaks+1),[createPath,updatePath,cancelPath]);
+  worker.close();
+  assert(!readFileSync(settings('break-lifecycle').file).includes('private-'));
+  breaks=[];
+  moved=removePending=false;
+  technicalName='Турнир на закрытие сезона';
+  worker=create('ambiguous');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  assert(!record);
+  worker.close();
+  overnight=true;
+  technicalName='Техническое закрытие';
+  worker=create('morning');
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  rescheduled=true;
+  assert.equal(await worker.syncNext(date),'REVIEW','a new daytime occurrence vetoes removal of the morning carry');
+  assert.deepEqual(writes.slice(beforeBreaks+1),[createPath,updatePath,cancelPath,createPath]);
   worker.close();
   delete process.env[proofName];
   assert(!logs.join('').includes(contactPin));

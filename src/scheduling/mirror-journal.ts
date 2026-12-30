@@ -9,6 +9,9 @@ import type { MirrorSlot } from './viva-break-command';
 
 export type Coverage = {key:string;slot:MirrorSlot};
 export type Link = {
+  // Optional on new outbound technical holds. Existing exercise links keep their original keys.
+  closure?:'BREAK'|'EXERCISE'|'CARRY';
+  closureStart?:number;
   coverage?:Coverage;
   source:'LUNDA'|'VIVA'; key:string; origin:string; revision:number;
   slot?:MirrorSlot; previous?:MirrorSlot; remote?:string; proof?:string;
@@ -21,6 +24,10 @@ function decode(row:Row):Link {
   check(link && link.source===row.source && link.attempt===row.attempt && link.key===row.identity &&
     /^[a-f0-9]{64}$/.test(link.key) && Number.isSafeInteger(link.revision) && link.revision>0 &&
     (link.slot || link.previous) && ['SENT','ACK','SYNCED','OBSERVED'].includes(row.phase));
+  if (link.closure!==undefined) check(link.source==='VIVA' && !link.coverage &&
+    (link.closure==='BREAK' || link.closure==='EXERCISE' || link.closure==='CARRY'));
+  if (link.closureStart!==undefined) check(link.closure==='BREAK' && link.slot && !link.previous &&
+    Number.isInteger(link.closureStart) && link.closureStart>=0 && link.closureStart<link.slot.startMinute);
   if (row.phase!=='SENT' || link.previous) check(link.remote &&
     (link.source==='LUNDA' || (link.proof && /^[a-f0-9]{64}$/.test(link.proof))));
   if (row.phase==='OBSERVED' && link.source==='VIVA') check(link.coverage);

@@ -91,11 +91,26 @@ async function main() {
   assert.deepEqual(parse([{ ...closure, timeFrom: previous + 'T23:00:00+03:00', timeTo: date + 'T00:30:00+03:00' }]),
     [{ courtId: 'court-1', startMinute: 0, durationMinutes: 30, kind: 'closure' }]);
   for (const bad of [{}, [closure, closure], ...[
-    { room: { id: 'else' } }, { studioId: 'else' }, { canceled: null }, { roomId: single.id },
+    { room: { id: 'else' } }, { studioId: 'else' }, { station:{id:'else'} }, { canceled: null }, { roomId: single.id },
     { timeFrom: '12:00' }, { timeTo: closure.timeFrom }, { roomPartGroup: {} }, { roomIds: ['bad'] },
     { canceled: true, status: 'ACTIVE' }, { canceled: true, cancelled: false }, { status: 'CANCELLED' },
     { courts: ['other'] }, { courtIds: ['other'] }, { allocations: [{}] }, { resources: [{}] }
   ].map(patch => [{ ...closure, ...patch }])]) assert.throws(() => parse(bad), /INCOMPLETE/);
+  const privateRows:import('../src/integrations/viva/zavidovo-schedule').VivaObservation[]=[];
+  const observed=(raw:unknown)=>closureSlots(raw,date,'Zavidovo',privateRows);
+  const overnight={...closure,timeFrom:previous+'T22:00:00+03:00',timeTo:date+'T14:30:00+03:00'};
+  assert.deepEqual(observed([overnight]),parse([overnight]));
+  assert.deepEqual(privateRows[0].slot,{courtId:'court-1',startMinute:660,durationMinutes:210,kind:'closure'});
+  assert.deepEqual(observed([{...overnight,canceled:true}]),[]);
+  assert.equal(privateRows[1].key,privateRows[0].key);
+  assert.equal(privateRows[1].slot,null);
+  assert.deepEqual(privateRows[1].cancelledSlot,privateRows[0].slot);
+  observed([closure]);
+  assert.notEqual(privateRows[2].key,privateRows[0].key);
+  assert(!/Sensitive|test-break/.test(JSON.stringify(privateRows)));
+  const mirrored={...closure,comment:'PadlHub '+'a'.repeat(32)};
+  assert.deepEqual(observed([mirrored]),parse([closure]));
+  assert.equal(privateRows.length,3);
   let breaks: unknown = [];
   const history = new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10);
   const historyEve = new Date(Date.parse(history) - 86400000).toISOString().slice(0, 10);

@@ -54,6 +54,14 @@ function activity(row: Row): VivaSlot['activity'] {
   if (/(персональная|индивидуальная) тренировка/i.test(name)) return 'personal';
 }
 
+// The UI's broad closure label alone does not grant permission to write.
+function technicalExercise(row:Row, slot:VivaSlot) {
+  const name=record(row.type) ? row.type.name : row.typeName;
+  return slot.kind==='closure' && !slot.activity && typeof name==='string' &&
+    (row.typeName==null || row.typeName===name) &&
+    /^(?:техническое закрытие|технический перерыв|техническая блокировка|технический блок|закрытие корта|блокировка корта|технические работы)$/i.test(name.trim());
+}
+
 function kind(row: Row): VivaSlot['kind'] {
   const category = record(row.type) ? row.type.name : row.typeName;
   if (typeof category !== 'string') return 'busy';
@@ -119,9 +127,20 @@ function readSlot(row: Row, date: string, club:MirrorStation): VivaSlot | null {
   return { courtId: 'court-' + (index + 1), startMinute: start, durationMinutes: end - start, kind: kind(row), activity: activity(row) };
 }
 
+export function vivaCarryKey(key:string) {
+  return createHash('sha256').update('carry/'+key).digest('hex');
+}
+
+// Break ids have their own namespace. A second working day of a midnight
+// closure has an independent receipt. Neither key is part of the day DTO.
+export function vivaBreakKey(club:MirrorStation, id:string, carry=false) {
+  return createHash('sha256').update(club+(carry?'/break-carry/':'/break/')+identity(id)).digest('hex');
+}
+
 // The cabinet has a separate, non-paginated break list. Read the previous day too for midnight carry.
-export function closureSlots(raw: unknown, date: string, club:MirrorStation='Zavidovo'): VivaSlot[] {
-  const {studio,rooms}=mirrorStations[club];
+export function closureSlots(raw: unknown, date: string, club:MirrorStation='Zavidovo',
+  observations?:VivaObservation[]): VivaSlot[] {
+  const {studio,rooms,open,close}=mirrorStations[club];
   valid(Array.isArray(raw) && raw.length < 1000);
   const seen = new Set<string>();
   const slots: VivaSlot[] = [];
@@ -130,15 +149,16 @@ export function closureSlots(raw: unknown, date: string, club:MirrorStation='Zav
     const id = identity(row.id);
     valid(!seen.has(id));
     seen.add(id);
-    valid(identity(row.studioId, record(row.studio) ? row.studio.id : null, row.stationId) === studio);
+    valid(identity(row.studioId, record(row.studio) ? row.studio.id : null, row.stationId,
+      record(row.station) ? row.station.id : null) === studio);
     valid(typeof row.canceled === 'boolean');
     const flags = [row.cancelled, row.isCancelled, row.isCanceled, row.deleted].filter(x => x != null);
     valid(flags.every(x => typeof x === 'boolean' && x === row.canceled));
     const statuses = [row.status, row.state, row.breakStatus].filter(x => x != null);
     valid(statuses.every(x => typeof x === 'string' && (row.canceled
       ? ['CANCELED', 'CANCELLED', 'DELETED'].includes(x.toUpperCase()) : x.toUpperCase() === 'ACTIVE')));
-    if (row.canceled) continue;
-    valid(!row.canceledAt && !row.cancelledAt && !row.cancellationDate && !row.deletedAt &&
+    if (row.canceled && !observations) continue;
+    valid((row.canceled || (!row.canceledAt && !row.cancelledAt && !row.cancellationDate && !row.deletedAt)) &&
       row.roomPartGroup == null && row.roomPartGroupId == null);
     for (const key of ['rooms', 'courts', 'roomIds', 'courtIds', 'allocations', 'resources']) {
       const value = row[key];
@@ -154,16 +174,26 @@ export function closureSlots(raw: unknown, date: string, club:MirrorStation='Zav
     const start = parse(row.timeFrom), end = parse(row.timeTo);
     valid(start >= -1440 && start < 1440 && end > start);
     if (end <= 0) continue;
-    slots.push({ courtId: 'court-' + (index + 1), startMinute: Math.max(0, start),
+    const courtId='court-' + (index + 1);
+    if (!row.canceled) slots.push({ courtId, startMinute: Math.max(0, start),
       durationMinutes: Math.min(1440, end) - Math.max(0, start), kind: 'closure' });
+    // Our Lunda -> Viva copies remain obstacles even when their journal entry
+    // has not yet been acknowledged. Never send provider text downstream.
+    if (!observations || [row.title,row.comment].some(text=>text!=null &&
+        (typeof text!=='string' || /padlhub\s+[0-9a-f]{32}/i.test(text)))) continue;
+    const left=Math.max(open,start), right=Math.min(close,end);
+    if (right<=left) continue;
+    const slot:VivaSlot={courtId,startMinute:left,durationMinutes:right-left,kind:'closure'};
+    observations.push({key:vivaBreakKey(club,id,start<0),break:true,
+      ...(row.canceled ? {slot:null,cancelledSlot:slot} : {slot})});
   }
   return slots;
 }
 
 // Private source identity for the isolated simulator. Never attach it to the day DTO or its cache.
-export type VivaObservation = { key: string; slot: VivaSlot | null };
+export type VivaObservation = { key: string; slot: VivaSlot | null; break?:true; cancelledSlot?:VivaSlot; technical?:true; carry?:true };
 async function readDate(date: string, fetchPage: (date: string, page: number) => Promise<unknown>,
-  observations: VivaObservation[] | undefined, club:MirrorStation) {
+  observations: VivaObservation[] | undefined, club:MirrorStation, mirrorClosures=false) {
   const {studio}=mirrorStations[club];
   const slots: VivaSlot[] = [];
   const seen = new Set<string>();
@@ -211,7 +241,8 @@ async function readDate(date: string, fetchPage: (date: string, page: number) =>
         row.stationId, record(row.station) ? row.station.id : null) === studio)) {
         // readSlot only returns null for a foreign studio or explicit cancellation.
         valid(row.date == null || row.date === date);
-        observations.push({ key:createHash('sha256').update(club + '/viva/' + id).digest('hex'), slot });
+        observations.push({ key:createHash('sha256').update(club + '/viva/' + id).digest('hex'), slot,
+          ...(mirrorClosures && slot && technicalExercise(row,slot) ? {technical:true as const} : {}) });
       }
     }
     if (last) {
@@ -350,9 +381,9 @@ class MirrorSchedule {
     return this.readDay(date,actor,fresh,publicOnly);
   }
 
-  async simulationDay(date: string): Promise<{snapshot:ZavidovoSnapshot; observations:VivaObservation[]; station?:MirrorStation}> {
+  async simulationDay(date: string, mirrorClosures = false): Promise<{snapshot:ZavidovoSnapshot; observations:VivaObservation[]; station?:MirrorStation}> {
     const observations: VivaObservation[] = [];
-    const snapshot = await this.readDay(date,this.club.toLowerCase()+'-simulation',true,false,observations);
+    const snapshot = await this.readDay(date,this.club.toLowerCase()+'-simulation',true,false,observations,mirrorClosures);
     if (snapshot.closures === null) throw new VivaClosureReadError(snapshot.closureFailure ?? 'FAILED');
     return {snapshot, observations, station:this.club};
   }
@@ -383,7 +414,7 @@ class MirrorSchedule {
   // Only for excluding a cross-date move after an explicit cancellation.
   // Charge up to three dates (normally six pages) as one logical read. Each
   // date still has its own deadline so pagination can't consume the next one.
-  async excludesExercise(dates: readonly string[], key: string): Promise<boolean> {
+  async excludesExercise(dates: readonly string[], key: string, carry=false): Promise<boolean> {
     valid(dates.length > 0 && dates.length <= 3 && /^[a-f0-9]{64}$/.test(key));
     this.admit(this.club.toLowerCase()+'-simulation', dates);
     for (const date of dates) {
@@ -404,7 +435,7 @@ class MirrorSchedule {
             const slots = await load(false);
             checkPublished(slots, await load(true));
             signal.throwIfAborted();
-            return !observations.some(item => item.key === key);
+            return !observations.some(item => (carry ? vivaCarryKey(item.key) : item.key) === key);
           } finally { this.reading--; }
         }
       });
@@ -414,7 +445,7 @@ class MirrorSchedule {
   }
 
   private async readDay(date: string, actor: string, fresh: boolean, publicOnly: boolean,
-    observations?: VivaObservation[]) {
+    observations?: VivaObservation[], mirrorClosures = false) {
     const now = this.admit(actor, [date]);
     const key = (observations ? 'observed:' : publicOnly ? 'public:' : 'admin:') + date;
     const cached = this.cache.get(key);
@@ -435,11 +466,23 @@ class MirrorSchedule {
             return fetchPage(target, page);
           };
           const previous = new Date(Date.parse(date + 'T00:00:00Z') - 86400000).toISOString().slice(0, 10);
-          const prior = await readDate(previous, read,undefined,this.club);
-          const today = await readDate(date, read, observations,this.club);
+          const overnight:VivaObservation[]=[];
+          const prior = await readDate(previous, read,mirrorClosures ? overnight : undefined,this.club,mirrorClosures);
+          const today = await readDate(date, read, observations,this.club,mirrorClosures);
+          if (mirrorClosures && observations) {
+            for (const {key,slot,technical} of overnight) {
+              if (slot && (!technical || slot.startMinute+slot.durationMinutes<=1440)) continue;
+              const remainder=slot && {...slot,startMinute:0,durationMinutes:slot.startMinute+slot.durationMinutes-1440};
+              observations.push({key:vivaCarryKey(key),
+                slot:remainder,technical:true,carry:true});
+            }
+          }
           if (!publicOnly) {
             fetchPage = await this.admin.scheduleExercisesReader(signal, true);
-            checkPublished(prior, await readDate(previous, read,undefined,this.club), true);
+            const publishedPrior:VivaObservation[]=[];
+            checkPublished(prior, await readDate(previous, read,mirrorClosures ? publishedPrior : undefined,this.club), true);
+            const cancelledPrior=new Set(overnight.filter(o=>!o.slot).map(o=>o.key));
+            valid(!publishedPrior.some(o=>o.slot && cancelledPrior.has(o.key)));
             // A different exercise occupying the same time can mask a still-published cancellation.
             const cancelled = new Set(observations?.filter(item => !item.slot).map(item => item.key));
             const visible: VivaObservation[] = [];
@@ -463,9 +506,11 @@ class MirrorSchedule {
             try {
               const bucket = this.scope+'breaks';
               closures = await this.governor.run({
-                bucket, key: bucket + (fresh ? ':check:' : ':day:') + date, timeoutMs: 2600,
+                bucket, key: mirrorClosures ? bucket+':mirror:'+randomUUID() :
+                  bucket + (fresh ? ':check:' : ':day:') + date, timeoutMs: 2600,
                 execute: async inner => closureSlots(
-                  await this.admin.scheduleBreaks(previous, date, AbortSignal.any([signal, inner])), date,this.club)
+                  await this.admin.scheduleBreaks(previous, date, AbortSignal.any([signal, inner])),
+                  date,this.club,mirrorClosures ? observations : undefined)
               });
             } catch (error) {
               signal.throwIfAborted();

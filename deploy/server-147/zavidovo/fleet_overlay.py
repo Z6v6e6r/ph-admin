@@ -55,11 +55,33 @@ def dedicated(host, station, commit):
     if station == 'piter':
         host = once(host, "['SYNCED','OBSERVED'].includes(initial.phase)",
                     "['SYNCED','OBSERVED','ACK','SENT'].includes(initial.phase)")
-    return once(host, 'start'+name+'Mirror(authorize)', 'start'+name+'Mirror(authorize,true)')
+    host = once(host, 'const {eligible,matchesBreak,breakMarker}', 'const {eligible,eligibleClosure,matchesBreak,breakMarker}')
+    host = once(host, '  for(const s of [op.previous,op.desired].filter(Boolean)){', """  const technical=op.technical===true;
+  if(technical && (op.target!=='LUNDA'||which!=='run'))return false;
+  const valid=technical?eligibleClosure:eligible;
+  for(const s of [op.previous,op.desired].filter(Boolean)){""")
+    host = once(host, '||!eligible(s,midnight,station)', '||!valid(s,midnight,station)')
+    host = once(host, '    if(start<=at && !(', '    if(technical && start<=at)return false;\n    if(start<=at && !(')
+    invalid = "  assert(!policy('run',{target:'OTHER',action:'BLOCK',desired:d},at));"
+    host = once(host, invalid, invalid + """
+  for(const durationMinutes of [30,540]){
+    const op={target:'LUNDA',action:'BLOCK',technical:true,desired:{...d,durationMinutes}};
+    assert(policy('run',op,at));
+    assert(!policy('run',{...op,technical:false},at));
+    assert(!policy('run',{...op,target:'VIVA'},at));
+    assert(!policy('run',{...op,desired:{...d,durationMinutes:45}},at));
+    assert(!policy('canary',op,at));
+    assert(!policy('run',op,Date.parse(date+'T10:00:00+03:00')));
+  }""")
+    return once(host, 'start'+name+'Mirror(authorize)', 'start'+name+'Mirror(authorize,true,true)')
 
 
 def zavidovo(host):
-    host = once(host, 'rollingDateMoves:true', 'rollingDateMoves:true,isolateErrors:true')
+    host = once(host, '  const authorize=(op)=>{', """  const {eligibleClosure}=req('./dist/scheduling/viva-break-command.js');
+  const authorize=(op)=>{
+    if(op.technical===true && (op.target!=='LUNDA'||![op.previous,op.desired].filter(Boolean)
+        .every(s=>eligibleClosure(s,Date.now(),'Zavidovo'))))return false;""")
+    host = once(host, 'rollingDateMoves:true', 'rollingDateMoves:true,isolateErrors:true,mirrorClosures:true')
     host = once(host, '  let unavailable=0;\n', '')
     host = once(host, "    if(state==='UNAVAILABLE'){ if(++unavailable>=3) stopAfter(worker.pendingDate()?1:75); } else unavailable=0;\n", '')
     host = once(host, "    if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)) stopAfter(1);\n", '')

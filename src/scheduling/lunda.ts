@@ -1240,7 +1240,13 @@ export class LundaClub {
         if (item && item.externalId===link.origin && this.isTechnical(item,link.proof) &&
             matches(item,this.target(link.slot))) return item.updatedAt;
       };
-      return {bookings,beforeWrite,currentHold,holdVersion};
+      // Scheduling hint only. Use expiring details first for no-op comparisons.
+      // currentHold still enforces the original eight-second window on every use.
+      const compareAt=(link:Link)=>{
+        const at=link.remote ? pass.verified.get(link.remote)?.at : undefined;
+        return at!==undefined && Date.now()-at<8000 ? at : Number.MAX_SAFE_INTEGER;
+      };
+      return {bookings,beforeWrite,currentHold,holdVersion,compareAt};
     } catch (error) {
       this.abortComparison(pass);
       this.catalogAt=undefined;
