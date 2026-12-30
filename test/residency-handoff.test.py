@@ -2,6 +2,8 @@
 import datetime as dt
 import contextlib
 import io
+import fcntl
+import subprocess
 import json
 import os
 from pathlib import Path
@@ -40,6 +42,23 @@ class Handoff(unittest.TestCase):
                               sourceCommit=source, configurationIncluded=False, databaseChanges=False, files=rows)).encode()
         (self.root / "runtime-manifest.json").write_bytes(raw)
         self.digest = sha(raw)
+
+    def test_auditor_limits(self):
+        subprocess.run(["node", "--test", "test/residency-audit.test.cjs"], check=True)
+
+    def test_audit_process_timeout(self):
+        verify = guard["verify_overlap"]
+        proc = self.root / "probe"
+        proc.mkdir()
+        (proc / "environ").write_bytes(b"")
+        with patch.dict(verify.__globals__, service_identity=lambda pid: "fixture",
+                        ledger=lambda now: (None, None, [], []), APPROVED_RIGHTS=[],
+                        read_managed=lambda *_: data, AUDITOR_SHA=sha(data)):
+            for version, current, expected in [(1, data, 150), (2, b"continuous", 245), (1, b"stop", 150)]:
+                with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("audit", expected)) as run:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        verify(dict(seed, version=version), str(proc), source, current)
+                    self.assertEqual(run.call_args.kwargs["timeout"], expected)
 
     def test_independent_watch(self):
         now = guard["parse_utc"](seed["issuedAt"])
@@ -310,7 +329,22 @@ class Handoff(unittest.TestCase):
             self.assertEqual(audits, [True])
             self.assertEqual(invoke()["state"], "valid")
             self.assertEqual(audits, [True, False])
+            self.assertEqual(invoke("--accept")["state"], "verified")
+            self.assertEqual(audits, [True, False, True])
             self.assertEqual(gate.read_bytes(), v2)
+
+            def stop(*args, acceptance):
+                with lock.open("rb") as operator:
+                    fcntl.flock(operator, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    gate.write_bytes(b"stop\n")
+                return b"discard", now
+
+            with patch.dict(main.__globals__, verify_overlap=stop):
+                for args in [(), ("--accept",)]:
+                    with self.assertRaisesRegex(guard["GuardError"], "CONCURRENT_CONTROL_CHANGE"):
+                        invoke(*args)
+                    self.assertEqual(gate.read_bytes(), b"stop\n")
+                    gate.write_bytes(v2)
             scan["paidWithoutRights"] = 1
             with self.assertRaisesRegex(guard["GuardError"], "UNRECONCILED"):
                 invoke()

@@ -434,8 +434,10 @@ def verify_overlap(admission, pid, source, current, acceptance=False, review=Fal
     if current.strip() == b"stop":
         scope["stoppedSeed"] = admission
     raw = ("const scope = " + json.dumps(scope) + ";\n").encode() + raw
+    # Preserve the shorter limit for timed renewals and stopped inventories.
+    timeout = 245 if admission.get("version") == 2 and "stoppedSeed" not in scope else 150
     result = subprocess.run([str((proc / 'exe').resolve()), '-'], input=raw, cwd=(proc / 'cwd').resolve(), env=env,
-        check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=150)
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
     require(0 < len(result.stdout) < 32768, 'AUDIT_OUTPUT')
     audit = json.loads(result.stdout)
     new_pid, new_source, scan = read_runtime_scan(admission['tenantId'])
@@ -594,20 +596,26 @@ def main():
             state, admission, previous_expiry = prepare(seed, current, now_utc())
             payload.update(state=state, pid=pid, source=source, paidFrom=admission["paidFrom"],
                            issuedAt=admission["issuedAt"], expiresAt=admission["expiresAt"], scan=scan)
-            if admission.get("version") == 2:
-                if not (args.check or args.accept or args.enable_continuous) and not recent_audit(admission, 16, scan):
-                    # A continuous audit never writes the gate. STOP must not wait for provider I/O.
+            def audit(acceptance):
+                continuous = admission.get("version") == 2
+                if continuous:
+                    # Both v2 audits are read-only. STOP must not wait for provider I/O.
                     fcntl.flock(lock, fcntl.LOCK_UN)
-                    proof, _ = verify_overlap(admission, pid, source, current)
+                result, _ = verify_overlap(admission, pid, source, current, acceptance=acceptance)
+                if continuous:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     require(read_private(GATE) == current, "CONCURRENT_CONTROL_CHANGE")
-                    payload["cohortAuditSha256"] = hashlib.sha256(proof).hexdigest()
+                return result
+
+            if admission.get("version") == 2:
+                if not (args.check or args.accept or args.enable_continuous) and not recent_audit(admission, 16, scan):
+                    payload["cohortAuditSha256"] = hashlib.sha256(audit(False)).hexdigest()
             if args.accept or args.enable_continuous:
                 require(state == "valid", "RENEWAL_DUE_BEFORE_CUTOVER")
                 if args.enable_continuous:
                     require(admission.get("version") == 1, "NOT_TIMED_ADMISSION")
                     candidate = continuous_grant(json.loads(seed), admission)
-                proof, _ = verify_overlap(admission, pid, source, current, acceptance=True)
+                proof = audit(True)
                 require_decisions(snapshot)
                 require(prepare(seed, current, now_utc())[0] == "valid", "RENEWAL_DUE_BEFORE_CUTOVER")
                 if args.enable_continuous:
