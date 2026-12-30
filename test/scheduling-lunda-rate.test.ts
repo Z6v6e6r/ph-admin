@@ -21,47 +21,119 @@ async function denseDay(ids:string[]) {
       slots:[{courtUid:ids[i%ids.length],begin,duration:60}]};
   });
   const calls:number[]=[],grants:number[]=[],seen=new Set<string>();
-  let deny=false,throttle=false,pause=0;
+  let deny=false,throttle=false,pause=0,reconcile=false,slow=false,reverse=false;
+  const timers:{until:number;fn:()=>void}[]=[];
+  let tick=false;
+  // Advance virtual time only after all pending promise reactions. Overlapping
+  // quota and HTTP waits must elapse together, including out-of-order replies.
+  function schedule(fn:()=>void,delay:number) {
+    timers.push({until:at+delay,fn});
+    if (tick) return;
+    tick=true;
+    setImmediate(function step(){
+      const event=timers.sort((a,b)=>a.until-b.until).shift()!;
+      at=Math.max(at,event.until);
+      event.fn();
+      if (timers.length) setImmediate(step);
+      else tick=false;
+    });
+  }
+  const wait=(ms:number)=>new Promise<void>(resolve=>schedule(resolve,ms));
+  let live=0,peak=0,duplicate=false,deniedGrant=-1;
+  let fail:'http'|'invalid'|'transientFirst'|'deniedFirst'|undefined;
   try {
     Date.now=()=>at;
-    global.setTimeout=((fn:()=>void,delay:number)=>{at+=delay;queueMicrotask(fn);}) as unknown as typeof setTimeout;
+    global.setTimeout=schedule as unknown as typeof setTimeout;
     const client=LundaClub.piterMirror('fixture-p',ids,async (station,until)=>{
       assert.equal(station,'Piter');
       if(until){pause=until;return;}
-      if(deny)throw new Error('grant refused');
+      if(deny || grants.length===deniedGrant)throw new Error('grant refused');
       grants.push(at);
       // The admission round trip varies. A late reply cannot buy a burst.
-      at+=grants.length%13===0?175:grants.length%3===0?20:70;
+      await wait(reverse ? 155 : grants.length%13===0 ? 175 : 70);
     },async (target,init)=>{
       assert.equal(init?.method,'GET');
       calls.push(at);
-      at+=30;
+      peak=Math.max(peak,++live);
       const url=new URL(String(target)),name=url.pathname.split('/').pop();
+      const first=url.searchParams.get('uid')==='local-0';
+      try { await wait(slow && name==='load' ? 3300 : first ? 380 : reverse ? 30 : 115); }
+      finally { live--; }
       if(name==='courts')return Response.json({result:ids.map((uid,i)=>({uid,active:true,number:i+1,name:'Корт №'+(i+1)}))});
       if(name==='bookings')return Response.json({result:{hasNext:false,
-        items:rows.map(r=>({...r,updatedAt:new Date(Date.parse(r.updatedAt)+1).toISOString()}))}});
+        items:(duplicate ? [...rows,rows[2]] : rows).map(r=>({...r,updatedAt:new Date(Date.parse(r.updatedAt)+1).toISOString()}))}});
       assert.equal(name,'load');
-      if(throttle)return new Response(null,{status:429,headers:{'retry-after':'60'}});
+      if(fail==='transientFirst' || fail==='deniedFirst') {
+        return new Response(null,{status:first===(fail==='transientFirst') ? 403 : 503});
+      }
+      if(fail && url.searchParams.get('uid')==='local-1') {
+        return new Response(new ReadableStream({cancel:()=>wait(550)}),
+          {status:fail==='http'?403:200,headers:{'content-type':'text/plain'}});
+      }
+      if(reconcile && url.searchParams.get('externalId')==='paired-1')
+        return Response.json({result:{...rows[1],payedSum:1}});
+      if(throttle)return new Response(null,{status:429,headers:{'retry-after':first?'60':'90'}});
+      if(url.searchParams.has('externalId')) {
+        const id=url.searchParams.get('externalId')!.slice(7);
+        assert(seen.has('?uid=local-'+id));
+      }
       seen.add(url.search);
       return Response.json({result:rows.find(r=>url.searchParams.get('uid')===r.uid ||
         url.searchParams.get('externalId')===r.externalId)});
     });
-    const started=at;
-    assert.equal((await client.frame(current)).bookings.length,29);
-    assert(at-started<22000);
-    assert.equal(seen.size,134);
-    assert.equal(calls.length,136);
-    assert.equal(grants.length,calls.length);
-    for(const times of [grants,calls]){
-      assert(times.slice(1).every((t,i)=>t-times[i]>=125));
-      assert(times.every(t=>times.filter(u=>u>=t && u<t+1000).length<=8));
+    for(reverse of [false,true]) {
+      peak=0;seen.clear();grants.length=0;calls.length=0;
+      const started=at;
+      assert.equal((await client.frame(current)).bookings.length,29);
+      assert(at-started<22000);
+      assert.equal(seen.size,134);
+      assert.equal(calls.length,136);
+      assert.equal(grants.length,calls.length);
+      for(const times of [grants,calls]){
+        assert(times.slice(1).every((t,i)=>t-times[i]>=125));
+        assert(times.every(t=>times.filter(u=>u>=t && u<t+1000).length<=8));
+      }
+      assert(live===0 && peak===2 && !timers.length);
     }
+    reverse=false;
     deny=true;
     await assert.rejects(client.frame(current));
     assert.equal(calls.length,136);
-    deny=false;throttle=true;
+    deny=false;duplicate=true;
     await assert.rejects(client.frame(current));
-    assert(pause>at);
+    assert.equal(calls.length,138,'reject duplicate UID before any detail');
+    duplicate=false;reconcile=true;
+    await assert.rejects(client.frame(current));
+    assert(!live && !timers.length && calls.length<150);
+    reconcile=false;
+    for (fail of ['http','invalid'] as const) {
+      const before:number=calls.length;
+      await assert.rejects(client.frame(current),e=>classifyLundaFeedError(e).reason===
+        (fail==='http'?'HTTP_403':'RESPONSE'));
+      assert.equal(calls.length,before+4,'close before waiting on the failed response body');
+      assert(!live && !timers.length);
+    }
+    for(fail of ['transientFirst','deniedFirst'] as const) {
+      const before:number=calls.length;
+      await assert.rejects(client.frame(current),e=>classifyLundaFeedError(e).reason==='HTTP_403');
+      assert.equal(calls.length,before+4,'a denial vetoes the transient error in either order');
+      assert(!live && !timers.length);
+    }
+    fail=undefined;
+    const beforeDeny:number=calls.length;
+    deniedGrant=grants.length+3;
+    await assert.rejects(client.frame(current));
+    assert.equal(calls.length,beforeDeny+3,'second grant refused while first GET is in flight');
+    assert(!live && !timers.length);
+    deniedGrant=-1;
+    slow=true;
+    await assert.rejects(client.frame(current));
+    assert(!live && !timers.length);
+    slow=false;throttle=true;
+    const prior=calls.length;
+    await assert.rejects(client.frame(current));
+    assert.equal(calls.length,prior+4,'both in flight, no additional dispatch after rejection');
+    assert(pause>at+88000 && !live && !timers.length);
     const count=calls.length;
     await assert.rejects(client.frame(current));
     assert.equal(calls.length,count);

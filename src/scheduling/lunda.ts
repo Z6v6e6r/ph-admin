@@ -71,6 +71,25 @@ type ReadProbe = {
   failed?:boolean; shared?:boolean;
 };
 
+// Local to a single list page. Grants and dispatches have separate clocks.
+// Failure closes admission immediately, including requests waiting on Mongo.
+class DetailPage {
+  turn=Promise.resolve();
+  grantedAt=0;
+  failure?:{error:unknown};
+  constructor(readonly deadline:number) {}
+  stop(error:unknown) {
+    // A concurrent denial must veto a fast retry even when the transient
+    // failure reached the caller first.
+    if (!this.failure || (classifyLundaDayError(this.failure.error).retryable &&
+        !classifyLundaDayError(error).retryable)) this.failure={error};
+  }
+  check() {
+    if (this.failure) throw this.failure.error;
+    ensure(Date.now()<this.deadline);
+  }
+}
+
 function sameSummary(row: any, card: FeedCard) {
   const { item } = card;
   return row.uid === item.uid && row.updatedAt === item.updatedAt && row.status === item.status &&
@@ -329,7 +348,14 @@ function pinned(station:DedicatedStation, uids:readonly string[]) {
 }
 type Governor = (station: string, pauseUntil?: number) => Promise<void>;
 
-async function boundedJson(response: Response, maxBytes: number) {
+function transportError(error:unknown,classifyNetwork:boolean) {
+  return error instanceof LundaError ? error :
+        new LundaTransportError(error instanceof SyntaxError ? 'JSON' :
+          error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT' : 'TRANSPORT',
+          classifyNetwork ? transientNetwork(error) : undefined);
+}
+
+async function boundedJson(response: Response, maxBytes: number, page?:DetailPage) {
   const reader = response.body?.getReader();
   ensure(reader);
   try {
@@ -344,6 +370,9 @@ async function boundedJson(response: Response, maxBytes: number) {
       ensure(total <= maxBytes);
       chunks.push(chunk.value);
     }
+  } catch (error) {
+    page?.stop(transportError(error,true));
+    throw error;
   } finally { await reader.cancel().catch(() => undefined); }
 }
 
@@ -582,18 +611,7 @@ export class LundaClub {
     }
   }
 
-  private async request(path: string, parameters?: object, deadline?:number, dayDetail=false): Promise<any> {
-    if (parameters && (this.mode !== 'mirror' || (this.station==='Piter' && !this.pinnedMirror) ||
-        (dedicated(this.station) && !this.pinnedMirror && path!=='bookings/create'))) blocked();
-    const now = Date.now();
-    const pinned=this.pinnedMirror && dedicated(this.station);
-    const card=pinned && dayDetail && !parameters && path.startsWith('bookings/load?');
-    const start = Math.max(now, this.next, pinned && !card ? this.lastDispatch+200 : 0);
-    if (this.pauseUntil > now) throw new LundaCooldown(0,this.pauseUntil);
-    if (start - now > 1500) throw new LundaError();
-    this.next = start + 125;
-    if (start > now) await new Promise(resolve => setTimeout(resolve, start - now));
-    if (Date.now() < this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
+  private async reserve() {
     try {
       await this.govern?.(this.station);
     } catch (error) {
@@ -608,7 +626,60 @@ export class LundaClub {
       }
       throw error;
     }
-    if (pinned) {
+  }
+
+  private async admitDetail(page:DetailPage) {
+    // At most two readers. Even if the second quota reply arrives first,
+    // release in order and space the actual GETs independently of the grants.
+    const previous=page.turn;
+    let done!:()=>void;
+    page.turn=new Promise<void>(resolve=>{done=resolve;});
+    try {
+      const wait=page.grantedAt+125-Date.now();
+      ensure(wait<=1500);
+      if (wait>0) await new Promise(resolve=>setTimeout(resolve,wait+1));
+      page.check();
+      if (Date.now()<this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
+      const now=Date.now();
+      ensure(now-page.grantedAt>=125);
+      page.grantedAt=now;
+      await this.reserve();
+      await previous;
+      page.check();
+      const delay=this.lastDispatch+125-Date.now();
+      ensure(delay<=1500);
+      if (delay>0) await new Promise(resolve=>setTimeout(resolve,delay+1));
+      page.check();
+      const at=Date.now();
+      if (at<this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
+      ensure(at-this.lastDispatch>=125);
+      return done;
+    } catch (error) {
+      page.stop(error);
+      done();
+      throw error;
+    }
+  }
+
+  private async request(path: string, parameters?: object, deadline?:number, dayDetail:boolean|DetailPage=false): Promise<any> {
+    if (parameters && (this.mode !== 'mirror' || (this.station==='Piter' && !this.pinnedMirror) ||
+        (dedicated(this.station) && !this.pinnedMirror && path!=='bookings/create'))) blocked();
+    const now = Date.now();
+    const pinned=this.pinnedMirror && dedicated(this.station);
+    const card=pinned && dayDetail && !parameters && path.startsWith('bookings/load?');
+    const start = Math.max(now, this.next, pinned && !card ? this.lastDispatch+200 : 0);
+    if (this.pauseUntil > now) throw new LundaCooldown(0,this.pauseUntil);
+    if (start - now > 1500) throw new LundaError();
+    this.next = start + 125;
+    if (start > now) await new Promise(resolve => setTimeout(resolve, start - now));
+    if (Date.now() < this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
+    const page=typeof dayDetail==='object' ? dayDetail : undefined;
+    let release:(()=>void)|undefined;
+    if (page) {
+      ensure(card && this.station==='Piter');
+      release=await this.admitDetail(page);
+    } else await this.reserve();
+    if (pinned && !page) {
       // The quota round trip can use the time between sequential card GETs.
       // Independently bound dispatch after admission, including a late grant.
       // All other traffic keeps the longer gap on both sides of the request.
@@ -637,15 +708,25 @@ export class LundaClub {
     let businessError=false;
     try {
       this.countRequest(path);
-      const response = await this.transport(base + path, {
+      page?.check();
+      if (page && Date.now()<this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
+      const sending = this.transport(base + path, {
         method: parameters ? 'POST' : 'GET',
         headers: { 'X-Api-Key': this.key, 'X-Correlation-ID': randomUUID(), 'Content-Type': 'application/json' },
         body: parameters ? JSON.stringify({ parameters }) : undefined,
         signal: AbortSignal.timeout(deadline===undefined ? 3500 : Math.max(1,Math.min(3500,deadline-Date.now()))), redirect: 'error'
       });
+      if (release) {
+        this.lastDispatch=Date.now();
+        release();
+      }
+      const response=await sending;
       if (this.pinnedMirror && path==='bookings/cancel')
         console.info('MIRROR_REMOVE '+JSON.stringify({event:'response',status:response.status}));
       if (!response.ok || response.status !== 200) {
+        // Block additional requests before waiting on a shared pause or a
+        // slow body cancellation. Already dispatched replies still drain.
+        let publishPause=false;
         // A server-directed pause also applies to the mirror's other transient
         // GET statuses. Publish the absolute deadline to the shared governor.
         if (response.status === 429 || ((this.station==='Zavidovo' || this.pinnedMirror) && !parameters &&
@@ -656,8 +737,11 @@ export class LundaClub {
           const until = Date.now() + Math.max(1000,wait);
           this.pauseUntil = Math.max(this.pauseUntil,Number.isSafeInteger(until) &&
             until<=8640000000000000 ? until : Date.now()+60000);
-          await this.govern?.(this.station, this.pauseUntil);
+          publishPause=true;
         }
+        if (page) page.stop(response.status===404 ? new LundaError(404,this.pauseUntil) :
+          new LundaHttpError(response.status,response.headers.has('retry-after'),this.pauseUntil));
+        if (publishPause) await this.govern?.(this.station, this.pauseUntil);
         // A 404 can contribute to absence evidence in the mirror. Keep its
         // strict body handling, including failures while discarding that body.
         if (this.mode==='observe' || (this.pinnedMirror && !parameters && response.status!==404)) {
@@ -668,7 +752,7 @@ export class LundaClub {
         await response.body?.cancel();
         throw new LundaError(response.status,this.pauseUntil);
       }
-      const payload = await boundedJson(response, path === 'courts' ? 1048576 : 262144);
+      const payload = await boundedJson(response, path === 'courts' ? 1048576 : 262144,page);
       if (this.pinnedMirror && path==='bookings/cancel' && payload?.errorType) throw new LundaError(400);
       businessError=!!payload?.errorType;
       ensure(payload && typeof payload === 'object' && !businessError);
@@ -676,11 +760,10 @@ export class LundaClub {
       this.failures = 0;
       return 'result' in payload ? payload.result : payload;
     } catch (error) {
-      const safe = error instanceof LundaError ? error :
-        new LundaTransportError(error instanceof SyntaxError ? 'JSON' :
-          error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT' : 'TRANSPORT',
-          this.mode==='observe' || (this.pinnedMirror && !parameters) ? transientNetwork(error) : undefined);
+      const safe = transportError(error,this.mode==='observe' || (this.pinnedMirror && !parameters));
       if (move) reportMove('UPDATE',businessError ? 'PROVIDER_ERROR' : classifyLundaFeedError(safe).reason,started);
+      if (page) page.stop(safe);
+      release?.();
       if (![404,409,400].includes(safe.status) && ++this.failures >= 3) {
         this.pauseUntil = Math.max(this.pauseUntil, Date.now() + 30000);
       }
@@ -750,7 +833,7 @@ export class LundaClub {
 
   // The list and the detail have distinct clocks. Accept only the observed
   // millisecond skew on a fully matched slot. This does not confer ownership.
-  private async matchesListLag(row: any, item: Reservation, raw: any, dayDetail=false) {
+  private async matchesListLag(row: any, item: Reservation, raw: any, dayDetail:boolean|DetailPage=false) {
     // In dedicated workers only a technical block with a validated proof may use
     // different clocks. Require both identifiers even for a 1 ms difference.
     const strict=dedicated(this.station) && this.pinnedMirror && !!item.placeholderProof;
@@ -809,7 +892,7 @@ export class LundaClub {
     return raw === null ? null : this.decode(raw);
   }
 
-  private async loadRaw(query: string, dayDetail=false) {
+  private async loadRaw(query: string, dayDetail:boolean|DetailPage=false) {
     try {
       const raw = await this.request('bookings/load?' + query,undefined,undefined,dayDetail);
       ensure(raw && typeof raw === 'object');
@@ -818,6 +901,31 @@ export class LundaClub {
       if (e instanceof LundaError && e.status === 404) return null;
       throw e;
     }
+  }
+
+  // Read two independent rows at a time. Each row still resolves the UID
+  // before the external ID. No partial result may escape into a command.
+  private async denseDetails(items:any[],pass:DayRead,deadline:number,trace?:LundaDayTrace) {
+    const page=new DetailPage(deadline);
+    const results=new Map<string,{detail:Reservation;probe?:ReadProbe;at:number}>();
+    let index=0;
+    const worker=async()=>{
+      try {
+        while (index<items.length) {
+          page.check();
+          const row=items[index++];
+          const at=Date.now();
+          const probe=pass.probes && this.predictRead(row,pass);
+          const detail=await this.observedDetail(row,trace,probe,page);
+          page.check();
+          results.set(row.uid,{detail,probe,at});
+        }
+      } catch (error) {page.stop(error);}
+    };
+    await Promise.all([worker(),worker()]);
+    page.check();
+    ensure(results.size===items.length);
+    return results;
   }
 
   private async fetchDay(date: string, joint?: { fresh: boolean }, cancelled?: Reservation[],
@@ -839,6 +947,17 @@ export class LundaClub {
       const page = await this.request('bookings?' + query);
       ensure(Array.isArray(page?.items) && typeof page.hasNext === 'boolean' && page.items.length <= 100);
       ensure(offset === 0 || page.items.length > 0);
+      const dense=cancelled && pass && this.pinnedMirror && this.station==='Piter' &&
+        page.items.length>=40 && !pass.cards && !pass.control && !this.shared;
+      if (dense) {
+        if (trace) trace.phase='DETAIL';
+        const ids=new Set<string>();
+        for (const row of page.items) {
+          ensure(identifier(row?.uid) && !listed.has(row.uid) && !ids.has(row.uid));
+          ids.add(row.uid);
+        }
+      }
+      const checked=dense ? await this.denseDetails(page.items,pass,deadline,trace) : undefined;
       for (const row of page.items) {
         ensure(identifier(row?.uid) && Date.now() < deadline);
         if (cancelled) {
@@ -855,8 +974,9 @@ export class LundaClub {
             pass!.reused.push(detail);
             this.counts.detailHits++;
           } else {
-            const probe=pass?.probes && this.predictRead(row,pass);
-            const at=Date.now();
+            const direct=checked?.get(row.uid);
+            const probe=direct ? direct.probe : pass?.probes && this.predictRead(row,pass);
+            const at=direct ? direct.at : Date.now();
             const own=probe && pass?.control?.get(probe.key);
             // The same placeholder appears again in the following day's
             // midnight padding. Skip only a previously verified single slot
@@ -894,7 +1014,7 @@ export class LundaClub {
               this.counts.deltaHits++;
               continue;
             }
-            detail=await this.observedDetail(row,trace,probe,!!pass);
+            detail=direct ? direct.detail : await this.observedDetail(row,trace,probe,!!pass);
             if (this.writer && pass && probe?.fresh) {
               const {summary,shape,detailVersion:version}=probe.fresh;
               pass.stamps.push({summary,shape,version,at,booking:this.observed(detail,this.binding)});
@@ -1049,7 +1169,7 @@ export class LundaClub {
     } catch { this.abortComparison(pass); }
   }
 
-  private async observedDetail(row: any,trace?:LundaDayTrace,probe?:ReadProbe,dayDetail=false): Promise<Reservation> {
+  private async observedDetail(row: any,trace?:LundaDayTrace,probe?:ReadProbe,dayDetail:boolean|DetailPage=false): Promise<Reservation> {
     ensure(identifier(row?.uid));
     const raw = await this.loadRaw('uid=' + row.uid,dayDetail);
     const current = raw === null ? null : this.decode(raw);
