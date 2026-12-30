@@ -25,7 +25,7 @@ type Dependencies={
     previous?:Readonly<MirrorSlot>;desired?:Readonly<MirrorSlot>}>)=>boolean;
 };
 type Observation=Pick<Link,'source'|'key'|'slot'|'version'|'listed'>;
-type State='COVERED'|'ACTIVE_GAP'|'CURRENT'|'SYNCED'|'CONFLICT'|'REVIEW'|'UNKNOWN'|'UNAVAILABLE'|'BUSY';
+type State='STARTED_UNLINKED'|'COVERED'|'ACTIVE_GAP'|'CURRENT'|'SYNCED'|'CONFLICT'|'REVIEW'|'UNKNOWN'|'UNAVAILABLE'|'BUSY';
 const same=(a:Interval,b:Interval)=>a.courtId===b.courtId && a.startMinute===b.startMinute && a.durationMinutes===b.durationMinutes;
 const slot=(s:Interval,date:string):MirrorSlot=>({date,courtId:s.courtId,startMinute:s.startMinute,durationMinutes:s.durationMinutes});
 function check(ok:unknown):asserts ok {if(!ok) throw Error('MIRROR_REVIEW');}
@@ -503,6 +503,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     const {inputs,snapshot,lunda,occupied,started,bookings}=frame;
     const targets={VIVA:lunda,LUNDA:[...snapshot.slots,...snapshot.closures!]};
     let issue:State='CURRENT';
+    let startedUnlinked=false;
     const find=(a:Observation,b:Observation)=>a.source===b.source && a.key===b.key;
     const elapsed=(s:MirrorSlot)=>Date.parse(s.date+'T00:00:00+03:00')+(s.startMinute+s.durationMinutes)*60000<=Date.now();
     for (const link of links) {
@@ -544,6 +545,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         (createHold && runningSlot(s,now));
       if (inProgress && !previous && (!createHold || !eligible(desired,midnight) ||
           lunda.some(s=>s.technical && same(s,desired)))) {
+        if (station==='Piter') return 'ACTIVE_GAP';
         if (issue==='CURRENT' || issue==='COVERED') issue='ACTIVE_GAP';
         continue;
       }
@@ -574,11 +576,13 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
           // A verified, operator-retained hold must not retry the same rejected target.
           // Never move into an elapsed slot or from a running slot into
           // the future. Keep the gap visible without starving other days.
+          if (station==='Piter') return 'ACTIVE_GAP';
           if (issue==='CURRENT' || issue==='COVERED') issue='ACTIVE_GAP';
           continue;
         }
       } else {
         if (!(inProgress && unchanged) && ((previous && !eligible(previous,Date.now())) || (desired && !allowedTarget(desired,Date.now())))) {
+          if (station==='Piter') return 'REVIEW';
           issue='REVIEW';continue;
         }
         if (createHold && desired && !snapshot.slots.some(s=>same(s,desired))) return 'REVIEW';
@@ -613,6 +617,14 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
               o.startMinute<=desired.startMinute && desired.startMinute<o.startMinute+30 &&
               o.startMinute+o.durationMinutes>=desired.startMinute+desired.durationMinutes)))) return 'CONFLICT';
       }
+      // Piter rejects backdated creates. Only a new, uncontested Viva
+      // observation may be left unlinked. Never adopt or ignore a foreign hold.
+      const futureOnly=station==='Piter' && createHold;
+      const hasStarted=()=>!!desired && midnight+desired.startMinute*60000<=Date.now();
+      if (futureOnly && hasStarted()) {
+        startedUnlinked=true;
+        continue;
+      }
       // If the old day reports cancellation, a second appearance of the
       // same key must block removal too. Re-read the day after discovery.
       if (deps.rollingDateMoves && source==='VIVA' && !desired && old && checkedCancel?.key!==key) {
@@ -629,7 +641,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       const link:Link={...input,previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
         revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
       const windowClosed=()=>moveHold && previous && desired ? !canMoveHold(previous,desired,Date.now()) :
-        createHold && desired && elapsed(desired);
+        createHold && desired && (elapsed(desired) || (futureOnly && hasStarted()));
       let position=seq,readbackOnly=false,expiredBeforeSend=false;
       const lockStart=Date.now();
       trace.phase='LOCK';
@@ -714,8 +726,12 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       });
       if (blocked) return blocked;
       if (expiredBeforeSend) {
+        if (futureOnly && desired && !elapsed(desired)) startedUnlinked=true;
         if (previous && (!elapsed(previous) || (desired && !elapsed(desired))) &&
-            (issue==='CURRENT' || issue==='COVERED')) issue='ACTIVE_GAP';
+            (issue==='CURRENT' || issue==='COVERED')) {
+          if (station==='Piter') return 'ACTIVE_GAP';
+          issue='ACTIVE_GAP';
+        }
         continue;
       }
       if (source==='VIVA' && previous && !desired) return settleRemoval(position,link,!readbackOnly);
@@ -724,7 +740,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       return 'SYNCED';
     }
     fresh(started);
-    return issue;
+    return startedUnlinked && (issue==='CURRENT' || issue==='COVERED') ? 'STARTED_UNLINKED' : issue;
   }
   return Object.freeze({
     inbox:club.inbox,
@@ -820,7 +836,7 @@ export function runZavidovoMirror(worker:ReturnType<typeof openZavidovoMirror>, 
       if (stopped || ['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)) return;
       failures=state==='UNAVAILABLE' ? failures+1 : 0;
       if (failures>=3) return;
-      if (!failures && (state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP')) index=(index+1)%days.length;
+      if (!failures && (state==='CURRENT' || state==='COVERED' || state==='STARTED_UNLINKED' || state==='ACTIVE_GAP')) index=(index+1)%days.length;
     }
     timer=setTimeout(run,15000*(2**failures));
   };
@@ -1104,7 +1120,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         if(state==='UNAVAILABLE') return retryDay(date);
         expedited.delete(date);
         failures=0;
-        if(state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP') {
+        if(state==='CURRENT' || state==='COVERED' || state==='STARTED_UNLINKED' || state==='ACTIVE_GAP') {
           pending.shift();
           worker.inbox?.finish(pending);
         }
@@ -1128,7 +1144,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         if(state==='UNAVAILABLE') return retryDay(date);
         expedited.delete(date);
         failures=0;
-        if(state==='CURRENT' || state==='COVERED' || state==='ACTIVE_GAP') {
+        if(state==='CURRENT' || state==='COVERED' || state==='STARTED_UNLINKED' || state==='ACTIVE_GAP') {
           worker.inbox?.finish(pending);
           index=(index+1)%days.length;
         }
