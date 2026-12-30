@@ -12,7 +12,8 @@ type Authorize=Parameters<typeof openLyubertsyMirror>[1]['authorize'];
 async function configuration(store:MongoSchedulingStore) {
   const env=process.env;
   const apiKey=env.SCHEDULING_LUNDA_KEY_LYUBERTSY?.trim();
-  if (!apiKey || env.SCHEDULING_LUNDA_KEY_ZAVIDOVO || env.SCHEDULING_LUNDA_JSON || env.ZAVIDOVO_REVIEW_DELTA)
+  if (!apiKey || env.SCHEDULING_LUNDA_KEY_PITER || env.SCHEDULING_LUNDA_PITER_CONTACT_PROOF ||
+      env.SCHEDULING_LUNDA_KEY_ZAVIDOVO || env.SCHEDULING_LUNDA_JSON || env.ZAVIDOVO_REVIEW_DELTA)
     throw Error('LYUBERTSY_MIRROR_CONFIG');
   const courts=await LundaClub.lyubertsyCourts(apiKey,store.governLunda.bind(store),fetch);
   return {mode,file,apiKey,courts} as const;

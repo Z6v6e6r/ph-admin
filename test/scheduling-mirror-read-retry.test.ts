@@ -74,8 +74,9 @@ async function run(fault:Fault, expectedMs:number, phase:string, reason:string) 
     assert(!next);next=fn;timers.push(ms);return 1;
   }) as unknown as typeof setTimeout;
   console.warn=(s:string)=>{if(fault.brokenLog)throw Error('log sink offline');log.push(s);};
+  let halts=0;
   const stop=runZavidovoMirrorFeed(worker,[date],(_date,state)=>states.push(state),{
-    cursor,pollMs:8000,onCursor:v=>checkpoints.push(v)
+    cursor,pollMs:8000,onCursor:v=>checkpoints.push(v),onHalt:()=>{halts++;}
   });
   try {
     await new Promise<void>(resolve=>setImmediate(resolve));
@@ -152,11 +153,28 @@ async function run(fault:Fault, expectedMs:number, phase:string, reason:string) 
       }
     }
   } finally {await stop();worker.close();global.setTimeout=timer;console.warn=warn;}
+  assert.equal(halts,fault.repeat?1:0);
 }
 
 const server=(status:number,retryAfterMs?:number)=>Object.assign(Error('VIVA_SCHEDULE_READ'),{status,retryAfterMs});
 const socket=Object.assign(new TypeError('private-network'),{cause:{code:'UND_ERR_SOCKET'}});
 (async()=>{
+  Date.now=()=>Date.parse('2030-01-08T06:00:00Z');
+  for(const pending of [false,true]) {
+    const events:string[]=[];
+    const gap={
+      async changes(){return {next:cursor,more:false,bookings:[]};},
+      changeDates(){return pending?[date]:[];},
+      async syncNext(){return 'ACTIVE_GAP';},
+      inbox:{restore:()=>[],accept:()=>{},finish:()=>events.push('advanced')}
+    };
+    const stop=runZavidovoMirrorFeed(gap as never,[date],(_,state)=>events.push(state),{
+      stopOnActiveGap:true,onHalt:()=>events.push('halt')
+    });
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    await stop();
+    assert.deepEqual(events,['ACTIVE_GAP','halt']);
+  }
   await run({at:'viva',error:new VivaRequestTimeoutError(8500)},1000,'VIVA_DAY','TIMEOUT');
   await run({at:'viva',error:server(503),repeat:true},1000,'VIVA_DAY','SERVER');
   await run({at:'viva',error:Object.assign(Error('VIVA_SCHEDULE_NETWORK'),{status:503})},1000,'VIVA_DAY','NETWORK');

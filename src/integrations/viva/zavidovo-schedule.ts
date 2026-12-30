@@ -9,7 +9,7 @@ const rooms = mirrorStations.Zavidovo.rooms;
 export const zavidovoCourtOneRoomId = rooms[0];
 export function mirrorRoom(courtId:string, station:MirrorStation='Zavidovo') {
   if (!isMirrorCourt(courtId,station)) throw Error('VIVA_BREAK_ROOM');
-  return mirrorStations[station].rooms[Number(courtId.slice(-1))-1];
+  return mirrorStations[station].rooms[Number(courtId.slice('court-'.length))-1];
 }
 export const zavidovoCourts = rooms.map((_, index) => ({
   id: 'court-' + (index + 1),
@@ -85,7 +85,7 @@ function readSlot(row: Row, date: string, club:MirrorStation): VivaSlot | null {
   const candidates = [row.roomId, row.courtId, record(row.room) ? row.room.id : null,
     record(row.court) ? row.court.id : null];
   if (station !== studio) {
-    valid(club!=='Lyubertsy');
+    valid(club==='Zavidovo');
     valid(!candidates.some(v => rooms.includes(String(v).toLowerCase())));
     return null;
   }
@@ -275,6 +275,7 @@ export type ZavidovoSnapshot = {
 // Viva may advance to the next available date. Never shift those times back onto the requested day.
 export function rentalStarts(raw: unknown, date: string, format: RentalFormat, club:MirrorStation='Zavidovo'): RentalStart[] {
   const {studio,rooms,rentals,open,close}=mirrorStations[club];
+  valid(rentals[format] != null);
   valid(record(raw) && record(raw.byTrainer) && Object.keys(raw.byTrainer).length === 1);
   const group = raw.byTrainer.NO_TRAINER;
   valid(record(group) && group.trainer == null && Array.isArray(group.slots) && group.slots.length <= 48 * rooms.length);
@@ -292,7 +293,7 @@ export function rentalStarts(raw: unknown, date: string, format: RentalFormat, c
         valid(nested == null || (record(nested) && nested.id === id));
       }
       const index = rooms.indexOf(identity(row.roomId, row.courtId, record(row.court) ? row.court.id : null));
-      valid(index >= 0 && (index === rooms.length-1) === (format === 'single'));
+      valid(index >= 0 && (rentals.single !== null && index === rooms.length-1) === (format === 'single'));
       // A single, valid later day means no offers for this date. Still validate every row,
       // including its room, product, offset and end time. Mixed and earlier days are errors.
       valid(typeof row.timeFrom === 'string');
@@ -477,6 +478,7 @@ class MirrorSchedule {
           const profile=mirrorStations[this.club];
           if (closures && Date.parse(date+'T00:00:00+03:00')+profile.close*60000 > Date.now()) {
             for (const format of ['panoramic', 'single'] as const) {
+              if (!profile.rentals[format]) continue;
               await pace();
               try {
                 const bucket = this.scope+'rentals:' + format;
@@ -493,7 +495,7 @@ class MirrorSchedule {
                 rentalFailures[format] = scheduleFailure(error);
                 this.logger.warn('VIVA_RENTALS_UNVERIFIED ' + format);
                 profile.rooms.forEach((_,i)=>{
-                  if ((i===profile.rooms.length-1)===(format==='single')) unverifiedCourts.push('court-'+(i+1));
+                  if ((profile.rentals.single!==null && i===profile.rooms.length-1)===(format==='single')) unverifiedCourts.push('court-'+(i+1));
                 });
               }
             }
@@ -525,5 +527,12 @@ export class LyubertsySchedule extends MirrorSchedule {
   constructor(admin:ReturnType<typeof VivaAdminService.lyubertsyBreakWorker>, governor:VivaRequestGovernorService) {
     valid(admin.station==='Lyubertsy');
     super(admin,governor,'Lyubertsy');
+  }
+}
+
+export class PiterSchedule extends MirrorSchedule {
+  constructor(admin:ReturnType<typeof VivaAdminService.piterBreakWorker>, governor:VivaRequestGovernorService) {
+    valid(admin.station==='Piter');
+    super(admin,governor,'Piter');
   }
 }

@@ -1,4 +1,5 @@
 import { lyubertsyCourtName, pinnedLyubertsyCourts } from './lyubertsy-catalog';
+import { pinnedPiterCourts } from './piter-catalog';
 import { matchesUnpaidObservation } from '../integrations/lunda-observation';
 import { ChangePage, cursorValue, ObservedBooking, operationalDay } from './simulation/observed';
 import { isDeepStrictEqual } from 'node:util';
@@ -315,6 +316,17 @@ export function blocked(): never {
 }
 
 const base = 'https://partner-api.lundapadel.app/v1/';
+type DedicatedStation = 'Lyubertsy'|'Piter';
+function dedicated(station:string):station is DedicatedStation {
+  return station==='Lyubertsy' || station==='Piter';
+}
+function courtName(station:string, number:number) {
+  if (station==='Lyubertsy') return lyubertsyCourtName(number);
+  return station==='Zavidovo' && number===6 ? 'Сингл корт №1' : 'Корт №'+number;
+}
+function pinned(station:DedicatedStation, uids:readonly string[]) {
+  return station==='Piter' ? pinnedPiterCourts(uids) : pinnedLyubertsyCourts(uids);
+}
 type Governor = (station: string, pauseUntil?: number) => Promise<void>;
 
 async function boundedJson(response: Response, maxBytes: number) {
@@ -349,16 +361,24 @@ export class LundaClub {
   }
 
   static async lyubertsyCourts(key:string, govern:Governor, transport:typeof fetch) {
+    return LundaClub.discover('Lyubertsy',key,govern,transport);
+  }
+
+  static async piterCourts(key:string, govern:Governor, transport:typeof fetch) {
+    return LundaClub.discover('Piter',key,govern,transport);
+  }
+
+  private static async discover(station:DedicatedStation,key:string,govern:Governor,transport:typeof fetch) {
     ensure(typeof key==='string' && /^[!-~]{1,2048}$/.test(key) && typeof govern==='function' &&
       typeof transport==='function');
-    const reader=new LundaClub('observe',key,new Map(),'Lyubertsy',govern,transport);
+    const reader=new LundaClub('observe',key,new Map(),station,govern,transport);
     const list=await reader.request('courts');
     ensure(Array.isArray(list) && list.every(c=>identifier(c?.uid) && typeof c.active==='boolean') &&
       new Set(list.map(c=>c.uid)).size===list.length);
     const active=list.filter(c=>c.active).sort((a,b)=>a.number-b.number);
-    ensure(active.every((c,i)=>c.number===i+1 && c.name===lyubertsyCourtName(i+1)));
+    ensure(active.every((c,i)=>c.number===i+1 && c.name===courtName(station,i+1)));
     const uids:string[]=active.map(c=>c.uid);
-    ensure(pinnedLyubertsyCourts(uids));
+    ensure(pinned(station,uids));
     return Object.freeze(uids);
   }
 
@@ -367,19 +387,25 @@ export class LundaClub {
     return LundaClub.mirror('Lyubertsy',key,uids,govern,transport,deltaFile);
   }
 
-  private static mirror(station:'Zavidovo'|'Lyubertsy',key:string,uids:readonly string[],govern:Governor,
+  static piterMirror(key:string, uids:readonly string[], govern:Governor, transport:typeof fetch,
+    deltaFile?:string) {
+    return LundaClub.mirror('Piter',key,uids,govern,transport,deltaFile);
+  }
+
+  private static mirror(station:'Zavidovo'|DedicatedStation,key:string,uids:readonly string[],govern:Governor,
     transport:typeof fetch,deltaFile?:string) {
     ensure(typeof key==='string' && /^[!-~]{1,2048}$/.test(key) && Array.isArray(uids) &&
       uids.every(identifier) && new Set(uids).size===uids.length &&
-      (station==='Lyubertsy' ? pinnedLyubertsyCourts(uids) : uids.length===6) &&
+      (dedicated(station) ? pinned(station,uids) : station==='Zavidovo' && uids.length===6) &&
       typeof govern==='function' && typeof transport==='function');
     const club=new LundaClub('mirror',key,new Map(uids.map((uid,i)=>['court-'+(i+1),uid])),
       station,govern,transport);
     club.pinnedMirror=true;
-    if (station==='Lyubertsy') {
-      const pin=process.env.SCHEDULING_LUNDA_LYUBERTSY_CONTACT_PROOF;
+    if (dedicated(station)) {
+      const pin=station==='Piter' ? process.env.SCHEDULING_LUNDA_PITER_CONTACT_PROOF :
+        process.env.SCHEDULING_LUNDA_LYUBERTSY_CONTACT_PROOF;
       ensure(pin===undefined || /^[a-f0-9]{64}$/.test(pin));
-      club.lyubertsyContact=pin;
+      club.mirrorContact=pin;
     }
     const inbox=deltaFile ? new LundaInbox(deltaFile,club.inboxKey()) : undefined;
     club.writer=inbox;
@@ -389,7 +415,7 @@ export class LundaClub {
       inbox:inbox && Object.freeze({
         restore:()=>inbox.restore(),
         cursor:()=>inbox.cursor(),
-        accept:(page:ChangePage,pending:string[])=>inbox.accept(page,pending,station==='Lyubertsy'),
+        accept:(page:ChangePage,pending:string[])=>inbox.accept(page,pending,dedicated(station)),
         finish:(pending:string[])=>inbox.finish(pending),
         invalidate:()=>inbox.invalidate(),
         takeProbe:()=>{
@@ -414,9 +440,9 @@ export class LundaClub {
         const previous=target(link.previous);
         if (!before || before.uid!==link.remote || before.externalId!==link.origin ||
             !club.isTechnical(before,link.proof) || !matches(before,previous)) return 'REVIEW' as const;
-        // The Lyubertsy worker also rechecks the UID targeted by cancel
+        // The dedicated worker also rechecks the UID targeted by cancel
         // inside the lock. A stale externalId lookup cannot release a changed hold.
-        if (station==='Lyubertsy' && (!observedVersion || before.updatedAt!==observedVersion ||
+        if (dedicated(station) && (!observedVersion || before.updatedAt!==observedVersion ||
             !isDeepStrictEqual(before,await club.load('uid='+link.remote))))
           return 'REVIEW' as const;
         let dispatched=false;
@@ -503,7 +529,7 @@ export class LundaClub {
   private countStart = Date.now();
   private counts = emptyCounts();
   private readonly shadow = new Map<string,ShadowCard>();
-  private lyubertsyContact?:string;
+  private mirrorContact?:string;
   private writer?:LundaInbox;
   private saved=0;
   private shared?:LundaInbox;
@@ -556,8 +582,8 @@ export class LundaClub {
   }
 
   private async request(path: string, parameters?: object, deadline?:number): Promise<any> {
-    if (parameters && (this.mode !== 'mirror' ||
-        (this.station==='Lyubertsy' && !this.pinnedMirror && path!=='bookings/create'))) blocked();
+    if (parameters && (this.mode !== 'mirror' || (this.station==='Piter' && !this.pinnedMirror) ||
+        (dedicated(this.station) && !this.pinnedMirror && path!=='bookings/create'))) blocked();
     const now = Date.now();
     const start = Math.max(now, this.next);
     if (this.pauseUntil > now) throw new LundaCooldown(0,this.pauseUntil);
@@ -579,9 +605,9 @@ export class LundaClub {
       }
       throw error;
     }
-    // One isolated Lyubertsy worker. Pace actual dispatches after the shared
+    // Pace actual dispatches after the shared
     // grant as well, so a delayed Mongo response cannot cause a burst.
-    if (this.pinnedMirror && this.station==='Lyubertsy') this.next=Date.now()+200;
+    if (this.pinnedMirror && dedicated(this.station)) this.next=Date.now()+200;
     if (parameters && this.pinnedMirror) {
       ensure(this.authorizeSend);
       this.authorizeSend();
@@ -665,7 +691,7 @@ export class LundaClub {
       if (this.singleCourtPilot || this.pinnedMirror) {
         for (let number=1; number<=this.courts.size; number++) {
           const court = list.find(c=>c.active && c.uid===this.courts.get('court-'+number));
-          const name=this.station==='Lyubertsy' ? lyubertsyCourtName(number) : number===6?'Сингл корт №1':'Корт №'+number;
+          const name=courtName(this.station,number);
           ensure(court?.number===number && court.name===name);
         }
       }
@@ -680,10 +706,10 @@ export class LundaClub {
     // A technical block may follow a Viva booking starting between grid ticks.
     const item = reservation(raw,this.station==='Zavidovo' || this.pinnedMirror);
     const customer = raw.customer;
-    const pinnedContact=this.pinnedMirror && this.lyubertsyContact && customer &&
+    const pinnedContact=this.pinnedMirror && this.mirrorContact && customer &&
       typeof customer==='object' && typeof customer.name==='string' && typeof customer.phone==='string' &&
-      this.lyubertsyContact===createHmac('sha256',this.key).update(JSON.stringify([
-        'Lyubertsy/mirror/contact/v1',customer.name,customer.phone
+      this.mirrorContact===createHmac('sha256',this.key).update(JSON.stringify([
+        this.station+'/mirror/contact/v1',customer.name,customer.phone
       ])).digest('hex');
     if ((this.station === 'Zavidovo' || (this.pinnedMirror && item.technical) || pinnedContact) &&
         item.placeholder === true && identifier(item.externalId) &&
@@ -711,9 +737,9 @@ export class LundaClub {
   // The list and the detail have distinct clocks. Accept only the observed
   // millisecond skew on a fully matched slot. This does not confer ownership.
   private async matchesListLag(row: any, item: Reservation, raw: any) {
-    // In Lyubertsy only a technical block with a validated proof may use
+    // In dedicated workers only a technical block with a validated proof may use
     // different clocks. Require both identifiers even for a 1 ms difference.
-    const strict=this.station==='Lyubertsy' && this.pinnedMirror && !!item.placeholderProof;
+    const strict=dedicated(this.station) && this.pinnedMirror && !!item.placeholderProof;
     if ((this.station !== 'Zavidovo' && !strict) || !raw || item.uid !== row.uid) return false;
     const known = (uid: string) => [...this.courts.values()].includes(uid);
     if (!item.placeholderProof) return matchesUnpaidObservation(row, raw, known);
@@ -860,7 +886,7 @@ export class LundaClub {
               pass.stamps.push({summary,shape,version,at,booking:this.observed(detail,this.binding)});
             }
             if (pass && this.pinnedMirror && detail.placeholderProof && !detail.cancelled) {
-              const dual=!!detail.listedAt && (this.station==='Lyubertsy' ||
+              const dual=!!detail.listedAt && (dedicated(this.station) ||
                 Date.parse(detail.listedAt)-Date.parse(detail.updatedAt!)>5);
               pass.verified.set(detail.uid,{item:detail,at,dual});
             }
@@ -880,7 +906,7 @@ export class LundaClub {
         if (row.status === 'CANCELLED' || listed.has(row.uid)) this.details.delete(row.uid);
         ensure(!listed.has(row.uid));
         listed.add(row.uid);
-        if (this.station === 'Lyubertsy' && row.status === 'CANCELLED') {
+        if (dedicated(this.station) && row.status === 'CANCELLED') {
           const detail = await this.load('uid=' + row.uid);
           ensure(detail?.cancelled && detail.uid === row.uid && typeof row.updatedAt === 'string' &&
             row.updatedAt.endsWith('Z') && Number.isFinite(Date.parse(row.updatedAt)) && row.updatedAt === detail.updatedAt);
@@ -889,9 +915,9 @@ export class LundaClub {
         if (row.status === 'CANCELLED') {
           continue;
         }
-        // A previous-day summary may be stale after a move. Lyubertsy must check the detail.
-        if (this.station !== 'Lyubertsy' && typeof row.end === 'string' && /^\d{4}-\d\d-\d\dT/.test(row.end) && row.end.slice(0,10) < date) continue;
-        if (this.station === 'Lyubertsy' && typeof row.end === 'string' && row.end.slice(0,10) < date) {
+        // A previous-day summary may be stale after a move. Dedicated workers must check the detail.
+        if (!dedicated(this.station) && typeof row.end === 'string' && /^\d{4}-\d\d-\d\dT/.test(row.end) && row.end.slice(0,10) < date) continue;
+        if (dedicated(this.station) && typeof row.end === 'string' && row.end.slice(0,10) < date) {
           this.details.delete(row.uid);
           ensure(typeof row.begin === 'string' && row.begin < row.end);
         }
@@ -910,7 +936,7 @@ export class LundaClub {
             (item.placeholderProof && (row.externalId !== item.externalId || row.placeholder !== true ||
               row.payedSum !== 0 || !row.updatedAt || !item.updatedAt || !row.begin || !row.end ||
               !sameInterval(row, item.slots))) ||
-            (this.station === 'Lyubertsy' && (typeof row.placeholder !== 'boolean' ||
+            (dedicated(this.station) && (typeof row.placeholder !== 'boolean' ||
               typeof row.updatedAt !== 'string' || !row.updatedAt.endsWith('Z') || !Number.isFinite(Date.parse(row.updatedAt)) ||
               row.updatedAt !== item.updatedAt ||
               !sameInterval(row, item.slots)))) {
@@ -1013,7 +1039,7 @@ export class LundaClub {
     ensure(identifier(row?.uid));
     const raw = await this.loadRaw('uid=' + row.uid);
     const current = raw === null ? null : this.decode(raw);
-    if (!current && this.station!=='Lyubertsy' && row.status === 'CANCELLED') {
+    if (!current && !dedicated(this.station) && row.status === 'CANCELLED') {
       cursorValue(row.updatedAt);
       return reservation(row);
     }
@@ -1022,7 +1048,7 @@ export class LundaClub {
     if (this.singleCourtPilot || this.pinnedMirror || (row.updatedAt !== undefined && current.updatedAt !== undefined)) {
       const version = cursorValue(current.updatedAt);
       const listed = cursorValue(row.updatedAt);
-      if (this.station==='Lyubertsy') {
+      if (dedicated(this.station)) {
         ensure((current.cancelled || typeof row.placeholder==='boolean') &&
           ((version===listed && row.updatedAt===current.updatedAt) ||
            (version<listed && this.pinnedMirror && current.placeholderProof)));
@@ -1158,7 +1184,7 @@ export class LundaClub {
     }
     const pass:DayRead={reused:[],padding:[],heartbeat:evidence?.feed?.at,verified:new Map(),stamps:[],
       paddingControl,control:days && new Map(days[date]?.map(s=>[s.booking.key,s])),
-      // Lyubertsy requires a new detail even for yesterday's padding.
+      // A dedicated worker requires a new detail even for yesterday's padding.
       cards:this.station==='Zavidovo' && page && this.handoff?.page===page ? this.handoff.cards : undefined,
       probes:this.standalone ? [] : undefined};
     this.handoff=undefined;
@@ -1399,8 +1425,8 @@ export class LundaClub {
 
   job(next: ScheduleOccurrence, previous?: ScheduleOccurrence): LundaJob {
     if (this.mode !== 'mirror' || (previous && previous.lundaSync !== 'SYNCED')) blocked();
-    // For Lyubertsy the partner contract does not yet establish atomic placeholder moves.
-    if (this.station === 'Lyubertsy' && previous && next.status !== 'CANCELLED') blocked();
+    // For these clubs the partner contract does not yet establish atomic placeholder moves.
+    if (dedicated(this.station) && previous && next.status !== 'CANCELLED') blocked();
     const proof = previous && lundaProof(previous);
     return {
       binding: this.binding, attempts: 0, due: Date.now(),
@@ -1449,8 +1475,8 @@ export class LundaClub {
     if ((!job.previous && !job.target) || this.mode !== 'mirror' || claim.stationId !== this.station || job.binding !== this.binding || !identifier(externalId)) return review;
     // Only the standalone worker has the signed court binding, journal and
     // synchronous send fence. The local CUP queue retains its existing policy.
-    if (this.station === 'Lyubertsy' && !this.pinnedMirror && job.previous && job.target && !job.sent) return review;
-    const requireCreateUid = (this.pinnedMirror || this.station === 'Lyubertsy') && !job.previous && !!job.target;
+    if (dedicated(this.station) && !this.pinnedMirror && job.previous && job.target && !job.sent) return review;
+    const requireCreateUid = (this.pinnedMirror || dedicated(this.station)) && !job.previous && !!job.target;
     let proof = job.placeholderProof;
     let createdUid = (requireCreateUid || proof !== undefined) && job.sent && !job.previous ? claim.lundaUid : undefined;
     if (proof !== undefined && (!identifier(claim.lundaUid) || (!job.previous && !job.sent))) return review;
@@ -1491,8 +1517,8 @@ export class LundaClub {
       if (job.previous ? !before || before.cancelled || !owned(before) || !matches(before, job.previous) : before) return review;
       // The public cancel command cannot atomically require an unchanged, unpaid placeholder.
       // Keep the hold for manual verification. Previously sent operations remain readback-only.
-      if (this.station === 'Lyubertsy' && !job.target) return review;
-      if (this.station==='Lyubertsy' && this.pinnedMirror && job.previous &&
+      if (dedicated(this.station) && !job.target) return review;
+      if (dedicated(this.station) && this.pinnedMirror && job.previous &&
           (!observedVersion || before?.updatedAt!==observedVersion ||
             !isDeepStrictEqual(before,await this.load('uid='+claim.lundaUid)))) return review;
       if (!await markSent()) return review;
