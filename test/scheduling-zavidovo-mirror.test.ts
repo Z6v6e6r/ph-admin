@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { MongoSchedulingStore,MemorySchedulingStore } from '../src/scheduling/scheduling.store';
 import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import { VivaAdminService,ZAVIDOVO_STUDIO_ID as studioId } from '../src/integrations/viva/viva-admin.service';
-import { closureSlots,type VivaSlot } from '../src/integrations/viva/zavidovo-schedule';
+import { closureSlots,mirrorRoom,type VivaSlot,type VivaObservation } from '../src/integrations/viva/zavidovo-schedule';
 import { ChangeReadError, classifyLundaFeedError, LundaClub, LundaError } from '../src/scheduling/lunda';
 import { mirrorDays,openZavidovoMirror,prepareZavidovoMirror,runZavidovoMirror,runZavidovoMirrorFeed } from '../src/scheduling/zavidovo-mirror';
 
@@ -117,9 +117,9 @@ const transport:typeof fetch=async (target,init)=>{
   }
   return provider(record);
 };
-const viva={async simulationDay(d:string){
+const viva={async simulationDay(d:string,mirrorClosures=false){
   if (!replacements) assert.equal(d,date);
-  const observations=replacements ?? (exercise===undefined?[]:[{key:vivaKey,slot:exercise}]);
+  const observations=replacements ?? (exercise===undefined?[]:[{key:vivaKey,slot:exercise,...(mirrorClosures && exercise?.kind==='closure'?{technical:true as const}:{})}]);
   return {observations,
     snapshot:{slots:observations.flatMap(o=>o.slot?[o.slot]:[]),closures:closureSlots(breaks,d),
       checkedAt:new Date(clock-(stale?31000:0)).toISOString(),unverifiedCourts:unavailable?[courtId]:[],
@@ -134,6 +134,7 @@ const http:typeof fetch=async(target,init)=>{
   if (init.method==='GET'){
     assert.equal(url.pathname,'/api/v1/breaks');
     assert.equal(url.searchParams.get('studioId'),studioId);
+    if(fail==='history-down' && url.searchParams.get('includeCanceled')==='true') return Response.json({},{status:503});
     if(fail==='ack' && breaks.length) throw Error('private');
     return Response.json(breaks);
   }
@@ -1025,8 +1026,99 @@ async function run(){
   assert.equal(await nodelete.syncNext(date),'UNKNOWN');
   assert.equal(breaks.length,1);
   nodelete.close();fail='';
+  // A closure is not a double booking, but it does need a zero-price
+  // Lunda block. Long intervals are allowed only for a technical source.
+  {
+    breaks=[];record=undefined;others=[];
+    const name='technical-exercise';
+    prepareZavidovoMirror(settings(name));
+    const technical=openZavidovoMirror(settings(name),{store,admin,viva,transport,rollingDateMoves:true,
+      isolateErrors:true,mirrorClosures:true,authorize:op=>op.technical===true && op.target==='LUNDA'});
+    exercise={courtId:'court-1',startMinute:600,durationMinutes:420,kind:'closure'};
+    const n=writes.length;
+    assert.equal(await technical.syncNext(date),'SYNCED');
+    assert.deepEqual(record.slots,[{courtUid:courts[0],begin:date+'T11:00:00',duration:360}]);
+    assert.equal(await technical.syncNext(date),'CURRENT');
+    assert.equal(writes.length,n+1);
+    technical.close();
+  }
+  {
+    const saved=clock,n=writes.length;
+    clock=Date.parse(date+'T14:37:00+03:00');
+    exercise=record=undefined;
+    breaks=[{studioId,id:'private-full',roomId:mirrorRoom('court-5'),canceled:false,
+      timeFrom:date+'T11:00+03:00',timeTo:date+'T23:00+03:00'}];
+    const reader={async simulationDay(d:string){
+      const observations:VivaObservation[]=[];
+      const closures=closureSlots(breaks,d,'Zavidovo',observations);
+      const slots:VivaSlot[]=exercise?[exercise]:[];
+      if (exercise) observations.push({key:vivaKey,slot:exercise});
+      return {observations,snapshot:{slots,closures,checkedAt:stamp(),unverifiedCourts:[],offers:[]}};
+    }};
+    const cfg=settings('running-break');
+    prepareZavidovoMirror(cfg);
+    const connect=()=>openZavidovoMirror(cfg,{store,admin,viva:reader,transport,rollingDateMoves:true,
+      isolateErrors:true,mirrorClosures:true,authorize:op=>op.target==='LUNDA'});
+    let w=connect();
+    assert.equal(await w.syncNext(date),'SYNCED');
+    assert.deepEqual((record as any).slots,[{courtUid:courts[4],begin:date+'T15:00:00',duration:480}]);
+    w.close();
+    w=connect();
+    assert.equal(await w.syncNext(date),'CURRENT');
+    // A failed search for cancellation cannot block a different court.
+    breaks=[];fail='history-down';exercise=game(1020);
+    others=[record];record=undefined;
+    replacements=[];
+    assert.equal(await w.syncNext(date),'REVIEW');
+    assert.equal(await w.syncNext(date),'SYNCED');
+    assert.deepEqual(writes.slice(n),['LUNDA create','LUNDA create']);
+    w.close();
+    fail='';others=[];record=undefined;exercise=undefined;replacements=undefined;
+    clock=saved;
+  }
+  // A move into the previous day is visible in both two-day GETs. Even if
+  // the last closure leaves the day, a newer inbound version must survive.
+  {
+    const name='break-move',n=writes.length,prior='2030-12-23';
+    const manual=(d:string)=>({studioId,id:'moved-break',roomId:mirrorRoom('court-5'),canceled:false,
+      timeFrom:d+'T16:00+03:00',timeTo:d+'T17:00+03:00'});
+    const rows=(d:string)=>breaks.filter(b=>[0,86400000].includes(Date.parse(d)-Date.parse(b.timeFrom.slice(0,10))));
+    const reader={async simulationDay(d:string){
+      const observations:VivaObservation[]=[];
+      const closures=closureSlots(rows(d),d,'Zavidovo',observations);
+      return {observations,snapshot:{slots:[],closures,checkedAt:stamp(),unverifiedCourts:[],
+        offers:[{courtId,startMinute:840,durationMinutes:60}]}};
+    }};
+    const both=Object.assign(new MongoSchedulingStore(),{governLunda:store.governLunda,listByDay:store.listByDay,
+      async withDayLocks<T>(keys:string[],fn:()=>Promise<T>){
+        assert.deepEqual(keys,(record?[prior,date]:[date]).map(d=>'Zavidovo:'+d));
+        locked=true;try{return await fn();}finally{locked=false;}
+      }});
+    global.fetch=async (target,init)=>init?.method==='GET' ?
+      Response.json(rows(new URL(String(target)).searchParams.get('dateTo')!)) : http(target,init);
+    const connect=()=>openZavidovoMirror(settings(name),{store:both,admin,viva:reader,transport,
+      rollingDateMoves:true,isolateErrors:true,mirrorClosures:true,authorize:()=>true});
+    const first=booking('14:00');
+    others=[first];record=undefined;breaks=[];
+    prepareZavidovoMirror(settings(name));
+    let w=connect();
+    assert.equal(await w.syncNext(date),'SYNCED');
+    breaks.push(manual(date));
+    assert.equal(await w.syncNext(date),'SYNCED');
+    others=[{...first,updatedAt:stamp()}];
+    breaks[1]=manual(prior);
+    assert.equal(await w.syncNext(date),'SYNCED','move the last break to yesterday');
+    assert.equal(record.slots[0].begin,prior+'T16:00:00');
+    w.close();
+    others=[{...first,status:'CANCELLED',slots:[],updatedAt:new Date(Date.parse(first.updatedAt)+1).toISOString()}];
+    w=connect();
+    assert.equal(await w.syncNext(date),'REVIEW','stale cancellation after cross-date move');
+    assert.deepEqual(writes.slice(n),['VIVA POST','LUNDA create','LUNDA update']);
+    w.close();
+    global.fetch=http;others=[];record=undefined;breaks=[];
+  }
   // Viva games/splits arrive as kind 'busy' but still occupy the court and
-  // must receive a Lunda placeholder. Only closures are excluded.
+  // must receive a Lunda placeholder. The default reader still omits closures.
   breaks=[];record=undefined;others=[];
   exercise={courtId:'court-1',startMinute:720,durationMinutes:60,kind:'busy'};
   const busy=create('busy');

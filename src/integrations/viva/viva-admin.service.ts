@@ -1157,13 +1157,13 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async scheduleBreaks(dateFrom: string, dateTo: string, signal: AbortSignal): Promise<unknown> {
+  async scheduleBreaks(dateFrom: string, dateTo: string, signal: AbortSignal, includeCanceled = false): Promise<unknown> {
     if (![dateFrom, dateTo].every(d => /^\d{4}-\d{2}-\d{2}$/.test(d)) ||
         Date.parse(dateTo) - Date.parse(dateFrom) !== 86400000) throw new Error('VIVA_SCHEDULE_QUERY');
     const { config } = await this.getResolvedSettings();
     if (config.baseUrl !== 'https://api.vivacrm.ru') throw new Error('VIVA_SCHEDULE_ORIGIN');
     const url = new URL('/api/v1/breaks', config.baseUrl);
-    url.search = new URLSearchParams({ studioId: mirrorStations[this.#scheduleStation].studio, dateFrom, dateTo, includeCanceled: 'false' }).toString();
+    url.search = new URLSearchParams({ studioId: mirrorStations[this.#scheduleStation].studio, dateFrom, dateTo, includeCanceled: includeCanceled ? 'true' : 'false' }).toString();
     const response = await fetch(url, {
       method: 'GET', signal, redirect: 'error',
       headers: { Accept: 'application/json', 'User-Agent': SCHEDULE_USER_AGENT,

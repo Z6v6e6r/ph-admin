@@ -25,7 +25,7 @@ export async function provisionLyubertsyMirror() {
   finally { await store.close(); }
 }
 
-export async function startLyubertsyMirror(authorize:Authorize,isolateErrors=false) {
+export async function startLyubertsyMirror(authorize:Authorize,isolateErrors=false,mirrorClosures=false) {
   if (typeof authorize!=='function') throw Error('LYUBERTSY_MIRROR_DISABLED');
   const store=new MongoSchedulingStore();
   const admin=VivaAdminService.lyubertsyBreakWorker(mode);
@@ -38,7 +38,7 @@ export async function startLyubertsyMirror(authorize:Authorize,isolateErrors=fal
     const settings=await configuration(store);
     await admin.init();
     let stopping=false;
-    worker=openLyubertsyMirror(settings,{admin,store,transport:fetch,isolateErrors,authorize:op=>!stopping && authorize(op)});
+    worker=openLyubertsyMirror(settings,{admin,store,transport:fetch,isolateErrors,mirrorClosures,authorize:op=>!stopping && authorize(op)});
     let closing:Promise<void>|undefined;
     const shutdown=()=>{
       stopping=true;
