@@ -41,7 +41,10 @@ LABELS = {
     'CHECK': 'Нет достоверных данных о состоянии служб. Проверьте мониторинг.',
 }
 REASON = re.compile(r'(?:(?:VIVA|CLOSURES|PANORAMIC|SINGLE)_(?:TIMEOUT|BACKOFF|BUSY|NETWORK|INVALID|LIMIT|ACCESS|SERVER|FAILED)|LUNDA_READ|LUNDA_CHANGES|STALE|CUP_READ|DESK|REGISTRY)')
-REMIND = 1800
+COURTS = {PITER: 10, LYUBERTSY: 7, MIRROR: 6}
+STALL_SECONDS = 180
+MAX_CONFLICTS = 1000
+
 READ_GRACE = 120
 
 
@@ -54,7 +57,15 @@ def snapshot(unit):
     info = dict(line.split('=', 1) for line in command(
         '/usr/bin/systemctl', 'show', unit, '-p', fields).splitlines())
     running = info['ActiveState'] == 'active' and info['SubState'] == 'running'
-    rows = command('/usr/bin/journalctl', '-u', unit, '-n', '1200', '--no-pager',
+    # A missing log must not hide a stopped mirror. Do not equate an
+    # in-progress systemd restart with a confirmed outage.
+    if unit in STATIONS and not running:
+        if info['ActiveState'] in ('inactive', 'failed'):
+            return False, info.get('InvocationID', ''), []
+        if info['ActiveState'] not in ('activating', 'deactivating', 'reloading', 'active'):
+            raise ValueError('unknown service state')
+        return True, info.get('InvocationID', ''), []
+    rows = command('/usr/bin/journalctl', '-u', unit, '-n', '1200', '--no-pager', '--all',
                    '-o', 'json', '--output-fields=MESSAGE,_SYSTEMD_INVOCATION_ID,_SYSTEMD_UNIT')
     events = []
     for line in rows.splitlines():
@@ -62,7 +73,7 @@ def snapshot(unit):
         if row.get('_SYSTEMD_UNIT') != unit:
             continue
         msg = row.get('MESSAGE')
-        if not isinstance(msg, str) or len(msg) > 1024:
+        if not isinstance(msg, str) or len(msg) > (16384 if msg.startswith('MIRROR_GRID ') else 1024):
             continue
         parsed = parse(unit, msg)
         if parsed:
@@ -75,6 +86,17 @@ def parse(unit, msg):
     try:
         tag, _, body = msg.partition(' ')
         if unit in STATIONS:
+            if tag == 'MIRROR_GRID':
+                data = json.loads(body)
+                day = dt.date.fromisoformat(data['date']).isoformat()
+                rows = data['conflicts']
+                if day != data['date'] or not isinstance(rows, list) or len(rows) > MAX_CONFLICTS:
+                    raise ValueError()
+                for row in rows:
+                    if not (isinstance(row, list) and len(row) == 3 and all(type(i) is int for i in row)
+                            and 1 <= row[0] <= COURTS[unit] and 0 <= row[1] < row[2] <= 1440):
+                        raise ValueError()
+                return 'GRID', (day, rows)
             if tag == 'MIRROR_HELD':
                 count = json.loads(body)['count']
                 if type(count) is not int or not 0 <= count <= 999999:
@@ -207,7 +229,7 @@ def assess(now, previous, mirror, review, observed):
         heartbeat = 0
         read_incidents(events, invocation, now, last, active, recent, previous)
         for stamp, source, code, detail in events:
-            if stamp > now or code in ('WAIT_FEED', 'WAIT_DAY', 'WAIT_READ', 'READ_OK'):
+            if stamp > now or code in ('GRID', 'WAIT_FEED', 'WAIT_DAY', 'WAIT_READ', 'READ_OK'):
                 continue
             if code == 'CLEAR_HELD':
                 if running and source == invocation:
@@ -310,39 +332,30 @@ def line(k, detail):
     return f'{code}{extra} · {LABELS[code]}'
 
 
-def notification(now, state, active, recent, unit=MIRROR):
-    sent = state.get('sent', {})
-    prior = state.get('active', {})
-    due = {k: v for k, v in active.items() if k not in sent or now - sent[k] >= REMIND
-           or (k in ('READ', 'HELD') and prior.get(k) != v)}
-    closed = {k: v for k, v in state.get('active', {}).items() if k in sent and k not in active}
-    brief = {k: v for k, v in recent.items() if k not in active and k not in sent}
-    # A pending, more urgent read failure must survive a change of reason
-    # during Telegram backoff, even if another READ was already delivered.
-    pending = state.get('pending', {})
-    if 'READ' in pending and pending['READ'] not in (prior.get('READ'), active.get('READ')):
-        brief['READ'] = pending['READ']
-    if not (due or closed or brief):
-        return ''
-    recovered = closed and all(k.startswith('RESTART:') for k in brief)
-    title = '🔴 Требуется проверка' if active else (
-        '🟢 Сигнал снят' if recovered or not brief else '🟠 Сбой за период')
-    parts = [STATIONS[unit][0] + ' · Viva ↔ Лунда', title + ' · ' + dt.datetime.fromtimestamp(now, MSK).strftime('%d.%m %H:%M МСК')]
-    for group, prefix in [(active, ''), (brief, 'Зафиксировано · ')]:
-        for k, detail in sorted(group.items(), key=lambda p: p[0].split(':')[0] not in STOP):
-            parts.append(prefix + line(k, detail))
-    if closed:
-        parts.append('Больше не наблюдается · ' + ', '.join(sorted({k.split(':')[0] for k in closed})))
-    text = '\n'.join(parts)
-    if len(text) <= 1200:
-        return text
-    # Keep every affected station and error class in a combined Telegram message.
-    parts = parts[:2]
-    for title, group in [('Активны', active), ('За период', brief), ('Сняты', closed)]:
-        codes = sorted({k.split(':')[0] for k in group})
-        if codes:
-            parts.append(title + ' · ' + ', '.join(codes))
-    return '\n'.join(parts)
+def double_slot(key):
+    """The persisted identity contains only the date, court and intersection in Moscow minutes."""
+    day, court, start, end = key.removeprefix('DOUBLE:').split('/')
+    if dt.date.fromisoformat(day).isoformat() != day:
+        raise ValueError()
+    numbers = tuple(map(int, (court, start, end)))
+    if not (1 <= numbers[0] <= 10 and 0 <= numbers[1] < numbers[2] <= 1440 and
+            key == 'DOUBLE:' + day + '/%d/%d/%d' % numbers):
+        raise ValueError()
+    return day, *numbers
+
+
+def notification(unit, due):
+    # No status dump, recovery, periodic reminder or unrelated diagnostic.
+    lines = [STATIONS[unit][0] + ' · Viva ↔ Лунда']
+    if 'MIRROR_DOWN' in due:
+        lines.append('🔴 Синхронизация станции остановилась.')
+    slots = sorted(double_slot(k) for k in due if k.startswith('DOUBLE:'))
+    if slots:
+        lines.append('🔴 Двойная бронь в Viva и Лунде · МСК')
+        for day, court, start, end in slots:
+            lines.append('%s · корт №%d · %02d:%02d–%02d:%02d' % (
+                dt.date.fromisoformat(day).strftime('%d.%m.%Y'), court, *divmod(start, 60), *divmod(end, 60)))
+    return '\n'.join(lines) if len(lines) > 1 else ''
 
 
 def telegram(token, chat, text):
@@ -394,21 +407,37 @@ def load_state(path, now):
     def timestamp(t):
         return type(t) in (float, int) and math.isfinite(t) and 0 <= t <= now + 3600
     try:
-        if path.stat().st_size > 65536:
+        if path.stat().st_size > 2621440:
             raise ValueError()
         state = json.loads(path.read_bytes())
         if not isinstance(state, dict) or not set(state) <= {
-                'sent', 'active', 'unconfirmed', 'pending', 'checked', 'since', 'ids', 'retry', 'failures'}:
+                'sent', 'active', 'unconfirmed', 'pending', 'checked', 'since', 'ids', 'retry', 'failures', 'gridAt', 'receipts'}:
             raise ValueError()
-        for name in ('checked', 'retry'):
+        for name in ('checked', 'retry', 'gridAt'):
             if not timestamp(state.get(name, 0)):
                 raise ValueError()
+        receipts = state.get('receipts', {})
+        if not isinstance(receipts, dict):
+            raise ValueError()
+        for unit, batch in receipts.items():
+            if unit not in STATIONS or not isinstance(batch, dict) or len(batch) > 25:
+                raise ValueError()
+            for k, stamp in batch.items():
+                if not timestamp(stamp):
+                    raise ValueError()
+                if k != 'MIRROR_DOWN':
+                    double_slot(k)
         for name in ('since', 'sent', 'active', 'unconfirmed', 'pending', 'ids', 'failures'):
             group = state.get(name, {})
-            if not isinstance(group, dict) or len(group) > 160:
+            if not isinstance(group, dict) or len(group) > (14 * MAX_CONFLICTS + 1 if name in ('active', 'pending', 'sent') else 160):
                 raise ValueError()
             for k, v in group.items():
                 if name in ('sent', 'active', 'unconfirmed', 'pending'):
+                    if k.startswith('DOUBLE:'):
+                        double_slot(k)
+                        if not (v == '' if name == 'pending' else timestamp(v)):
+                            raise ValueError()
+                        continue
                     code, _, suffix = k.partition(':')
                     if code not in LABELS or k != (key(code, suffix) if code != 'RESTART'
                                                    else 'RESTART:' + suffix):
@@ -436,31 +465,81 @@ def load_state(path, now):
         return {'pending': {'CHECK': ''}}
 
 
-def prepare(path, now, samples, unit):
-    state = load_state(path, now)
-    # Delivery and observation have different cursors. A lost Telegram
-    # receipt must not turn a still-open incident into a one-off history item.
-    observed = state.get('unconfirmed', state.get('active', {}))
-    if samples:
-        active, recent, ids = assess(now, {**state, 'active': observed}, *samples)
-        state['ids'] = {r: ids[r] for r in ('MIRROR', 'REVIEW') if r in ids}
-        state['since'] = {r: ids[r + '_since'] for r in ('MIRROR', 'REVIEW') if r in ids}
-        state['checked'] = now
-    else:
-        active = dict(observed, CHECK='')
-        recent = {}
-    recent.update(state.get('pending', {}))
-    message = notification(now, state, active, recent, unit)
-    if message:
-        # Keep a sanitized event until accepted, even when it clears during backoff.
-        state['unconfirmed'] = active
-        state['pending'] = {**recent, **active}
-        if 'READ' in recent and active.get('READ') in ('LUNDA_READ', 'LUNDA_CHANGES'):
-            state['pending']['READ'] = recent['READ']
-    else:
-        state.pop('unconfirmed', None)
-        state['active'] = active
-    return state, active, message
+def prepare(path, now, samples, unit, receipt):
+    """Delivery policy is narrower than assess(), which remains available for local diagnostics."""
+    old = load_state(path, now)
+    if not samples:
+        # Loss of observability alone does not establish a stopped station.
+        return old, {}, ''
+    running, invocation, events = samples[0]
+    local = dt.datetime.fromtimestamp(now, MSK)
+    today = local.date()
+    minutes = local.hour * 60 + local.minute
+    days = {(today + dt.timedelta(days=i)).isoformat() for i in range(14)}
+    active = {}
+    sent = old.get('sent', {})
+    # The shared receipt covers precisely the saved pre-send generation.
+    # A failed per-station acknowledgement must not replay an accepted batch.
+    for k, stamp in receipt.items():
+        if old.get('checked') == stamp and k in old.get('pending', {}):
+            sent[k] = stamp
+
+    def live(day, end):
+        return day in days and (day > today.isoformat() or end > minutes)
+
+    same_run = running and invocation and invocation == old.get('ids', {}).get('MIRROR')
+    for k, detail in old.get('active', {}).items():
+        if k.startswith('DOUBLE:'):
+            day, court, _, end = double_slot(k)
+            if court <= COURTS[unit] and live(day, end):
+                active[k] = detail if same_run else 0
+
+    # A verified grid also demonstrates progress when the planner has a
+    # conflict. A single unavailable date or the review PID cannot stop a mirror.
+    # In #403 'since' meant process start, not last progress. Grant one
+    # startup window on upgrade, never renew it on every crash-loop restart.
+    progress = min(now, old.get('since', {}).get('MIRROR', now)) if 'gridAt' in old else now
+    checked = old.get('checked', 0)
+    # Poll completion is later than journalctl's snapshot. Advance only
+    # to an actual grid timestamp so events in that interval survive.
+    cursor = old.get('gridAt', 0) if same_run else 0
+    last_grid = cursor
+    for stamp, source, code, detail in events:
+        if not running or not invocation or source != invocation or stamp > now:
+            continue
+        if code in GOOD or code == 'GRID':
+            progress = max(progress, stamp)
+        if code != 'GRID' or stamp <= cursor or now - stamp > 600:
+            continue
+        last_grid = max(last_grid, stamp)
+        day, slots = detail
+        if day not in days:
+            continue
+        prefix = 'DOUBLE:' + day + '/'
+        current = {prefix + '%d/%d/%d' % (c, a, b) for c, a, b in slots if live(day, b)}
+        for k in list(active):
+            if k.startswith(prefix) and k not in current:
+                del active[k]
+                sent.pop(k, None)
+        active.update(dict.fromkeys(current, stamp))
+
+    prior_down = 'MIRROR_DOWN' in old.get('active', {})
+    stopped = not running or now - progress > STALL_SECONDS
+    if stopped or (prior_down and progress <= checked):
+        active['MIRROR_DOWN'] = ''
+    sent = {k: stamp for k, stamp in sent.items() if k in active}
+    # Re-evaluate the pending set on every sample. Superseded alerts from
+    # the previous policy, and incidents resolved during backoff, expire silently.
+    eligible = set(active) - sent.keys()
+    if not stopped:
+        eligible.discard('MIRROR_DOWN')
+    eligible = {k for k in eligible if k == 'MIRROR_DOWN' or
+                (active[k] and 0 <= now - active[k] <= 600)}
+    pending = dict.fromkeys(sorted(eligible, key=lambda k: () if k == 'MIRROR_DOWN' else double_slot(k)), '')
+    batch = dict(list(pending.items())[:24])
+    state = dict(active=active, sent=sent, pending=pending, checked=now, gridAt=last_grid,
+                 since={'MIRROR': progress}, ids={'MIRROR': invocation}, retry=old.get('retry', 0))
+    return state, batch, notification(unit, batch)
 
 
 def process(path, now, samples, send):
@@ -473,65 +552,60 @@ def fleet(directory, now, samples, send):
 
 
 def deliver(inputs, now, send, gate=None):
-    # A single recipient shares one rate limit. Keep the three cursors,
-    # deduplication keys and positive recovery evidence independent.
-    jobs, failed = [], []
-    retry = load_state(gate, now).get('retry', 0) if gate else 0
+    # Never acknowledge a different station or an incident outside this batch.
+    jobs = []
+    failed = False
+    shared = load_state(gate, now) if gate else {}
+    retry = shared.get('retry', 0)
+    receipts = shared.get('receipts', {})
     for unit, (path, samples) in inputs.items():
         try:
-            state, active, message = prepare(path, now, samples, unit)
+            state, batch, message = prepare(path, now, samples, unit, receipts.get(unit, {}))
             retry = max(retry, state.get('retry', 0))
             if message:
-                jobs.append((unit, path, state, active, message))
-            else:
+                jobs.append((unit, path, state, batch, message))
+            elif samples:
                 save(path, state)
+            else:
+                failed = True
         except OSError:
-            failed.append(unit)
+            failed = True
     ready = []
-    for unit, path, state, active, message in jobs:
-        state['retry'] = retry if now < retry else now + 900
+    for unit, path, state, batch, message in jobs:
+        if not gate:
+            state['retry'] = retry if now < retry else now + 900
         try:
             save(path, state)
-            ready.append((path, state, active, message))
+            ready.append((unit, path, state, batch, message))
         except OSError:
-            failed.append(unit)
-    if not ready and not failed:
-        return 'QUIET'
+            failed = True
+    if not ready:
+        return 'STATE_FAILURE' if failed else 'QUIET'
     if now < retry:
         return 'BACKOFF'
-    # A failed station state cannot safely acknowledge or replay events.
-    # Use the independent shared gate to rate-limit its diagnostic.
     if gate:
-        shared = load_state(gate, now)
-        seen = shared.get('failures', {})
-        report = [unit for unit in failed if now >= seen.get(unit, 0) + REMIND]
-        if not ready and not report:
-            return 'STATE_FAILURE'
-        shared['retry'] = now + 900
-        save(gate, shared)
-    elif failed:
-        return 'STATE_FAILURE'
-    else:
-        report = []
-    messages = [job[3] for job in ready]
-    messages.extend(STATIONS[unit][0] + ' · ' + LABELS['CHECK'] for unit in report)
-    delay, status = send('\n\n'.join(messages))
+        save(gate, {'retry': now + 900, 'receipts': receipts})
+    delay, status = send('\n\n'.join(job[4] for job in ready))
     if gate:
         if status == 'ACCEPTED':
-            seen = {unit: now if unit in report else seen[unit] for unit in failed}
-        save(gate, {'retry': now + delay, 'failures': seen})
-    save_failed = False
-    for path, state, active, _ in ready:
-        state['retry'] = now + delay
+            for unit, _, _, batch, _ in ready:
+                receipts[unit] = dict.fromkeys(batch, now)
+        try:
+            save(gate, {'retry': now + delay, 'receipts': receipts})
+        except OSError:
+            # The pre-send gate is still closed. Persist individual receipts too.
+            failed = True
+    for _, path, state, batch, _ in ready:
+        if not gate:
+            state['retry'] = now + delay
         if status == 'ACCEPTED':
-            state['sent'] = {k: now for k in active}
-            state['pending'] = {}
-            state.pop('unconfirmed', None)
-            state['active'] = active
+            state['sent'].update(dict.fromkeys(batch, now))
+            for k in batch:
+                del state['pending'][k]
         try:
             save(path, state)
         except OSError:
             if not gate:
                 raise
-            save_failed = True
-    return 'STATE_FAILURE' if save_failed else status
+            failed = True
+    return 'STATE_FAILURE' if failed else status

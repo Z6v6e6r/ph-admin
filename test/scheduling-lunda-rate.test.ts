@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import * as assert from 'node:assert/strict';
 import { MongoServerError } from 'mongodb';
 import { ServiceUnavailableException } from '@nestjs/common';
@@ -116,6 +117,46 @@ async function run() {
   extend=extension;
   await assert.rejects(one('Zavidovo'),(e:any)=>e.lundaPauseUntil===extension);
   assert.equal(granted.length,afterRecovery);
+  locks.clear();
+  // The three dedicated keys have distinct lanes. All three transports must
+  // be in flight before any of the simulated responses can complete.
+  const calls:string[]=[];
+  let resume!:()=>void;
+  const barrier=new Promise<void>(resolve=>{resume=resolve;});
+  const read=(name:string)=>async()=>{
+    calls.push(name);
+    if(calls.length===3) resume();
+    await barrier;
+    return new Response(null,{status:429,headers:{'retry-after':'90'}});
+  };
+  const ids=Array.from({length:10},(_,i)=>'id-'+i);
+  // Pin only synthetic catalogues in this test process.
+  const l=require('../src/scheduling/lyubertsy-catalog'),p=require('../src/scheduling/piter-catalog');
+  const priorL=l.lyubertsyCatalogDigest,priorP=p.piterCatalogDigest;
+  const digest=(n:number)=>createHash('sha256').update(JSON.stringify(ids.slice(0,n))).digest('hex');
+  l.lyubertsyCatalogDigest=digest(7);p.piterCatalogDigest=digest(10);
+  let expired=false;
+  const timeout=setTimeout(()=>{expired=true;resume();},2000);
+  try {
+    const clients=[
+      LundaClub.zavidovoMirror('fixture-z',ids.slice(0,6),one,read('Zavidovo')),
+      LundaClub.lyubertsyMirror('fixture-l',ids.slice(0,7),two,read('Lyubertsy')),
+      LundaClub.piterMirror('fixture-p',ids,one,read('Piter'))
+    ];
+    await Promise.all(clients.map(client=>assert.rejects(client.changes(),
+      e=>classifyLundaFeedError(e).reason==='HTTP_429')));
+    assert(!expired,'three independent in-flight requests');
+    assert.deepEqual(calls.sort(),['Lyubertsy','Piter','Zavidovo']);
+    assert.deepEqual([...locks.keys()].sort(),calls.map(name=>'lunda-rate/'+name));
+    for(const name of calls) assert(+locks.get('lunda-rate/'+name)!.expiresAt>Date.now()+80000);
+  } finally {
+    clearTimeout(timeout);
+    l.lyubertsyCatalogDigest=priorL;p.piterCatalogDigest=priorP;
+  }
+  locks.clear();
+  await one('Zavidovo',Date.now()+90000);
+  await Promise.all([one('Piter'),two('Lyubertsy')]);
+  assert(+locks.get(key)!.expiresAt>Date.now()+80000);
   locks.clear();
   const other=Date.now();
   await two('Lyubertsy');

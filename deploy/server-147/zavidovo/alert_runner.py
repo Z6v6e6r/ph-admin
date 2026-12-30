@@ -59,10 +59,10 @@ def read_bot():
     return value.decode('ascii')
 
 
-def collect(unit):
+def collect(unit, diagnostics=True):
     try:
         mirror = alerts.snapshot(unit)
-        if unit != alerts.MIRROR:
+        if unit != alerts.MIRROR or not diagnostics:
             return mirror, None, 0
         review = alerts.snapshot(alerts.REVIEW)
         db = Path('/run/phab-zavidovo-observed/zavidovo-observed.sqlite')
@@ -141,7 +141,7 @@ def main():
     first = True
     while True:
         started = time.monotonic()
-        samples = {unit: collect(unit) for unit in alerts.STATIONS}
+        samples = {unit: collect(unit, diagnostics=mode == '--check') for unit in alerts.STATIONS}
         child = os.fork()
         if child == 0:
             try:

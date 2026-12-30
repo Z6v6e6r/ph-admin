@@ -4,7 +4,7 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { VivaCircuitOpenError, VivaRequestGovernorService, VivaRequestTimeoutError } from '../integrations/viva/viva-request-governor.service';
-import { closureSlots, LyubertsySchedule, PiterSchedule, scheduleFailure, type ScheduleFailure, VivaClosureReadError, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
+import { closureSlots, LyubertsySchedule, PiterSchedule, scheduleFailure, type ScheduleFailure, type VivaSlot, VivaClosureReadError, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
 import { classifyLundaDayError, classifyLundaFeedError, LundaClub, type LundaDayTrace } from './lunda';
 import { type Coverage, Link, heldScope, settledPlace, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
 import { MongoSchedulingStore, type SchedulingStore } from './scheduling.store';
@@ -48,6 +48,39 @@ function reportSync(link:Link,started:number,sentAt:number,state:State) {
       ...(state==='SYNCED' && modified<=now ? {sourceAgeMs:now-modified} : {})
     }));
   } catch { /* Logging must not alter command or recovery state. */ }
+}
+
+// Only a complete, validated pair of grids can prove a double booking.
+// Report the intersection, never identities or the command planner's generic CONFLICT.
+function reportGrid(date:string, slots:readonly VivaSlot[], bookings:readonly ObservedBooking[], started:number) {
+  try {
+    fresh(started);
+    if(new Set(bookings.map(b=>b.key)).size!==bookings.length) return;
+    for(const b of bookings) {
+      if(!b.updatedAt || cursorValue(b.listedAt ?? b.updatedAt)<cursorValue(b.updatedAt)) return;
+    }
+    const midnight=Date.parse(date+'T00:00:00+03:00'), now=Date.now();
+    const found=new Map<string,number[]>();
+    // A multi-slot reservation can prove a clash even when it cannot be mirrored.
+    // Unknown Viva occupancy remains an obstacle, never proof of a customer booking.
+    const real=slots.filter(v=>v.kind!=='closure' && (v.kind!=='busy' || v.activity!==undefined));
+    const originals=bookings.filter(b=>!b.cancelled && !b.outsideCourt).flatMap(b=>b.slots);
+    for(const s of originals) {
+      if(s.date!==date || s.technical!==false) continue;
+      for(const v of real) {
+        if(!overlaps(v,s)) continue;
+        const end=Math.min(s.startMinute+s.durationMinutes,v.startMinute+v.durationMinutes);
+        if(midnight+end*60000<=now) continue;
+        const interval=[Number(s.courtId.slice(6)),Math.max(s.startMinute,v.startMinute),end];
+        found.set(interval.join('/'),interval);
+        // Never acknowledge a truncated grid. The bounded reader accepts
+        // at most 1,000 bookings. An anomalous overlap fan-out stays local.
+        if(found.size>1000) return warnRead('MIRROR_GRID_OVERFLOW',{date});
+      }
+    }
+    const conflicts=[...found.values()].sort((a,b)=>a[0]-b[0] || a[1]-b[1] || a[2]-b[2]);
+    console.info('MIRROR_GRID '+JSON.stringify({date,conflicts}));
+  } catch { /* Reporting cannot authorize, retry or interrupt a provider command. */ }
 }
 
 type ReadPhase='JOURNAL'|'VIVA_DAY'|'VIVA_BREAKS'|'VIVA_DISCOVERY'|'VIVA_SINGLE'|'VIVA_PANORAMIC'|
@@ -265,6 +298,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       else if (mapped(item.slot) && item.slot.kind!=='closure')
         inputs.push({source:'VIVA',key:item.key,slot:slot(item.slot,date)});
     }
+    if(isolate && initial) reportGrid(date,snapshot.slots,bookings,started);
     for (const b of bookings) {
       const version=b.updatedAt,listed=b.listedAt ?? version;
       check(version && listed && cursorValue(listed)>=cursorValue(version));
