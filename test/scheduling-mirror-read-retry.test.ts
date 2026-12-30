@@ -166,7 +166,7 @@ const socket=Object.assign(new TypeError('private-network'),{cause:{code:'UND_ER
       async changes(){return {next:cursor,more:false,bookings:[]};},
       changeDates(){return pending?[date]:[];},
       async syncNext(){return 'ACTIVE_GAP';},
-      inbox:{restore:()=>[],accept:()=>{},finish:()=>events.push('advanced')}
+      inbox:{restore:()=>[],accept:()=>{},takeProbe:()=>false,finish:()=>events.push('advanced')}
     };
     const stop=runZavidovoMirrorFeed(gap as never,[date],(_,state)=>events.push(state),{
       stopOnActiveGap:true,onHalt:()=>events.push('halt')
@@ -174,6 +174,17 @@ const socket=Object.assign(new TypeError('private-network'),{cause:{code:'UND_ER
     await new Promise<void>(resolve=>setImmediate(resolve));
     await stop();
     assert.deepEqual(events,['ACTIVE_GAP','halt']);
+    events.length=0;
+    const skip=runZavidovoMirrorFeed({...gap,async syncNext(){
+      assert(events.length<4);
+      return 'STARTED_UNLINKED';
+    }} as never,[date],(_,state)=>events.push(state),{
+      stopOnActiveGap:true,onHalt:()=>events.push('halt')
+    });
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    await skip();
+    const advanced=['STARTED_UNLINKED','advanced'];
+    assert.deepEqual(events,pending?[...advanced,...advanced]:advanced);
   }
   await run({at:'viva',error:new VivaRequestTimeoutError(8500)},1000,'VIVA_DAY','TIMEOUT');
   await run({at:'viva',error:server(503),repeat:true},1000,'VIVA_DAY','SERVER');

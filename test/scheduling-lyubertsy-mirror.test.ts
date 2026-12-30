@@ -39,6 +39,7 @@ const proofName='SCHEDULING_LUNDA_'+station.toUpperCase()+'_CONTACT_PROOF';
 let clock=Date.parse('2030-12-29T04:00:00Z');
 const stamp=()=>new Date(clock).toISOString();
 let locked=false, competing=false, authorized=true, exercise=false, cancelled=false, wrong=false;
+let secondExercise=false, lateLock=false;
 let assigned=false,skew=0,otherExternal=false;
 let listOverride:Record<string,unknown>={};
 const contact={name:'private-service',phone:'private-contact'};
@@ -53,6 +54,7 @@ const writes:string[]=[], logs:string[]=[];
 const store=Object.assign(new MongoSchedulingStore(),{
   async withDayLocks<T>(keys:string[],fn:()=>Promise<T>){
     assert.deepEqual(keys,exerciseDate===date ? [keyFor(date)] : [keyFor(date),keyFor(next)]);
+    if (lateLock) clock=Date.parse(date+'T07:00:00+03:00');
     locked=true;try{return await fn();}finally{locked=false;}
   },
   async governLunda(id:string){assert.equal(id,station);clock+=250;},
@@ -92,7 +94,9 @@ const http:typeof fetch=async (target,init)=>{
     const copy=duplicate && day===next;
     const current=exercise && (copy || (day===exerciseDate && (!cancelled || !publicRead)));
     const off=cancelled && !copy;
-    return Response.json(current?[{id:'my-exercise',studioId:profile.studio,roomId:profile.rooms[exerciseCourt],
+    const extra=secondExercise && day===date ? [{id:'already-started',studioId:profile.studio,
+      roomId:profile.rooms[0],date:day,timeFrom:'07:00',timeTo:'08:00',canceled:false,status:'ACTIVE'}] : [];
+    return Response.json(current?[...extra,{id:'my-exercise',studioId:profile.studio,roomId:profile.rooms[exerciseCourt],
       date:day,timeFrom:moved?'09:00':'07:00',timeTo:moved?'10:00':'08:00',canceled:off,status:off?'CANCELED':'ACTIVE'}]:[]);
   }
   assert(locked && headers.get('idempotency-key')===headers.get('x-correlation-id'));
@@ -155,11 +159,12 @@ const transport:typeof fetch=async(target,init)=>{
   }
   assert(!record);
   assert.equal(url.pathname,'/v1/bookings/create');
-  assert.deepEqual(parameters.slots,[{courtUid:courts[courtIndex],begin:date+'T07:00:00',duration:60}]);
+  const begin=date+(secondExercise?'T09:00:00':'T07:00:00');
+  assert.deepEqual(parameters.slots,[{courtUid:courts[courtIndex],begin,duration:60}]);
   assert(parameters.placeholder && !parameters.payments.length && !parameters.extraServices.length);
   record={...parameters,uid:'owned-block',customer:customer?{name:'private-name',phone:'private-phone'}:null,
     status:'NOT_PAID',totalPrice:0,payedSum:0,forSplitGame:false,cancellation:null,updatedAt:stamp(),
-    begin:date+'T07:00:00',end:date+'T08:00:00'};
+    begin,end:date+(secondExercise?'T10:00:00':'T08:00:00')};
   if (assigned) {record.customer={...contact};delete record.cancellation;}
   if (lost) throw Error('private-error');
   return provider(record);
@@ -426,6 +431,35 @@ async function run(){
     }
     worker.close();
     assert(!readFileSync(settings(name).file).includes('private-'));
+  }
+  if (piter) {
+    const count=writes.length;
+    record=undefined;lost=false;skew=0;
+    clock=Date.parse(date+'T06:59:54+03:00');
+    lateLock=true;
+    worker=create('started-during-lock');
+    assert.equal(await worker.syncNext(date),'STARTED_UNLINKED');
+    assert(!worker.pendingDate() && !record);
+    worker.close();
+    lateLock=false;
+    clock=Date.parse(date+'T07:15:00+03:00');
+    worker=create('already-started');
+    assert.equal(await worker.syncNext(date),'STARTED_UNLINKED');
+    assert(!worker.pendingDate() && !record);
+    secondExercise=moved=true;
+    record={uid:'foreign-hold',externalId:'another-source',placeholder:true,customer:null,forSplitGame:false,
+      status:'NOT_PAID',totalPrice:0,payedSum:0,payments:[],extraServices:[],updatedAt:stamp(),
+      slots:[{courtUid:courts[0],begin:date+'T07:00:00',duration:60}],begin:date+'T07:00:00',end:date+'T08:00:00'};
+    assert.equal(await worker.syncNext(date),'ACTIVE_GAP');
+    assert(!worker.pendingDate());
+    assert.equal(writes.length,count);
+    record=undefined;
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    assert.equal(await worker.syncNext(date),'STARTED_UNLINKED');
+    clock=Date.parse(date+'T09:15:00+03:00');
+    assert.equal(await worker.syncNext(date),'CURRENT');
+    assert.deepEqual(writes.slice(count),[createPath]);
+    worker.close();
   }
   delete process.env[proofName];
   assert(!logs.join('').includes(contactPin));
