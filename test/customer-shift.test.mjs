@@ -13,6 +13,7 @@ test('shift preparation rejects unsafe rosters, preserves existing output and wr
   t.after(() => rmSync(dir, { recursive:true, force:true }));
   const input = join(dir, 'roster.json'), output = join(dir, 'stop.json');
   const cli = fileURLToPath(new URL('../scripts/prepare-customer-shift.mjs', import.meta.url));
+  const standingCli = fileURLToPath(new URL('../scripts/prepare-customer-standing.mjs', import.meta.url));
   const roster = { run:randomUUID(), tenant:randomUUID(), station:randomUUID(),
     from:Date.now(), until:Date.now()+3600000, manager:'test-manager', administrators:['test-admin'] };
   const prepare = (ok = false, source = input) => {
@@ -60,6 +61,22 @@ test('shift preparation rejects unsafe rosters, preserves existing output and wr
   assert.deepEqual(superFragment.pilot.staff, administrators);
   assert.equal(superFragment.grants, undefined);
   assert.equal(statSync(superOutput).mode & 0o777, 0o600);
+  const standingOutput = join(dir, 'standing.json');
+  writeFileSync(input, JSON.stringify({ run:roster.run, tenant:roster.tenant, station:roster.station,
+    cupStation:'Lyubertsy', origin:'https://padlhub.su', superAdmins:administrators }));
+  const standing = spawnSync(process.execPath, [standingCli, input, standingOutput], { encoding:'utf8' });
+  assert.equal(standing.status, 0);
+  assert.match(JSON.parse(standing.stdout).pin, /^super-admin-read-standing-v1:[0-9a-f]{64}$/);
+  const standingFragment = JSON.parse(readFileSync(standingOutput));
+  assert.equal(standingFragment.pilot.standing, true);
+  assert.equal(standingFragment.pilot.requiredRole, 'SUPER_ADMIN');
+  assert.equal(standingFragment.pilot.mode, 'STOP');
+  assert.equal(standingFragment.pilot.until, undefined);
+  assert.equal(standingFragment.pilot.from, undefined);
+  assert.deepEqual(standingFragment.pilot.staff, administrators);
+  assert.equal(standingFragment.grants, undefined);
+  assert.equal(statSync(standingOutput).mode & 0o777, 0o600);
+  assert.equal(spawnSync(process.execPath, [standingCli, input, standingOutput]).status, 2);
   writeFileSync(input, JSON.stringify(roster));
   writeFileSync(output, 'preserved');
   prepare();

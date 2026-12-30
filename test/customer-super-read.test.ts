@@ -55,7 +55,7 @@ async function main() {
     };
     const events: string[] = [];
     let demoteOnIssue = false;
-    const demote = () => { user.roleIds = [Role.MANAGER]; };
+    const demote = () => { user.roleIds = [Role.MANAGER]; user.roles = [Role.MANAGER]; };
     const binding = bindCustomerBridge((await customerBridge())!, async e => {
       events.push(e.result);
       if (e.result === 'issued' && demoteOnIssue) demote();
@@ -73,6 +73,7 @@ async function main() {
     await denied();
     await panel(false);
     user.roleIds = [Role.SUPER_ADMIN, Role.MANAGER];
+    user.roles = [Role.SUPER_ADMIN, Role.MANAGER];
     admin.stationIds = ['Other'];
     await denied(); // Manager has the correct station but is not the authorizing role.
     admin.stationIds = [];
@@ -80,7 +81,12 @@ async function main() {
     await denied(); // The original intersection is empty.
     manager.stationIds = [site];
     user.stationIds = [];
-    await denied(); // No explicit station on either the account or SUPER_ADMIN.
+    // A globally scoped current SUPER_ADMIN keeps the CUP meaning of an empty station scope.
+    await panel(true);
+    await runCustomerOperation(auth,request,binding,card, async (signed, check) => {
+      assert.ok(await check(signed));
+    });
+    assert.equal(events.at(-1), 'issued');
     user.stationIds = [site];
     admin.permissions = [];
     await denied();

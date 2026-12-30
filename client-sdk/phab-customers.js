@@ -20,6 +20,9 @@
     /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value) ? value : null;
   const validStation = station => typeof station === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(station);
   const enabled = (station, actions) => validStation(station) && Array.isArray(actions) && actions.includes('search');
+  const pilotExpired = pilot => pilot?.standing === true
+    ? pilot.mode !== 'READ'
+    : !['READ', 'SUPPORT'].includes(pilot?.mode) || !Number.isSafeInteger(pilot?.until) || Date.now() >= pilot.until;
   const known = (labels, key) => typeof key === 'string' && Object.hasOwn(labels, key);
   const version = value => Number.isSafeInteger(value) && value > 0;
   const denied = Symbol('denied');
@@ -458,8 +461,7 @@
     const actions = new Set(options.actions);
     const restricted = actions.has('directoryOnly');
     const pilot = options.pilot;
-    const expired = () => restricted && (!['READ', 'SUPPORT'].includes(pilot?.mode) ||
-      !Number.isSafeInteger(pilot.until) || Date.now() >= pilot.until);
+    const expired = () => restricted && pilotExpired(pilot);
     if (initialId != null && (!sourceId(initialId) || !actions.has('card'))) return null;
     const fetcher = options.fetch || window.fetch.bind(window);
     const container = node('div');
@@ -555,6 +557,7 @@
       if (!restricted || destroyed || blocked) return;
       clearTimeout(expiryTimer);
       if (expired()) return lock();
+      if (pilot?.standing === true) return;
       expiryTimer = setTimeout(checkExpiry, Math.min(2147483647, pilot.until - Date.now()));
     }
 
@@ -819,8 +822,10 @@
       identity.append(detail('ID клиента', c.userId || 'Связь не подтверждена'), detail('ID источника', c.id),
         detail('Изменение связи', time(c.updatedAt)), detail('Карточка получена', receivedAt));
       if (restricted && pilot?.mode === 'READ') {
-        section.replaceChildren(notice('Только чтение до ' + time(new Date(pilot.until).toISOString()) +
-          '. Доступны поиск и карточка. Записи, платежи и обращения в этом режиме не показаны.'), identity);
+        const access = pilot.standing === true ? 'Только чтение. Срок доступа не ограничен. '
+          : 'Только чтение до ' + time(new Date(pilot.until).toISOString()) + '. ';
+        section.replaceChildren(notice(access +
+          'Доступны поиск и карточка. Записи, платежи и обращения в этом режиме не показаны.'), identity);
         return;
       }
       section.replaceChildren(identity);

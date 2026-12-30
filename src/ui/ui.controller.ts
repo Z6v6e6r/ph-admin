@@ -436,7 +436,8 @@ export class UiController {
       permissionStationScopes: authContext.user?.permissionStationScopes,
       customerStation,
       customerPilot: customerStation && customerConfig?.pilot
-        ? { mode: customerConfig.pilot.mode, until: customerConfig.pilot.until } : undefined,
+        ? { mode: customerConfig.pilot.mode, until: customerConfig.pilot.until,
+            ...(customerConfig.pilot.standing === true ? { standing: true } : {}) } : undefined,
       customerActions: customerConfig && customerStation && customerStaff
         ? customerConfig.grants.filter(g => g.userId === customerStaff.id).flatMap(g => g.actions)
           .filter(action => canRun(customerConfig, customerStaff.id, action))
