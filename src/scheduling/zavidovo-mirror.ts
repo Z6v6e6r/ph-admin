@@ -4,7 +4,7 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { VivaCircuitOpenError, VivaRequestGovernorService, VivaRequestTimeoutError } from '../integrations/viva/viva-request-governor.service';
-import { closureSlots, LyubertsySchedule, scheduleFailure, type ScheduleFailure, VivaClosureReadError, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
+import { closureSlots, LyubertsySchedule, PiterSchedule, scheduleFailure, type ScheduleFailure, VivaClosureReadError, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
 import { classifyLundaDayError, classifyLundaFeedError, LundaClub, type LundaDayTrace } from './lunda';
 import { type Coverage, Link, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
 import { MongoSchedulingStore, type SchedulingStore } from './scheduling.store';
@@ -120,14 +120,33 @@ export function openLyubertsyMirror(settings:LyubertsySettings,
     {...deps,rollingDateMoves:true,viva});
 }
 
+type PiterSettings=Omit<Settings,'mode'|'deltaFile'> & {mode:'PITER_MIRROR'};
+type PiterAdmin=ReturnType<typeof VivaAdminService.piterBreakWorker>;
+
+export function preparePiterMirror(settings:PiterSettings) {
+  check(settings.mode==='PITER_MIRROR');
+  const offline=async():Promise<never>=>{throw Error('OFFLINE');};
+  const club=LundaClub.piterMirror(settings.apiKey,settings.courts,offline,offline);
+  prepareMirrorJournal(settings.file,club.binding);
+}
+
+export function openPiterMirror(settings:PiterSettings,
+  deps:Omit<Dependencies,'admin'|'viva'|'rollingDateMoves'> & {admin:PiterAdmin}) {
+  check(settings.mode==='PITER_MIRROR' && deps.admin.station==='Piter');
+  const viva=new PiterSchedule(deps.admin,new VivaRequestGovernorService());
+  return openMirror('Piter',{...settings,deltaFile:settings.file+'.inbox'},
+    {...deps,rollingDateMoves:true,viva});
+}
+
 function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
-  deps:Omit<Dependencies,'admin'> & {admin:Dependencies['admin']|LyubertsyAdmin}) {
+  deps:Omit<Dependencies,'admin'> & {admin:Dependencies['admin']|LyubertsyAdmin|PiterAdmin}) {
   check(typeof deps.authorize==='function' && deps.store instanceof MongoSchedulingStore);
   const {admin,store,viva}=deps;
   const mapped=(s:Interval)=>isMirrorCourt(s.courtId,station);
   const eligible=(s:MirrorSlot,now:number)=>stationEligible(s,now,station);
   const bucket='viva:'+station.toLowerCase()+':';
-  const createClub=station==='Lyubertsy' ? LundaClub.lyubertsyMirror : LundaClub.zavidovoMirror;
+  const strict=station==='Lyubertsy' || station==='Piter';
+  const createClub={Zavidovo:LundaClub.zavidovoMirror,Lyubertsy:LundaClub.lyubertsyMirror,Piter:LundaClub.piterMirror}[station];
   const club=createClub(settings.apiKey,settings.courts,store.governLunda.bind(store),deps.transport,settings.deltaFile);
   // The exception belongs only to Lunda placeholders. Viva break commands
   // retain their future-only eligibility check.
@@ -392,8 +411,8 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
           frame.bookings.some(b=>b.key===key)) return 'REVIEW';
     }
     const held=after?link:{...link,slot:previous};
-    const observedVersion=station==='Lyubertsy' ? (after?to:from).holdVersion(held) : undefined;
-    if ((station==='Lyubertsy' && !observedVersion) || !await verify(held,false)) return 'REVIEW';
+    const observedVersion=strict ? (after?to:from).holdVersion(held) : undefined;
+    if ((strict && !observedVersion) || !await verify(held,false)) return 'REVIEW';
     const current=()=>{
       fresh(from.started);fresh(to.started);
       fresh(Date.parse(from.snapshot.checkedAt));fresh(Date.parse(to.snapshot.checkedAt));
@@ -529,7 +548,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         continue;
       }
       const conflicts=(s:Interval)=>occupied.some(o=>overlaps(o,s));
-      const checkDayHold=station==='Lyubertsy' && source==='VIVA' && old && previous && !unchanged;
+      const checkDayHold=strict && source==='VIVA' && old && previous && !unchanged;
       const observedVersion=checkDayHold ? frame.holdVersion(old) : undefined;
       if (checkDayHold && !observedVersion) return 'REVIEW';
       // Inspect the union, even for disjoint times or a change of court.
@@ -679,7 +698,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
           if (expiredBeforeSend && position===seq) return;
           // A validated creation receipt survives a temporarily unavailable
           // readback. Recovery may only verify both identifiers, never resend.
-          if (station==='Lyubertsy' && position===seq+1 && !old && result.state==='PENDING' &&
+          if (strict && position===seq+1 && !old && result.state==='PENDING' &&
               result.uid && result.placeholderProof) {
             journal.append(position,'ACK',{...link,remote:result.uid,proof:result.placeholderProof});
             return 'UNKNOWN';
@@ -929,6 +948,8 @@ export type MirrorFeedOptions = {
   cursor?:string;
   onCursor?:(cursor:string)=>void;
   onFeedError?:(error:unknown,willStop:boolean,transient?:boolean)=>void;
+  onHalt?:()=>void;
+  stopOnActiveGap?:boolean;
 };
 
 // Event-driven companion for the same worker. /bookings/changes names the changed
@@ -956,7 +977,14 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   let feedFailures=0,transientOnly=true,quotaOnly=true;
   let timer:ReturnType<typeof setTimeout>|undefined;
   let running:Promise<void>|undefined;
-  const stop=()=>{if(stopped)return;stopped=true;if(timer)clearTimeout(timer);};
+  const stop=(requested=false)=>{
+    if (stopped) return;
+    stopped=true;
+    if (timer) clearTimeout(timer);
+    if (!requested) options.onHalt?.();
+  };
+  const terminal=(state:State)=>['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state) ||
+    (state==='ACTIVE_GAP' && options.stopOnActiveGap===true);
   const add=(dates:readonly string[])=>{for(const date of dates) if(allowed.has(date)&&
     date>=operationalDay(Date.now())&&!pending.includes(date)) pending.push(date);};
   if (worker.inbox) add(worker.inbox.restore());
@@ -1072,7 +1100,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         lastPage=undefined;
         report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
-        if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}
+        if(terminal(state)){stop();return;}
         if(state==='UNAVAILABLE') return retryDay(date);
         expedited.delete(date);
         failures=0;
@@ -1096,7 +1124,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         reserved=state==='SYNCED' || state==='UNAVAILABLE';
         report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
         if(stopped)return;
-        if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)){stop();return;}
+        if(terminal(state)){stop();return;}
         if(state==='UNAVAILABLE') return retryDay(date);
         expedited.delete(date);
         failures=0;
@@ -1119,7 +1147,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   function run(){if(stopped||running)return;running=tick().catch(()=>{stop();}).finally(()=>{running=undefined;});}
   run();
   return async()=>{
-    stop();
+    stop(true);
     await running;
   };
 }

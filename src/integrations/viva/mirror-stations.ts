@@ -1,5 +1,5 @@
 // Fixed server-side catalogue. Index = physical court number minus one, never
-// the order of the directory response. The final room in each club is single.
+// the order of the directory response. Only clubs with a single rental reserve the last room for it.
 export const mirrorStations = Object.freeze({
   Zavidovo: Object.freeze({
     studio: '35a83a42-cf68-4c1c-ba1a-7fb5f1c744e9',
@@ -35,9 +35,30 @@ export const mirrorStations = Object.freeze({
       single: 'a9407bf2-1494-447a-afd0-707203f42ca3'
     }),
     open: 420, close: 1440
+  }),
+  Piter: Object.freeze({
+    studio: '1ea77cbf-bc36-49a1-96d6-f35c216a409b',
+    rooms: Object.freeze([
+      '5851f5f6-5c18-4f61-85e1-55774cc8bf72',
+      '55f8dec8-30dd-41d3-b932-5bc4574d0fd7',
+      '1e43b2ad-853f-4029-9748-65c3b197fc2d',
+      '9a5307fd-6931-44e3-a0ae-b319d073435b',
+      'd7d3f448-9b97-492f-96a8-077dbfd31972',
+      '6a5202c9-23f8-4d1b-9cc5-045d9d21c4f1',
+      '343ca1a7-9693-4217-9a5a-e35c015e687d',
+      '568e9543-1098-463a-9d9a-4f8e9a34b210',
+      'a527b0e9-5b3a-459c-8681-3ca30b6ceabc',
+      '414c676f-e86a-436b-9437-b02b79e519fe'
+    ]),
+    master: '899db365-5286-43f6-a3a4-efcf406a28eb',
+    rentals: Object.freeze({
+      panoramic: '6a16a7a8-db84-422d-b5f8-5fd00fe0d54c',
+      single: null
+    }),
+    open: 420, close: 1440
   })
 });
 export type MirrorStation = keyof typeof mirrorStations;
 export function isMirrorCourt(id:string, station:MirrorStation) {
-  return /^court-[1-7]$/.test(id) && Number(id.slice(-1)) <= mirrorStations[station].rooms.length;
+  return /^court-[1-9][0-9]*$/.test(id) && Number(id.slice('court-'.length)) <= mirrorStations[station].rooms.length;
 }

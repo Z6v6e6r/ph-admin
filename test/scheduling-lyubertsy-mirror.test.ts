@@ -7,30 +7,42 @@ import { Logger } from '@nestjs/common';
 import { mirrorStations } from '../src/integrations/viva/mirror-stations';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 import { VivaRequestGovernorService } from '../src/integrations/viva/viva-request-governor.service';
-import { closureSlots, LyubertsySchedule, mirrorRoom, rentalStarts } from '../src/integrations/viva/zavidovo-schedule';
-import { LundaClub } from '../src/scheduling/lunda';
+import { closureSlots, LyubertsySchedule, PiterSchedule, mirrorRoom, rentalStarts } from '../src/integrations/viva/zavidovo-schedule';
+import { LundaClub, configuredClubs } from '../src/scheduling/lunda';
 import { provisionLyubertsyMirror, startLyubertsyMirror } from '../src/scheduling/lyubertsy-mirror';
+import { provisionPiterMirror, startPiterMirror } from '../src/scheduling/piter-mirror';
 import { MongoSchedulingStore } from '../src/scheduling/scheduling.store';
 import { breakMarker, eligible } from '../src/scheduling/viva-break-command';
-import { openLyubertsyMirror, openZavidovoMirror, prepareLyubertsyMirror, prepareZavidovoMirror } from '../src/scheduling/zavidovo-mirror';
+import { openPiterMirror, preparePiterMirror, openLyubertsyMirror, openZavidovoMirror, prepareLyubertsyMirror, prepareZavidovoMirror } from '../src/scheduling/zavidovo-mirror';
 
 const original=global.fetch, now=Date.now, info=console.info, warn=console.warn;
-const dir=mkdtempSync(join(realpathSync(tmpdir()),'lyubertsy-mirror-'));
-const profile=mirrorStations.Lyubertsy, date='2030-12-30', next='2030-12-31', station='Lyubertsy';
-const mode='LYUBERTSY_MIRROR', apiKey='fixture-only-lyubertsy';
-const courts=Array.from({length:7},(_,i)=>'test-room-'+(i+1));
-const catalogue=courts.map((uid,i)=>({uid,active:true,number:i+1,name:i===6?'Корт №7 сингл':'Корт №'+(i+1)})).reverse();
+async function suite(station:'Lyubertsy'|'Piter'){
+const piter=station==='Piter';
+const dir=mkdtempSync(join(realpathSync(tmpdir()),station+'-mirror-'));
+const profile=mirrorStations[station], date='2030-12-30', next='2030-12-31';
+const apiKey='fixture-only-'+station;
+const courts=Array.from({length:piter?10:7},(_,i)=>'test-room-'+(i+1));
+const last=courts.length-1, format=piter?'panoramic':'single';
+const catalogue=courts.map((uid,i)=>({uid,active:true,number:i+1,name:!piter&&i===6?'Корт №7 сингл':'Корт №'+(i+1)})).reverse();
 // Replace only the partner directory fingerprint inside this isolated test process.
-const pin=require('../src/scheduling/lyubertsy-catalog');
-const originalPin=pin.lyubertsyCatalogDigest;
-const settings=(name:string)=>({mode,file:join(dir,name),apiKey,courts} as const);
+const pin=piter?require('../src/scheduling/piter-catalog'):require('../src/scheduling/lyubertsy-catalog');
+const digest=piter?'piterCatalogDigest':'lyubertsyCatalogDigest';
+const originalPin=pin[digest];
+const settings=(name:string)=>({file:join(dir,name),apiKey,courts});
+const prepare=(config:ReturnType<typeof settings>)=>piter ? preparePiterMirror({...config,mode:'PITER_MIRROR'}) :
+  prepareLyubertsyMirror({...config,mode:'LYUBERTSY_MIRROR'});
+const provision=piter?provisionPiterMirror:provisionLyubertsyMirror;
+const start=piter?startPiterMirror:startLyubertsyMirror;
+const makeAdmin=()=>piter?VivaAdminService.piterBreakWorker('PITER_MIRROR'):VivaAdminService.lyubertsyBreakWorker('LYUBERTSY_MIRROR');
+const keyName='SCHEDULING_LUNDA_KEY_'+station.toUpperCase();
+const proofName='SCHEDULING_LUNDA_'+station.toUpperCase()+'_CONTACT_PROOF';
 let clock=Date.parse('2030-12-29T04:00:00Z');
 const stamp=()=>new Date(clock).toISOString();
 let locked=false, competing=false, authorized=true, exercise=false, cancelled=false, wrong=false;
 let assigned=false,skew=0,otherExternal=false;
 let listOverride:Record<string,unknown>={};
 const contact={name:'private-service',phone:'private-contact'};
-const contactPin=createHmac('sha256',apiKey).update(JSON.stringify(['Lyubertsy/mirror/contact/v1',contact.name,contact.phone])).digest('hex');
+const contactPin=createHmac('sha256',apiKey).update(JSON.stringify([station+'/mirror/contact/v1',contact.name,contact.phone])).digest('hex');
 let customer=false, lost=false, delayed=false, stale=false, moved=false, details=0;
 let record:any, older:any, dailyLookup=false, breaks:any[]=[];
 let exerciseDate=date, courtIndex=5, exerciseCourt=5, duplicate=false, denyRemove=false, loseUpdate=false;
@@ -46,12 +58,12 @@ const store=Object.assign(new MongoSchedulingStore(),{
   async governLunda(id:string){assert.equal(id,station);clock+=250;},
   async listByDay(id:string,d:string){
     assert.equal(id,station);assert([date,next].includes(d));
-    return competing && locked ? [{stationId:station,date,status:'CONFIRMED',courtId:'court-7',
+    return competing && locked ? [{stationId:station,date,status:'CONFIRMED',courtId:'court-'+courts.length,
       startMinute:1380,durationMinutes:60} as import('../src/scheduling/scheduling.types').ScheduleOccurrence] : [];
   }
 });
 function halfHour(start:string,end:string,minutes:string) {
-  return {studioId:profile.studio,roomId:profile.rooms[6],subServiceId:profile.rentals.single,
+  return {studioId:profile.studio,roomId:profile.rooms[last],subServiceId:profile.rentals[format],
     timeFrom:date+'T'+start+':00+03:00',timeTo:(end==='00:00'?next:date)+'T'+end+':00+03:00',availableDuration:minutes};
 }
 const slots=[[halfHour('23:00','23:30','PT1H')],[halfHour('23:30','00:00','PT30M')]];
@@ -68,8 +80,8 @@ const http:typeof fetch=async (target,init)=>{
     assert.equal(url.pathname,'/end-user/api/v1/iSkq6G/products/master-services/'+profile.master+'/timeslots');
     const {subServiceIds,date:searched}=JSON.parse(String(init.body));
     assert.deepEqual(subServiceIds.length,1);
-    assert([profile.rentals.panoramic,profile.rentals.single].includes(subServiceIds[0]));
-    return Response.json(offer(searched===date && subServiceIds[0]===profile.rentals.single ? slots : []));
+    assert(subServiceIds[0] && [profile.rentals.panoramic,profile.rentals.single].includes(subServiceIds[0]));
+    return Response.json(offer(searched===date && subServiceIds[0]===profile.rentals[format] ? slots : []));
   }
   if (init.method==='GET') {
     assert.equal(url.searchParams.get('studioId'),profile.studio);
@@ -91,7 +103,7 @@ const http:typeof fetch=async (target,init)=>{
   }
   assert.equal(url.pathname,'/api/v1/breaks/batch');
   const [item]=JSON.parse(String(init.body));
-  assert.equal(item.roomId,profile.rooms[6]);
+  assert.equal(item.roomId,profile.rooms[last]);
   assert.equal(item.timeTo,next+'T00:00+03:00');
   breaks=[{...item,id:randomUUID(),studioId:profile.studio,canceled:false}];
   return Response.json(breaks);
@@ -155,14 +167,18 @@ const transport:typeof fetch=async(target,init)=>{
 async function run(){
   Date.now=()=>clock;global.fetch=http;Logger.overrideLogger(false);
   console.info=console.warn=(line:string)=>logs.push(line);
-  delete process.env.SCHEDULING_LUNDA_LYUBERTSY_CONTACT_PROOF;
-  delete process.env.SCHEDULING_LUNDA_KEY_LYUBERTSY;
-  await assert.rejects(provisionLyubertsyMirror(),/LYUBERTSY_MIRROR_CONFIG/);
-  await assert.rejects(startLyubertsyMirror(undefined as never),/DISABLED/);
-  process.env.SCHEDULING_LUNDA_KEY_LYUBERTSY=apiKey;
+  delete process.env[proofName];
+  delete process.env[keyName];
+  await assert.rejects(provision(),/MIRROR_CONFIG/);
+  await assert.rejects(start(undefined as never),/DISABLED/);
+  process.env[keyName]=apiKey;
   process.env.SCHEDULING_LUNDA_KEY_ZAVIDOVO='other-fixture';
-  await assert.rejects(provisionLyubertsyMirror(),/CONFIG/);
+  await assert.rejects(provision(),/CONFIG/);
   delete process.env.SCHEDULING_LUNDA_KEY_ZAVIDOVO;
+  const otherKey=piter?'SCHEDULING_LUNDA_KEY_LYUBERTSY':'SCHEDULING_LUNDA_KEY_PITER';
+  process.env[otherKey]='other-fixture';
+  await assert.rejects(provision(),/CONFIG/);
+  delete process.env[otherKey];
   delete process.env.VIVA_ADMIN_API_TOKEN;
   process.env.VIVA_ADMIN_USERNAME='fixture-user';
   process.env.VIVA_ADMIN_PASSWORD='fixture-password';
@@ -174,7 +190,7 @@ async function run(){
     assert.equal(init?.redirect,'error');
     return Response.json({access_token:'fixture-access',expires_in:3600});
   };
-  const getReader=()=>VivaAdminService.lyubertsyBreakWorker(mode).scheduleExercisesReader(AbortSignal.timeout(1000));
+  const getReader=()=>makeAdmin().scheduleExercisesReader(AbortSignal.timeout(1000));
   await assert.rejects(getReader());
   assert.equal(grants,0);
   delete process.env.VIVA_ADMIN_TOKEN_URL;
@@ -184,35 +200,58 @@ async function run(){
   process.env.VIVA_ADMIN_API_TOKEN='synthetic';
   process.env.VIVA_ADMIN_API_BASE_URL='https://api.vivacrm.ru';
   assert.throws(()=>VivaAdminService.lyubertsyBreakWorker('ZAVIDOVO_MIRROR' as never));
-  const admin=VivaAdminService.lyubertsyBreakWorker(mode);
+  assert.throws(()=>VivaAdminService.piterBreakWorker('LYUBERTSY_MIRROR' as never));
+  const admin=makeAdmin();
+  if (piter) {
+    await assert.rejects(admin.scheduleRentalTimes(date,'single',AbortSignal.timeout(100)),/VIVA_SCHEDULE_QUERY/);
+    assert.throws(()=>configuredClubs({SCHEDULING_LUNDA_JSON:JSON.stringify({Piter:{mode:'mirror',courts:{'court-1':'a'}}}),
+      SCHEDULING_LUNDA_KEY_PITER:apiKey}),/CONFIG_INVALID/);
+    assert.equal(mirrorRoom('court-10',station),'414c676f-e86a-436b-9437-b02b79e519fe');
+    for (const id of ['court-0','court-01','court-11','court-10a']) assert.throws(()=>mirrorRoom(id,station));
+    assert.throws(()=>mirrorRoom('court-10','Lyubertsy'));
+  }
   const deps={store,admin,transport,authorize:(op:{action:string})=>authorized && !(denyRemove && op.action==='REMOVE')};
-  const discover=()=>LundaClub.lyubertsyCourts(apiKey,store.governLunda.bind(store),transport);
+  const openWith=(config:ReturnType<typeof settings>,connection:ReturnType<typeof makeAdmin>=admin)=>{
+    if (piter) {
+      assert(connection.station==='Piter');
+      return openPiterMirror({...config,mode:'PITER_MIRROR'},{...deps,admin:connection});
+    }
+    assert(connection.station==='Lyubertsy');
+    return openLyubertsyMirror({...config,mode:'LYUBERTSY_MIRROR'},{...deps,admin:connection});
+  };
+  const discover=()=>(piter?LundaClub.piterCourts:LundaClub.lyubertsyCourts)(apiKey,store.governLunda.bind(store),transport);
   await assert.rejects(discover());
-  assert.throws(()=>prepareLyubertsyMirror(settings('unpinned')));
-  pin.lyubertsyCatalogDigest=createHash('sha256').update(JSON.stringify(courts)).digest('hex');
+  assert.throws(()=>prepare(settings('unpinned')));
+  pin[digest]=createHash('sha256').update(JSON.stringify(courts)).digest('hex');
   assert.deepEqual(await discover(),courts);
   wrong=true;await assert.rejects(discover());wrong=false;
-  assert.throws(()=>prepareLyubertsyMirror({...settings('permuted'),courts:[...courts].reverse()}));
-  assert.throws(()=>prepareLyubertsyMirror({...settings('six'),courts:courts.slice(0,6)}));
+  assert.throws(()=>prepare({...settings('permuted'),courts:[...courts].reverse()}));
+  assert.throws(()=>prepare({...settings('six'),courts:courts.slice(0,6)}));
   const zadmin=VivaAdminService.zavidovoBreakWorker('ZAVIDOVO_MIRROR');
   const zconfig={...settings('zavidovo'),mode:'ZAVIDOVO_MIRROR' as const,courts:courts.slice(0,6)};
   prepareZavidovoMirror(zconfig);
-  assert.throws(()=>openLyubertsyMirror(settings('zavidovo'),deps));
+  assert.throws(()=>openWith(settings('zavidovo')));
   assert.throws(()=>openZavidovoMirror(zconfig,{...deps,admin:zadmin,
-    viva:new LyubertsySchedule(admin,new VivaRequestGovernorService())}),/MIRROR_REVIEW/);
+    viva:admin.station==='Piter'?new PiterSchedule(admin,new VivaRequestGovernorService()):
+      new LyubertsySchedule(admin,new VivaRequestGovernorService())}),/MIRROR_REVIEW/);
   assert.notEqual(breakMarker('same'),breakMarker('same',station));
   assert.throws(()=>mirrorRoom('court-7'));
   const early={date,courtId:'court-6',startMinute:420,durationMinutes:60};
   assert(eligible(early,clock,station) && !eligible(early,clock));
   assert(!eligible({...early,startMinute:419},clock,station));
   assert(!eligible({...early,startMinute:1381},clock,station));
-  assert.equal(rentalStarts(offer(slots),date,'single',station)[0].durationMinutes,60);
-  assert.throws(()=>rentalStarts(offer(slots),date,'panoramic',station));
-  const open=(name:string)=>openLyubertsyMirror(settings(name),deps);
-  const create=(name:string)=>{prepareLyubertsyMirror(settings(name));return open(name);};
+  assert.equal(rentalStarts(offer(slots),date,format,station)[0].durationMinutes,60);
+  assert.throws(()=>rentalStarts(offer(slots),date,piter?'single':'panoramic',station));
+  const open=(name:string)=>openWith(settings(name));
+  const create=(name:string)=>{prepare(settings(name));return open(name);};
   let worker=create('inbound');
-  assert.throws(()=>openLyubertsyMirror(settings('inbound'),{...deps,admin:zadmin as never}));
-  assert.throws(()=>openLyubertsyMirror({...settings('inbound'),apiKey:'fixture-rotated'},deps));
+  if (piter) {
+    const foreign=VivaAdminService.lyubertsyBreakWorker('LYUBERTSY_MIRROR');
+    assert.throws(()=>openPiterMirror({...settings('inbound'),mode:'PITER_MIRROR'},{...deps,admin:foreign as never}));
+  } else {
+    assert.throws(()=>openLyubertsyMirror({...settings('inbound'),mode:'LYUBERTSY_MIRROR'},{...deps,admin:zadmin as never}));
+  }
+  assert.throws(()=>openWith({...settings('inbound'),apiKey:'fixture-rotated'}));
   // A stale previous-day list and a matching page must not hide a move.
   // No write is planned, so only a real detail reload can catch the failure.
   record={uid:'yesterday',updatedAt:stamp(),status:'PAID',placeholder:false,totalPrice:100,payedSum:100,
@@ -225,7 +264,7 @@ async function run(){
   assert.equal(details,previousLoads+1);
   delayed=false;
   record={uid:'foreign-booking',updatedAt:stamp(),status:'PAID',placeholder:false,totalPrice:100,payedSum:100,
-    slots:[{courtUid:courts[6],begin:date+'T23:00:00',duration:60}],begin:date+'T23:00:00',end:next+'T00:00:00'};
+    slots:[{courtUid:courts[last],begin:date+'T23:00:00',duration:60}],begin:date+'T23:00:00',end:next+'T00:00:00'};
   wrong=true;assert.equal(await worker.syncNext(date),'UNAVAILABLE');wrong=false;
   const page=await worker.changes();
   assert.deepEqual(worker.changeDates(page.bookings),[date]);
@@ -256,7 +295,7 @@ async function run(){
   assert.equal(await worker.syncNext(date),'SYNCED');
   assert.equal(await worker.syncNext(date),'CURRENT');
   const createPath='/v1/bookings/create', updatePath='/v1/bookings/update', cancelPath='/v1/bookings/cancel';
-  moved=true;exerciseCourt=6;
+  moved=true;exerciseCourt=last;
   assert.equal(await worker.syncNext(date),'SYNCED');
   assert.equal(await worker.syncNext(date),'CURRENT');
   assert.deepEqual(writes.slice(2),[createPath,updatePath]);
@@ -274,7 +313,7 @@ async function run(){
   assert(!record);
   worker.close();
   cancelled=false;moved=false;removePending=false;
-  courtIndex=exerciseCourt=6;
+  courtIndex=exerciseCourt=last;
   worker=create('date-move');
   assert.equal(await worker.syncNext(date),'SYNCED');
   exerciseDate=next;
@@ -282,7 +321,7 @@ async function run(){
   assert.equal(record.begin,next+'T07:00:00');
   worker.close();exerciseDate=date;
 
-  for (let i=0;i<7;i++) {
+  for (let i=0;i<courts.length;i++) {
     record=undefined;cancelled=moved=removePending=false;
     courtIndex=exerciseCourt=i;
     const initial:number=writes.length;
@@ -352,7 +391,7 @@ async function run(){
   assigned=true;lost=customer=delayed=false;
   for(const name of ['unpinned','incorrect','approved','new-contact','no-ack']){
     record=undefined;cancelled=moved=removePending=otherExternal=false;skew=5;lost=name==='no-ack';
-    if(name!=='unpinned')process.env.SCHEDULING_LUNDA_LYUBERTSY_CONTACT_PROOF=name==='incorrect'?'f'.repeat(64):contactPin;
+    if(name!=='unpinned')process.env[proofName]=name==='incorrect'?'f'.repeat(64):contactPin;
     const count:number=writes.length;
     worker=create(name);
     if(['unpinned','incorrect','no-ack'].includes(name)){
@@ -388,14 +427,22 @@ async function run(){
     worker.close();
     assert(!readFileSync(settings(name).file).includes('private-'));
   }
-  delete process.env.SCHEDULING_LUNDA_LYUBERTSY_CONTACT_PROOF;
+  delete process.env[proofName];
   assert(!logs.join('').includes(contactPin));
   assert(!/private-|fixture-only|owned-block|foreign-booking/.test(logs.join('')));
 }
-run().then(()=>info('Lyubertsy mirror: seven courts, midnight, isolation, automatic moves and cancellation, recovery OK'))
-  .catch(e=>{console.error(e,logs.slice(-3));process.exitCode=1;})
-  .finally(()=>{
-    pin.lyubertsyCatalogDigest=originalPin;
-    Date.now=now;global.fetch=original;console.info=info;console.warn=warn;
-    rmSync(dir,{recursive:true,force:true});
-  });
+try {
+  await run();
+  info(station+' mirror: '+courts.length+' courts, midnight, isolation, automatic moves and cancellation, recovery OK');
+} catch (error) {
+  console.error(logs.slice(-3));
+  throw error;
+} finally {
+  delete process.env[keyName];
+  delete process.env[proofName];
+  pin[digest]=originalPin;
+  Date.now=now;global.fetch=original;console.info=info;console.warn=warn;
+  rmSync(dir,{recursive:true,force:true});
+}
+}
+suite('Lyubertsy').then(()=>suite('Piter')).catch(e=>{console.error(e);process.exitCode=1;});

@@ -1181,10 +1181,19 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
   static lyubertsyBreakWorker(mode:'LYUBERTSY_MIRROR') {
     if (mode!=='LYUBERTSY_MIRROR') throw Error('VIVA_BREAK_DISABLED');
-    const connection=new VivaAdminService();
-    connection.#scheduleStation='Lyubertsy';
+    return new VivaAdminService().#dedicatedWorker('Lyubertsy');
+  }
+
+  static piterBreakWorker(mode:'PITER_MIRROR') {
+    if (mode!=='PITER_MIRROR') throw Error('VIVA_BREAK_DISABLED');
+    return new VivaAdminService().#dedicatedWorker('Piter');
+  }
+
+  #dedicatedWorker<T extends 'Lyubertsy'|'Piter'>(station:T) {
+    const connection=this;
+    connection.#scheduleStation=station;
     return Object.freeze({
-      ...connection.#breakWorker('Lyubertsy'),
+      ...connection.#breakWorker(station),
       scheduleExercisesReader:connection.scheduleExercisesReader.bind(connection),
       scheduleRentalTimes:connection.scheduleRentalTimes.bind(connection)
     });
@@ -1249,12 +1258,14 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || (format !== 'panoramic' && format !== 'single')) {
       throw new Error('VIVA_SCHEDULE_QUERY');
     }
+    const rental = mirrorStations[this.#scheduleStation].rentals[format];
+    if (!rental) throw new Error('VIVA_SCHEDULE_QUERY');
     const url = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/products/master-services/' + mirrorStations[this.#scheduleStation].master + '/timeslots';
     const response = await fetch(url, {
       method: 'POST', signal, redirect: 'error',
       headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': SCHEDULE_USER_AGENT },
       body: JSON.stringify({ date, trainers: { type: 'NO_TRAINER' }, roomFormat: 'FULL_ROOM',
-        subServiceIds: [mirrorStations[this.#scheduleStation].rentals[format]] })
+        subServiceIds: [rental] })
     }).catch(() => { throw Object.assign(new Error('VIVA_SCHEDULE_NETWORK'), { status: 503 }); });
     return this.schedulePayload(response);
   }
@@ -3466,12 +3477,12 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     body.set('username', config.username || '');
     body.set('password', config.password || '');
 
-    const lyubertsy=this.#scheduleStation==='Lyubertsy';
-    if (lyubertsy && config.tokenUrl!=='https://kc.vivacrm.ru/realms/prod/protocol/openid-connect/token')
+    const dedicated=this.#scheduleStation!=='Zavidovo';
+    if (dedicated && config.tokenUrl!=='https://kc.vivacrm.ru/realms/prod/protocol/openid-connect/token')
       throw Error('VIVA_SCHEDULE_ORIGIN');
     const response = await fetch(config.tokenUrl, {
       method: 'POST',
-      ...(account || lyubertsy ? { redirect: 'error' as const } : {}),
+      ...(account || dedicated ? { redirect: 'error' as const } : {}),
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json'
