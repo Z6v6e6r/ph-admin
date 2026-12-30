@@ -6,7 +6,7 @@ import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { VivaCircuitOpenError, VivaRequestGovernorService, VivaRequestTimeoutError } from '../integrations/viva/viva-request-governor.service';
 import { closureSlots, LyubertsySchedule, PiterSchedule, scheduleFailure, type ScheduleFailure, VivaClosureReadError, type ZavidovoSchedule } from '../integrations/viva/zavidovo-schedule';
 import { classifyLundaDayError, classifyLundaFeedError, LundaClub, type LundaDayTrace } from './lunda';
-import { type Coverage, Link, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
+import { type Coverage, Link, heldScope, settledPlace, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
 import { MongoSchedulingStore, type SchedulingStore } from './scheduling.store';
 import { cursorValue, operationalDay, type ChangePage, type ObservedBooking } from './simulation/observed';
 import { breakMarker, eligible as stationEligible, matchesBreak, MirrorSlot, prepareBreak, BreakChange } from './viva-break-command';
@@ -14,6 +14,7 @@ import { Interval, overlaps } from './viva-grid';
 
 type Settings={mode:'ZAVIDOVO_MIRROR';file:string; apiKey:string; courts:readonly string[];deltaFile?:string};
 type Dependencies={
+  isolateErrors?:boolean;
   rollingDateMoves?:boolean;
   viva:Pick<ZavidovoSchedule,'simulationDay'> & Partial<Pick<ZavidovoSchedule,'excludesExercise'|'station'>>;
   admin:ReturnType<typeof VivaAdminService.zavidovoBreakWorker>;
@@ -161,7 +162,27 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     return runningSlot(desired,now) && (previous.date===desired.date
       ? eligible(previous,Date.parse(previous.date+'T00:00:00+03:00')) : eligible(previous,now));
   }
-  const journal=openMirrorJournal(settings.file,club.binding,station);
+  const isolate=deps.isolateErrors===true;
+  const journal=openMirrorJournal(settings.file,club.binding,station,isolate);
+  // A local preflight failure gets a second pass over the complete grid.
+  // Never create a smaller provider snapshot by dropping an obstacle.
+  const isolated=new Map<string,{state:State; rows:Observation[]}>();
+  let focus:Observation|undefined,scope:ReturnType<typeof heldScope>|undefined;
+  let checkingLink=false;
+  function defer(date:string,state:State) {
+    if(!focus) return;
+    const rows=isolated.get(date)?.rows??[];
+    if(rows.length<256) rows.push(focus);
+    isolated.set(date,{state,rows});
+  }
+  // An exception is attributable only inside an individual ownership
+  // check following a complete snapshot, never inside a command.
+  async function checkLink<T>(fn:()=>Promise<T>) {
+    checkingLink=true;
+    const result=await fn();
+    checkingLink=false;
+    return result;
+  }
   const governor=new VivaRequestGovernorService();
   let running=false,closed=false,transientRead=false,quotaWait=false;
   // One trace per serial syncNext. Only the initial snapshot precedes every
@@ -170,6 +191,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
   let fastRead=false,retryAt=0;
   let command:{link:Link;sentAt:number}|undefined;
   function markSent(seq:number,link:Link) {
+    check(!scope?.touches(link));
     const position=journal.append(seq,'SENT',link);
     command={link,sentAt:Date.now()};
     return position;
@@ -293,10 +315,12 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
   async function coveredReplacements(date:string,links:Link[],frame:Awaited<ReturnType<typeof read>>,
     elapsed:(s:MirrorSlot)=>boolean) {
     const {inputs,bookings,snapshot,occupied}=frame;
-    const sources=inputs.filter(i=>i.source==='VIVA');
+    const sources=inputs.filter(i=>i.source==='VIVA' && !scope?.touches(i));
     // A replacement may have no link under its own key. If the destination
     // date is polled first, it must not be treated as a fresh booking.
-    for (const {key,slot:current} of sources) {
+    for (const item of sources) {
+      focus=item;
+      const {key,slot:current}=item;
       for (const {coverage} of links) {
         if (coverage?.key!==key) continue;
         const pinned=coverage.slot;
@@ -309,10 +333,12 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
             !elapsed(pinned) || !elapsed(current)) return;
       }
     }
-    const originals=links.filter(l=>l.source==='VIVA' && l.slot?.date===date);
+    const originals=links.filter(l=>l.source==='VIVA' && l.slot?.date===date && !scope?.touches(settledPlace(l)));
     const covered=new Set<string>();
     const pins:{link:Link;coverage:Coverage}[]=[];
-    for (const {key,slot:desired} of sources) {
+    for (const item of sources) {
+      focus=item;
+      const {key,slot:desired}=item;
       if (!desired || elapsed(desired)) continue;
       const group=originals.filter(l=>overlaps(l.slot!,desired)).sort((a,b)=>a.slot!.startMinute-b.slot!.startMinute);
       if (!group.length || (group.length===1 && group[0].key===key && same(group[0].slot!,desired))) continue;
@@ -337,7 +363,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         const expected=createHmac('sha256',club.binding).update(link.remote).digest('hex');
         if (matching.length!==1 || matching[0].cancelled || matching[0].key!==expected ||
             !matching[0].slots[0].technical || !same(matching[0].slots[0],link.slot!) ||
-            !await verify(link,false)) return;
+            !await checkLink(()=>verify(link,false))) return;
         if (!link.coverage) pins.push({link,coverage});
         covered.add(link.key);
       }
@@ -346,8 +372,10 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     // A missing, moved or cancelled successor is not authority to free
     // either piece. This also applies while only the second hour is active.
     for (const link of originals) {
+      focus=settledPlace(link);
       if (link.coverage && !elapsed(link.coverage.slot) && !covered.has(link.key)) return;
     }
+    focus=undefined;
     return {covered,pins};
   }
 
@@ -431,7 +459,8 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
   async function moveDate(seq:number,old:Link,expected?:MirrorSlot):Promise<State> {
     const previous=old.slot!;
     const start=Date.now();
-    const desired=await discover(old,start);
+    focus={...settledPlace(old),slot:expected??previous};
+    const desired=await checkLink(()=>discover(old,start));
     if (!desired || (expected && (expected.date!==desired.date || !same(expected,desired))) ||
         !eligible(previous,Date.now()) || !eligible(desired,Date.parse(desired.date+'T00:00:00+03:00'))) return 'REVIEW';
     // Resolution metadata belongs only to its original attempt.
@@ -439,7 +468,9 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     if (retained && retained.date===desired.date && same(retained,desired)) return 'REVIEW';
     const {source,key,origin,remote,proof}=old;
     const link:Link={source,key,origin,remote,proof,slot:desired,previous,attempt:randomUUID(),revision:old.revision+1};
-    const inspected=await inspectMove(link,false);
+    focus=link;
+    if(scope?.touches(link)) return 'REVIEW';
+    const inspected=await checkLink(()=>inspectMove(link,false));
     if (typeof inspected==='string') return inspected;
     const {current,observedVersion}=inspected;
     if (!canMoveHold(previous,desired,Date.now())) return 'ACTIVE_GAP';
@@ -480,7 +511,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
   }
 
   async function step(date:string,recoverOnly:boolean,checkedCancel?:{key:string;start:number},page?:ChangePage):Promise<State> {
-    let {seq,links,pending}=journal.snapshot();
+    let {seq,links,pending,deferred}=journal.snapshot();
     if (pending) {
       trace.phase='RECOVERY';
       if ((pending.link.slot ?? pending.link.previous)?.date!==date) return 'UNKNOWN';
@@ -499,6 +530,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       return 'SYNCED';
     }
     if (recoverOnly) return 'CURRENT';
+    focus=undefined;
     const frame=await read(date,page,!checkedCancel);
     const {inputs,snapshot,lunda,occupied,started,bookings}=frame;
     const targets={VIVA:lunda,LUNDA:[...snapshot.slots,...snapshot.closures!]};
@@ -506,12 +538,21 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     let startedUnlinked=false;
     const find=(a:Observation,b:Observation)=>a.source===b.source && a.key===b.key;
     const elapsed=(s:MirrorSlot)=>Date.parse(s.date+'T00:00:00+03:00')+(s.startMinute+s.durationMinutes)*60000<=Date.now();
+    const skipped=isolated.get(date);
+    const seeds:Observation[]=[...deferred];
+    for(const group of isolated.values()) seeds.push(...group.rows);
+    scope=seeds.length ? heldScope(club.binding,seeds,[...links.map(settledPlace),...inputs]) : undefined;
+    const impacted=scope?.affects(date) || inputs.some(item=>scope?.touches(item));
     for (const link of links) {
-      if (link.slot?.date===date && !elapsed(link.slot) && !inputs.some(o=>find(o,link))) return moveDate(seq,link);
+      if (link.slot?.date===date && !elapsed(link.slot) && !inputs.some(o=>find(o,link)) && !scope?.touches(settledPlace(link))) {
+        focus=settledPlace(link);
+        return moveDate(seq,link);
+      }
     }
     const replacements=await coveredReplacements(date,links,frame,elapsed);
     if (!replacements) return 'REVIEW';
     const {covered,pins}=replacements;
+    if(pins.some(({link,coverage})=>scope?.touches({...settledPlace(link),coverage}))) return 'REVIEW';
     if (covered.size) {
       if (pins.length) await frame.beforeWrite('JOURNAL');
       fresh(started);
@@ -522,7 +563,8 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     for (const input of inputs) {
       const {source,key,slot:desired}=input;
       check(/^[a-f0-9]{64}$/.test(key));
-      if (source==='VIVA' && covered.has(key)) continue;
+      if (scope?.touches(input) || (source==='VIVA' && covered.has(key))) continue;
+      focus=input;
       const old=links.find(l=>find(input,l));
       if (!desired && !old?.slot) continue;
       const previous=old?.slot;
@@ -567,7 +609,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         if (holds.length!==1 || holds[0].cancelled || holds[0].slots.length!==1 ||
             !holds[0].slots[0].technical || !same(holds[0].slots[0],previous) ||
             holds[0].key!==createHmac('sha256',club.binding).update(old.remote).digest('hex') ||
-            !await verify(old,false)) return 'REVIEW';
+            !await checkLink(()=>verify(old,false))) return 'REVIEW';
         fresh(started);
         fresh(Date.parse(snapshot.checkedAt));
         const retained=journal.retainedTarget(old);
@@ -595,9 +637,9 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
               (source==='VIVA' ? !('technical' in matches[0] && matches[0].technical) :
                 !('kind' in matches[0] && matches[0].kind==='closure'))) return 'REVIEW';
           if (unchanged) {
-            const current=source==='VIVA'
+            const current=await checkLink(async()=>source==='VIVA'
               ? (await frame.currentHold(old!)) ?? await club.verify(old!,true)
-              : await verify(old!,false);
+              : await verify(old!,false));
             if (!current) return 'REVIEW';
             if (old && source==='LUNDA' && (old.version!==input.version || old.listed!==input.listed)) {
               await frame.beforeWrite('JOURNAL');
@@ -629,7 +671,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       // same key must block removal too. Re-read the day after discovery.
       if (deps.rollingDateMoves && source==='VIVA' && !desired && old && checkedCancel?.key!==key) {
         const start=Date.now();
-        if (checkedCancel || await discover(old,start,true)!==null) return 'REVIEW';
+        if (checkedCancel || await checkLink(()=>discover(old,start,true))!==null) return 'REVIEW';
         try {
           console.info('MIRROR_REMOVE '+JSON.stringify({event:'discovery',date,elapsedMs:Date.now()-start}));
         } catch { /* Diagnostics cannot decide whether to release a hold. */ }
@@ -683,7 +725,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
           check(Date.now()-lockStart<9000 && !windowClosed());
         };
         if (source==='LUNDA') {
-          const list=await readBreaks(date);
+          const list=await checkLink(()=>readBreaks(date));
           check(Array.isArray(list.breaks));
           if (desired && list.intervals.some(s=>overlaps(desired,s))) return 'CONFLICT';
           if (!old && list.breaks.some(r=>r.comment===breakMarker(link.origin,station))) return 'REVIEW';
@@ -740,6 +782,8 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       return 'SYNCED';
     }
     fresh(started);
+    focus=undefined;
+    if(impacted) return skipped?.state ?? 'UNKNOWN';
     return startedUnlinked && (issue==='CURRENT' || issue==='COVERED') ? 'STARTED_UNLINKED' : issue;
   }
   return Object.freeze({
@@ -751,6 +795,14 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     quotaWait:()=>quotaWait,
     fastRead:()=>fastRead,
     retryAt:()=>retryAt,
+    isolateErrors:isolate,
+    heldCount:()=>journal.snapshot().deferred.length,
+    holdPending(){
+      check(isolate && !closed && !running);
+      const {pending,seq}=journal.snapshot();
+      check(pending);
+      journal.hold(seq);
+    },
     pendingDate() {
       const link=journal.snapshot().pending?.link;
       return link && (link.slot ?? link.previous)!.date;
@@ -765,7 +817,14 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       const started=Date.now();
       let state:State='UNKNOWN';
       try {
+        focus=undefined;scope=undefined;checkingLink=false;
         state=await step(date,recoverOnly,undefined,page);
+        if(isolate && !recoverOnly){
+          for(const d of isolated.keys())if(d<operationalDay(Date.now()))isolated.delete(d);
+          if(focus && !command && ['REVIEW','CONFLICT','ACTIVE_GAP'].includes(state)){
+            defer(date,state);
+          }else if(!focus && state!=='SYNCED') isolated.delete(date);
+        }
         return state;
       }
       catch (error) {
@@ -778,6 +837,8 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
           retryAt=fault.until;
           transientRead=!pending && (fastRead || classifyLundaFeedError(error).retryable);
           state=pending?'UNKNOWN':'UNAVAILABLE';
+          if(isolate && checkingLink && safe && fault.reason!=='QUOTA_WAIT' && !fault.until &&
+              club.pauseUntil()<=Date.now()) defer(date,state);
           warnRead('MIRROR_DAY',{date:/^\d{4}-\d\d-\d\d$/.test(date)?date:undefined,state,
             phase:fault.phase,reason:fault.reason,status:'status' in fault?fault.status:undefined,
             elapsedMs:Math.max(0,Date.now()-started),waitMs:Math.max(0,club.pauseUntil()-Date.now(),retryAt-Date.now()),
@@ -787,7 +848,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         catch {return 'UNKNOWN';}
       } finally {
         if (command) reportSync(command.link,started,command.sentAt,state);
-        command=undefined;
+        command=undefined;focus=undefined;scope=undefined;
         running=false;
       }
     },
@@ -989,6 +1050,9 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
   const allowed=new Set(days);
   const pending:string[]=[];
   const expedited=new Set<string>();
+  const continuous=worker.isolateErrors===true && rolling && !!worker.inbox;
+  const due=new Map<string,number>();
+  let preferSweep=false;
   let stopped=false,cursor=options.cursor,index=0,failures=0,pageSignature='';
   let feedFailures=0,transientOnly=true,quotaOnly=true;
   let timer:ReturnType<typeof setTimeout>|undefined;
@@ -1011,6 +1075,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
     days.splice(0,days.length,...mirrorDays(at));
     allowed.clear();
     for(const day of days) allowed.add(day);
+    for(const d of due.keys()) if(!allowed.has(d)) due.delete(d);
     for (const day of expedited) if (!allowed.has(day)) expedited.delete(day);
     index=0;
   };
@@ -1043,17 +1108,28 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
     const started=Date.now();
     try {
       const wait=delay(0);
-      if (wait>0) {timer=setTimeout(run,wait);return;}
+      if (wait>0) {
+        // Keep the host watchdog alive during a long shared Retry-After.
+        // Waking only rechecks the deadline. No provider or cursor access.
+        if(continuous) warnRead('MIRROR_PAUSE',{retryMs:wait});
+        timer=setTimeout(run,continuous?Math.min(wait,60000):wait);
+        return;
+      }
       refreshWindow(started);
       void shadow?.refresh();
       const recovery=worker.pendingDate?.();
       if(recovery) {
-        if(!allowed.has(recovery)) {report(recovery,'UNKNOWN');stop();return;}
-        const state=await worker.syncNext(recovery,true);
+        if(!allowed.has(recovery) && !continuous) {report(recovery,'UNKNOWN');stop();return;}
+        const state=allowed.has(recovery) ? await worker.syncNext(recovery,true) : 'UNKNOWN';
         shadow?.record(recovery,started,'RECOVERY',state);
         report(recovery,state);
-        if(stopped || (state!=='SYNCED' && state!=='CURRENT')) {stop();return;}
+        if(stopped)return;
+        if(state!=='SYNCED' && state!=='CURRENT') {
+          if(!continuous || state!=='UNKNOWN'){stop();return;}
+          worker.holdPending();
+        }
       }
+      if(continuous) warnRead('MIRROR_HELD',{count:worker.heldCount()});
       let lastPage:ChangePage|undefined;
       for(;;) {
         if(stopped)return;
@@ -1077,10 +1153,10 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
           if(stopped)return;
           feedFailures++;
           // Only repeat the GET from the last accepted cursor. No day sync or command
-          // while the feed is unavailable. Keep the existing supervisor as a final bound.
+          // while the feed is unavailable. A failed page never advances the cursor.
           const {reason,retryable}=classifyLundaFeedError(error);
           transientOnly=transientOnly && retryable;
-          const willStop=feedFailures>=(transientOnly?12:3);
+          const willStop=!continuous && feedFailures>=(transientOnly?12:3);
           quotaOnly=quotaOnly && reason==='QUOTA_WAIT';
           // The feed's retryable flag also covers 429 and unclassified transport failures.
           // Use the stricter GET checks from day reads for one early retry per page.
@@ -1094,7 +1170,7 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
             elapsedMs:Math.max(0,Date.now()-readStarted),retryMs,willStop});
           options.onFeedError?.(error,willStop,transientOnly && !willStop);
           if(willStop){stop();return;}
-          timer=setTimeout(run,retryMs);
+          timer=setTimeout(run,continuous?Math.min(retryMs,60000):retryMs);
           return;
         }
         if(stopped)return;
@@ -1107,46 +1183,81 @@ export function runZavidovoMirrorFeed(worker:ReturnType<typeof openZavidovoMirro
         if(page.next!==cursor){cursor=page.next;options.onCursor?.(cursor);}
         if(!page.more) {lastPage=page;break;}
       }
-      while(!stopped&&pending.length) {
-        const date=pending[0], at=Date.now();
-        refreshWindow(at);
-        if(!allowed.has(date)||date<operationalDay(at)){pending.shift();continue;}
-        const state=await worker.syncNext(date,false,lastPage);
-        shadow?.record(date,at,'FEED',state);
-        lastPage=undefined;
-        report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
-        if(stopped)return;
-        if(terminal(state)){stop();return;}
-        if(state==='UNAVAILABLE') return retryDay(date);
-        expedited.delete(date);
-        failures=0;
-        if(state==='CURRENT' || state==='COVERED' || state==='STARTED_UNLINKED' || state==='ACTIVE_GAP') {
-          pending.shift();
-          worker.inbox?.finish(pending);
-        }
-      }
-      if(stopped)return;
-      if(!pending.length) {
+      if(continuous){
+        // Keep failed days in the signed inbox. Alternate queued work with
+        // ordinary sweeps so a hot/failing day cannot starve the window.
         const at=Date.now();
         refreshWindow(at);
-        while(!rolling && days[index]<operationalDay(at)) {
-          days.splice(index,1);
-          if(!days.length){stop();return;}
-          index%=days.length;
+        for(let i=pending.length-1;i>=0;i--)if(!allowed.has(pending[i]))pending.splice(i,1);
+        const ready=(date:string)=>(due.get(date)??0)<=at;
+        const queued=pending.find(ready);
+        const fromFeed=!!queued && !preferSweep;
+        const date=fromFeed ? queued : [...days.slice(index),...days.slice(0,index)].find(ready);
+        if(date){
+          if(!fromFeed)index=(days.indexOf(date)+1)%days.length;
+          preferSweep=fromFeed;
+          const state=await worker.syncNext(date,false,lastPage);
+          if(stopped)return;
+          shadow?.record(date,at,fromFeed?'FEED':'SWEEP',state);
+          report(date,state,state==='UNAVAILABLE' && worker.transientRead());
+          if(stopped)return;
+          if(state==='BUSY'){stop();return;}
+          const finished=['CURRENT','COVERED','STARTED_UNLINKED'].includes(state);
+          const i=pending.indexOf(date);
+          if(i>=0)pending.splice(i,1);
+          if(finished){due.delete(date);expedited.delete(date);}
+          else {
+            if(!pending.includes(date))pending.push(date);
+            const quick=!expedited.has(date) && state==='UNAVAILABLE' && worker.fastRead();
+            if(state!=='SYNCED') expedited.add(date);
+            // The first fast GET retry is still subject to the station quota.
+            const wait=state==='SYNCED'?0:quick?1000:state==='UNAVAILABLE'?30000:15000;
+            due.set(date,Date.now()+wait);
+          }
+          worker.inbox!.finish(pending);
         }
-        const date=days[index];
-        const state=await worker.syncNext(date,false,lastPage);
-        shadow?.record(date,at,reserved || recovery ? 'RESERVED' : 'SWEEP',state);
-        reserved=state==='SYNCED' || state==='UNAVAILABLE';
-        report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
+      } else {
+        while(!stopped&&pending.length) {
+          const date=pending[0], at=Date.now();
+          refreshWindow(at);
+          if(!allowed.has(date)||date<operationalDay(at)){pending.shift();continue;}
+          const state=await worker.syncNext(date,false,lastPage);
+          shadow?.record(date,at,'FEED',state);
+          lastPage=undefined;
+          report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
+          if(stopped)return;
+          if(terminal(state)){stop();return;}
+          if(state==='UNAVAILABLE') return retryDay(date);
+          expedited.delete(date);
+          failures=0;
+          if(state==='CURRENT' || state==='COVERED' || state==='STARTED_UNLINKED' || state==='ACTIVE_GAP') {
+            pending.shift();
+            worker.inbox?.finish(pending);
+          }
+        }
         if(stopped)return;
-        if(terminal(state)){stop();return;}
-        if(state==='UNAVAILABLE') return retryDay(date);
-        expedited.delete(date);
-        failures=0;
-        if(state==='CURRENT' || state==='COVERED' || state==='STARTED_UNLINKED' || state==='ACTIVE_GAP') {
-          worker.inbox?.finish(pending);
-          index=(index+1)%days.length;
+        if(!pending.length) {
+          const at=Date.now();
+          refreshWindow(at);
+          while(!rolling && days[index]<operationalDay(at)) {
+            days.splice(index,1);
+            if(!days.length){stop();return;}
+            index%=days.length;
+          }
+          const date=days[index];
+          const state=await worker.syncNext(date,false,lastPage);
+          shadow?.record(date,at,reserved || recovery ? 'RESERVED' : 'SWEEP',state);
+          reserved=state==='SYNCED' || state==='UNAVAILABLE';
+          report(date,state,state==='UNAVAILABLE' && failures<2 && worker.transientRead?.()===true);
+          if(stopped)return;
+          if(terminal(state)){stop();return;}
+          if(state==='UNAVAILABLE') return retryDay(date);
+          expedited.delete(date);
+          failures=0;
+          if(state==='CURRENT' || state==='COVERED' || state==='STARTED_UNLINKED' || state==='ACTIVE_GAP') {
+            worker.inbox?.finish(pending);
+            index=(index+1)%days.length;
+          }
         }
       }
       const end=Date.now();

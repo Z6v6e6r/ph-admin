@@ -25,7 +25,7 @@ export async function provisionLyubertsyMirror() {
   finally { await store.close(); }
 }
 
-export async function startLyubertsyMirror(authorize:Authorize) {
+export async function startLyubertsyMirror(authorize:Authorize,isolateErrors=false) {
   if (typeof authorize!=='function') throw Error('LYUBERTSY_MIRROR_DISABLED');
   const store=new MongoSchedulingStore();
   const admin=VivaAdminService.lyubertsyBreakWorker(mode);
@@ -38,15 +38,25 @@ export async function startLyubertsyMirror(authorize:Authorize) {
     const settings=await configuration(store);
     await admin.init();
     let stopping=false;
-    worker=openLyubertsyMirror(settings,{admin,store,transport:fetch,authorize:op=>!stopping && authorize(op)});
+    worker=openLyubertsyMirror(settings,{admin,store,transport:fetch,isolateErrors,authorize:op=>!stopping && authorize(op)});
+    let closing:Promise<void>|undefined;
+    const shutdown=()=>{
+      stopping=true;
+      return closing ??= stop().finally(close);
+    };
     const stop=runZavidovoMirrorFeed(worker,mirrorDays(Date.now()),
-      (date,state)=>console.info('LYUBERTSY_MIRROR '+JSON.stringify({date,state})),{
+      (date,state,transient)=>console.info('LYUBERTSY_MIRROR '+JSON.stringify({date,state,transient})),{
         rolling14:true, cursor:worker.inbox?.cursor(),
+        onHalt:()=>{
+          // A stopped poller must not leave an apparently healthy process with open Mongo connections.
+          stopping=true;
+          setImmediate(()=>{ void shutdown().catch(()=>console.warn('LYUBERTSY_CLOSE_FAILED')); });
+        },
         onFeedError:(error,stopped)=>console.warn('LYUBERTSY_FEED '+JSON.stringify({
           stopped,reason:classifyLundaFeedError(error).reason
         }))
       });
-    return async()=>{stopping=true;await stop();await close();};
+    return shutdown;
   } catch (error) {
     await close();
     throw error;

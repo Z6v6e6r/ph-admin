@@ -1,5 +1,5 @@
 [Unit]
-Description=Zavidovo Viva and Lunda Telegram alerts
+Description=Piter, Lyubertsy and Zavidovo Viva and Lunda Telegram alerts
 After=network-online.target phab-api-cup206.service
 StartLimitIntervalSec=180
 StartLimitBurst=6
@@ -14,7 +14,7 @@ DynamicUser=yes
 User=phabalerts
 StateDirectory=phab-zavidovo-alerts
 StateDirectoryMode=0700
-ExecStart=!/usr/bin/python3 -I -B /opt/phab-zavidovo-alerts/alert_runner.py
+ExecStart=!/usr/bin/python3 -I -B /opt/phab-mirror-alerts-fleet-209/alert_runner.py
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 PrivateTmp=yes

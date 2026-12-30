@@ -1,4 +1,4 @@
-"""One bounded read of the two Zavidovo units. No booking or payment API."""
+"""One bounded read of the three mirrors and the Zavidovo review unit. No booking or payment API."""
 import datetime as dt
 import http.client
 import json
@@ -11,10 +11,18 @@ from pathlib import Path
 
 MIRROR = 'phab-zavidovo-mirror.service'
 REVIEW = 'phab-schedule-review.service'
+PITER = 'phab-piter-mirror.service'
+LYUBERTSY = 'phab-lyubertsy-mirror.service'
+STATIONS = {MIRROR: ('Завидово', 'state.json'), PITER: ('Питер', 'piter.json'),
+            LYUBERTSY: ('Люберцы', 'lyubertsy.json')}
+TAGS = {PITER: 'PITER', LYUBERTSY: 'LYUBERTSY'}
 MSK = dt.timezone(dt.timedelta(hours=3))
-GOOD = {'CURRENT', 'COVERED', 'SYNCED', 'ACTIVE_GAP'}
+GOOD = {'CURRENT', 'COVERED', 'SYNCED', 'ACTIVE_GAP', 'STARTED_UNLINKED'}
 STOP = {'CONFLICT', 'UNKNOWN', 'REVIEW', 'BUSY'}
+DAY_ERRORS = STOP | {'ACTIVE_GAP', 'STARTED_UNLINKED', 'UNAVAILABLE'}
 LABELS = {
+    'HELD': 'Команда без подтверждения изолирована. Проверьте журнал и обе сетки. Не повторяйте запись.',
+    'STARTED_UNLINKED': 'Занятие уже началось без блока. Сверьте корт вручную.',
     'COVERED': 'Занятость подтверждена прежними техническими блоками.',
     'CONFLICT': 'Конфликт бронирований. Сверьте занятость в обеих системах.',
     'UNKNOWN': 'Результат записи неизвестен. Проверьте обе сетки, не повторяйте запись.',
@@ -65,19 +73,38 @@ def snapshot(unit):
 
 def parse(unit, msg):
     try:
-        if unit == MIRROR and msg.startswith('MIRROR {'):
-            data = json.loads(msg[7:])
-            if data.get('event') == 'feed-error':
-                if data.get('transient') is True and data.get('willStop') is False:
+        tag, _, body = msg.partition(' ')
+        if unit in STATIONS:
+            if tag == 'MIRROR_HELD':
+                count = json.loads(body)['count']
+                if type(count) is not int or not 0 <= count <= 999999:
+                    return 'CHECK', ''
+                return ('HELD', str(count)) if count else ('CLEAR_HELD', '')
+            if unit in TAGS and tag == TAGS[unit] + '_FEED':
+                data = json.loads(body)
+                reason = data.get('reason')
+                if data.get('stopped') is False and isinstance(reason, str) and re.fullmatch(
+                        r'TIMEOUT|TRANSPORT|COOLDOWN|QUOTA_WAIT|HTTP_(408|429|5[0-9]{2})', reason):
                     return 'WAIT_FEED', ''
                 return 'FEED', ''
-            if data.get('event') == 'state':
-                code = data['state']
-                if code not in GOOD | STOP | {'UNAVAILABLE'}:
-                    return 'CHECK', ''
-                if code == 'UNAVAILABLE' and data.get('transient') is True:
-                    code = 'WAIT_DAY'
-                return code, dt.date.fromisoformat(data['date']).isoformat()
+            if unit == MIRROR and tag == 'MIRROR':
+                data = json.loads(body)
+                if data.get('event') == 'feed-error':
+                    if data.get('transient') is True and data.get('willStop') is False:
+                        return 'WAIT_FEED', ''
+                    return 'FEED', ''
+                if data.get('event') != 'state':
+                    return
+            elif unit in TAGS and tag == TAGS[unit] + '_MIRROR':
+                data = json.loads(body)
+            else:
+                return
+            code = data['state']
+            if code not in GOOD | DAY_ERRORS:
+                return 'CHECK', ''
+            if code == 'UNAVAILABLE' and data.get('transient') is True:
+                code = 'WAIT_DAY'
+            return code, dt.date.fromisoformat(data['date']).isoformat()
         elif unit == REVIEW and msg.startswith('{'):
             data = json.loads(msg)
             if data.get('event') == 'SCHEDULE_LUNDA_OK' and data.get('monitor') == 'simulation':
@@ -146,7 +173,8 @@ def read_incidents(events, invocation, now, last, active, recent, previous):
             complete(('WAIT_READ', detail), stamp)
         elif code in GOOD:
             complete(('WAIT_FEED', ''), stamp)
-            complete(('WAIT_DAY', detail), stamp)
+            if code in ('CURRENT', 'COVERED'):
+                complete(('WAIT_DAY', detail), stamp)
     for pair, (first, second) in pending.items():
         due = min(first + READ_GRACE, second)
         if due <= now:
@@ -163,7 +191,10 @@ def assess(now, previous, mirror, review, observed):
         active['REVIEW_STALE'] = ''
     if last > now or now - last > 600:
         recent['CHECK'] = ''
-    for role, (running, invocation, events) in [('MIRROR', mirror), ('REVIEW', review)]:
+    roles = [('MIRROR', mirror)]
+    if review is not None:
+        roles.append(('REVIEW', review))
+    for role, (running, invocation, events) in roles:
         old = previous.get('ids', {}).get(role)
         ids[role] = invocation
         if not running:
@@ -178,6 +209,10 @@ def assess(now, previous, mirror, review, observed):
         for stamp, source, code, detail in events:
             if stamp > now or code in ('WAIT_FEED', 'WAIT_DAY', 'WAIT_READ', 'READ_OK'):
                 continue
+            if code == 'CLEAR_HELD':
+                if running and source == invocation:
+                    history.pop('HELD', None)
+                continue
             if stamp > last and code not in {'CURRENT', 'COVERED', 'SYNCED'}:
                 recent[key(code, detail)] = detail
             if running and source != invocation:
@@ -185,7 +220,7 @@ def assess(now, previous, mirror, review, observed):
             if code in GOOD:
                 heartbeat = stamp
                 history.pop('FEED', None)
-            if code == 'SYNCED' and history.get(detail, [0, None])[1] == 'ACTIVE_GAP':
+            if code == 'SYNCED' and history.get(detail, [0, None])[1] in DAY_ERRORS:
                 continue
             if code in GOOD | STOP | {'UNAVAILABLE'}:
                 history[detail] = (stamp, code)
@@ -210,7 +245,7 @@ def assess(now, previous, mirror, review, observed):
                 continue
             if code == 'CHECK' and now - stamp > 180:
                 continue
-            if code in {'ACTIVE_GAP', 'UNAVAILABLE'} and target < dt.datetime.fromtimestamp(now, MSK).date().isoformat():
+            if code in DAY_ERRORS and target < dt.datetime.fromtimestamp(now, MSK).date().isoformat():
                 continue
             active[key(code, detail)] = detail
     # A failed Telegram delivery advances the scan cursor, but does not erase
@@ -220,7 +255,7 @@ def assess(now, previous, mirror, review, observed):
 
     # After restart, require positive evidence on the affected day before closing a stop.
     for k, detail in previous.get('active', {}).items():
-        if k.split(':')[0] in STOP | {'ACTIVE_GAP', 'UNAVAILABLE'} and k not in active:
+        if k.split(':')[0] in DAY_ERRORS and k not in active:
             if detail >= dt.datetime.fromtimestamp(now, MSK).date().isoformat() and not any(
                 mirror[0] and source == mirror[1] and day == detail and code in {'CURRENT', 'COVERED'} and reported(k) < stamp <= now
                 for stamp, source, code, day in mirror[2]):
@@ -228,7 +263,7 @@ def assess(now, previous, mirror, review, observed):
     # Journal rotation may have removed the failed date. Keep the prior
     # alert and require a matching kind of successful read after restart.
     reason = previous.get('active', {}).get('READ')
-    if reason in ('LUNDA_READ', 'LUNDA_CHANGES') and 'READ' not in active:
+    if review is not None and reason in ('LUNDA_READ', 'LUNDA_CHANGES') and 'READ' not in active:
         day = reason == 'LUNDA_READ'
         evidence = any(review[0] and source == review[1] and code == 'READ_OK'
                        and bool(detail) == day and reported('READ') < stamp <= now
@@ -239,6 +274,10 @@ def assess(now, previous, mirror, review, observed):
         if not evidence and (not known or 'CHECK' in previous['active']):
             active['READ'] = reason
             active['CHECK'] = ''
+    if 'HELD' in previous.get('active', {}) and not any(
+            mirror[0] and source == mirror[1] and code == 'CLEAR_HELD' and reported('HELD') < stamp <= now
+            for stamp, source, code, _ in mirror[2]):
+        active.setdefault('HELD', previous['active']['HELD'])
     if 'FEED' in previous.get('active', {}) and not any(
             mirror[0] and source == mirror[1] and code in GOOD and reported('FEED') < stamp <= now
             for stamp, source, code, _ in mirror[2]):
@@ -254,7 +293,7 @@ def assess(now, previous, mirror, review, observed):
 
 
 def key(code, detail):
-    return code + ':' + detail if code in STOP | {'ACTIVE_GAP', 'UNAVAILABLE'} else code
+    return code + ':' + detail if code in DAY_ERRORS else code
 
 
 def line(k, detail):
@@ -262,18 +301,20 @@ def line(k, detail):
     if code not in LABELS:
         return LABELS['CHECK']
     extra = ''
-    if re.fullmatch(r'\d{4}-\d\d-\d\d', detail):
+    if code == 'HELD' and re.fullmatch(r'[1-9][0-9]{0,5}', detail):
+        extra = ' ×' + detail
+    elif re.fullmatch(r'\d{4}-\d\d-\d\d', detail):
         extra = ' ' + dt.date.fromisoformat(detail).strftime('%d.%m.%Y')
     elif REASON.fullmatch(detail) or detail in {'MIRROR', 'REVIEW'}:
         extra = ' ' + detail
     return f'{code}{extra} · {LABELS[code]}'
 
 
-def notification(now, state, active, recent):
+def notification(now, state, active, recent, unit=MIRROR):
     sent = state.get('sent', {})
     prior = state.get('active', {})
     due = {k: v for k, v in active.items() if k not in sent or now - sent[k] >= REMIND
-           or (k == 'READ' and prior.get(k) != v)}
+           or (k in ('READ', 'HELD') and prior.get(k) != v)}
     closed = {k: v for k, v in state.get('active', {}).items() if k in sent and k not in active}
     brief = {k: v for k, v in recent.items() if k not in active and k not in sent}
     # A pending, more urgent read failure must survive a change of reason
@@ -286,14 +327,22 @@ def notification(now, state, active, recent):
     recovered = closed and all(k.startswith('RESTART:') for k in brief)
     title = '🔴 Требуется проверка' if active else (
         '🟢 Сигнал снят' if recovered or not brief else '🟠 Сбой за период')
-    parts = ['Завидово · Viva ↔ Лунда', title + ' · ' + dt.datetime.fromtimestamp(now, MSK).strftime('%d.%m %H:%M МСК')]
+    parts = [STATIONS[unit][0] + ' · Viva ↔ Лунда', title + ' · ' + dt.datetime.fromtimestamp(now, MSK).strftime('%d.%m %H:%M МСК')]
     for group, prefix in [(active, ''), (brief, 'Зафиксировано · ')]:
         for k, detail in sorted(group.items(), key=lambda p: p[0].split(':')[0] not in STOP):
             parts.append(prefix + line(k, detail))
     if closed:
         parts.append('Больше не наблюдается · ' + ', '.join(sorted({k.split(':')[0] for k in closed})))
     text = '\n'.join(parts)
-    return text if len(text) <= 3400 else text[:3300] + '\nОстальные события в журнале служб.'
+    if len(text) <= 1200:
+        return text
+    # Keep every affected station and error class in a combined Telegram message.
+    parts = parts[:2]
+    for title, group in [('Активны', active), ('За период', brief), ('Сняты', closed)]:
+        codes = sorted({k.split(':')[0] for k in group})
+        if codes:
+            parts.append(title + ' · ' + ', '.join(codes))
+    return '\n'.join(parts)
 
 
 def telegram(token, chat, text):
@@ -349,30 +398,36 @@ def load_state(path, now):
             raise ValueError()
         state = json.loads(path.read_bytes())
         if not isinstance(state, dict) or not set(state) <= {
-                'sent', 'active', 'pending', 'checked', 'since', 'ids', 'retry'}:
+                'sent', 'active', 'unconfirmed', 'pending', 'checked', 'since', 'ids', 'retry', 'failures'}:
             raise ValueError()
         for name in ('checked', 'retry'):
             if not timestamp(state.get(name, 0)):
                 raise ValueError()
-        for name in ('since', 'sent', 'active', 'pending', 'ids'):
+        for name in ('since', 'sent', 'active', 'unconfirmed', 'pending', 'ids', 'failures'):
             group = state.get(name, {})
             if not isinstance(group, dict) or len(group) > 160:
                 raise ValueError()
             for k, v in group.items():
-                if name in ('sent', 'active', 'pending'):
+                if name in ('sent', 'active', 'unconfirmed', 'pending'):
                     code, _, suffix = k.partition(':')
                     if code not in LABELS or k != (key(code, suffix) if code != 'RESTART'
                                                    else 'RESTART:' + suffix):
                         raise ValueError()
                     if suffix and suffix not in ('MIRROR', 'REVIEW'):
                         dt.date.fromisoformat(suffix)
+                elif name == 'failures':
+                    if k not in STATIONS:
+                        raise ValueError()
                 elif k not in ('MIRROR', 'REVIEW'):
                     raise ValueError()
-                if name in ('since', 'sent'):
+                if name in ('since', 'sent', 'failures'):
                     if not timestamp(v):
                         raise ValueError()
                 elif not isinstance(v, str) or len(v) > 40:
                     raise ValueError()
+                elif k == 'HELD' and v:
+                    if not re.fullmatch(r'[1-9][0-9]{0,5}', v):
+                        raise ValueError()
                 elif name != 'ids' and v and v not in ('MIRROR', 'REVIEW') and not REASON.fullmatch(v):
                     dt.date.fromisoformat(v)
         return state
@@ -381,35 +436,102 @@ def load_state(path, now):
         return {'pending': {'CHECK': ''}}
 
 
-def process(path, now, samples, send):
+def prepare(path, now, samples, unit):
     state = load_state(path, now)
+    # Delivery and observation have different cursors. A lost Telegram
+    # receipt must not turn a still-open incident into a one-off history item.
+    observed = state.get('unconfirmed', state.get('active', {}))
     if samples:
-        active, recent, ids = assess(now, state, *samples)
-        state['ids'] = {r: ids[r] for r in ('MIRROR', 'REVIEW')}
-        state['since'] = {r: ids[r + '_since'] for r in ('MIRROR', 'REVIEW')}
+        active, recent, ids = assess(now, {**state, 'active': observed}, *samples)
+        state['ids'] = {r: ids[r] for r in ('MIRROR', 'REVIEW') if r in ids}
+        state['since'] = {r: ids[r + '_since'] for r in ('MIRROR', 'REVIEW') if r in ids}
         state['checked'] = now
     else:
-        active = dict(state.get('active', {}), CHECK='')
+        active = dict(observed, CHECK='')
         recent = {}
     recent.update(state.get('pending', {}))
-    message = notification(now, state, active, recent)
+    message = notification(now, state, active, recent, unit)
     if message:
         # Keep a sanitized event until accepted, even when it clears during backoff.
+        state['unconfirmed'] = active
         state['pending'] = {**recent, **active}
         if 'READ' in recent and active.get('READ') in ('LUNDA_READ', 'LUNDA_CHANGES'):
             state['pending']['READ'] = recent['READ']
-        if now < state.get('retry', 0):
+    else:
+        state.pop('unconfirmed', None)
+        state['active'] = active
+    return state, active, message
+
+
+def process(path, now, samples, send):
+    return deliver({MIRROR: (path, samples)}, now, send)
+
+
+def fleet(directory, now, samples, send):
+    return deliver({unit: (directory / name, samples.get(unit))
+                    for unit, (_, name) in STATIONS.items()}, now, send, directory / 'delivery.json')
+
+
+def deliver(inputs, now, send, gate=None):
+    # A single recipient shares one rate limit. Keep the three cursors,
+    # deduplication keys and positive recovery evidence independent.
+    jobs, failed = [], []
+    retry = load_state(gate, now).get('retry', 0) if gate else 0
+    for unit, (path, samples) in inputs.items():
+        try:
+            state, active, message = prepare(path, now, samples, unit)
+            retry = max(retry, state.get('retry', 0))
+            if message:
+                jobs.append((unit, path, state, active, message))
+            else:
+                save(path, state)
+        except OSError:
+            failed.append(unit)
+    ready = []
+    for unit, path, state, active, message in jobs:
+        state['retry'] = retry if now < retry else now + 900
+        try:
             save(path, state)
-            return 'BACKOFF'
-        state['retry'] = now + 900
-        save(path, state)
-        delay, status = send(message)
+            ready.append((path, state, active, message))
+        except OSError:
+            failed.append(unit)
+    if not ready and not failed:
+        return 'QUIET'
+    if now < retry:
+        return 'BACKOFF'
+    # A failed station state cannot safely acknowledge or replay events.
+    # Use the independent shared gate to rate-limit its diagnostic.
+    if gate:
+        shared = load_state(gate, now)
+        seen = shared.get('failures', {})
+        report = [unit for unit in failed if now >= seen.get(unit, 0) + REMIND]
+        if not ready and not report:
+            return 'STATE_FAILURE'
+        shared['retry'] = now + 900
+        save(gate, shared)
+    elif failed:
+        return 'STATE_FAILURE'
+    else:
+        report = []
+    messages = [job[3] for job in ready]
+    messages.extend(STATIONS[unit][0] + ' · ' + LABELS['CHECK'] for unit in report)
+    delay, status = send('\n\n'.join(messages))
+    if gate:
+        if status == 'ACCEPTED':
+            seen = {unit: now if unit in report else seen[unit] for unit in failed}
+        save(gate, {'retry': now + delay, 'failures': seen})
+    save_failed = False
+    for path, state, active, _ in ready:
         state['retry'] = now + delay
-        if delay:
+        if status == 'ACCEPTED':
+            state['sent'] = {k: now for k in active}
+            state['pending'] = {}
+            state.pop('unconfirmed', None)
+            state['active'] = active
+        try:
             save(path, state)
-            return status
-        state['sent'] = {k: now for k in active}
-        state['pending'] = {}
-    state['active'] = active
-    save(path, state)
-    return 'ACCEPTED' if message else 'QUIET'
+        except OSError:
+            if not gate:
+                raise
+            save_failed = True
+    return 'STATE_FAILURE' if save_failed else status
