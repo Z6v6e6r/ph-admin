@@ -31,7 +31,12 @@ type State='STARTED_UNLINKED'|'COVERED'|'ACTIVE_GAP'|'CURRENT'|'SYNCED'|'CONFLIC
 const same=(a:Interval,b:Interval)=>a.courtId===b.courtId && a.startMinute===b.startMinute && a.durationMinutes===b.durationMinutes;
 const slot=(s:Interval,date:string):MirrorSlot=>({date,courtId:s.courtId,startMinute:s.startMinute,durationMinutes:s.durationMinutes});
 function check(ok:unknown):asserts ok {if(!ok) throw Error('MIRROR_REVIEW');}
-function fresh(at:number) {const age=Date.now()-at;check(age>=0 && age<30000);}
+class FrameExpired extends Error {}
+function fresh(at:number) {
+  const age=Date.now()-at;
+  if (age>=30000) throw new FrameExpired('MIRROR_REVIEW');
+  check(age>=0);
+}
 function change(link:Link):BreakChange {
   const {origin,revision,previous,slot:desired}=link;
   return {origin,revision,previous,desired,action:!desired?'REMOVE':previous?'MOVE':'BLOCK'};
@@ -97,6 +102,7 @@ function warnRead(event:string,data:object) {
 // also mean a malformed Viva response, and a nested SERVER loses Retry-After.
 function dayFailure(trace:ReadTrace,error:unknown) {
   const phase=trace.phase;
+  if (error instanceof FrameExpired) return {phase,reason:'FRAME_EXPIRED',until:0,confirmed:false};
   if (phase==='VIVA_DAY' || phase==='VIVA_DISCOVERY' || phase==='VIVA_BREAKS' || trace.rental) {
     const closure=error instanceof VivaClosureReadError;
     const failure=trace.rental ?? (closure ? error.failure : scheduleFailure(error));

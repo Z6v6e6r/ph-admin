@@ -43,6 +43,7 @@ LABELS = {
 REASON = re.compile(r'(?:(?:VIVA|CLOSURES|PANORAMIC|SINGLE)_(?:TIMEOUT|BACKOFF|BUSY|NETWORK|INVALID|LIMIT|ACCESS|SERVER|FAILED)|LUNDA_READ|LUNDA_CHANGES|STALE|CUP_READ|DESK|REGISTRY)')
 COURTS = {PITER: 10, LYUBERTSY: 7, MIRROR: 6}
 STALL_SECONDS = 180
+DAY_STALE_SECONDS = 15 * 60
 MAX_CONFLICTS = 1000
 
 READ_GRACE = 120
@@ -344,11 +345,21 @@ def double_slot(key):
     return day, *numbers
 
 
+def stale_day(k):
+    day = dt.date.fromisoformat(k.removeprefix('DAY_STALE:'))
+    if k != 'DAY_STALE:' + day.isoformat():
+        raise ValueError()
+    return day
+
+
 def notification(unit, due):
     # No status dump, recovery, periodic reminder or unrelated diagnostic.
     lines = [STATIONS[unit][0] + ' · Viva ↔ Лунда']
     if 'MIRROR_DOWN' in due:
         lines.append('🔴 Синхронизация станции остановилась.')
+    for day in sorted(stale_day(k) for k in due if k.startswith('DAY_STALE:')):
+        lines.append('🟠 %s · нет полной сверки уже %d мин или дольше. Проверьте расписания.' %
+                     (day.strftime('%d.%m.%Y'), DAY_STALE_SECONDS // 60))
     slots = sorted(double_slot(k) for k in due if k.startswith('DOUBLE:'))
     if slots:
         lines.append('🔴 Двойная бронь в Viva и Лунде · МСК')
@@ -411,10 +422,16 @@ def load_state(path, now):
             raise ValueError()
         state = json.loads(path.read_bytes())
         if not isinstance(state, dict) or not set(state) <= {
-                'sent', 'active', 'unconfirmed', 'pending', 'checked', 'since', 'ids', 'retry', 'failures', 'gridAt', 'receipts'}:
+                'sent', 'active', 'unconfirmed', 'pending', 'checked', 'since', 'ids', 'retry', 'failures', 'gridAt', 'receipts', 'daySince'}:
             raise ValueError()
         for name in ('checked', 'retry', 'gridAt'):
             if not timestamp(state.get(name, 0)):
+                raise ValueError()
+        watched = state.get('daySince', {})
+        if not isinstance(watched, dict) or len(watched) > 2:
+            raise ValueError()
+        for day, stamp in watched.items():
+            if dt.date.fromisoformat(day).isoformat() != day or not timestamp(stamp):
                 raise ValueError()
         receipts = state.get('receipts', {})
         if not isinstance(receipts, dict):
@@ -425,16 +442,21 @@ def load_state(path, now):
             for k, stamp in batch.items():
                 if not timestamp(stamp):
                     raise ValueError()
-                if k != 'MIRROR_DOWN':
+                if k.startswith('DAY_STALE:'):
+                    stale_day(k)
+                elif k != 'MIRROR_DOWN':
                     double_slot(k)
         for name in ('since', 'sent', 'active', 'unconfirmed', 'pending', 'ids', 'failures'):
             group = state.get(name, {})
-            if not isinstance(group, dict) or len(group) > (14 * MAX_CONFLICTS + 1 if name in ('active', 'pending', 'sent') else 160):
+            if not isinstance(group, dict) or len(group) > (14 * MAX_CONFLICTS + 3 if name in ('active', 'pending', 'sent') else 160):
                 raise ValueError()
             for k, v in group.items():
                 if name in ('sent', 'active', 'unconfirmed', 'pending'):
-                    if k.startswith('DOUBLE:'):
-                        double_slot(k)
+                    if k.startswith(('DOUBLE:', 'DAY_STALE:')):
+                        if k.startswith('DOUBLE:'):
+                            double_slot(k)
+                        else:
+                            stale_day(k)
                         if not (v == '' if name == 'pending' else timestamp(v)):
                             raise ValueError()
                         continue
@@ -504,11 +526,17 @@ def prepare(path, now, samples, unit, receipt):
     # to an actual grid timestamp so events in that interval survive.
     cursor = old.get('gridAt', 0) if same_run else 0
     last_grid = cursor
+    watched = (today.isoformat(), (today + dt.timedelta(days=1)).isoformat())
+    verified = {}
     for stamp, source, code, detail in events:
         if not running or not invocation or source != invocation or stamp > now:
             continue
         if code in GOOD or code == 'GRID':
             progress = max(progress, stamp)
+        # A grid precedes reconciliation. SYNCED confirms a single operation.
+        # Neither can clear an overdue date or another station's incident.
+        if code in ('CURRENT', 'COVERED') and detail in watched:
+            verified[detail] = max(verified.get(detail, 0), stamp)
         if code != 'GRID' or stamp <= cursor or now - stamp > 600:
             continue
         last_grid = max(last_grid, stamp)
@@ -527,17 +555,44 @@ def prepare(path, now, samples, unit, receipt):
     stopped = not running or now - progress > STALL_SECONDS
     if stopped or (prior_down and progress <= checked):
         active['MIRROR_DOWN'] = ''
+    day_since = {}
+    for day in watched:
+        k = 'DAY_STALE:' + day
+        previous = old.get('daySince', {}).get(day)
+        # Recover an actual successful timestamp on first install. A new
+        # tomorrow cannot be overdue before it enters the two-day window.
+        if previous is None:
+            if 'MIRROR_DOWN' in active and day not in verified:
+                continue
+            entered = dt.datetime.combine(dt.date.fromisoformat(day) - dt.timedelta(days=1),
+                                          dt.time(), MSK).timestamp()
+            previous = max(entered, verified.get(day, now))
+        if verified.get(day, 0) > previous:
+            sent.pop(k, None)
+        since = min(now, max(previous, verified.get(day, 0)))
+        day_since[day] = since
+        if now - since >= DAY_STALE_SECONDS:
+            active[k] = since
     sent = {k: stamp for k, stamp in sent.items() if k in active}
     # Re-evaluate the pending set on every sample. Superseded alerts from
     # the previous policy, and incidents resolved during backoff, expire silently.
     eligible = set(active) - sent.keys()
     if not stopped:
         eligible.discard('MIRROR_DOWN')
+
+    def priority(k):
+        if k == 'MIRROR_DOWN':
+            return (0,)
+        if k.startswith('DAY_STALE:'):
+            return (1, stale_day(k))
+        return (2, *double_slot(k))
+
     eligible = {k for k in eligible if k == 'MIRROR_DOWN' or
-                (active[k] and 0 <= now - active[k] <= 600)}
-    pending = dict.fromkeys(sorted(eligible, key=lambda k: () if k == 'MIRROR_DOWN' else double_slot(k)), '')
+                (k.startswith('DAY_STALE:') and 'MIRROR_DOWN' not in active) or
+                (k.startswith('DOUBLE:') and active[k] and 0 <= now - active[k] <= 600)}
+    pending = dict.fromkeys(sorted(eligible, key=priority), '')
     batch = dict(list(pending.items())[:24])
-    state = dict(active=active, sent=sent, pending=pending, checked=now, gridAt=last_grid,
+    state = dict(active=active, sent=sent, pending=pending, checked=now, gridAt=last_grid, daySince=day_since,
                  since={'MIRROR': progress}, ids={'MIRROR': invocation}, retry=old.get('retry', 0))
     return state, batch, notification(unit, batch)
 
