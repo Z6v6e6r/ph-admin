@@ -306,6 +306,7 @@ class CupStep(NamedTuple):
     gen: str
     pid: str
     rollback: bool
+    intermediate: str = ''
 
 
 def window_step(folder, before, rollback=False):
@@ -378,10 +379,54 @@ def receipt_manifest(source_id, expected):
                 'cup-switch-manifest')
 
 
+def validate_switch_unit(unit, source_id, flag=None):
+    path = '/opt/ph-admin-releases/ph-admin-backend-' + source_id
+    feature = r'Environment=CUP_HOME_EVENTS_REFRESH_ENABLED='
+    suffix = (feature + flag + '\n') if flag else '(?:' + feature + r'true\n)?'
+    require(re.fullmatch(
+        r'\[Service\]\nWorkingDirectory=' + re.escape(path) + r'\nExecStart=\n'
+        r'ExecStart=/[a-zA-Z0-9_./-]+/node ' + re.escape(path) + r'/dist/main\.js\n'
+        r'(?:EnvironmentFile=-?/[a-zA-Z0-9_./-]+\n)?' + suffix,
+        unit.read_text()), 'ambiguous-cup-switch-unit')
+
+
+def home_switch(folder):
+    """Two process generations, one release transition. Staging alone is never evidence."""
+    def phase(name):
+        plan = read(folder / (name + '.intent'))
+        result = read(folder / (name + '.done'))
+        require(isinstance(plan, list) and len(plan) == 5 and isinstance(result, dict)
+                and result['phase'] == name, 'invalid-cup-phase')
+        before, after, manifest, origin, start = plan
+        end, gen, pid = result['ts'], result['gen'], result['pid']
+        require((after, manifest) == (result['src'], result['manifest'])
+                and all(re.fullmatch('[a-f0-9]{40}', s) for s in (before, after)) and before != after
+                and all(re.fullmatch('[a-f0-9]{32}', g) for g in (origin, gen)) and origin != gen
+                and re.fullmatch('[1-9][0-9]*', pid) and type(start) in (float, int)
+                and type(end) in (float, int) and 0 < start < end <= time.time(), 'invalid-cup-phase')
+        return CupStep(start, end, before, after, origin, gen, pid, False), manifest
+
+    install, checksum = phase('install')
+    enable, final = phase('enable')
+    require((install.before, install.after, checksum) == (enable.before, enable.after, final)
+            and install.end < enable.start and install.gen == enable.from_gen
+            and install.from_gen != enable.gen and install.pid != enable.pid
+            and (folder / 'catalog.ok').read_bytes() == (install.after + checksum).encode()
+            and all((folder / f).read_bytes() == install.gen.encode() for f in ('dark.ok', 'verified.ok')),
+            'discontinuous-cup-phase')
+    validate_switch_unit(folder / 'prev.unit', install.before)
+    validate_switch_unit(folder / 'next.unit', install.after, 'false')
+    validate_switch_unit(folder / 'enabled.unit', install.after, 'true')
+    receipt_manifest(install.after, checksum)
+    return install._replace(gen=enable.gen, pid=enable.pid, end=enable.end, intermediate=install.gen)
+
+
 def receipt_switches():
     """Recognize the direct and dated cycle layouts of the CUP switch protocol."""
     trusted(ECP, True)
-    fields = {'prior.unit', 'switch.intent', 'switch.receipt'}
+    direct = {'prior.unit', 'switch.intent', 'switch.receipt'}
+    switching = {'install.intent', 'install.done', 'enable.intent', 'enable.done'}
+    phased = switching | {'prev.unit', 'next.unit', 'enabled.unit', 'catalog.ok', 'dark.ok', 'verified.ok'}
     for base in entries(ECP):
         if not re.fullmatch(r'ecp-\d+-[a-zA-Z0-9._-]+', base.name) or not base.is_dir():
             continue
@@ -391,17 +436,22 @@ def receipt_switches():
                 folders.extend(f for f in entries(date) if re.fullmatch('cycle[0-9]+', f.name))
         for folder in folders:
             names = {p.name for p in entries(folder)}
-            if not names & fields:
+            if not names & (direct | switching):
                 continue
+            fields = phased if names & switching else direct
+            require(not (names & switching and names & direct), 'ambiguous-cup-switch')
             parent = folder
             while parent != ECP:
                 require(stat.S_IMODE(trusted(parent, True).st_mode) == 0o700, 'cup-switch-owner')
                 parent = parent.parent
-            require(fields <= names and not any(n.startswith(('rollback.', 'restore.')) for n in names),
+            require(fields <= names and not any(n.startswith(('rollback.', 'restore.', 'withdrawn-')) for n in names),
                     'incomplete-cup-switch')
             for name in fields:
                 st = trusted(folder / name)
                 require(stat.S_IMODE(st.st_mode) == 0o600 and st.st_size <= MIB, 'cup-switch-mode')
+            if fields == phased:
+                yield home_switch(folder)
+                continue
             plan = read(folder / 'switch.intent')
             result = read(folder / 'switch.receipt')
             require(isinstance(plan, list) and len(plan) == 5 and isinstance(result, list)
@@ -414,12 +464,7 @@ def receipt_switches():
                     and re.fullmatch('[1-9][0-9]*', pid) and origin != gen
                     and type(start) in (float, int) and type(end) in (float, int)
                     and 0 < start < end <= time.time(), 'invalid-cup-switch')
-            path = '/opt/ph-admin-releases/ph-admin-backend-' + before
-            require(re.fullmatch(
-                r'\[Service\]\nWorkingDirectory=' + re.escape(path) + r'\nExecStart=\n'
-                r'ExecStart=/[a-zA-Z0-9_./-]+/node ' + re.escape(path) + r'/dist/main\.js\n'
-                r'(?:EnvironmentFile=-?/[a-zA-Z0-9_./-]+\n)?',
-                (folder / 'prior.unit').read_text()), 'ambiguous-cup-switch-unit')
+            validate_switch_unit(folder / 'prior.unit', before)
             receipt_manifest(after, manifest)
             yield CupStep(start, end, before, after, origin, gen, pid, False)
 
@@ -445,6 +490,9 @@ def cup_window_history(src, pid, invocation):
             prev = steps[i - 1]
             require(prev.end < step.start and prev.after == step.before
                     and prev.gen == step.from_gen, 'discontinuous-cup-history')
+        if step.intermediate:
+            require(step.intermediate not in seen, 'replayed-cup-generation')
+            seen.add(step.intermediate)
         require(step.gen not in seen, 'replayed-cup-generation')
         seen.add(step.gen)
         if step.rollback:

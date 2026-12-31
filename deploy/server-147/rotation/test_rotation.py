@@ -632,6 +632,48 @@ class Rotation(unittest.TestCase):
         self.installed.append(after)
         return folder
 
+    def test_enable_is_not_its_own_predecessor(self):
+        a, b, c = (s * 40 for s in 'abc')
+        self.window(1, a, b)
+        folder = self.list_switch(2, b, c)
+        prior = folder / 'prev.unit'
+        (folder / 'prior.unit').rename(prior)
+        for name, flag in [('next', 'false'), ('enabled', 'true')]:
+            (folder / (name + '.unit')).write_text(
+                prior.read_text().replace(b, c) + 'Environment=CUP_HOME_EVENTS_REFRESH_ENABLED=' + flag + '\n')
+        plan = r.read(folder / 'switch.intent')
+        (folder / 'switch.intent').unlink()
+        (folder / 'switch.receipt').unlink()
+        self.assertEqual(list(r.receipt_switches()), [])
+        (folder / 'catalog.ok').write_text(c + plan[2])
+        for i, name in enumerate(('install', 'enable')):
+            if i:
+                with self.assertRaisesRegex(r.Hold, 'incomplete-cup-switch'):
+                    list(r.receipt_switches())
+            dump(folder / (name + '.intent'), plan[:3] + [f'{2+i:032x}', 200 + 10*i])
+            dump(folder / (name + '.done'), dict(src=c, manifest=plan[2], pid=str(102+i),
+                                                  gen=f'{3+i:032x}', ts=201+10*i, phase=name))
+        for name in ('dark.ok', 'verified.ok'):
+            (folder / name).write_text(f'{3:032x}')
+        for f in folder.iterdir():
+            f.chmod(0o600)
+        self.assertEqual(r.cup_window_history(c, 103, f'{4:032x}')[0], {b})
+        with self.assertRaisesRegex(r.Hold, 'process-mismatch'):
+            r.cup_window_history(c, 102, f'{3:032x}')
+        (folder / 'dark.ok').write_text('0' * 32)
+        with self.assertRaisesRegex(r.Hold, 'discontinuous-cup-phase'):
+            list(r.receipt_switches())
+        (folder / 'dark.ok').write_text(f'{3:032x}')
+        transition = ('install.done', 'enable.intent', 'dark.ok', 'verified.ok')
+        for f in transition:
+            p = folder / f
+            p.write_text(p.read_text().replace(f'{3:032x}', f'{1:032x}'))
+        with self.assertRaisesRegex(r.Hold, 'replayed-cup-generation'):
+            r.cup_window_history(c, 103, f'{4:032x}')
+        (folder / 'withdrawn-enable.conf').touch()
+        with self.assertRaisesRegex(r.Hold, 'incomplete-cup-switch'):
+            list(r.receipt_switches())
+
     def test_receipt_continues_window_across_layouts(self):
         a, b, c, d = (s * 40 for s in 'abcd')
         self.window(1, a, b)
