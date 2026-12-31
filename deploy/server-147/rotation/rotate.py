@@ -307,6 +307,7 @@ class CupStep(NamedTuple):
     pid: str
     rollback: bool
     intermediate: str = ''
+    first_withdrawal_ns: int = 0
 
 
 def window_step(folder, before, rollback=False):
@@ -418,7 +419,22 @@ def home_switch(folder):
     validate_switch_unit(folder / 'next.unit', install.after, 'false')
     validate_switch_unit(folder / 'enabled.unit', install.after, 'true')
     receipt_manifest(install.after, checksum)
-    return install._replace(gen=enable.gen, pid=enable.pid, end=enable.end, intermediate=install.gen)
+    # An expired admission window may withdraw a prepared drop-in before
+    # the operator records any stop intent. Require the exact same dark unit,
+    # an earlier withdrawal and the unbroken incumbent process generation.
+    withdrawn = [p for p in entries(folder) if p.name.startswith('withdrawn-')]
+    timestamps = []
+    for path in withdrawn:
+        match = re.fullmatch(r'withdrawn-install(?:-([0-9]{19}))?\.conf', path.name)
+        st = trusted(path)
+        timestamps.append(st.st_mtime_ns)
+        cutoff = min((folder / 'install.intent').lstat().st_ctime_ns, int(install.start * 10**9))
+        require(match and stat.S_IMODE(st.st_mode) == 0o600
+                and (folder / 'catalog.ok').lstat().st_ctime_ns <= st.st_mtime_ns <= st.st_ctime_ns < cutoff
+                and (not match[1] or st.st_mtime_ns <= int(match[1]) < cutoff)
+                and digest(path) == digest(folder / 'next.unit'), 'unverified-cup-withdrawal')
+    return install._replace(gen=enable.gen, pid=enable.pid, end=enable.end,
+                            intermediate=install.gen, first_withdrawal_ns=min(timestamps, default=0))
 
 
 def receipt_switches():
@@ -437,6 +453,7 @@ def receipt_switches():
         for folder in folders:
             names = {p.name for p in entries(folder)}
             if not names & (direct | switching):
+                require(not any(n.startswith('withdrawn-') for n in names), 'unverified-cup-withdrawal')
                 continue
             fields = phased if names & switching else direct
             require(not (names & switching and names & direct), 'ambiguous-cup-switch')
@@ -444,7 +461,8 @@ def receipt_switches():
             while parent != ECP:
                 require(stat.S_IMODE(trusted(parent, True).st_mode) == 0o700, 'cup-switch-owner')
                 parent = parent.parent
-            require(fields <= names and not any(n.startswith(('rollback.', 'restore.', 'withdrawn-')) for n in names),
+            require(fields <= names and not any(n.startswith(('rollback.', 'restore.')) for n in names)
+                    and (fields == phased or not any(n.startswith('withdrawn-') for n in names)),
                     'incomplete-cup-switch')
             for name in fields:
                 st = trusted(folder / name)
@@ -481,6 +499,7 @@ def cup_window_history(src, pid, invocation):
     if not steps:
         return set(), set()
     steps.sort(key=lambda step: step.start)
+    require(not steps[0].first_withdrawal_ns, 'unanchored-cup-retry')
     installed = [steps[0].before]
     seen = {steps[0].from_gen}
     protected = set()
@@ -488,6 +507,8 @@ def cup_window_history(src, pid, invocation):
     for i, step in enumerate(steps):
         if i:
             prev = steps[i - 1]
+            if step.first_withdrawal_ns:
+                require(prev.end * 10**9 < step.first_withdrawal_ns, 'unanchored-cup-retry')
             require(prev.end < step.start and prev.after == step.before
                     and prev.gen == step.from_gen, 'discontinuous-cup-history')
         if step.intermediate:
