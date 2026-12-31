@@ -259,10 +259,10 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     }));
   }
 
-  async listCustomTournaments(): Promise<CustomTournament[]> {
-    const collection = await this.collection();
+  async listCustomTournaments(options?: { backgroundHome: true }): Promise<CustomTournament[]> {
+    const collection = await this.collection(!options?.backgroundHome);
     const documents = (await collection
-      .find({ archived: { $ne: true } })
+      .find({ archived: { $ne: true } }, options?.backgroundHome ? { maxTimeMS: 2500 } : {})
       .sort({ startsAt: 1, updatedAt: -1, _id: -1 })
       .toArray()) as MongoCustomTournamentDocument[];
 
@@ -660,6 +660,11 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     }, { $set: { tournamentOrganizerV1: state, ...(readNext ? { tournamentChatReadV1: readNext } : {}) } }, {
       returnDocument: 'after', maxTimeMS: ORGANIZER_CAS_BUDGET_MS, writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 }
     });
+  }
+
+  async homeScheduleDays() {
+    await this.collection(false);
+    return this.requireDb().collection<import('./home-events').HomeScheduleDay>('home_schedule_days_v1');
   }
 
   /** Server-owned booking attempts (disabled by default); `_id` uniqueness is the concurrency boundary. */

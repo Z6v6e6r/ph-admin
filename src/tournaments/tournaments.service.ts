@@ -1,3 +1,4 @@
+import { moscowDate } from './home-events';
 import { fprEventDigest } from './residency-fpr-v5';
 import { LocalOperation, commandInput, commandIdentity, digest, object, uuid, assertLocalOnly, operations, operationView, LOCAL_OPERATION_LIMIT } from './tournament-local-operation.contract';
 import {
@@ -822,6 +823,34 @@ export class TournamentsService {
       readModelOnly: true
     });
     const customTournaments = await this.listCustomTournamentsSafe();
+    return this.assembleList(sourceTournaments, customTournaments, options);
+  }
+
+  // Background publication only. Reuse the public list rules but require successful
+  // storage reads, fresh coverage and a live source for every linked custom card.
+  async homeWindow(dates: readonly string[], now: number) {
+    const [snapshot, custom] = await Promise.all([
+      this.vivaTournamentSnapshotService?.readHomeSnapshot(),
+      this.tournamentsPersistence.listCustomTournaments({ backgroundHome: true })
+    ]);
+    const validUntil: Record<string, number> = {};
+    for (const date of dates) {
+      if (!snapshot || date < snapshot.windowFrom || date > snapshot.windowTo) continue;
+      const stamp = Date.parse(snapshot.dateLastSuccessfulAt?.[date] ?? snapshot.lastSuccessfulAt);
+      if (!Number.isFinite(stamp) || stamp > now + 5000 || stamp + 600000 <= now) continue;
+      validUntil[date] = stamp + 600000;
+    }
+    const rows = (snapshot?.tournaments ?? []).filter(t => t.isPublic !== false &&
+      t.status === TournamentStatus.REGISTRATION && (!t.rawStatus || t.rawStatus === 'REGISTRATION') &&
+      t.startsAt && Number.isFinite(Date.parse(t.startsAt)) && validUntil[moscowDate(Date.parse(t.startsAt))])
+      .map(t => this.withoutSnapshotLevels(t));
+    const ids = new Set(rows.map(t => t.id));
+    const visible = custom.filter(t => !t.sourceTournamentId || ids.has(t.sourceTournamentId));
+    const items = this.assembleList(rows, visible);
+    return { validUntil, items };
+  }
+
+  private assembleList(sourceTournaments: Tournament[], customTournaments: CustomTournament[], options?: TournamentListOptions) {
     const customBySourceId = new Map<string, CustomTournament>();
     customTournaments.forEach((tournament) => {
       if (tournament.sourceTournamentId) {

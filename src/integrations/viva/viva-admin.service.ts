@@ -1131,6 +1131,19 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
   #scheduleStation: MirrorStation = 'Zavidovo';
 
+  // The Home mirror reads only the two anonymous public catalogues. Never attach
+  // a viewer or administrator credential, or switch to an admin catalogue on error.
+  async homeScheduleExercises(date: string, signal: AbortSignal, region: 'default' | 'spb'): Promise<unknown> {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw Error('VIVA_SCHEDULE_QUERY');
+    const url = new URL('https://api.vivacrm.ru/end-user/api/v1/iSkq6G/exercises');
+    url.searchParams.set('date', date);
+    if (region === 'spb') url.searchParams.set('city', 'Санкт-Петербург');
+    const response = await fetch(url, { method: 'GET', signal, redirect: 'error',
+      headers: { Accept: 'application/json', 'User-Agent': SCHEDULE_USER_AGENT }
+    });
+    return this.schedulePayload(response);
+  }
+
   // The reader is scoped to the existing Viva admin connection. Never hand a credential to a caller.
   async scheduleExercisesReader(signal: AbortSignal, publicOnly = false) {
     const origin = 'https://api.vivacrm.ru';
