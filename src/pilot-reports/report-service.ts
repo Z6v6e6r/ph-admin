@@ -98,6 +98,44 @@ export class PilotReportsService {
     return projectSaleTasks(view);
   }
 
+  // Local preview only. One server-bound test session, no browser-supplied scope,
+  // links, account identifiers, contact data, payment amounts or write capabilities.
+  async previewTasks(scope: ReportScope, section: 'profiles' | 'sales') {
+    ensureReport(section === 'profiles' || section === 'sales', 'REPORT_INVALID');
+    try {
+      ensureReport(this.pilot, 'REPORT_FORBIDDEN');
+      const { target, check } = this.authority(scope,
+        section === 'profiles' ? 'game_sales.roster.read' : 'game_sales.shift.read');
+      const context = digest(target);
+      const envelope = { section, context, day: target.day };
+      const ref = (id: string) => digest([target.tenantId, target.stationId, target.day, section, id]).slice(0, 12);
+      if (section === 'profiles') {
+        const { items } = await this.profileTasks(scope);
+        check();
+        return { ...envelope, status: items.length ? 'open' : 'empty',
+          items: items.map(item => ({ ref: ref(item.taskId), reasons: [item.reason] })) };
+      }
+      // Derive expiry and tasks from the same authorized snapshot.
+      const { view } = await this.snapshot(scope, 'game_sales.shift.read');
+      check();
+      if (view.ageSeconds > 900) return { ...envelope, status: 'stale', items: [] };
+      if (view.status === 'incomplete') return { ...envelope, status: 'incomplete', items: [] };
+      const ttlMs = Date.parse(view.expiresAt) - this.clock();
+      if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 900001) {
+        return { ...envelope, status: 'stale', items: [] };
+      }
+      const { items, status } = projectSaleTasks(view);
+      return { ...envelope, status, ttlMs, items: items.map(({ orderId, reasons }) => ({
+        ref: orderId === null ? null : ref(orderId), reasons
+      })) };
+    } catch (error) {
+      const code = error instanceof ReportError ? error.code : null;
+      const status = code === 'REPORT_FORBIDDEN' ? 'forbidden' :
+        code === 'REPORT_UNAVAILABLE' ? 'unavailable' : 'invalid';
+      return { section, status, items: [] };
+    }
+  }
+
   async read(scope: ReportScope) {
     const { view, review, check, allows } = await this.snapshot(scope);
     check();

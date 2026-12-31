@@ -1,0 +1,149 @@
+import { strict as assert } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const script = readFileSync(new URL('./fixtures/pilot-review.preview.js', import.meta.url), 'utf8');
+const day = '2030-01-15', context = 'a'.repeat(64);
+const profile = { ref: 'a00000000001', reasons: ['ambiguous_profile'], contact: 'private' };
+const sale = { ref: 'b00000000002', reasons: ['PAYOUT_MISMATCH', 'RECEIPT_OVERDUE'], orderId: 'private' };
+function mount(options = {}) {
+  const values = {
+    sales: { section: 'sales', context, day, status: 'open', ttlMs: 30000, items: [sale] },
+    profiles: { section: 'profiles', context, day, status: 'open', items: [profile] }
+  };
+  const handlers = {}, timers = new Map(), calls = [];
+  let tick = 0, now = 0;
+  const events = {
+    addEventListener(name, fn) { handlers[name] = fn; },
+    removeEventListener(name) { delete handlers[name]; }
+  };
+  const document = { ...events, createElement: tag => ({
+    tag, children: [], textContent: '', setAttribute(name, val) { this[name] = val; },
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
+    addEventListener(name, fn) { this[name] = fn; }
+  }) };
+  const window = {
+    ...events, location: options.location || { href: 'about:blank' },
+    setTimeout(fn, duration) { timers.set(++tick, { fn, duration }); return tick; },
+    clearTimeout(id) { timers.delete(id); }
+  };
+  window.top = options.embedded ? {} : window;
+  const root = document.createElement('main');
+  const all = node => node.hidden || node.tag === 'style' ? [] : [node, ...node.children.flatMap(all)];
+  runInNewContext(script, { document, window, Date: class extends Date { static now() { return now; } } });
+  const api = { read: section => { calls.push(section); return values[section]; } };
+  const control = window.PHABPilotReview.create(root, api, { day, environment: 'test', ...options.scope });
+  return { ...control, api, values, calls, document, handlers, timers, tick: ms => { now += ms; },
+    text: () => all(root).map(n => n.textContent).join(' '),
+    buttons: () => all(root).filter(n => n.tag === 'button') };
+}
+
+test('operator sees independent issues, refreshes the list and gets no identity or mutation controls', async () => {
+  const ui = mount();
+  const loading = ui.load();
+  assert.match(ui.text(), /Проверяем данные/);
+  await loading;
+  assert.deepEqual(ui.calls, ['profiles', 'sales']);
+  assert.match(ui.text(), /У одного контакта несколько активных профилей/);
+  assert.match(ui.text(), /Выплата не совпала с выпиской.*Истёк срок выдачи чека/);
+  assert.doesNotMatch(ui.text(), /private|orderId|actorId|contact|PAYOUT|a{64}/);
+  assert.deepEqual(ui.buttons().map(b => b.textContent), ['Обновить задачи']);
+  Object.assign(ui.values.profiles, { status: 'empty', items: [] });
+  Object.assign(ui.values.sales, { status: 'matched', items: [] });
+  await ui.buttons()[0].click();
+  assert.match(ui.text(), /Нет задач по профилям.*Расхождений нет/);
+  assert.doesNotMatch(ui.text(), /B00000000002/);
+});
+
+test('missing permissions, bad responses, source outage and incomplete evidence never report success', async () => {
+  const ui = mount();
+  ui.values.profiles = { section: 'profiles', status: 'forbidden', items: [] };
+  for (const [patch, message] of [
+    [{ status: 'unavailable', items: [] }, /Источник недоступен/],
+    [{ status: 'incomplete', items: [] }, /Сверка не завершена/],
+    [{ status: 'stale', items: [] }, /Данные устарели/],
+    [{ day: '2030-01-16' }, /Не удалось проверить/],
+    [{ status: 'matched' }, /Не удалось проверить/],
+    [{ items: [{ ...sale, ref: 'private' }] }, /Не удалось проверить/],
+    [{ items: [{ ...sale, reasons: ['private'] }] }, /Не удалось проверить/],
+    [{ items: [sale, sale] }, /Не удалось проверить/]
+  ]) {
+    const original = ui.values.sales;
+    ui.values.sales = { ...original, ...patch };
+    await ui.load();
+    assert.match(ui.text(), /Нет доступа/);
+    assert.match(ui.text(), message);
+    assert.doesNotMatch(ui.text(), /private|Расхождений нет|B00000000002/);
+    ui.values.sales = original;
+  }
+  ui.api.read = () => { throw Error('private'); };
+  await ui.load();
+  assert.match(ui.text(), /Источник недоступен/);
+  assert.doesNotMatch(ui.text(), /private|расхождений нет/i);
+});
+
+test('mixed session results clear both sections and expiry replaces only the stale sales panel', async () => {
+  const ui = mount();
+  ui.values.sales.context = 'b'.repeat(64);
+  await ui.load();
+  assert.doesNotMatch(ui.text(), /B00000000002|A00000000001/);
+  ui.values.sales.context = context;
+  await ui.load();
+  const timer = Array.from(ui.timers.values()).find(t => t.duration === 30000);
+  timer.fn();
+  assert.match(ui.text(), /A00000000001.*Данные устарели/);
+  assert.doesNotMatch(ui.text(), /B00000000002/);
+  const old = ui.api.read;
+  ui.api.read = section => { ui.tick(16000); return old(section); };
+  await ui.load();
+  assert.match(ui.text(), /Данные устарели/);
+  assert.doesNotMatch(ui.text(), /B00000000002/);
+});
+
+test('refresh, visibility change and teardown invalidate pending responses and timeouts', async () => {
+  const ui = mount();
+  const old = ui.api.read;
+  const waiting = [];
+  ui.api.read = section => new Promise(resolve => waiting.push(() => resolve(old(section))));
+  const pending = ui.load();
+  await Promise.resolve();
+  ui.api.read = section => ({ section, status: 'forbidden', items: [] });
+  await ui.load();
+  waiting.forEach(done => done());
+  await pending;
+  assert.doesNotMatch(ui.text(), /B00000000002|A00000000001/);
+  ui.api.read = old;
+  await ui.load();
+  ui.document.hidden = true;
+  ui.handlers.visibilitychange();
+  assert.doesNotMatch(ui.text(), /B00000000002|A00000000001/);
+  ui.document.hidden = false;
+  ui.api.read = () => new Promise(() => {});
+  const timed = ui.load();
+  for (const timer of ui.timers.values()) timer.fn();
+  await timed;
+  assert.match(ui.text(), /Источник недоступен/);
+  const last = ui.load();
+  ui.destroy();
+  await last;
+  assert.equal(ui.text().trim(), '');
+  assert.equal(ui.timers.size, 0);
+  assert.deepEqual(ui.handlers, {});
+});
+
+test('only an explicit local, top-level test preview can open and pagination never rereads the source', async () => {
+  for (const options of [{ location: { protocol: 'https:', hostname: 'example.org' } }, { embedded: true },
+    { scope: { environment: 'production' } }, { scope: { day: '2030-02-31' } }]) {
+    assert.throws(() => mount(options), /PILOT_PREVIEW_FORBIDDEN/);
+  }
+  const ui = mount();
+  ui.values.profiles.items = Array.from({ length: 9 }, (_, i) =>
+    ({ ...profile, ref: i.toString(16).padStart(12, '0') }));
+  await ui.load();
+  assert.doesNotMatch(ui.text(), /000000000008/);
+  ui.buttons().find(b => b.textContent === 'Показать ещё').click();
+  assert.match(ui.text(), /000000000008/);
+  assert.deepEqual(ui.calls, ['profiles', 'sales']);
+});

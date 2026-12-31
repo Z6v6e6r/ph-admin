@@ -375,3 +375,71 @@ test('SC-01 and SC-27 require separate scoped grants, current mapped identity an
   pilot.readVerified = async () => { state.active = false; return { actorId: id(90), report, verification }; };
   await assert.rejects(reader.saleTasks(who), error('REPORT_FORBIDDEN'));
 });
+
+test('local shift view projects scoped review numbers and reason codes without identity or payment details', async () => {
+  const { reader, first, page, task, events } = pilotFixture();
+  const who = scope([roster, read, shift]);
+  first.reasons = ['PAYOUT_MISMATCH', 'UNKNOWN_ATTEMPT'];
+  const profiles = await reader.previewTasks(who, 'profiles');
+  const sales = await reader.previewTasks(who, 'sales');
+  assert.equal(profiles.status, 'open');
+  assert.equal(sales.status, 'open');
+  assert.ok('context' in profiles && 'context' in sales && profiles.context === sales.context);
+  assert.ok('ttlMs' in sales && sales.ttlMs === 900001);
+  assert.match(profiles.items[0].ref!, /^[a-f0-9]{12}$/);
+  assert.deepEqual(profiles.items[0].reasons, ['ambiguous_profile']);
+  assert.deepEqual(sales.items[0].reasons, ['PAYOUT_MISMATCH', 'UNKNOWN_ATTEMPT']);
+  assert.notEqual(profiles.items[0].ref, sales.items[0].ref);
+  assert.deepEqual(await reader.previewTasks(who, 'sales'), sales);
+  const serialized = JSON.stringify([profiles, sales]);
+  assert.doesNotMatch(serialized, /contactId|private|orderId|taskId|tenantId|actorId|Minor|export|sellerId/);
+  for (const id of [task.taskId, first.orderId, tenantId, sellerId, who.user.id]) assert.ok(!serialized.includes(id));
+  page.items = [];
+  first.reasons = [];
+  assert.equal((await reader.previewTasks(who, 'profiles')).status, 'empty');
+  assert.equal((await reader.previewTasks(who, 'sales')).status, 'matched');
+  assert.deepEqual(events, []);
+});
+
+test('local shift view rejects role, identity or source changes and never accepts a client operation', async () => {
+  const { reader, pilot, page, state, report, verification, service, events } = pilotFixture();
+  const who = scope([roster, read, shift]);
+  await assert.rejects(reader.previewTasks(who, 'export' as 'sales'), error('REPORT_INVALID'));
+  for (const section of ['profiles', 'sales'] as const) {
+    assert.deepEqual(await service.previewTasks(who, section), { section, status: 'forbidden', items: [] });
+    assert.deepEqual(await reader.previewTasks(scope([section === 'sales' ? roster : read]), section),
+      { section, status: 'forbidden', items: [] });
+  }
+  pilot.listProfiles = async () => ({ ...page, actorId: id(73) });
+  assert.equal((await reader.previewTasks(who, 'profiles')).status, 'forbidden');
+  pilot.listProfiles = async () => ({ ...page, complete: false });
+  assert.equal((await reader.previewTasks(who, 'profiles')).status, 'invalid');
+  pilot.listProfiles = async () => { state.active = false; return page; };
+  assert.deepEqual(await reader.previewTasks(who, 'profiles'), { section: 'profiles', status: 'forbidden', items: [] });
+  state.active = true;
+  pilot.readVerified = async () => { throw Error('private owner error'); };
+  assert.deepEqual(await reader.previewTasks(who, 'sales'), { section: 'sales', status: 'unavailable', items: [] });
+  pilot.readVerified = async () => {
+    state.active = false;
+    return { actorId: id(90), report, verification };
+  };
+  assert.deepEqual(await reader.previewTasks(who, 'sales'), { section: 'sales', status: 'forbidden', items: [] });
+  assert.deepEqual(events, []);
+});
+
+test('local shift view distinguishes stale evidence from missing protection without returning order tasks', async () => {
+  const { reader, first, state, verification } = pilotFixture();
+  first.reasons = ['RECEIPT_OVERDUE'];
+  state.now += 900000;
+  const fresh = await reader.previewTasks(scope(), 'sales');
+  assert.ok('ttlMs' in fresh && fresh.ttlMs === 1 && fresh.status === 'open');
+  state.now++;
+  const stale = await reader.previewTasks(scope(), 'sales');
+  assert.equal(stale.status, 'stale');
+  assert.deepEqual(stale.items, []);
+  state.now = Date.parse(asOf);
+  verification.technicalBlocks = 0;
+  const incomplete = await reader.previewTasks(scope(), 'sales');
+  assert.equal(incomplete.status, 'incomplete');
+  assert.deepEqual(incomplete.items, []);
+});
