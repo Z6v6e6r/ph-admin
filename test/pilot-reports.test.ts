@@ -5,6 +5,7 @@ import { Role } from '../src/common/rbac/role.enum';
 import { PilotReportsService, ReportPort, ReportScope } from '../src/pilot-reports/report-service';
 import { ReportError } from '../src/pilot-reports/report';
 import type { PilotReviewPort } from '../src/pilot-reports/review';
+import { bindReviewWorkplace, type ReviewHandoff, type ReviewJournal } from '../src/pilot-admin/review-workplace';
 
 const id = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const tenantId = id(2), stationId = id(3), sellerId = id(5), orderId = id(8);
@@ -442,4 +443,154 @@ test('local shift view distinguishes stale evidence from missing protection with
   const incomplete = await reader.previewTasks(scope(), 'sales');
   assert.equal(incomplete.status, 'incomplete');
   assert.deepEqual(incomplete.items, []);
+});
+
+function reviewWorkplaceFixture() {
+  const base = pilotFixture();
+  const who = scope([roster, read, shift]);
+  const gate = { current: true, permit: true, dropReply: false, hideLookup: false };
+  const host = { contractVersion: 1 as const, environment: 'test' as const, sellerId, reports: base.port,
+    current: () => gate.current };
+  const audit = new Map<string, ReviewHandoff & { state: 'accepted'; receiptId: string; acceptedAt: string }>();
+  const calls = { accept: 0, lookup: 0 };
+  const journal: ReviewJournal = {
+    environment: 'test',
+    authorized: target => gate.permit && target.actorId === id(90) && target.stationId === stationId,
+    async lookup(command) {
+      calls.lookup++;
+      if (gate.hideLookup) throw Error('private');
+      return audit.get(command.key) ?? null;
+    },
+    async acceptOnce(command, verify) {
+      calls.accept++;
+      await verify();
+      if (!audit.has(command.key)) audit.set(command.key, { ...command, state: 'accepted',
+        receiptId: id(300 + audit.size), acceptedAt: new Date(base.state.now).toISOString() });
+      if (gate.dropReply) throw Error('lost response');
+    }
+  };
+  const bind = () => bindReviewWorkplace(host, who, base.pilot, journal, () => base.state.now);
+  const api = bind();
+  async function selected(section: 'profiles' | 'sales') {
+    const view = await api.read(section);
+    assert.equal(view.status, 'open');
+    const { ref, proof } = view.items[0];
+    assert.ok(ref && proof);
+    return [section, ref, proof] as const;
+  }
+  return { ...base, gate, who, host, journal, audit, api, bind, selected, calls };
+}
+
+test('test workplace accepts one audited transfer per revision, never resolves or exposes original IDs', async () => {
+  const { api, audit, selected, bind, calls, events, task, first } = reviewWorkplaceFixture();
+  for (const section of ['profiles', 'sales'] as const) {
+    first.reasons = ['PAYOUT_MISMATCH'];
+    const args = await selected(section);
+    assert.deepEqual(await api.receipt(...args), { status: 'missing' });
+    const [one, two] = await Promise.all([api.handoff(...args), api.handoff(...args)]);
+    assert.equal(one.status, 'accepted');
+    assert.deepEqual(one, two);
+    const writes = calls.accept;
+    assert.deepEqual(await bind().receipt(...args), one);
+    assert.deepEqual(await bind().handoff(...args), one);
+    assert.equal(calls.accept, writes);
+    const view = await api.read(section);
+    assert.equal(view.status, 'open');
+    assert.equal(view.items.length, 1);
+    const client = JSON.stringify([view, one]);
+    assert.doesNotMatch(client, /taskId|orderId|actorId|receiptId|payer|private|contactId|Minor/);
+    for (const hidden of [task.taskId, orderId, id(90), id(300), id(301)]) assert.ok(!client.includes(hidden));
+  }
+  assert.equal(audit.size, 2);
+  assert.deepEqual([...audit.values()].map(row => [row.actorId, row.section, row.stationId]),
+    [[id(90), 'profiles', stationId], [id(90), 'sales', stationId]]);
+  assert.doesNotMatch(JSON.stringify([...audit.values()]), /contactId|private|orderId|taskId|Minor/);
+  assert.deepEqual(events, []);
+});
+
+test('lost response uses only the bound journal, missing or unverifiable receipts never claim acceptance', async () => {
+  const data = reviewWorkplaceFixture();
+  const { gate, api, calls, audit } = data;
+  const args = await data.selected('profiles');
+  gate.hideLookup = true;
+  assert.deepEqual(await api.handoff(...args), { status: 'unknown' });
+  assert.equal(calls.accept, 0);
+  gate.hideLookup = false;
+  gate.dropReply = true;
+  assert.equal((await api.handoff(...args)).status, 'accepted');
+  const [record] = audit.values();
+  assert.ok(record);
+  const lookup = data.journal.lookup;
+  for (const patch of [{ actorId: id(99) }, { stationId: id(99) }, { proof: 'a'.repeat(64) },
+    { state: 'closed' }, { receiptId: 'private' }, { acceptedAt: '2099-01-01T00:00:00.000Z' }]) {
+    data.journal.lookup = async () => ({ ...record, ...patch });
+    assert.deepEqual(await data.bind().handoff(...args), { status: 'unknown' });
+  }
+  data.journal.lookup = lookup;
+  data.page.items = [];
+  assert.equal((await api.receipt(...args)).status, 'accepted');
+  assert.equal((await api.handoff(...args)).status, 'recheck');
+  assert.equal(calls.accept, 1);
+  assert.equal(audit.size, 1);
+});
+
+test('unconfirmed commit stays unknown across rebind until receipt readback without another mutation', async () => {
+  const data = reviewWorkplaceFixture();
+  const args = await data.selected('profiles');
+  const accept = data.journal.acceptOnce;
+  data.journal.acceptOnce = async (command, verify) => {
+    await accept(command, verify);
+    data.gate.hideLookup = true;
+    throw Error('lost response');
+  };
+  assert.deepEqual(await data.bind().handoff(...args), { status: 'unknown' });
+  assert.deepEqual(await data.bind().receipt(...args), { status: 'unknown' });
+  data.gate.hideLookup = false;
+  assert.equal((await data.bind().receipt(...args)).status, 'accepted');
+  assert.equal(data.calls.accept, 1);
+  assert.equal(data.audit.size, 1);
+});
+
+test('test workplace refuses forged, stale or disappeared tasks and a change during the journal wait', async () => {
+  const data = reviewWorkplaceFixture();
+  data.first.reasons = ['PAYOUT_MISMATCH'];
+  const sale = await data.selected('sales');
+  const profile = await data.selected('profiles');
+  assert.equal((await data.api.handoff('profiles', profile[1], sale[2])).status, 'recheck');
+  assert.equal((await data.api.handoff('sales', 'bad', sale[2])).status, 'forbidden');
+  data.first.orderVersion++;
+  assert.equal((await data.api.handoff(...sale)).status, 'recheck');
+  const revision = await data.selected('sales');
+  data.state.now += 900001;
+  assert.equal((await data.api.handoff(...revision)).status, 'recheck');
+  data.journal.lookup = async () => { data.page.items = []; return null; };
+  assert.equal((await data.bind().handoff(...profile)).status, 'recheck');
+  assert.equal(data.calls.accept, 0);
+  assert.equal(data.audit.size, 0);
+});
+
+test('journal permission never follows from read access and all checks repeat around external waits', async () => {
+  const data = reviewWorkplaceFixture();
+  const args = await data.selected('profiles');
+  data.gate.permit = false;
+  assert.ok(!('proof' in (await data.api.read('profiles')).items[0]));
+  assert.equal((await data.api.handoff(...args)).status, 'forbidden');
+  assert.equal((await data.api.receipt(...args)).status, 'forbidden');
+  data.gate.permit = true;
+  data.who.user.permissions = [read, shift];
+  assert.equal((await data.api.handoff(...args)).status, 'forbidden');
+  data.who.user.permissions = [roster];
+  data.journal.lookup = async () => { data.gate.current = false; return null; };
+  assert.equal((await data.bind().handoff(...args)).status, 'forbidden');
+  data.gate.current = true;
+  data.journal.lookup = async () => null;
+  const accept = data.journal.acceptOnce;
+  data.journal.acceptOnce = async (command, verify) => {
+    data.gate.permit = false;
+    await accept(command, verify);
+  };
+  assert.equal((await data.bind().handoff(...args)).status, 'forbidden');
+  assert.equal(data.audit.size, 0);
+  Object.assign(data.host, { environment: 'production' });
+  assert.throws(data.bind, error('REPORT_FORBIDDEN'));
 });

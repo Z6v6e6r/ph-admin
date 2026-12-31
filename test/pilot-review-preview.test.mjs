@@ -33,7 +33,7 @@ function mount(options = {}) {
   const root = document.createElement('main');
   const all = node => node.hidden || node.tag === 'style' ? [] : [node, ...node.children.flatMap(all)];
   runInNewContext(script, { document, window, Date: class extends Date { static now() { return now; } } });
-  const api = { read: section => { calls.push(section); return values[section]; } };
+  const api = { read: section => { calls.push(section); return values[section]; }, ...options.actions };
   const control = window.PHABPilotReview.create(root, api, { day, environment: 'test', ...options.scope });
   return { ...control, api, values, calls, document, handlers, timers, tick: ms => { now += ms; },
     text: () => all(root).map(n => n.textContent).join(' '),
@@ -146,4 +146,44 @@ test('only an explicit local, top-level test preview can open and pagination nev
   ui.buttons().find(b => b.textContent === 'Показать ещё').click();
   assert.match(ui.text(), /000000000008/);
   assert.deepEqual(ui.calls, ['profiles', 'sales']);
+});
+
+test('test handoff stays open and masked, blocks a second send after response loss and reads the receipt', async () => {
+  const calls = [];
+  const ui = mount({ actions: {
+    handoff: async (...args) => { calls.push(args); throw Error('private'); },
+    receipt: async (...args) => { calls.push(args); return { status: 'accepted', receipt: 'a'.repeat(12), contact: 'private' }; }
+  } });
+  ui.values.profiles.items = [{ ...profile, proof: 'c'.repeat(64) }];
+  await ui.load();
+  const send = ui.buttons().find(b => b.textContent === 'Передать на разбор');
+  const receipt = ui.buttons().find(b => b.textContent === 'Проверить журнал');
+  await Promise.all([send.click(), send.click()]);
+  assert.equal(calls.length, 1);
+  assert.equal(send.disabled, true);
+  assert.match(ui.text(), /Передача не подтверждена/);
+  await receipt.click();
+  assert.deepEqual(calls, Array(2).fill(['profiles', profile.ref, 'c'.repeat(64)]));
+  assert.match(ui.text(), /Передача подтверждена.*Квитанция A{12}/);
+  assert.match(ui.text(), /У одного контакта несколько активных профилей/);
+  assert.doesNotMatch(ui.text(), /private|c{64}|закрыта/);
+});
+
+test('rejected handoff wipes the affected panel, foreign tokens and late acknowledgements stay hidden', async () => {
+  const ui = mount({ actions: { handoff: () => ({ status: 'forbidden' }), receipt: () => null } });
+  ui.values.sales.items = [{ ...sale, proof: 'f'.repeat(64) }];
+  await ui.load();
+  await ui.buttons().find(b => b.textContent === 'Передать на разбор').click();
+  assert.match(ui.text(), /Нет доступа/);
+  assert.doesNotMatch(ui.text(), /B00000000002/);
+  ui.values.sales.items = [{ ...sale, proof: 'private' }];
+  await ui.load();
+  assert.doesNotMatch(ui.text(), /B00000000002|private|Передать на разбор/);
+  ui.values.sales.items = [{ ...sale, proof: 'b'.repeat(64) }];
+  ui.api.handoff = async () => ({ status: 'accepted', receipt: 'private' });
+  await ui.load();
+  const action = ui.buttons().find(b => b.textContent === 'Передать на разбор').click();
+  ui.destroy();
+  await action;
+  assert.equal(ui.text().trim(), '');
 });

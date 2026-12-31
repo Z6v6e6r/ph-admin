@@ -98,14 +98,21 @@ export class PilotReportsService {
     return projectSaleTasks(view);
   }
 
-  // Local preview only. One server-bound test session, no browser-supplied scope,
-  // links, account identifiers, contact data, payment amounts or write capabilities.
-  async previewTasks(scope: ReportScope, section: 'profiles' | 'sales') {
+  // The host reuses exactly the same live read checks around a separate test journal.
+  reviewGuard(scope: ReportScope, section: 'profiles' | 'sales') {
+    ensureReport(section === 'profiles' || section === 'sales', 'REPORT_INVALID');
+    ensureReport(this.pilot, 'REPORT_FORBIDDEN');
+    const { target, check } = this.authority(scope,
+      section === 'profiles' ? 'game_sales.roster.read' : 'game_sales.shift.read');
+    return { target, check };
+  }
+
+  // Local preview only. Proof binds the operator to a specific task revision;
+  // it is never sufficient authorization to transfer a task.
+  async previewTasks(scope: ReportScope, section: 'profiles' | 'sales', withProof = false) {
     ensureReport(section === 'profiles' || section === 'sales', 'REPORT_INVALID');
     try {
-      ensureReport(this.pilot, 'REPORT_FORBIDDEN');
-      const { target, check } = this.authority(scope,
-        section === 'profiles' ? 'game_sales.roster.read' : 'game_sales.shift.read');
+      const { target, check } = this.reviewGuard(scope, section);
       const context = digest(target);
       const envelope = { section, context, day: target.day };
       const ref = (id: string) => digest([target.tenantId, target.stationId, target.day, section, id]).slice(0, 12);
@@ -113,7 +120,8 @@ export class PilotReportsService {
         const { items } = await this.profileTasks(scope);
         check();
         return { ...envelope, status: items.length ? 'open' : 'empty',
-          items: items.map(item => ({ ref: ref(item.taskId), reasons: [item.reason] })) };
+          items: items.map(item => ({ ref: ref(item.taskId), reasons: [item.reason],
+            ...(withProof ? { proof: digest([context, section, item]) } : {}) })) };
       }
       // Derive expiry and tasks from the same authorized snapshot.
       const { view } = await this.snapshot(scope, 'game_sales.shift.read');
@@ -125,8 +133,10 @@ export class PilotReportsService {
         return { ...envelope, status: 'stale', items: [] };
       }
       const { items, status } = projectSaleTasks(view);
+      const rows = withProof ? new Map(view.rows.map(row => [row.orderId, row])) : null;
       return { ...envelope, status, ttlMs, items: items.map(({ orderId, reasons }) => ({
-        ref: orderId === null ? null : ref(orderId), reasons
+        ref: orderId === null ? null : ref(orderId), reasons,
+        ...(rows && orderId !== null ? { proof: digest([context, section, rows.get(orderId)]) } : {})
       })) };
     } catch (error) {
       const code = error instanceof ReportError ? error.code : null;

@@ -26,6 +26,7 @@
     stale: ['Данные устарели', 'Обновите список для повторной сверки.'],
     forbidden: ['Нет доступа', 'Проверьте права на эту станцию и действительность сессии.'],
     unavailable: ['Источник недоступен', 'Обновите список позже.'],
+    recheck: ['Задача изменилась', 'Обновите список перед передачей.'],
     invalid: ['Не удалось проверить данные', 'Данные скрыты. Повторите проверку.']
   };
   const css = `
@@ -53,6 +54,11 @@
     .phr .phr-ref {font:600 13px/1.7 ui-monospace,monospace;color:#49626b}
     .phr .phr-more {background:white;color:#07574c;border:1px solid #8aaba8;width:100%}
     .phr .phr-more:hover {background:#f0f8f6}
+    .phr .phr-actions {display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+    .phr .phr-actions button {font-size:14px;padding:8px 11px}
+    .phr .phr-actions .phr-more {width:auto}
+    .phr .phr-actions button:disabled {background:#e2ebec;color:#405966;cursor:default}
+    .phr .phr-result {margin-top:8px;font-size:14px;color:#24534c}
   `;
 
   function node(tag, label, cls) {
@@ -77,6 +83,8 @@
     for (const item of items) {
       if (!item || refs.has(item.ref) || !Array.isArray(item.reasons) || !item.reasons.length ||
           item.reasons.length > Object.keys(reasons).length) return failed;
+      if (item.proof !== undefined && (!item.ref || typeof item.proof !== 'string' ||
+          !/^[a-f0-9]{64}$/.test(item.proof))) return failed;
       refs.add(item.ref);
       if (item.ref === null ? profiles || items.length !== 1 || item.reasons[0] !== 'open' :
           typeof item.ref !== 'string' || !/^[a-f0-9]{12}$/.test(item.ref)) return failed;
@@ -99,6 +107,7 @@
       throw Error('PILOT_PREVIEW_FORBIDDEN');
     }
     const day = scope.day;
+    const review = typeof api.handoff === 'function' && typeof api.receipt === 'function';
     let active = true;
     let generation = 0;
     let expiry;
@@ -107,7 +116,7 @@
     panel.setAttribute('aria-label', 'Задачи смены');
     const head = node('div', '', 'phr-head');
     const label = node('div');
-    label.append(node('p', 'Тестовый стенд · Только чтение', 'phr-over'), node('h2', 'Задачи смены'));
+    label.append(node('p', review ? 'Тестовый стенд · Разбор задач' : 'Тестовый стенд · Только чтение', 'phr-over'), node('h2', 'Задачи смены'));
     const refresh = node('button', 'Обновить задачи');
     refresh.type = 'button';
     refresh.addEventListener('click', load);
@@ -124,8 +133,49 @@
       grid.append(card);
       return body;
     });
-    panel.append(head, grid, node('p', 'Для разбора передайте номер задачи ответственному сотруднику.', 'phr-sub'));
+    panel.append(head, grid, node('p', review ?
+      'Подтверждённая передача оставляет задачу открытой. Изменения профилей и платежей недоступны.' :
+      'Для разбора передайте номер задачи ответственному сотруднику.', 'phr-sub'));
     const style = node('style', css);
+
+    function actions(index, task, row) {
+      if (!review || !task.proof) return;
+      const request = generation;
+      const group = node('div', '', 'phr-actions');
+      const send = node('button', 'Передать на разбор');
+      const lookup = node('button', 'Проверить журнал', 'phr-more');
+      const note = node('p', '', 'phr-result');
+      note.setAttribute('role', 'status');
+      send.type = lookup.type = 'button';
+      group.append(send, lookup);
+      row.append(group, note);
+      let attempted = false;
+      async function run(method) {
+        if (!active || request !== generation || lookup.disabled || (method === 'handoff' && attempted)) return;
+        if (method === 'handoff') attempted = true;
+        send.disabled = lookup.disabled = true;
+        note.textContent = 'Проверяем передачу…';
+        const result = await bounded(() => api[method](sections[index], task.ref, task.proof));
+        if (!active || request !== generation) return;
+        if (result?.status === 'forbidden' || result?.status === 'recheck') {
+          if (index === 1) global.clearTimeout(expiry);
+          show(index, result);
+          return;
+        }
+        if (result?.status === 'accepted' && typeof result.receipt === 'string' && /^[a-f0-9]{12}$/.test(result.receipt)) {
+          attempted = true;
+          note.textContent = 'Передача подтверждена · Квитанция ' + result.receipt.toUpperCase();
+        } else if (method === 'receipt' && result?.status === 'missing') {
+          note.textContent = 'Квитанции пока нет. Задача остаётся открытой.';
+        } else {
+          note.textContent = 'Передача не подтверждена. Проверьте журнал.';
+        }
+        send.disabled = attempted;
+        lookup.disabled = false;
+      }
+      send.addEventListener('click', () => run('handoff'));
+      lookup.addEventListener('click', () => run('receipt'));
+    }
 
     function show(index, data) {
       const body = bodies[index];
@@ -146,6 +196,7 @@
           const row = node('li');
           row.append(node('p', task.ref ? '№ ' + task.ref.toUpperCase() : 'Весь день', 'phr-ref'));
           for (const code of task.reasons) row.append(node('p', reasons[code]));
+          actions(index, task, row);
           list.append(row);
           shown++;
         }
@@ -162,7 +213,7 @@
       for (const stop of pending) stop();
       for (const body of bodies) body.replaceChildren();
     }
-    function read(section) {
+    function bounded(operation) {
       return new Promise(resolve => {
         let timer;
         const stop = () => finish({ status: 'unavailable' });
@@ -173,8 +224,7 @@
         }
         pending.add(stop);
         timer = global.setTimeout(stop, 10000);
-        Promise.resolve().then(() => pending.has(stop) && api.read(section))
-          .then(data => finish(verified(data, section, day))).catch(stop);
+        Promise.resolve().then(() => pending.has(stop) && operation()).then(finish).catch(stop);
       });
     }
     async function load() {
@@ -184,7 +234,8 @@
       root.replaceChildren(style, panel);
       sections.forEach((_, i) => show(i, { status: 'loading' }));
       const start = Date.now();
-      const results = await Promise.all(sections.map(read));
+      const results = await Promise.all(sections.map(section =>
+        bounded(async () => verified(await api.read(section), section, day))));
       if (!active || request !== generation) return;
       if (results[0].context && results[1].context && results[0].context !== results[1].context) {
         sections.forEach((_, i) => show(i, { status: 'invalid' }));
