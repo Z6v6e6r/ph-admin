@@ -1,4 +1,6 @@
 import { TournamentCheckoutService } from './tournament-checkout.service';
+import { HomeEventsController } from './home-events.controller';
+import { HomeEventsService } from './home-events.service';
 import { TournamentChatNotificationProof } from './tournament-chat-notification.proof';
 import { TournamentChatNotificationService } from './tournament-chat-notification.service';
 import { TournamentChatNotificationController } from './tournament-chat-notification.controller';
@@ -38,8 +40,9 @@ import { SubscriptionsModule } from '../subscriptions/subscriptions.module';
 
 @Module({
   imports: [LkPadelHubModule, GamesModule, CommunitiesModule, LkIdentityModule, PlayerRatingsModule, SubscriptionsModule],
-  controllers: [TournamentChatNotificationController, TournamentChatController, TournamentOrganizerController, TournamentsLocalOwnerController, TournamentsController, TournamentsPublicController, TournamentsOwnerPreparationController],
+  controllers: [HomeEventsController, TournamentChatNotificationController, TournamentChatController, TournamentOrganizerController, TournamentsLocalOwnerController, TournamentsController, TournamentsPublicController, TournamentsOwnerPreparationController],
   providers: [
+    HomeEventsService,
     TournamentChatNotificationProof, TournamentChatNotificationService,
     TournamentChatActorProof, TournamentChatPersistence, TournamentChatService, TournamentChatRecovery,
     TournamentOrganizerService, TournamentOrganizerLookupClient,

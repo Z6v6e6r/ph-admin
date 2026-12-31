@@ -259,10 +259,17 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     }));
   }
 
-  async listCustomTournaments(): Promise<CustomTournament[]> {
-    const collection = await this.collection();
+  async listCustomTournaments(home?: { date: string; sourceIds: string[] }): Promise<CustomTournament[]> {
+    const collection = await this.collection(!home);
+    // ISO strings may use UTC or an offset. Include adjacent dates before exact
+    // Moscow filtering and retain linked overrides even if their source moved.
+    const day = home ? Date.parse(home.date) : 0;
+    const adjacent = (n: number) => new Date(day + n * 86400000).toISOString().slice(0,10);
     const documents = (await collection
-      .find({ archived: { $ne: true } })
+      .find({ archived: { $ne: true }, ...(home ? { $or: [
+        { sourceTournamentId: { $in: home.sourceIds } },
+        { startsAt: { $gte: adjacent(-1), $lt: adjacent(2) } }
+      ] } : {}) }, home ? { maxTimeMS: 2500 } : {})
       .sort({ startsAt: 1, updatedAt: -1, _id: -1 })
       .toArray()) as MongoCustomTournamentDocument[];
 
@@ -660,6 +667,11 @@ export class TournamentsPersistenceService implements OnModuleDestroy {
     }, { $set: { tournamentOrganizerV1: state, ...(readNext ? { tournamentChatReadV1: readNext } : {}) } }, {
       returnDocument: 'after', maxTimeMS: ORGANIZER_CAS_BUDGET_MS, writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 }
     });
+  }
+
+  async homeScheduleDays() {
+    await this.collection(false);
+    return this.requireDb().collection<import('./home-events').HomeScheduleDay>('home_schedule_days_v1');
   }
 
   /** Server-owned booking attempts (disabled by default); `_id` uniqueness is the concurrency boundary. */

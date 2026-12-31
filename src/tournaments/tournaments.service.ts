@@ -1,3 +1,4 @@
+import { moscowDate, openRegistration } from './home-events';
 import { fprEventDigest } from './residency-fpr-v5';
 import { LocalOperation, commandInput, commandIdentity, digest, object, uuid, assertLocalOnly, operations, operationView, LOCAL_OPERATION_LIMIT } from './tournament-local-operation.contract';
 import {
@@ -822,6 +823,28 @@ export class TournamentsService {
       readModelOnly: true
     });
     const customTournaments = await this.listCustomTournamentsSafe();
+    return this.assembleList(sourceTournaments, customTournaments, options);
+  }
+
+  // Training and tournament publication share a single set of validated day
+  // responses. Keep the legacy tournament snapshot and its refresh policy intact.
+  async homeDay(date: string, publicRows: Record<string, unknown>[]) {
+    const rows = publicRows.flatMap(row => {
+      const t = this.vivaTournamentsService.homeTournament(row);
+      if (!t || !t.startsAt || !Number.isFinite(Date.parse(t.startsAt)) ||
+          moscowDate(Date.parse(t.startsAt)) !== date) throw Error('SCHEDULE_TOURNAMENT');
+      if (t.isPublic === false || t.status !== TournamentStatus.REGISTRATION ||
+          !openRegistration(t.rawStatus ?? t.status)) return [];
+      return [this.withoutSnapshotLevels(t)];
+    });
+    const ids = new Set(rows.map(t => t.id));
+    const custom = await this.tournamentsPersistence.listCustomTournaments({ date, sourceIds: [...ids] });
+    const visible = custom.filter(t => t.sourceTournamentId ? ids.has(t.sourceTournamentId)
+      : t.startsAt && Number.isFinite(Date.parse(t.startsAt)) && moscowDate(Date.parse(t.startsAt)) === date);
+    return this.assembleList(rows, visible);
+  }
+
+  private assembleList(sourceTournaments: Tournament[], customTournaments: CustomTournament[], options?: TournamentListOptions) {
     const customBySourceId = new Map<string, CustomTournament>();
     customTournaments.forEach((tournament) => {
       if (tournament.sourceTournamentId) {
