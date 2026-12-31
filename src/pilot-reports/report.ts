@@ -20,7 +20,7 @@ function instant(value: unknown): asserts value is string {
 function moscowDay(value: string) {
   return new Date(Date.parse(value) + 10800000).toISOString().slice(0, 10);
 }
-function record(value: unknown): asserts value is Record<string, unknown> {
+export function record(value: unknown): asserts value is Record<string, unknown> {
   ensureReport(value && typeof value === 'object' && !Array.isArray(value));
 }
 function oneOf<T extends string>(value: unknown, choices: readonly T[]): T {
@@ -121,6 +121,8 @@ export function projectReport(input: unknown, target: ReportTarget, now: number)
       ensureReport(money(sums[field]));
       return { entryId, kind, occurredAt, amountMinor };
     }).sort((a, b) => a.entryId.localeCompare(b.entryId));
+    // Different fact IDs must not turn a single order into two sales.
+    ensureReport(entries.filter(entry => entry.kind === 'sale').length <= 1);
     const totals = verifyTotals(row.totals, sums);
     ensureReport(totals.debtMinor === debtMinor);
     for (const key of amounts) {

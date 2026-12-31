@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { Role } from '../src/common/rbac/role.enum';
 import { PilotReportsService, ReportPort, ReportScope } from '../src/pilot-reports/report-service';
 import { ReportError } from '../src/pilot-reports/report';
+import type { PilotReviewPort } from '../src/pilot-reports/review';
 
 const id = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const tenantId = id(2), stationId = id(3), sellerId = id(5), orderId = id(8);
@@ -197,4 +198,180 @@ test('an unconfirmed audit, revoked grant or expired snapshot cannot release a f
   await assert.rejects(submit(), error('REPORT_UNAVAILABLE'));
   delete port.auditExport;
   assert.equal((await service.read(scope())).canExport, false);
+});
+
+const roster = 'game_sales.roster.read';
+function pilotFixture() {
+  const base = fixture();
+  const task = { taskId: id(50), state: 'open', reason: 'ambiguous_profile', contactId: 'private' };
+  const page = { tenantId, stationId, actorId: id(90), complete: true, items: [task], extra: 'private' };
+  const verification = { status: 'verified', customerOrders: 1, technicalBlocks: 1, salesFromTechnicalBlocks: 0 };
+  const pilot: PilotReviewPort = {
+    tenantId, stationId, actorId: id(90), environment: 'test',
+    listProfiles: async () => page,
+    readVerified: async () => ({ actorId: id(90), report: base.report, verification })
+  };
+  const reader = new PilotReportsService(base.port, () => base.state.now, pilot);
+  return { ...base, pilot, task, page, reader, verification };
+}
+
+test('SC-27 verified pilot never counts a presumed block or falls back to ordinary C07 on failure', async () => {
+  const { reader, pilot, port, verification, report, events, service } = pilotFixture();
+  const legacy = (await service.read(scope())).review!;
+  let fallback = 0;
+  port.read = async () => { fallback++; return report; };
+  const valid = await reader.read(scope());
+  assert.equal(valid.status, 'matched');
+  assert.equal(valid.totals.salesMinor, 800000);
+  assert.equal(valid.canExport, false);
+  assert.equal(valid.review, null);
+  await assert.rejects(reader.exportRegister(scope(), legacy, id(91)), error('REPORT_FORBIDDEN'));
+  const original = { ...verification };
+  for (const patch of [{ status: 'incomplete' }, { technicalBlocks: 0 }, { salesFromTechnicalBlocks: 1 },
+    { customerOrders: 2 }, { customerOrders: null }, { technicalBlocks: '1' }]) {
+    Object.assign(verification, original, patch);
+    const view = await reader.read(scope());
+    assert.equal(view.status, 'incomplete');
+    assert.equal(view.canExport, false);
+    assert.equal(view.review, null);
+    assert.deepEqual(view.rows, []);
+    assert.ok(Object.values(view.totals).every(amount => amount === null));
+    assert.deepEqual(await reader.saleTasks(scope()), {
+      status: 'incomplete', items: [{ orderId: null, state: 'open', reasons: ['incomplete'] }]
+    });
+  }
+  pilot.readVerified = async () => { throw Error('private owner error'); };
+  await assert.rejects(reader.read(scope()), error('REPORT_UNAVAILABLE'));
+  await assert.rejects(reader.saleTasks(scope()), error('REPORT_UNAVAILABLE'));
+  delete pilot.readVerified;
+  await assert.rejects(reader.read(scope()), error('REPORT_UNAVAILABLE'));
+  assert.equal(fallback, 0);
+  assert.deepEqual(events, []);
+});
+
+test('SC-27 simultaneous sales on different courts remain separate, ambiguous evidence cannot confirm them', async () => {
+  const { report, first, service, reader, verification, pilot } = pilotFixture();
+  const second = structuredClone(first);
+  second.orderId = id(15);
+  second.entries.forEach((entry, i) => entry.entryId = id(60 + i));
+  report.rows.push(second);
+  for (const key of Object.keys(report.totals) as (keyof typeof report.totals)[]) report.totals[key] *= 2;
+  // A normal L16 report has no court IDs. The date alone cannot identify a collision.
+  assert.equal((await service.read(scope())).status, 'matched');
+  assert.equal((await reader.read(scope())).totals.salesMinor, null);
+  verification.customerOrders = verification.technicalBlocks = 2;
+  assert.equal((await reader.read(scope())).totals.salesMinor, 1600000);
+  // Same court, same time: the owner rejects the collision before producing a report.
+  pilot.readVerified = async () => { throw Error('GAME_SALES_UNAVAILABLE'); };
+  await assert.rejects(reader.read(scope()), error('REPORT_UNAVAILABLE'));
+  // An extra sale fact on one order is detectable even without a court identity.
+  first.entries.push(entry(80, 'sale', 800000));
+  first.totals.salesMinor += 800000;
+  report.totals.salesMinor += 800000;
+  await assert.rejects(service.read(scope()), error('REPORT_INCOMPLETE'));
+});
+
+test('SC-27 a verified block cannot disclose stale or incomplete sales, links or per-order tasks', async () => {
+  for (const patch of [{ elapsed: 900001 }, { ageSeconds: 901 }, { complete: false },
+    { missingSources: ['bank'] }, { status: 'incomplete' }]) {
+    const { reader, state, report, first } = pilotFixture();
+    first.reasons = ['PAYOUT_MISMATCH'];
+    state.now = Date.parse(asOf) + 900000;
+    const valid = await reader.read(scope());
+    assert.equal(valid.status, 'open');
+    assert.equal(valid.rows.length, 1);
+    assert.equal(valid.totals.salesMinor, 800000);
+    assert.equal((await reader.order(scope(), orderId)).orderId, orderId);
+    if (patch.elapsed !== undefined) state.now = Date.parse(asOf) + patch.elapsed;
+    else Object.assign(report, patch);
+    const view = await reader.read(scope());
+    assert.equal(view.status, 'incomplete');
+    assert.deepEqual(view.rows, []);
+    assert.ok(Object.values(view.totals).every(amount => amount === null));
+    await assert.rejects(reader.order(scope(), orderId), error('REPORT_FORBIDDEN'));
+    assert.deepEqual(await reader.saleTasks(scope()), {
+      status: 'incomplete', items: [{ orderId: null, state: 'open', reasons: ['incomplete'] }]
+    });
+  }
+});
+
+test('SC-27 sales report needs the current mapped actor in its own envelope', async () => {
+  const { reader, pilot, report, verification } = pilotFixture();
+  const taskView = await reader.saleTasks(scope());
+  assert.deepEqual(taskView, { status: 'matched', items: [] });
+  assert.doesNotMatch(JSON.stringify(await reader.read(scope())), /actorId/);
+  for (const context of [{ actorId: id(91) }, {}]) {
+    pilot.readVerified = async () => ({ ...context, report, verification });
+    await assert.rejects(reader.read(scope()), error('REPORT_FORBIDDEN'));
+    await assert.rejects(reader.order(scope(), orderId), error('REPORT_FORBIDDEN'));
+    await assert.rejects(reader.saleTasks(scope()), error('REPORT_FORBIDDEN'));
+  }
+});
+
+test('SC-27 valid block counts never upgrade disputed, incomplete or malformed L16 evidence', async () => {
+  const { reader, report, first, events } = pilotFixture();
+  Object.assign(first, { payer: 'private', bankReference: 'private' });
+  first.reasons = ['PAYOUT_MISMATCH'];
+  assert.deepEqual(await reader.saleTasks(scope([read, shift])), {
+    status: 'open', items: [{ orderId, state: 'open', reasons: ['PAYOUT_MISMATCH'] }]
+  });
+  first.reasons = [];
+  report.totals.salesMinor++;
+  await assert.rejects(reader.saleTasks(scope()), error('REPORT_INCOMPLETE'));
+  report.totals.salesMinor--;
+  report.sellerId = id(97);
+  await assert.rejects(reader.saleTasks(scope()), error('REPORT_FORBIDDEN'));
+  assert.deepEqual(events, []);
+});
+
+test('SC-01 lists only anonymous open profile tasks for the current operator and station', async () => {
+  const { reader, page, task, pilot, state, events } = pilotFixture();
+  const who = scope([roster]);
+  assert.deepEqual(await reader.profileTasks(who), {
+    items: [{ taskId: task.taskId, state: 'open', reason: 'ambiguous_profile' }]
+  });
+  for (const patch of [{ tenantId: id(99) }, { stationId: id(99) }, { actorId: id(99) }]) {
+    pilot.listProfiles = async () => ({ ...page, ...patch });
+    await assert.rejects(reader.profileTasks(who), error('REPORT_FORBIDDEN'));
+  }
+  for (const patch of [{ complete: false }, { nextCursor: id(9) }, { items: [task, task] },
+    { items: [{ ...task, taskId: 'private' }] }, { items: [{ ...task, reason: 'private' }] },
+    { items: [{ ...task, state: 'closed' }] },
+    { items: Array.from({ length: 101 }, (_, i) => ({ ...task, taskId: id(100 + i) })) }]) {
+    pilot.listProfiles = async () => ({ ...page, ...patch });
+    await assert.rejects(reader.profileTasks(who), error('REPORT_INCOMPLETE'));
+  }
+  pilot.listProfiles = async () => { throw Error('private'); };
+  await assert.rejects(reader.profileTasks(who), error('REPORT_UNAVAILABLE'));
+  pilot.listProfiles = async () => { state.active = false; return page; };
+  await assert.rejects(reader.profileTasks(who), error('REPORT_FORBIDDEN'));
+  assert.deepEqual(events, []);
+});
+
+test('SC-01 and SC-27 require separate scoped grants, current mapped identity and a test-only source', async () => {
+  const { reader, service, pilot, page, state, report, verification } = pilotFixture();
+  let calls = 0;
+  pilot.listProfiles = async () => { calls++; return page; };
+  pilot.readVerified = async () => { calls++; return { actorId: id(90), report, verification }; };
+  const who = scope([roster, read, shift]);
+  await assert.rejects(service.profileTasks(who), error('REPORT_FORBIDDEN'));
+  await assert.rejects(service.saleTasks(who), error('REPORT_FORBIDDEN'));
+  await assert.rejects(reader.profileTasks(scope()), error('REPORT_FORBIDDEN'));
+  for (const grants of [[read], [shift], [roster], ['*']]) {
+    await assert.rejects(reader.saleTasks(scope(grants)), error('REPORT_FORBIDDEN'));
+  }
+  const otherStation = scope([roster, read, shift]);
+  otherStation.user.permissionStationScopes = { [roster]: [id(9)], [shift]: [id(9)], [read]: [stationId] };
+  await assert.rejects(reader.profileTasks(otherStation), error('REPORT_FORBIDDEN'));
+  await assert.rejects(reader.saleTasks(otherStation), error('REPORT_FORBIDDEN'));
+  const original = { ...pilot };
+  for (const patch of [{ environment: 'production' }, { actorId: id(91) }, { stationId: id(99) }, { tenantId: id(99) }]) {
+    Object.assign(pilot, original, patch);
+    await assert.rejects(reader.profileTasks(who), error('REPORT_FORBIDDEN'));
+    await assert.rejects(reader.saleTasks(who), error('REPORT_FORBIDDEN'));
+  }
+  assert.equal(calls, 0);
+  Object.assign(pilot, original);
+  pilot.readVerified = async () => { state.active = false; return { actorId: id(90), report, verification }; };
+  await assert.rejects(reader.saleTasks(who), error('REPORT_FORBIDDEN'));
 });
