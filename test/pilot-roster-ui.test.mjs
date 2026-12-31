@@ -1,0 +1,146 @@
+import { test } from 'node:test';
+import { strict as assert } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
+
+const script = readFileSync(new URL('../client-sdk/phab-pilot-roster.js', import.meta.url), 'utf8');
+const when = t => '2030-01-16T' + t + ':00+03:00';
+const gameId = 'game-000123';
+const offer = { expectedVersion: 5, applicationId: 'private-queued-ref', seat: 4 };
+const row = {
+  gameId, bookingId: 'booking-000034', courtId: 'label-000003', startsAt: when('18:00'),
+  status: 'recruiting', rosterVersion: 5, queueLength: 1, reconcile: false, offer,
+  asOf: when('15:00'), recruitmentClosesAt: when('16:00'), topUpExpiresAt: when('16:15'),
+  seats: [1,2,3,4].map(seat => ({ seat, state: seat === 4 ? 'available' : 'paid', replacement: seat === 4 }))
+};
+
+function mount(adapter = {}) {
+  function createElement(tag) {
+    return { tag, style: {}, children: [], textContent: '', disabled: false,
+      setAttribute(name, value) { this[name] = value; },
+      addEventListener(name, fn) { this[name] = fn; },
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = nodes; }
+    };
+  }
+  const main = createElement('main');
+  const window = {};
+  let tick;
+  let now = 0;
+  runInNewContext(script, {
+    window, document: { createElement }, crypto: { randomUUID },
+    Date: class extends Date { static now() { return now; } },
+    setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; }
+  });
+  const control = window.PHABPilotRoster.create(main, {
+    card: async () => structuredClone(row), invite: async () => ({ rosterVersion: 6 }), ...adapter
+  });
+  const all = element => [element, ...element.children.flatMap(all)];
+  return { ...control, text: () => all(main).map(n => n.textContent).join(' '),
+    button: label => all(main).find(n => n.tag === 'button' && n.textContent.startsWith(label)),
+    advance(ms) { now += ms; tick?.(); } };
+}
+
+test('a single protected court and four seats, no refund or release controls', async () => {
+  const ui = mount();
+  await ui.load(gameId);
+  assert.match(ui.text(), /Корт 000003 · Бронь 000034/);
+  assert.match(ui.text(), /В очереди 1/);
+  assert.match(ui.text(), /Замена после выхода/);
+  assert.match(ui.text(), /16:15/);
+  assert.match(ui.text(), /добровольно/);
+  assert.equal(ui.text().match(/Место [1234]/g).length, 4);
+  assert.doesNotMatch(ui.text(), /private-queued-ref/);
+  for (const action of ['Отменить','Снять','Вернуть','Оплатить']) assert.equal(ui.button(action), undefined);
+  assert.ok(ui.button('Пригласить первого'));
+});
+
+test('read-only, cancelled, pending, covered and converted states do not expose commands', async () => {
+  for (const patch of [{ offer: null }, { status: 'cancelled' }, { reconcile: true },
+    { status: 'topup' }, { status: 'converted' }, { status: 'confirmed' }, { status: 'reconciling' },
+    { seats: row.seats.map(s => s.seat === 4 ? { seat: 4, state: 'covered' } : s) }]) {
+    const ui = mount({ card: () => ({ ...row, ...patch }) });
+    await ui.load(gameId);
+    assert.equal(ui.button('Пригласить'), undefined);
+    assert.match(ui.text(), /Только просмотр/);
+  }
+});
+
+test('countdown disables stale actions without submitting when the hold or recruitment expires', async () => {
+  let calls = 0;
+  const ui = mount({ card: () => ({ ...row, seats: row.seats.map(s =>
+    s.seat === 2 ? { seat: 2, state: 'held', expiresAt: when('15:05') } : s) }), invite: () => calls++ });
+  await ui.load(gameId);
+  assert.match(ui.text(), /5 мин 00 с/);
+  ui.advance(300000);
+  assert.match(ui.text(), /Срок истёк/);
+  assert.equal(ui.button('Пригласить').disabled, true);
+  await ui.button('Пригласить').click();
+  ui.advance(3300000);
+  assert.equal(calls, 0);
+});
+
+test('one unknown invitation is retried with exactly the original game, version and key', async () => {
+  const calls = [];
+  const ui = mount({ card: () => calls.length < 2 ? row : { ...row, offer: null, rosterVersion: 6 },
+    async invite(...args) {
+      calls.push(args);
+      if (calls.length === 1) throw Error('private');
+      return { replayed: true, rosterVersion: 6 };
+    }
+  });
+  await ui.load(gameId);
+  const old = ui.button('Пригласить');
+  await old.click();
+  assert.equal(ui.button('Обновить').disabled, true);
+  await ui.load('game-000998');
+  await old.click();
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(ui.text(), /private/);
+  await ui.button('Повторить с тем же ключом').click();
+  assert.deepEqual(calls[0], calls[1]);
+  assert.equal(calls[0][0], gameId);
+  assert.deepEqual({ ...calls[0][1] }, offer);
+  assert.match(ui.text(), /Состав №6/);
+  assert.equal(ui.button('Пригласить'), undefined);
+});
+
+test('denial and rejection require a fresh authorized card, stale readback is not actionable', async () => {
+  for (const code of ['ROSTER_FORBIDDEN','ROSTER_CONFLICT','IDEMPOTENCY_KEY_REUSED']) {
+    const ui = mount({ invite: async () => { throw { code }; } });
+    await ui.load(gameId);
+    await ui.button('Пригласить').click();
+    assert.equal(ui.button('Повторить'), undefined);
+    assert.equal(ui.button('Пригласить'), undefined);
+    assert.equal(ui.button('Обновить').disabled, false);
+  }
+  const stale = mount();
+  await stale.load(gameId);
+  await stale.button('Пригласить').click();
+  assert.equal(stale.button('Пригласить'), undefined);
+  assert.match(stale.text(), /актуальную версию/);
+});
+
+test('loading clears the previous card and late replies after logout never repaint', async () => {
+  let resolve;
+  const ui = mount({ card: id => id === gameId ? row : new Promise(done => { resolve = done; }) });
+  await ui.load(gameId);
+  const loading = ui.load('game-000456');
+  assert.match(ui.text(), /Получаем состав/);
+  assert.doesNotMatch(ui.text(), /000123/);
+  ui.destroy();
+  resolve({ ...row, gameId: 'game-000456' });
+  await loading;
+  assert.equal(ui.text(), '');
+});
+
+test('empty, mismatched and unavailable snapshots fail without leaking details', async () => {
+  for (const card of [() => null, () => ({ ...row, gameId: 'other' }), () => { throw Error('private'); }]) {
+    const ui = mount({ card });
+    await ui.load(gameId);
+    assert.equal(ui.button('Пригласить'), undefined);
+    assert.doesNotMatch(ui.text(), /private|000123/);
+    assert.ok(ui.button('Обновить'));
+  }
+});
