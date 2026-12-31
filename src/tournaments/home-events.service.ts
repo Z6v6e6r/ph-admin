@@ -5,7 +5,7 @@ import { VivaAdminService } from '../integrations/viva/viva-admin.service';
 import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
 import { TournamentsService } from './tournaments.service';
 import { TournamentsPersistenceService } from './tournaments-persistence.service';
-import { DAY, HOME_TENANT, homeDates, moscowDate, HomeScheduleDay, projectExercises, projectTournaments, mergeRegions } from './home-events';
+import { DAY, HOME_TENANT, homeDates, HomeScheduleDay, projectExercises, projectTournaments, mergeRegions } from './home-events';
 
 const MAX_AGE = 10 * 60_000;
 const LEASE_MS = 30_000;
@@ -15,7 +15,8 @@ function slot(date: string) {
 }
 
 export async function publishDay(collection: Collection<HomeScheduleDay>, date: string,
-  read: () => Promise<unknown>, now = Date.now) {
+  read: () => Promise<{ exercises: unknown; tournaments: Parameters<typeof projectTournaments>[0] }>,
+  now = Date.now) {
   const started = now();
   const index = homeDates(started).indexOf(date);
   if (index < 0) throw Error('SCHEDULE_DATE');
@@ -39,11 +40,14 @@ export async function publishDay(collection: Collection<HomeScheduleDay>, date: 
     throw e;
   }
   try {
-    const exercises = projectExercises(await read(), date);
-    if (exercises.length > 500) throw Error('SCHEDULE_TOO_LARGE');
+    const day = await read();
+    const exercises = projectExercises(day.exercises, date);
+    const tournaments = projectTournaments(day.tournaments, [date]);
+    if (exercises.length > 500 || tournaments.length > 500 ||
+        Buffer.byteLength(JSON.stringify({exercises,tournaments})) > 700000) throw Error('SCHEDULE_TOO_LARGE');
     const refreshedAt = now();
     const result = await collection.updateOne({ ...match, lease, leaseUntil: { $gt: refreshedAt } },
-      { $set: { date, refreshedAt, exercises }, $unset: { lease: '', leaseUntil: '', retryAfter: '' } },
+      { $set: { date, refreshedAt, exercises, tournaments }, $unset: { lease: '', leaseUntil: '', retryAfter: '' } },
       { maxTimeMS: 2000, writeConcern: { w: 'majority', wtimeoutMS: 3000 } });
     return result.modifiedCount === 1 ? 'published' : 'superseded';
   } catch (e) {
@@ -58,8 +62,6 @@ export async function publishDay(collection: Collection<HomeScheduleDay>, date: 
 export class HomeEventsService implements OnModuleInit, OnModuleDestroy {
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
-  private publishing?: Promise<void>;
-  private tournamentTimer?: NodeJS.Timeout;
   private pausedUntil = 0;
   private next = 0;
   private readonly logger = new Logger(HomeEventsService.name);
@@ -69,9 +71,6 @@ export class HomeEventsService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit() {
     if (process.env.CUP_HOME_EVENTS_REFRESH_ENABLED !== 'true' || !this.store.isEnabled()) return;
-    this.tournamentTimer = setInterval(() => this.publishTournaments(), 60_000);
-    this.tournamentTimer.unref();
-    this.publishTournaments();
     this.timer = setInterval(() => this.tick(), 4000);
     this.timer.unref();
     this.tick();
@@ -79,31 +78,7 @@ export class HomeEventsService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleDestroy() {
     clearInterval(this.timer);
-    clearInterval(this.tournamentTimer);
-    await Promise.all([this.running, this.publishing]);
-  }
-
-  // Materialize the CUP public list separately, so a failed exercise day cannot
-  // block tournament publication. This path reads only CUP data and its existing snapshot.
-  private publishTournaments() {
-    if (this.publishing) return;
-    const refreshedAt = Date.now();
-    const dates = homeDates(refreshedAt);
-    this.publishing = (async () => {
-      const collection = await this.store.homeScheduleDays();
-      const { validUntil, items } = await this.tournaments.homeWindow(dates, refreshedAt);
-      const rows = projectTournaments(items, dates);
-      if (rows.length > 3500 || Buffer.byteLength(JSON.stringify(rows)) > 3500000)
-        throw Error('TOURNAMENT_WINDOW_TOO_LARGE');
-      await collection.updateOne({
-        _id: HOME_TENANT + ':tournaments', tenant_id: HOME_TENANT,
-        $or: [{ refreshedAt: { $lt: refreshedAt } }, { refreshedAt: { $exists: false } }]
-      }, { $set: { refreshedAt, tournamentWindow: { validUntil, rows } } },
-        { upsert: true, maxTimeMS: 2000, writeConcern: { w: 'majority', wtimeoutMS: 3000 } });
-      this.logger.log({ event: 'home_tournaments_published', coveredDays: Object.keys(validUntil).length });
-    })().catch((e: unknown) => {
-      if ((e as {code?:number})?.code !== 11000) this.logger.warn({ event: 'home_tournaments_publish_failed' });
-    }).finally(() => { this.publishing = undefined; });
+    await this.running;
   }
 
   private tick() {
@@ -128,9 +103,13 @@ export class HomeEventsService implements OnModuleInit, OnModuleDestroy {
               payloads.push(result.value);
             }
           }
-          return mergeRegions(payloads, date);
+          const tournaments = new Map<string, Record<string, unknown>>();
+          const exercises = mergeRegions(payloads, date, tournaments);
+          return { exercises, publicRows: [...tournaments.values()] };
         }
-      })))
+      }).then(async day => ({
+        exercises: day.exercises, tournaments: await this.tournaments.homeDay(date, day.publicRows)
+      }))))
       .then(outcome => {
         if (outcome !== 'skipped') this.logger.log({ event: 'home_schedule_refresh', date, outcome });
       })
@@ -145,22 +124,19 @@ export class HomeEventsService implements OnModuleInit, OnModuleDestroy {
   // This method never schedules work, even on a miss or on a disabled worker.
   async read(dates: readonly string[], now: number) {
     const days = await this.store.homeScheduleDays();
-    const tournamentId = HOME_TENANT + ':tournaments';
-    const rows = await days.find({ _id: { $in: [...dates.map(slot), tournamentId] }, tenant_id: HOME_TENANT,
+    const rows = await days.find({ _id: { $in: dates.map(slot) }, tenant_id: HOME_TENANT,
       refreshedAt: { $gt: now - MAX_AGE, $lte: now + 5000 } },
       { maxTimeMS: 1500 }).toArray();
-    const window = rows.find(row => row._id === tournamentId && row.tenant_id === HOME_TENANT &&
-      row.refreshedAt && row.refreshedAt > now - MAX_AGE && row.refreshedAt <= now + 5000)?.tournamentWindow;
-    const validDates = dates.filter(date => (window?.validUntil[date] ?? 0) > now);
+    const tournaments: ReturnType<typeof projectTournaments> = [];
     const schedule = rows.flatMap(row => {
       if (!row.date || !dates.includes(row.date) || row._id !== slot(row.date) ||
           row.tenant_id !== HOME_TENANT || !row.refreshedAt || !Array.isArray(row.exercises) ||
-          row.refreshedAt <= now - MAX_AGE || row.refreshedAt > now + 5000) return [];
+          row.refreshedAt <= now - MAX_AGE || row.refreshedAt > now + 5000 ||
+          !Array.isArray(row.tournaments)) return [];
+      tournaments.push(...projectTournaments(row.tournaments, [row.date]));
       return [{ date: row.date, refreshedAt: row.refreshedAt, exercises: projectExercises(row.exercises, row.date) }];
     });
-    const tournaments = projectTournaments(window?.rows ?? [], dates)
-      .filter(t => t.localOnly || (t.startsAt && validDates.includes(moscowDate(Date.parse(t.startsAt)))))
-      .map(({localOnly, ...summary}) => summary);
-    return { days: schedule, tournamentsAvailable: validDates.length === dates.length, tournaments };
+    return { days: schedule, tournamentsAvailable: schedule.length === dates.length,
+      tournaments: tournaments.map(({localOnly, ...summary}) => summary) };
   }
 }

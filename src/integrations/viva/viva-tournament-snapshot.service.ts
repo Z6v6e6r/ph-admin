@@ -273,29 +273,6 @@ export class VivaTournamentSnapshotService implements OnModuleInit, OnModuleDest
     return { document: rows[0]!, freshnessIntervalMs: this.activeRefreshIntervalMs };
   }
 
-  // A single majority read for the background Home projection, including the actual
-  // per-date freshness. Never initiate a provider refresh, even on an empty replica.
-  async readHomeSnapshot() {
-    if (!this.readModelEnabled || !this.mongoUri) return undefined;
-    const collection = await this.collection(false);
-    const document = await collection.findOne({ key: this.snapshotKey }, {
-      readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 2000,
-      projection: {
-        generatedAt: 1, lastSuccessfulAt: 1, windowFrom: 1, windowTo: 1, dateLastSuccessfulAt: 1,
-        tournamentsCount: 1, 'tournaments.id': 1, 'tournaments.name': 1, 'tournaments.source': 1,
-        'tournaments.isPublic': 1, 'tournaments.status': 1, 'tournaments.rawStatus': 1,
-        'tournaments.startsAt': 1, 'tournaments.endsAt': 1, 'tournaments.studioId': 1,
-        'tournaments.studioName': 1, 'tournaments.trainerName': 1, 'tournaments.locationName': 1,
-        'tournaments.tournamentType': 1, 'tournaments.maxPlayers': 1, 'tournaments.participantsCount': 1,
-        'tournaments.waitlistCount': 1, 'tournaments.exerciseId': 1
-      }
-    });
-    const snapshot = this.toSnapshot(document);
-    if (!snapshot || snapshot.tournamentsCount !== document?.tournamentsCount)
-      throw Error('TOURNAMENT_HOME_SNAPSHOT_INCOMPLETE');
-    return snapshot;
-  }
-
   async listTournaments(options?: VivaTournamentSnapshotListOptions): Promise<Tournament[] | null> {
     if (!this.refreshEnabled && !this.readModelEnabled) {
       return null;

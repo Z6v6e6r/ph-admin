@@ -3,6 +3,7 @@ import { HomeEventsController } from '../src/tournaments/home-events.controller'
 import { homeDates, projectExercises, projectTournaments, mergeRegions } from '../src/tournaments/home-events';
 import { HomeEventsService, publishDay } from '../src/tournaments/home-events.service';
 import { TournamentsService } from '../src/tournaments/tournaments.service';
+import { VivaTournamentsService } from '../src/integrations/viva/viva-tournaments.service';
 import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 
 async function main() {
@@ -74,7 +75,8 @@ async function main() {
       return {modifiedCount:1};
     }
   };
-  const publish = (read:()=>Promise<unknown>)=>publishDay(mongo as never,date,read,()=>clock);
+  const publish = (read:()=>Promise<unknown>)=>publishDay(mongo as never,date,
+    async()=>({ exercises: await read(), tournaments: [tournament] }),()=>clock);
   let release!: () => void;
   const pending = new Promise<void>(resolve=>{release=resolve;});
   let calls = 0;
@@ -111,9 +113,7 @@ async function main() {
   const cold = await controller.list(token,query);
   assert.deepEqual(cold.days,[]);
   assert.equal(cold.tournamentsAvailable,false);
-  const tournaments = { _id:'local-padel:tournaments',tenant_id:'local-padel',refreshedAt:now,
-    tournamentWindow:{validUntil:{[date]:now+60000},rows:[tournament]} };
-  trainingRows = [published,tournaments,{...published,tenant_id:'other'},{...published,refreshedAt:now-600000}];
+  trainingRows = [published,{...published,tenant_id:'other'},{...published,refreshedAt:now-600000}];
   const warm=await controller.list(token,{...query,to:date});
   assert.equal(warm.days.length,1);
   assert.equal(warm.tournaments.length,1);
@@ -127,17 +127,41 @@ async function main() {
   assert.equal(await publish(async()=>[]),'published');
   assert.deepEqual(row.exercises,[]);
 
-  const snapshot = {windowFrom:date,windowTo:date,lastSuccessfulAt:new Date(now).toISOString(),
-    tournaments:[tournament,{...tournament,id:'hidden',isPublic:false},{...tournament,id:'closed',status:'CANCELED'}]};
+  const liveDate = dates[1];
+  const entry = {...event,id:'cup',type:{id:839,name:'Падел Турнир'},direction:{name:'Кубок'},
+    timeFrom:liveDate+'T14:00:00+03:00',timeTo:liveDate+'T15:00:00+03:00',clientsCount:3};
+  const source = new Map<string, Record<string,unknown>>();
+  assert.equal(mergeRegions([[entry],[],[entry],[]],liveDate,source).length,0);
+  assert.equal(source.size,1);
+  assert.doesNotMatch(JSON.stringify([...source.values()]),/roster|private|phone/);
   const list = Object.assign(Object.create(TournamentsService.prototype),{
-    vivaTournamentSnapshotService: { readHomeSnapshot:async()=>snapshot },
+    vivaTournamentsService: new VivaTournamentsService(),
     tournamentsPersistence: { listCustomTournaments:async()=>[] },
+    vivaTournamentSnapshotService:forbidden,
     withoutSnapshotLevels:(t:unknown)=>t,assembleList:(items:unknown[])=>items
   }) as TournamentsService;
-  const window=await list.homeWindow(dates,now);
-  assert.equal(window.items.length,1);
-  assert.deepEqual(Object.keys(window.validUntil),[date]);
-  assert.equal((await list.homeWindow(dates,now+600001)).items.length,0);
+  const items = await list.homeDay(liveDate,[...source.values()]);
+  assert.equal(items.length,1);
+  assert.equal(items[0].participantsCount,3);
+  assert.equal(items[0].maxPlayers,8);
+  assert.equal(projectTournaments(items,[liveDate]).length,1);
+  const fallback = new Map<string,Record<string,unknown>>();
+  mergeRegions([[{...entry,type:{name:'Падел Турнир'},exerciseTypeId:839,
+    maxClientsCount:undefined,maxPlayers:8}],[],[],[]],liveDate,fallback);
+  assert.equal((await list.homeDay(liveDate,[...fallback.values()]))[0].maxPlayers,8);
+  for (const fields of [{canceled:true},{isPrivate:true},{canceledFlag:true},{cancelledFlag:true},
+    {booking:{canceled:true}},{metadata:{cancellationDate:date}},{bookingStatus:'CANCELLED'},
+    {status:'CLOSED'},{status:'RUNNING'},{status:'IN_PROGRESS'},{status:'DONE'}]) {
+    const removed = new Map<string,Record<string,unknown>>();
+    const training = {...event,timeFrom:entry.timeFrom,timeTo:entry.timeTo};
+    assert.equal(mergeRegions([[entry,training],[{...entry,...fields}],[],[]],liveDate,removed).length,1);
+    assert.equal(removed.size,0);
+  }
+  await assert.rejects(publishDay(mongo as never,date,async()=>{
+    throw Error('custom database unavailable');
+  },()=>clock),/database unavailable/);
+  assert.deepEqual(row.exercises,[]);
+  assert.equal(row.tournaments.length,1);
 
   // A fast regional error must not let shutdown detach the sibling read or
   // publish an empty day. No timers, live services or external sockets.

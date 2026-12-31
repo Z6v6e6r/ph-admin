@@ -28,7 +28,8 @@ function count(x: unknown) {
 
 // Whitelist a public schedule projection. Never persist the response, clients, rosters,
 // notes, credentials, pictures or financial data. LK2 retains its own eligibility rules.
-export function projectExercises(payload: unknown, date: string, seen = new Set<string>()) {
+export function projectExercises(payload: unknown, date: string, seen = new Set<string>(),
+  tournaments?: Map<string, Row>) {
   const page = record(payload);
   const items = Array.isArray(payload) ? payload : page?.content ?? page?.items;
   if (!Array.isArray(items) || items.length >= 1000 ||
@@ -44,30 +45,54 @@ export function projectExercises(payload: unknown, date: string, seen = new Set<
     const id = text(row?.id);
     if (!row || !id || seen.has(id)) throw Error('SCHEDULE_ID');
     seen.add(id);
-    const type = named(row.type) ?? named({ id: row.exerciseTypeId });
+    const nestedType = named(row.exerciseType) ?? named(row.type);
+    const type = { id: text(row.exerciseTypeId ?? row.typeId) ?? nestedType?.id,
+      name: text(row.exerciseTypeName) ?? nestedType?.name };
     const direction = named(row.direction) ?? named({ id: row.directionId });
-    // The widget also emits minimal tournament rows without a nested type.
-    if (['839', '1013', '840', '2349'].includes(type?.id ?? '') ||
-        ['2617', '3284', '4769', '5278'].includes(direction?.id ?? '')) return [];
-    for (const key of ['isPublic', 'isPublished']) {
-      if (row[key] === false) return [];
-      if (row[key] !== undefined && row[key] !== true) throw Error('SCHEDULE_VISIBILITY');
+    if (['840', '2349'].includes(type.id ?? '') || ['840','2349'].includes(nestedType?.id ?? '')) return [];
+    const marker = [type.name, direction?.name].join(' ');
+    if (/персонал|индивидуал|закрыт|приват|private|personal|individual/iu.test(marker)) return [];
+    const tournament = ['839', '1013'].includes(type.id ?? '') ||
+      ['2617', '3284', '4769', '5278'].includes(direction?.id ?? '') ||
+      /турнир|tournament/iu.test(marker);
+    // Inspect nested cancellation flags before whitelisting the public columns.
+    for (const fields of [row, record(row.booking), record(row.settings), record(row.metadata)]) {
+      if (!fields) continue;
+      for (const key of ['isPublic', 'isPublished']) {
+        if (fields[key] === false) return [];
+        if (fields[key] !== undefined && fields[key] !== true) throw Error('SCHEDULE_VISIBILITY');
+      }
+      for (const key of ['canceled', 'cancelled', 'isCancelled', 'isCanceled', 'cancelledFlag',
+        'canceledFlag', 'archived', 'isArchived', 'isDeleted', 'deleted', 'isPrivate', 'hidden', 'isHidden']) {
+        if (fields[key] === true || fields[key] === 1 || fields[key] === 'true') return [];
+        if (fields[key] !== undefined && fields[key] !== false) throw Error('SCHEDULE_STATUS');
+      }
+      if (fields.cancelledAt || fields.canceledAt || fields.archivedAt || fields.deletedAt ||
+          fields.cancellationDate || fields.cancellationTime) return [];
     }
-    for (const key of ['canceled', 'cancelled', 'isCancelled', 'isCanceled', 'archived', 'isArchived', 'isDeleted', 'deleted', 'isPrivate', 'hidden', 'isHidden']) {
-      if (row[key] === true) return [];
-      if (row[key] !== undefined && row[key] !== false) throw Error('SCHEDULE_STATUS');
-    }
-    if (row.cancelledAt || row.canceledAt || row.archivedAt || row.deletedAt || row.cancellationDate) return [];
-    for (const status of [row.status, row.exerciseStatus, row.state]) {
+    for (const status of [row.status, row.exerciseStatus, row.state, row.bookingStatus, row.booking_status]) {
       if (status == null) continue;
       const code = text(status)?.toUpperCase();
-      if (code && ['CANCELED','CANCELLED','DELETED','ARCHIVED','COMPLETED','FINISHED','DRAFT'].includes(code)) return [];
-      if (!code || !['ACTIVE','SCHEDULED','CONFIRMED','REGISTRATION','PLANNED'].includes(code))
+      if (code && ['CANCELED','CANCELLED','DELETED','ARCHIVED','COMPLETED','FINISHED','DRAFT',
+        'CLOSED','DONE','RUNNING','IN_PROGRESS'].includes(code)) return [];
+      if (tournament) {
+        if (!openRegistration(code)) return [];
+      } else if (!code || !['ACTIVE','SCHEDULED','CONFIRMED','REGISTRATION','PLANNED'].includes(code))
         throw Error('SCHEDULE_STATUS');
     }
+    if (tournament) {
+      // Only a bounded, public selection is passed to the existing CUP mapper.
+      // Free text, private fields, payment metadata and participants stay out.
+      const studio = named(row.studio);
+      const person = record(Array.isArray(row.trainers) ? row.trainers[0] : row.trainer);
+      tournaments?.set(id, { id, type, direction, studio, room: named(row.room),
+        trainer: { displayName: text(person?.displayName ?? person?.fullName ?? person?.name) },
+        timeFrom: text(row.timeFrom ?? row.startsAt), timeTo: text(row.timeTo ?? row.endsAt),
+        maxClientsCount: count(row.maxClientsCount ?? row.maxPlayers ?? row.maxClients ?? row.capacity),
+        clientsCount: count(row.clientsCount ?? row.participantsCount), status: text(row.status ?? row.state) });
+      return [];
+    }
     if (!type?.id && !type?.name && !direction?.name && !direction?.id) throw Error('SCHEDULE_TYPE');
-    const marker = [type?.name, direction?.name].join(' ');
-    if (/персонал|индивидуал|закрыт|приват|private|personal|individual|турнир|tournament/iu.test(marker)) return [];
     if (!/трен|групп|сплит|training|coach|split|group/iu.test(marker) &&
         !['605', '847', '963', '1208'].includes(type?.id ?? '')) return [];
     if (!type?.name && !direction?.name) throw Error('SCHEDULE_TITLE');
@@ -98,16 +123,25 @@ export function projectExercises(payload: unknown, date: string, seen = new Set<
 
 // All four public calendars must validate before a day is published. Identical cross-region
 // rows are normal. Conflicting rows fail the whole day instead of mixing two versions.
-export function mergeRegions(payloads: readonly unknown[], date: string) {
+export function mergeRegions(payloads: readonly unknown[], date: string, tournaments = new Map<string, Row>()) {
   if (payloads.length !== 4) throw Error('SCHEDULE_REGIONS');
   const unique = new Map<string, ReturnType<typeof projectExercises>[number]>();
   const excluded = new Set<string>();
   for (const payload of payloads) {
     const seen = new Set<string>();
-    const events = projectExercises(payload, date, seen);
+    const dayTournaments = new Map<string, Row>();
+    const events = projectExercises(payload, date, seen, dayTournaments);
+    for (const [id, row] of dayTournaments) {
+      seen.delete(id);
+      if (excluded.has(id)) continue;
+      if (unique.has(id) || (tournaments.has(id) &&
+          JSON.stringify(tournaments.get(id)) !== JSON.stringify(row))) throw Error('SCHEDULE_CONFLICT');
+      tournaments.set(id, row);
+    }
     for (const event of events) {
       seen.delete(event.id);
       if (excluded.has(event.id)) continue;
+      if (tournaments.has(event.id)) throw Error('SCHEDULE_CONFLICT');
       const prior = unique.get(event.id);
       if (prior && JSON.stringify(prior) !== JSON.stringify(event)) throw Error('SCHEDULE_CONFLICT');
       unique.set(event.id, event);
@@ -117,6 +151,7 @@ export function mergeRegions(payloads: readonly unknown[], date: string) {
     for (const id of seen) {
       excluded.add(id);
       unique.delete(id);
+      tournaments.delete(id);
     }
   }
   return [...unique.values()];
@@ -131,7 +166,7 @@ export type HomeScheduleDay = {
   lease?: string;
   leaseUntil?: number;
   retryAfter?: number;
-  tournamentWindow?: { validUntil: Record<string,number>; rows: ReturnType<typeof projectTournaments> };
+  tournaments?: ReturnType<typeof projectTournaments>;
 };
 
 export function openRegistration(raw: unknown) {

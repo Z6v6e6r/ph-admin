@@ -826,28 +826,22 @@ export class TournamentsService {
     return this.assembleList(sourceTournaments, customTournaments, options);
   }
 
-  // Background publication only. Reuse the public list rules but require successful
-  // storage reads, fresh coverage and a live source for every linked custom card.
-  async homeWindow(dates: readonly string[], now: number) {
-    const [snapshot, custom] = await Promise.all([
-      this.vivaTournamentSnapshotService?.readHomeSnapshot(),
-      this.tournamentsPersistence.listCustomTournaments({ backgroundHome: true })
-    ]);
-    const validUntil: Record<string, number> = {};
-    for (const date of dates) {
-      if (!snapshot || date < snapshot.windowFrom || date > snapshot.windowTo) continue;
-      const stamp = Date.parse(snapshot.dateLastSuccessfulAt?.[date] ?? snapshot.lastSuccessfulAt);
-      if (!Number.isFinite(stamp) || stamp > now + 5000 || stamp + 600000 <= now) continue;
-      validUntil[date] = stamp + 600000;
-    }
-    const rows = (snapshot?.tournaments ?? []).filter(t => t.isPublic !== false &&
-      t.status === TournamentStatus.REGISTRATION && openRegistration(t.rawStatus ?? t.status) &&
-      t.startsAt && Number.isFinite(Date.parse(t.startsAt)) && validUntil[moscowDate(Date.parse(t.startsAt))])
-      .map(t => this.withoutSnapshotLevels(t));
+  // Training and tournament publication share a single set of validated day
+  // responses. Keep the legacy tournament snapshot and its refresh policy intact.
+  async homeDay(date: string, publicRows: Record<string, unknown>[]) {
+    const rows = publicRows.flatMap(row => {
+      const t = this.vivaTournamentsService.homeTournament(row);
+      if (!t || !t.startsAt || !Number.isFinite(Date.parse(t.startsAt)) ||
+          moscowDate(Date.parse(t.startsAt)) !== date) throw Error('SCHEDULE_TOURNAMENT');
+      if (t.isPublic === false || t.status !== TournamentStatus.REGISTRATION ||
+          !openRegistration(t.rawStatus ?? t.status)) return [];
+      return [this.withoutSnapshotLevels(t)];
+    });
     const ids = new Set(rows.map(t => t.id));
-    const visible = custom.filter(t => !t.sourceTournamentId || ids.has(t.sourceTournamentId));
-    const items = this.assembleList(rows, visible);
-    return { validUntil, items };
+    const custom = await this.tournamentsPersistence.listCustomTournaments({ date, sourceIds: [...ids] });
+    const visible = custom.filter(t => t.sourceTournamentId ? ids.has(t.sourceTournamentId)
+      : t.startsAt && Number.isFinite(Date.parse(t.startsAt)) && moscowDate(Date.parse(t.startsAt)) === date);
+    return this.assembleList(rows, visible);
   }
 
   private assembleList(sourceTournaments: Tournament[], customTournaments: CustomTournament[], options?: TournamentListOptions) {

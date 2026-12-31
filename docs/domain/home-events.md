@@ -18,11 +18,10 @@ validate registration, price, player level and capacity when a user takes an act
   All four calendars must validate. Failed requests, partial pages and conflicting duplicates
   leave the published version intact. A cancellation or hidden copy suppresses the event
   in all calendars. A successful empty day clears cancellations.
-- Every minute CUP also publishes its public tournament list from a single persisted
-  tournament snapshot and the local custom tournament collection. The existing
-  tournament snapshot producer remains responsible for refreshing that source.
-  Source-linked tournaments require an active source. Standalone local tournaments
-  remain independent. Missing or old source dates produce partial coverage.
+- The publisher reads tournaments and training sessions from the same four responses.
+  It applies CUP public overrides and standalone events for the date before publishing
+  a single atomic document. A linked tournament requires a current open source.
+  Neither the legacy tournament snapshot nor its background configuration is changed.
 - Only allowlisted fields are persisted. No rosters, notes, contacts, raw payloads or
   authentication data belong in the projection. Trainer display names are public
   schedule labels. Private and personal sessions are excluded. The viewer-specific
@@ -50,18 +49,16 @@ a worker to refresh, updates a lease or creates an index.
    `_id` only. If automatic collection creation is restricted, provision this empty
    collection through the approved database process. No changes to existing rows,
    new secondary indexes, startup migration or historical backfill are needed.
-2. Require the existing tournament snapshot read model, a working background snapshot
-   producer and the correct database. Enable the publisher and verify
-   `home_schedule_refresh` and `home_tournaments_published`. Investigate
-   `home_schedule_refresh_failed` and `home_tournaments_publish_failed` before rollout.
-   Repeat publication to verify replacement in place. There are at most 16 rotating
-   day slots plus a single tournament projection for this tenant.
+2. Verify the tournaments database and enable the publisher. Check
+   `home_schedule_refresh` for each day, investigate `home_schedule_refresh_failed`
+   before rollout, and verify that a second pass updates the same slots. There are
+   at most 16 rotating day slots for this tenant.
 3. Check dates and coverage with a read-only query that excludes payloads.
 
 ```js
 db.home_schedule_days_v1.find(
   { tenant_id: "local-padel" },
-  { _id: 1, date: 1, refreshedAt: 1, leaseUntil: 1, retryAfter: 1, "tournamentWindow.validUntil": 1 }
+  { _id: 1, date: 1, refreshedAt: 1, leaseUntil: 1, retryAfter: 1 }
 ).sort({ date: 1 })
 ```
 

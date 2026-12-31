@@ -829,6 +829,12 @@ export class VivaTournamentsService {
       this.readString(exercise.club_id);
   }
 
+  // Reuse the public tournament mapper for an already fetched Home calendar.
+  // Never perform participant/detail I/O for this projection.
+  homeTournament(row: Record<string, unknown>): Tournament | null {
+    return this.toTournament(row, new Map(), new Map(), new Map());
+  }
+
   private toTournament(
     exercise: VivaRawRecord,
     studioNames: Map<string, string | undefined>,
