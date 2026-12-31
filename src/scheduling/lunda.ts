@@ -74,6 +74,7 @@ type ReadProbe = {
 // Local to a single list page. Grants and dispatches have separate clocks.
 // Failure closes admission immediately, including requests waiting on Mongo.
 class DetailPage {
+  admission=Promise.resolve();
   turn=Promise.resolve();
   grantedAt=0;
   failure?:{error:unknown};
@@ -651,15 +652,23 @@ export class LundaClub {
     // At most two readers. Even if the second quota reply arrives first,
     // release in order and space the actual GETs independently of the grants.
     const previous=page.turn;
+    const priorGrant=page.admission;
+    let admitNext!:()=>void;
+    page.admission=new Promise<void>(resolve=>{admitNext=resolve;});
     let done!:()=>void;
     page.turn=new Promise<void>(resolve=>{done=resolve;});
     try {
-      await this.waitForGap(page.grantedAt+125,page);
+      // Two readers can wake in the same interval. Take turns choosing
+      // the grant time, but let the quota round trips overlap. Allow 4 ms
+      // for the store to look up its collection before dating a 125 ms lease.
+      await priorGrant;
+      await this.waitForGap(page.grantedAt+129,page);
       page.check();
       if (Date.now()<this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
       const now=Date.now();
-      ensure(now-page.grantedAt>=125);
+      if (now-page.grantedAt<125) throw new LundaPacingError();
       page.grantedAt=now;
+      admitNext();
       await this.reserve();
       await previous;
       page.check();
@@ -667,10 +676,11 @@ export class LundaClub {
       page.check();
       const at=Date.now();
       if (at<this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
-      ensure(at-this.lastDispatch>=125);
+      if (at-this.lastDispatch<125) throw new LundaPacingError();
       return done;
     } catch (error) {
       page.stop(error);
+      admitNext();
       done();
       throw error;
     }

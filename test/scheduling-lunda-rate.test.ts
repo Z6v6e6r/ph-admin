@@ -11,7 +11,7 @@ import { LundaClub, classifyLundaFeedError } from '../src/scheduling/lunda';
 
 // Two adjacent fully booked days. A 1 ms list skew still requires fresh
 // lookups by both identifiers, including every row of yesterday's padding.
-async function denseDay(ids:string[], scenario?:{total:number;prior:number;early:boolean;latency?:number}) {
+async function denseDay(ids:string[], scenario?:{total:number;prior:number;early:boolean;latency?:number;skew?:'timer'|'quota'}) {
   const size=scenario?.total ?? 67, padding=scenario?.prior ?? 38;
   const dir=mkdtempSync(join(realpathSync(tmpdir()),'piter-quota-'));
   const now=Date.now,timer=global.setTimeout;
@@ -29,7 +29,12 @@ async function denseDay(ids:string[], scenario?:{total:number;prior:number;early
   const calls:number[]=[],grants:number[]=[],seen=new Set<string>();
   let deny=false,throttle=false,pause=0,reconcile=false,slow=false,reverse=false;
   const timers:{until:number;fn:()=>void}[]=[];
-  let tick=false;
+  let tick=false,lease=0,collisions=0;
+  let seed=111;
+  function vary(range:number) {
+    seed=(1664525*seed+1013904223)>>>0;
+    return Math.floor(seed*range/4294967296);
+  }
   // Advance virtual time only after all pending promise reactions. Overlapping
   // quota and HTTP waits must elapse together, including out-of-order replies.
   function schedule(fn:()=>void,delay:number) {
@@ -52,12 +57,23 @@ async function denseDay(ids:string[], scenario?:{total:number;prior:number;early
     // Simulate an early timer after a delayed quota response. Transport
     // and grant durations themselves still advance by their full amount.
     global.setTimeout=((fn:()=>void,delay:number)=>schedule(fn,
-      scenario?.early && grants.length>65 ? Math.max(1,delay-2) : delay)) as unknown as typeof setTimeout;
+      scenario?.skew==='timer' ? delay+vary(6) : scenario?.early && grants.length>65 ? Math.max(1,delay-2) : delay)) as unknown as typeof setTimeout;
     const client=LundaClub.piterMirror('fixture-p',ids,async (station,until)=>{
       assert.equal(station,'Piter');
       if(until){pause=until;return;}
       if(deny || grants.length===deniedGrant)throw new Error('grant refused');
       grants.push(at);
+      if(scenario?.skew) {
+        // The store samples the clock after async lock lookup. An early
+        // request pays for a refused round trip and a 65 ms retry.
+        const ms=scenario.skew==='quota' ? 85 : 45;
+        const lag=vary(scenario.skew==='quota' ? 3 : 1);
+        if(lag) await wait(lag);
+        while(at<lease){collisions++;await wait(ms+65);}
+        lease=at+125;
+        await wait(ms+vary(8));
+        return;
+      }
       // The admission round trip varies. A late reply cannot buy a burst.
       await wait(reverse ? 155 : grants.length%13===0 ? 175 : 70);
     },async (target,init)=>{
@@ -66,7 +82,7 @@ async function denseDay(ids:string[], scenario?:{total:number;prior:number;early
       peak=Math.max(peak,++live);
       const url=new URL(String(target)),name=url.pathname.split('/').pop();
       const first=url.searchParams.get('uid')==='local-0';
-      try { await wait(slow && name==='load' ? 3300 : scenario ? (scenario.latency ?? 155) : first ? 380 : reverse ? 30 : 115); }
+      try { await wait(slow && name==='load' ? 3300 : scenario?.skew ? 42+vary(37)+(vary(100)<2?200:0) : scenario ? (scenario.latency ?? 155) : first ? 380 : reverse ? 30 : 115); }
       finally { live--; }
       if(name==='courts')return Response.json({result:ids.map((uid,i)=>({uid,active:true,number:i+1,name:'Корт №'+(i+1)}))});
       if(name==='bookings')return Response.json({result:{hasNext:false,
@@ -103,6 +119,7 @@ async function denseDay(ids:string[], scenario?:{total:number;prior:number;early
       const frame=await client.frame(current);
       assert.equal(frame.bookings.length,links.length);
       assert(at-started-2800<22000);
+      if(scenario.skew) assert.equal(collisions,0,'no early quota calls while reading a dense page');
       assert.equal(seen.size,2*size,'both lookups on every row including padding');
       assert.equal(calls.length,2*size+2);
       links.sort((a,b)=>frame.compareAt(a)-frame.compareAt(b));
@@ -111,7 +128,8 @@ async function denseDay(ids:string[], scenario?:{total:number;prior:number;early
       assert.equal(grants.length,calls.length);
       for (const times of [grants,calls]) assert(times.slice(1).every((t,i)=>t-times[i]>=125));
       // A 30 ms response completes before the next permitted dispatch.
-      assert.equal(peak,scenario.latency===30 ? 1 : 2);
+      if(scenario.skew) assert(peak>0 && peak<=2);
+      else assert.equal(peak,scenario.latency===30 ? 1 : 2);
       assert(live===0 && !timers.length);
       // The order hint must not hide a changed previous-day placeholder.
       reconcile=true;
@@ -323,6 +341,8 @@ async function run() {
     await denseDay(ids,{total:67,prior:23,early:false});
     await denseDay(ids,{total:73,prior:44,early:true});
     await denseDay(ids,{total:67,prior:23,early:true,latency:30});
+    await denseDay(ids,{total:73,prior:44,early:false,skew:'timer'});
+    await denseDay(ids,{total:73,prior:44,early:true,skew:'quota'});
     assert.deepEqual(calls.sort(),['Lyubertsy','Piter','Zavidovo']);
     assert.deepEqual([...locks.keys()].sort(),calls.map(name=>'lunda-rate/'+name));
     for(const name of calls) assert(+locks.get('lunda-rate/'+name)!.expiresAt>Date.now()+80000);
