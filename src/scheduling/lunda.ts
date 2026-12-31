@@ -86,7 +86,7 @@ class DetailPage {
   }
   check() {
     if (this.failure) throw this.failure.error;
-    ensure(Date.now()<this.deadline);
+    if (Date.now()>=this.deadline) throw new LundaWindowExpired();
   }
 }
 
@@ -214,6 +214,8 @@ export class LundaError extends Error {
 class LundaTransportError extends LundaError {
   constructor(readonly reason: 'TIMEOUT'|'TRANSPORT'|'JSON', readonly networkCode?:string) { super(); }
 }
+class LundaWindowExpired extends LundaError {}
+class LundaPacingError extends LundaError {}
 class LundaCooldown extends LundaError {}
 class LundaQueueBusy extends LundaError {}
 class LundaHttpError extends LundaError {
@@ -247,6 +249,8 @@ export function classifyLundaDayError(error:unknown) {
 export function classifyLundaFeedError(error: unknown) {
   if (error instanceof LundaTransportError)
     return {reason: error.reason, retryable: error.reason !== 'JSON'};
+  if (error instanceof LundaWindowExpired) return {reason:'READ_WINDOW',retryable:false};
+  if (error instanceof LundaPacingError) return {reason:'PACING',retryable:false};
   if (error instanceof LundaQueueBusy) return {reason: 'QUOTA_WAIT', retryable: true};
   if (error instanceof LundaCooldown) return {reason: 'COOLDOWN', retryable: true};
   if (error instanceof ChangeReadError) return {reason: error.reason === 'CURSOR' ? 'CURSOR' : 'DETAIL', retryable: false};
@@ -512,8 +516,11 @@ export class LundaClub {
         const started=Date.now();
         try {
           await club.verifyCourts(true,current && !!link.slot);
-          const byExternal=await club.load('externalId='+link.origin);
-          const byUid=await club.load('uid='+link.remote);
+          // Only no-op comparisons use the same GET pacing as the original day
+          // details. Keep both reads and the longer spacing for command checks.
+          const dayDetail=station==='Piter' && current && !!link.slot;
+          const byExternal=await club.load('externalId='+link.origin,dayDetail);
+          const byUid=await club.load('uid='+link.remote,dayDetail);
           if (!link.slot) return !!(!byExternal && !byUid && link.previous && link.proof) &&
             club.absentFromDay(target(link.previous!),link.remote,link.origin);
           const matched=[byExternal,byUid].every(r=>r && r.uid===link.remote && r.externalId===link.origin &&
@@ -628,6 +635,18 @@ export class LundaClub {
     }
   }
 
+  // A timer may wake just before the wall-clock boundary. Wait only for
+  // the remainder, never acquire a second quota grant or replay a request.
+  private async waitForGap(until:number,page?:DetailPage) {
+    for (let attempt=0;;attempt++) {
+      page?.check();
+      const left=until-Date.now();
+      if (left<=0) return;
+      if (left>1500 || attempt>=4) throw new LundaPacingError();
+      await new Promise(resolve=>setTimeout(resolve,left+1));
+    }
+  }
+
   private async admitDetail(page:DetailPage) {
     // At most two readers. Even if the second quota reply arrives first,
     // release in order and space the actual GETs independently of the grants.
@@ -635,9 +654,7 @@ export class LundaClub {
     let done!:()=>void;
     page.turn=new Promise<void>(resolve=>{done=resolve;});
     try {
-      const wait=page.grantedAt+125-Date.now();
-      ensure(wait<=1500);
-      if (wait>0) await new Promise(resolve=>setTimeout(resolve,wait+1));
+      await this.waitForGap(page.grantedAt+125,page);
       page.check();
       if (Date.now()<this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
       const now=Date.now();
@@ -646,9 +663,7 @@ export class LundaClub {
       await this.reserve();
       await previous;
       page.check();
-      const delay=this.lastDispatch+125-Date.now();
-      ensure(delay<=1500);
-      if (delay>0) await new Promise(resolve=>setTimeout(resolve,delay+1));
+      await this.waitForGap(this.lastDispatch+125,page);
       page.check();
       const at=Date.now();
       if (at<this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
@@ -671,7 +686,10 @@ export class LundaClub {
     if (this.pauseUntil > now) throw new LundaCooldown(0,this.pauseUntil);
     if (start - now > 1500) throw new LundaError();
     this.next = start + 125;
-    if (start > now) await new Promise(resolve => setTimeout(resolve, start - now));
+    if (start > now) {
+      await new Promise(resolve => setTimeout(resolve, start - now));
+      if (pinned && Date.now()<start) await this.waitForGap(start);
+    }
     if (Date.now() < this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
     const page=typeof dayDetail==='object' ? dayDetail : undefined;
     let release:(()=>void)|undefined;
@@ -684,9 +702,7 @@ export class LundaClub {
       // Independently bound dispatch after admission, including a late grant.
       // All other traffic keeps the longer gap on both sides of the request.
       const gap=card ? 125 : 200;
-      const wait=this.lastDispatch+gap-Date.now();
-      if (wait>1500) throw new LundaError();
-      if (wait>0) await new Promise(resolve=>setTimeout(resolve,wait+1));
+      await this.waitForGap(this.lastDispatch+gap);
       const at=Date.now();
       if (at<this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
       ensure(at-this.lastDispatch>=gap);
@@ -887,8 +903,8 @@ export class LundaClub {
       (this.station === 'Zavidovo' || this.pinnedMirror) && /^[a-f0-9]{64}$/.test(proof) && item.placeholderProof === proof;
   }
 
-  private async load(query: string) {
-    const raw = await this.loadRaw(query);
+  private async load(query: string, dayDetail=false) {
+    const raw = await this.loadRaw(query,dayDetail);
     return raw === null ? null : this.decode(raw);
   }
 
@@ -942,7 +958,7 @@ export class LundaClub {
     const listed = new Set<string>();
     for (let offset = 0; offset < 1000;) {
       if (trace) trace.phase='LIST';
-      ensure(Date.now() < deadline);
+      if (Date.now()>=deadline) throw new LundaWindowExpired();
       const query = new URLSearchParams({ dateFrom: from, dateTo: to, offset: String(offset), limit: '100' });
       const page = await this.request('bookings?' + query);
       ensure(Array.isArray(page?.items) && typeof page.hasNext === 'boolean' && page.items.length <= 100);
@@ -957,9 +973,15 @@ export class LundaClub {
           ids.add(row.uid);
         }
       }
-      const checked=dense ? await this.denseDetails(page.items,pass,deadline,trace) : undefined;
+      // Fetch previous-day padding first, so current holds are still fresh
+      // when the entire page is validated. Hints never filter rows or change
+      // the list order used to build the grid and check both identifiers.
+      const current=(row:any)=>Number(typeof row.begin==='string' && row.begin.slice(0,10)===date);
+      const checked=dense ? await this.denseDetails(
+        [...page.items].sort((a,b)=>current(a)-current(b)),pass,deadline,trace) : undefined;
       for (const row of page.items) {
-        ensure(identifier(row?.uid) && Date.now() < deadline);
+        ensure(identifier(row?.uid));
+        if (Date.now()>=deadline) throw new LundaWindowExpired();
         if (cancelled) {
           // A stale summary (including yesterday's slot or a cancellation) must not
           // conceal a later move. Resolve every listed booking before trusting the day.

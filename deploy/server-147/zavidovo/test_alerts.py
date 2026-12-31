@@ -14,6 +14,8 @@ import types
 
 NOW = dt.datetime(2026, 12, 27, 13, tzinfo=a.MSK).timestamp()
 DAY = '2026-12-27'
+NEXT = '2026-12-28'
+OTHER = '2026-12-29'
 
 
 def samples(events=(), running=True, errors=(), observed=NOW, generation='a', review=True):
@@ -42,6 +44,92 @@ class AlertsTest(unittest.TestCase):
             return (delay, 'UNKNOWN') if delay else (0, 'ACCEPTED')
 
         return a.process(self.path, NOW + offset, data, send)
+
+    def test_day_deadline_is_per_date_and_only_full_results_reset_it(self):
+        self.assertEqual(self.step(0, samples([event('CURRENT'), event('COVERED', 0, NEXT)])), 'QUIET')
+        for t in (30, 600, 899, 900, 930):
+            data = [event('CURRENT', t, OTHER), event('CURRENT', t, NEXT), grid(t, []),
+                    event('WAIT_DAY', t), event('UNAVAILABLE', t), event('SYNCED', t),
+                    event('CURRENT', t, generation='obsolete'), event('CURRENT', t + 60)]
+            self.assertEqual(self.step(t, samples(data)), 'ACCEPTED' if t == 900 else 'QUIET')
+        self.assertIn('27.12.2026', self.messages[0])
+        self.assertIn('15 мин', self.messages[0])
+        self.assertNotIn('28.12.2026', self.messages[0])
+        self.assertNotIn('остановилась', self.messages[0])
+        self.assertEqual(self.step(950, samples([event('COVERED', 945), event('CURRENT', 945, NEXT)])), 'QUIET')
+        self.assertEqual(self.step(1845, samples([event('CURRENT', 1844, NEXT)])), 'ACCEPTED')
+        self.assertEqual(len(self.messages), 2)
+
+    def test_first_poll_uses_recent_verified_history(self):
+        data = [event('COVERED', -900, NEXT), event('CURRENT'), event('CURRENT', -920, NEXT)]
+        self.assertEqual(self.step(0, samples(data)), 'ACCEPTED')
+        self.assertIn('28.12.2026', self.messages[0])
+        self.assertNotIn('27.12.2026', self.messages[0])
+        self.assertEqual(self.step(30, samples(data)), 'QUIET')
+
+    def test_day_missing_restart_rotation_and_midnight(self):
+        t = 11 * 3600 - 910
+        self.assertEqual(self.step(t, samples([event('CURRENT', t)])), 'QUIET')
+        rotated = lambda n: samples([event('CURRENT', n, OTHER, 'new')], generation='new')
+        self.assertEqual(self.step(t+890, rotated(t+890)), 'QUIET')
+        self.assertEqual(self.step(t+900, rotated(t+900)), 'ACCEPTED')
+        self.assertIn('27.12.2026', self.messages[0])
+        self.assertIn('28.12.2026', self.messages[0])
+        self.assertEqual(self.step(t+920, rotated(t+920)), 'QUIET')
+        state = a.load_state(self.path, NOW+t+920)
+        self.assertEqual(set(state['daySince']), {NEXT, OTHER})
+        self.assertEqual(set(state['sent']), {'DAY_STALE:' + NEXT})
+        self.assertEqual(self.step(t+1820, samples([event('CURRENT', t+1820, NEXT, 'new')],
+                                                  generation='new')), 'ACCEPTED')
+        self.assertIn('29.12.2026', self.messages[-1])
+        self.assertNotIn('28.12.2026', self.messages[-1])
+
+    def test_stale_recovery_during_backoff_and_station_down(self):
+        self.step(0, samples([event('CURRENT')]))
+        self.assertEqual(self.step(900, samples([event('CURRENT', 900, NEXT)]), 900), 'UNKNOWN')
+        self.assertEqual(self.step(930, samples([event('UNAVAILABLE', 925)])), 'BACKOFF')
+        self.assertEqual(self.step(960, samples([event('CURRENT', 950)])), 'QUIET')
+        self.assertEqual(self.step(1800, samples([event('CURRENT', 1790, NEXT)])), 'QUIET')
+        self.assertEqual(self.step(1850, samples(running=False)), 'ACCEPTED')
+        self.assertIn('остановилась', self.messages[-1])
+        self.assertNotIn('сверки', self.messages[-1])
+        self.assertEqual(len(self.messages), 2)
+
+    def test_stale_receipt_survives_disk_error_and_bounded_fleet(self):
+        def step(t, send):
+            return a.fleet(self.path.parent, NOW+t, {unit: samples([event('CURRENT', t, OTHER)])
+                                                   for unit in a.STATIONS}, send)
+        self.assertEqual(step(0, None), 'QUIET')
+        original = a.save
+
+        def fail_receipt(path, state):
+            if path.name == 'piter.json' and state.get('sent'):
+                raise OSError()
+            original(path, state)
+
+        with patch.object(a, 'save', side_effect=fail_receipt):
+            self.assertEqual(step(900, lambda text: (self.messages.append(text) or (0, 'ACCEPTED'))), 'STATE_FAILURE')
+        self.assertEqual(self.messages[0].count('нет полной сверки'), 6)
+        self.assertEqual(step(930, None), 'QUIET')
+        self.assertFalse(list(self.path.parent.glob('*.bad-*')))
+        self.assertEqual(len(self.messages), 1)
+
+    def test_brief_station_outage_preserves_day_deadline(self):
+        self.assertEqual(self.step(0, samples([event('CURRENT'), event('CURRENT', 0, NEXT)])), 'QUIET')
+        self.assertEqual(self.step(870, samples(running=False)), 'ACCEPTED')
+        self.assertIn('остановилась', self.messages[-1])
+        self.assertEqual(self.step(900, samples([event('CURRENT', 899, NEXT, 'new')], generation='new')), 'ACCEPTED')
+        self.assertIn('27.12.2026', self.messages[-1])
+        self.assertNotIn('28.12.2026', self.messages[-1])
+        self.assertEqual(self.step(930, samples([event('CURRENT', 929, NEXT, 'new')], generation='new')), 'QUIET')
+
+    def test_day_state_rejects_bad_keys_and_dates(self):
+        for value in ({'daySince': {DAY: 'bad'}}, {'daySince': {'hidden': NOW}},
+                      {'sent': {'DAY_STALE:bad': NOW}},
+                      {'receipts': {a.PITER: {'DAY_STALE:bad': NOW}}}):
+            self.path.write_text(json.dumps(value))
+            self.assertEqual(self.step(0, samples()), 'QUIET')
+        self.assertEqual(len(list(self.path.parent.glob('*.bad-*'))), 4)
 
     def test_fixed_unit_tags_and_grace(self):
         for unit, name in [(a.PITER, 'PITER'), (a.LYUBERTSY, 'LYUBERTSY')]:
@@ -193,7 +281,8 @@ class AlertsTest(unittest.TestCase):
     def test_transient_and_gap(self):
         codes = sorted(a.STOP | a.DAY_ERRORS | {'FEED', 'HELD', 'CHECK', 'WAIT_DAY', 'WAIT_FEED'})
         for t in (0, 40, 130, 300, 2400):
-            events = [event(code, t) for code in codes] + [grid(t, [])]
+            events = [event('CURRENT', t, NEXT), event('CURRENT', t)]
+            events += [event(code, t) for code in codes] + [grid(t, [])]
             self.assertEqual(self.step(t, samples(events, review=False)), 'QUIET')
         self.assertFalse(self.messages)
 
@@ -427,7 +516,8 @@ class AlertsTest(unittest.TestCase):
     def test_stale_pending_waits_for_matching_grid(self):
         day = '2026-12-28'
         self.assertEqual(self.step(0, samples([grid(day=day)]), 900), 'UNKNOWN')
-        self.assertEqual(self.step(900, samples([grid(890, []), event('UNAVAILABLE', 895, day)])), 'QUIET')
+        self.assertEqual(self.step(900, samples([event('CURRENT', 840), event('CURRENT', 850, day),
+                                           grid(890, []), event('UNAVAILABLE', 895, day)])), 'QUIET')
         self.assertEqual(self.step(930, samples([grid(925, day=day)])), 'ACCEPTED')
         self.assertIn('28.12.2026', self.messages[-1])
 
@@ -439,7 +529,8 @@ class AlertsTest(unittest.TestCase):
             saved(path, state)
 
         def step(t, healthy):
-            data = {a.PITER: samples([grid(t, day='2026-12-28')]), a.MIRROR: samples([grid(t, [])]),
+            good = [event('CURRENT', t), event('CURRENT', t, NEXT)]
+            data = {a.PITER: samples(good + [grid(t, day=NEXT)]), a.MIRROR: samples(good + [grid(t, [])]),
                     a.LYUBERTSY: samples(running=healthy)}
             return a.fleet(self.path.parent, NOW+t, data, lambda text: (self.messages.append(text) or (0, 'ACCEPTED')))
         with patch.object(a, 'save', side_effect=fail_receipt):
