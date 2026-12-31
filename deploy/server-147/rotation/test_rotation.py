@@ -649,7 +649,7 @@ class Rotation(unittest.TestCase):
         self.installed.append(after)
         return folder
 
-    def test_enable_is_not_its_own_predecessor(self):
+    def phased_switch(self, retries=False):
         a, b, c = (s * 40 for s in 'abc')
         self.window(1, a, b)
         folder = self.list_switch(2, b, c)
@@ -662,18 +662,36 @@ class Rotation(unittest.TestCase):
         (folder / 'switch.intent').unlink()
         (folder / 'switch.receipt').unlink()
         self.assertEqual(list(r.receipt_switches()), [])
-        (folder / 'catalog.ok').write_text(c + plan[2])
+        catalog = folder / 'catalog.ok'
+        catalog.write_text(c + plan[2])
+        catalog.chmod(0o600)
+        if retries:
+            self.next_tick()
+            for numbered in (False, True):
+                p = folder / 'prepared.conf'
+                p.write_bytes((folder / 'next.unit').read_bytes())
+                p.chmod(0o600)
+                suffix = '-' + str(p.stat().st_mtime_ns) if numbered else ''
+                p.rename(folder / ('withdrawn-install' + suffix + '.conf'))
+            self.next_tick()
+            plan[-1] = r.time.time_ns() / 10**9
         for i, name in enumerate(('install', 'enable')):
             if i:
                 with self.assertRaisesRegex(r.Hold, 'incomplete-cup-switch'):
                     list(r.receipt_switches())
-            dump(folder / (name + '.intent'), plan[:3] + [f'{2+i:032x}', 200 + 10*i])
+            dump(folder / (name + '.intent'), plan[:3] + [f'{2+i:032x}', plan[-1] + 10*i])
             dump(folder / (name + '.done'), dict(src=c, manifest=plan[2], pid=str(102+i),
-                                                  gen=f'{3+i:032x}', ts=201+10*i, phase=name))
+                                                  gen=f'{3+i:032x}', ts=plan[-1]+1+10*i, phase=name))
         for name in ('dark.ok', 'verified.ok'):
             (folder / name).write_text(f'{3:032x}')
         for f in folder.iterdir():
-            f.chmod(0o600)
+            if not f.name.startswith('withdrawn-') and f != catalog:
+                f.chmod(0o600)
+        return folder
+
+    def test_enable_is_not_its_own_predecessor(self):
+        folder = self.phased_switch()
+        b, c = 'b' * 40, 'c' * 40
         self.assertEqual(r.cup_window_history(c, 103, f'{4:032x}')[0], {b})
         with self.assertRaisesRegex(r.Hold, 'process-mismatch'):
             r.cup_window_history(c, 102, f'{3:032x}')
@@ -688,7 +706,65 @@ class Rotation(unittest.TestCase):
         with self.assertRaisesRegex(r.Hold, 'replayed-cup-generation'):
             r.cup_window_history(c, 103, f'{4:032x}')
         (folder / 'withdrawn-enable.conf').touch()
-        with self.assertRaisesRegex(r.Hold, 'incomplete-cup-switch'):
+        with self.assertRaisesRegex(r.Hold, 'unverified-cup-withdrawal'):
+            list(r.receipt_switches())
+
+    def test_earlier_withdrawals_require_continuous_generation(self):
+        folder = self.phased_switch(retries=True)
+        proof, _ = r.cup_window_history('c' * 40, 103, f'{4:032x}')
+        self.assertEqual(proof, {'b' * 40})
+        intent = folder / 'install.intent'
+        record = r.read(intent)
+        record[3] = 'f' * 32
+        dump(intent, record)
+        with self.assertRaisesRegex(r.Hold, 'discontinuous-cup-history'):
+            r.cup_window_history('c' * 40, 103, f'{4:032x}')
+
+    def test_orphan_withdrawal_is_not_staging(self):
+        folder = r.ECP / 'ecp-23-stage'
+        folder.mkdir(mode=0o700)
+        (folder / 'withdrawn-enable.conf').touch(mode=0o600)
+        with self.assertRaisesRegex(r.Hold, 'unverified-cup-withdrawal'):
+            list(r.receipt_switches())
+
+    def test_withdrawal_predating_incumbent_blocks(self):
+        folder = self.phased_switch(retries=True)
+        prior = next(r.HANDOFF.glob('ecp178-*/switch.receipt'))
+        record = r.read(prior)
+        record['at'] = r.read(folder / 'install.intent')[-1] - 0.0001
+        dump(prior, record)
+        with self.assertRaisesRegex(r.Hold, 'unanchored-cup-retry'):
+            r.cup_window_history('c' * 40, 103, f'{4:032x}')
+
+    def test_early_withdrawal_requires_private_regular_file(self):
+        folder = self.phased_switch(retries=True)
+        marker = folder / 'withdrawn-install.conf'
+        marker.chmod(0o644)
+        with self.assertRaisesRegex(r.Hold, 'unverified-cup-withdrawal'):
+            list(r.receipt_switches())
+        marker.unlink()
+        marker.symlink_to(folder / 'next.unit')
+        with self.assertRaisesRegex(r.Hold, 'indirect-path'):
+            list(r.receipt_switches())
+
+    def test_retry_cannot_start_history(self):
+        self.phased_switch(retries=True)
+        next(r.HANDOFF.glob('ecp178-*')).rename(self.root / 'missing')
+        self.installed.pop(0)
+        with self.assertRaisesRegex(r.Hold, 'unanchored-cup-retry'):
+            r.cup_window_history('c' * 40, 103, f'{4:032x}')
+
+    def test_later_or_replaced_withdrawal_blocks(self):
+        folder = self.phased_switch(retries=True)
+        self.next_tick()
+        (folder / 'withdrawn-install.conf').touch()
+        with self.assertRaisesRegex(r.Hold, 'unverified-cup-withdrawal'):
+            list(r.receipt_switches())
+
+    def test_changed_withdrawn_program_blocks(self):
+        folder = self.phased_switch(retries=True)
+        (folder / 'next.unit').write_text((folder / 'next.unit').read_text().replace('/demo/', '/other/'))
+        with self.assertRaisesRegex(r.Hold, 'unverified-cup-withdrawal'):
             list(r.receipt_switches())
 
     def test_receipt_continues_window_across_layouts(self):
