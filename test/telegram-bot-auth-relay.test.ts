@@ -136,7 +136,7 @@ async function main() {
     let failures = 0;
     const privateBot = {
       handleTelegramText: async () => ({
-        handled: true, replies: [{ text: 'private-proof', returnUrl: url, privateProof: true, onDeliveryFailure: () => { failures++; } }]
+        handled: true, replies: [{ text: 'private-proof', copyCode: '012345', returnUrl: url, privateProof: true, onDeliveryFailure: () => { failures++; } }]
       })
     } as unknown as BotAuthService;
     process.env.TELEGRAM_DELIVERY_MODE = 'outbox';
@@ -153,7 +153,10 @@ async function main() {
     assert.equal(queue.pull().length, 0);
     const leased = delivery.pullOutbox('fixture-delivery').commands[0];
     assert.deepEqual(leased.payload.reply_markup, {
-      inline_keyboard: [[{ text: 'Войти в ПадлХАБ', url }]]
+      inline_keyboard: [
+        [{ text: 'Скопировать код', copy_text: { text: '012345' } }],
+        [{ text: 'Вернуться в ЛК', url }]
+      ]
     });
     assert.equal(leased.payload.protect_content, true);
     assert.deepEqual(queue.list()[0].payload, {});

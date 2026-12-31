@@ -14,6 +14,7 @@ export interface BotAuthReply {
   removeKeyboard?: boolean;
   returnUrl?: string;
   privateProof?: boolean;
+  copyCode?: string;
   onDeliveryFailure?: () => void;
 }
 
@@ -48,7 +49,7 @@ const PRIVATE_REPLY = /#bot-return=|Код входа\s+\d{6}\b/iu;
 const MISPLACED_CODE = 'Код входа вводите только в личном кабинете. Если это номер для поддержки, добавьте к нему пояснение.';
 const PROMPT_CODE = 'Введите 6-значный код из окна входа в ЛК.';
 const PROMPT_CONTACT =
-  'Код принят. Нажмите «Поделиться номером», чтобы подтвердить телефон и завершить вход.';
+  'Нажмите «Поделиться номером», чтобы подтвердить свой телефон и получить код входа.';
 const PENDING_EXPIRED = 'Вход через бота истёк. Вернитесь в личный кабинет и начните вход заново.';
 const INVALID_LINK =
   'Ссылка для входа недействительна. Вернитесь в личный кабинет и начните вход заново.';
@@ -490,13 +491,16 @@ export class BotAuthService {
       && UUID_PATTERN.test(pending.attemptId)
       ? origin + '/#bot-return=' + pending.attemptId + '.' + returnToken
       : undefined;
+    const telegram = pending.provider === 'TELEGRAM';
+    const button = telegram ? 'Вернуться в ЛК' : 'Войти в ПадлХАБ';
     const lead = returnUrl
-      ? 'Телефон подтверждён. Нажмите «Войти в ПадлХАБ» в течение двух минут. Если начали вход на компьютере или открылся другой браузер, введите код в исходном окне.'
+      ? 'Телефон подтверждён. Нажмите «' + button + '» в течение двух минут или введите код в окне, где начали вход.'
       : 'Телефон подтверждён. Введите код в окне, где начали вход.';
     return {
       text: lead + '\n\nКод входа ' + completionCode +
         '\n\nНикому не передавайте код и ссылку. Если вы не начинали вход, закройте сообщение.',
       privateProof: true,
+      ...(telegram ? { copyCode: completionCode } : {}),
       // Never automatically replay a provider write with an unknown outcome. Accept
       // another verified contact only for this pending attempt and its original TTL.
       onDeliveryFailure: () => {
