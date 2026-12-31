@@ -736,6 +736,24 @@ class Rotation(unittest.TestCase):
         with self.assertRaisesRegex(r.Hold, 'unanchored-cup-retry'):
             r.cup_window_history('c' * 40, 103, f'{4:032x}')
 
+    def test_early_withdrawal_requires_private_regular_file(self):
+        folder = self.phased_switch(retries=True)
+        marker = folder / 'withdrawn-install.conf'
+        marker.chmod(0o644)
+        with self.assertRaisesRegex(r.Hold, 'unverified-cup-withdrawal'):
+            list(r.receipt_switches())
+        marker.unlink()
+        marker.symlink_to(folder / 'next.unit')
+        with self.assertRaisesRegex(r.Hold, 'indirect-path'):
+            list(r.receipt_switches())
+
+    def test_retry_cannot_start_history(self):
+        self.phased_switch(retries=True)
+        next(r.HANDOFF.glob('ecp178-*')).rename(self.root / 'missing')
+        self.installed.pop(0)
+        with self.assertRaisesRegex(r.Hold, 'unanchored-cup-retry'):
+            r.cup_window_history('c' * 40, 103, f'{4:032x}')
+
     def test_later_or_replaced_withdrawal_blocks(self):
         folder = self.phased_switch(retries=True)
         self.next_tick()
