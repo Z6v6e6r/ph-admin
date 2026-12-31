@@ -29,6 +29,13 @@
     b.addEventListener('click', fn);
     return b;
   }
+  function court(row) {
+    if (row.courtName === undefined) return 'Корт ' + row.courtId.slice(-6);
+    if (typeof row.courtName !== 'string' || row.courtName !== row.courtName.trim() ||
+        !/^[\p{L}\p{M}\d №#.,()\/«»–—-]{1,64}$/u.test(row.courtName) ||
+        !/[\p{L}\d]/u.test(row.courtName)) throw Error();
+    return row.courtName;
+  }
   function minutes(left) {
     if (left <= 0) return 'Срок истёк';
     var seconds = Math.ceil(left / 1000);
@@ -134,7 +141,7 @@
       title.append(el('div', stages[row.status], 'color:#146349;font-weight:650'),
         el('h2', day.format(new Date(row.startsAt)) + ' · ' + clock.format(new Date(row.startsAt)) + ' МСК',
           'margin:4px 0;font:700 23px/1.25 system-ui'),
-        el('div', 'Корт ' + row.courtId.slice(-6) + ' · Бронь ' + row.bookingId.slice(-6) +
+        el('div', court(row) + ' · Бронь ' + row.bookingId.slice(-6) +
           ' · Игра ' + row.gameId.slice(-6), 'font-size:14px;color:#405b53'));
       var grid = el('div', null, 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:10px');
       row.seats.forEach(function (seat, i) {
@@ -171,9 +178,19 @@
       var shares = el('div', 'Доли по составу · Покрыто ' + (paid + covered) + ' из 4 · На сверке ' +
         pendingCount + ' · Без подтверждения ' + (vacant - pendingCount),
         'font-size:14px;color:#405b53');
+      if (row.inviteReceipt !== undefined) {
+        if (!['confirmed', 'unresolved'].includes(row.inviteReceipt)) throw Error();
+        var checked = row.inviteReceipt === 'confirmed';
+        var result = el('div', checked ? 'Приглашение подтверждено по журналу ЛК2.' :
+          'Результат приглашения неизвестен. Обновите состав для сверки. Повторная отправка недоступна.',
+          'padding:12px;border-radius:12px;' + (checked ? 'color:#176245;background:#e7f6ec' :
+            'color:#83540b;background:#fff4d9'));
+        result.setAttribute('role', 'status');
+        body.append(result);
+      }
       body.append(title, summary, grid, shares, rules);
       var action = null;
-      if (row.offer && row.status === 'recruiting' && !row.reconcile && row.queueLength > 0 &&
+      if (row.inviteReceipt !== 'unresolved' && row.offer && row.status === 'recruiting' && !row.reconcile && row.queueLength > 0 &&
           row.seats[row.offer.seat - 1].state === 'available' && row.offer.expectedVersion === row.rosterVersion &&
           typeof adapter.invite === 'function') {
         action = button('Пригласить первого из очереди на место ' + row.offer.seat, function () {
@@ -297,7 +314,7 @@
       current = create(content, {
         card: async function (id) {
           var row = await adapter.card(id);
-          if (item && (row.courtId !== item.courtId || Date.parse(row.startsAt) !== Date.parse(item.startsAt) ||
+          if (item && (row.courtId !== item.courtId || row.courtName !== item.courtName || Date.parse(row.startsAt) !== Date.parse(item.startsAt) ||
               row.rosterVersion < item.rosterVersion)) throw Error();
           return row;
         },
@@ -313,6 +330,7 @@
           item.rosterVersion < (recovery.latest.get(item.gameId) || 0) ||
           typeof item.startsAt !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(item.startsAt) ||
           new Date(Date.parse(item.startsAt) + 10800000).toISOString().slice(0, 10) !== date) throw Error();
+      court(item);
       seen.add(item.gameId);
     }
     async function load() {
@@ -343,8 +361,8 @@
         for (var item of page.items) validate(item, seen);
         page.items.forEach(function (item) {
           recovery.latest.set(item.gameId, item.rosterVersion);
-          var label = clock.format(new Date(item.startsAt)) + ' МСК · Корт ' +
-            item.courtId.slice(-6) + ' · Игра ' + item.gameId.slice(-6);
+          var label = clock.format(new Date(item.startsAt)) + ' МСК · ' +
+            court(item) + ' · Игра ' + item.gameId.slice(-6);
           choices.append(button(label, function () {
             if (!closed && epoch === own && !recovery.command) return select(item, null);
           }));

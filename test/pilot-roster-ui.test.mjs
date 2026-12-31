@@ -320,3 +320,48 @@ test('D10 prevents a stale slot/card mismatch and allows only the same invitatio
   assert.equal(recovery.command, null);
   back.destroy();
 });
+
+test('D10 schedule shows trusted labels and confirms the previous invitation by a single card read', async () => {
+  const ui = mount();
+  const courtName = 'Панорамный корт №3';
+  const restored = { ...card, courtName, inviteReceipt: 'confirmed', offer: null };
+  let reads = 0;
+  let writes = 0;
+  const view = ui.schedule({
+    list: async () => ({ ...page, items: [{ ...entry, courtName }] }),
+    card: async () => { reads++; return restored; },
+    invite: async () => { writes++; }
+  }, day, {});
+  await view.load();
+  const select = ui.button('18:00 МСК · Панорамный корт №3');
+  assert.ok(select);
+  await select.click();
+  assert.match(ui.text(), /Панорамный корт №3 · Бронь/);
+  assert.match(ui.text(), /Приглашение подтверждено по журналу ЛК2/);
+  assert.doesNotMatch(ui.text(), /Корт 000003/);
+  assert.equal(reads, 1);
+  assert.equal(writes, 0);
+});
+
+test('D10 journal uncertainty suppresses invitations, changed names and malformed results fail closed', async () => {
+  const courtName = 'Корт №3';
+  const named = { ...entry, courtName };
+  for (const patch of [{ inviteReceipt: 'unresolved' }, { courtName: 'Корт №2' }, { inviteReceipt: 'bad' }]) {
+    const ui = mount();
+    const view = ui.schedule({
+      list: async () => ({ ...page, items: [named] }),
+      card: async () => ({ ...card, courtName, ...patch }),
+      invite: async () => assert.fail('must not dispatch')
+    }, day, {});
+    await view.load();
+    await ui.button('18:00 МСК').click();
+    assert.equal(ui.button('Пригласить'), undefined);
+    assert.match(ui.text(), patch.inviteReceipt === 'unresolved' ? /Результат приглашения неизвестен/ : /Не удалось проверить/);
+  }
+  for (const name of ['', ' \n ', 'x'.repeat(65), '<img src=x>']) {
+    const ui = mount();
+    await ui.schedule({ list: async () => ({ ...page, items: [{ ...named, courtName: name }] }) }, day, {}).load();
+    assert.equal(ui.button('18:00 МСК'), undefined);
+    assert.match(ui.text(), /Не удалось проверить расписание/);
+  }
+});

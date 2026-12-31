@@ -170,7 +170,8 @@ export class PilotAdminService {
               check();
               const allow = rosterAccess(owner, financeUser, route);
               if (session.roster !== owner || !allow || allow.rosterInvite !== manifest.rosterInvite ||
-                  allow.rosterList !== manifest.rosterList) throw noAccess();
+                  allow.rosterList !== manifest.rosterList || allow.rosterNames !== manifest.rosterNames ||
+                  allow.rosterRecovery !== manifest.rosterRecovery) throw noAccess();
             };
             return rosterOperation(owner, { tenantId, stationId, user: financeUser }, command.body, key,
               correlationId, manifest.rosterInvite === true, active);
