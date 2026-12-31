@@ -612,6 +612,266 @@ class Rotation(unittest.TestCase):
             r.duplicate(d)
         self.assertTrue(candidate.exists())
 
+    def list_switch(self, n, before, after, *, nested=False):
+        folder = r.ECP / ('ecp-' + str(n) + '-example')
+        folder.mkdir(mode=0o700)
+        if nested:
+            for step in ('dec30', 'cycle2'):
+                folder /= step
+                folder.mkdir(mode=0o700)
+        path = '/opt/ph-admin-releases/ph-admin-backend-' + before
+        prior = folder / 'prior.unit'
+        prior.write_text(f'[Service]\nWorkingDirectory={path}\nExecStart=\n'
+                         f'ExecStart=/opt/demo/runtime/node {path}/dist/main.js\nEnvironmentFile=/etc/demo\n')
+        release = self.complete_cup_release(after)
+        manifest = r.digest(release / 'runtime-manifest.json')
+        dump(folder / 'switch.intent', [before, after, manifest, f'{n:032x}', n * 100])
+        dump(folder / 'switch.receipt', [after, manifest, str(n + 100), f'{n+1:032x}', n * 100 + 1, True])
+        for p in folder.iterdir():
+            p.chmod(0o600)
+        self.installed.append(after)
+        return folder
+
+    def test_receipt_continues_window_across_layouts(self):
+        a, b, c, d = (s * 40 for s in 'abcd')
+        self.window(1, a, b)
+        self.list_switch(2, b, c, nested=True)
+        self.list_switch(3, c, d)
+        prior, _ = r.cup_window_history(d, 103, f'{4:032x}')
+        self.assertEqual(r.cup_predecessor(d, prior), {c})
+        with self.assertRaisesRegex(r.Hold, 'process-mismatch'):
+            r.cup_window_history(d, 100, f'{4:032x}')
+        self.installed[-2] = a
+        with self.assertRaisesRegex(r.Hold, 'unit-drift'):
+            r.cup_window_history(d, 103, f'{4:032x}')
+
+    def test_unconfirmed_or_inconsistent_switch_never_authorizes(self):
+        a, b, c = (s * 40 for s in 'abc')
+        self.window(1, a, b)
+        f = self.list_switch(2, b, c)
+        for key, index, value in [('receipt', -1, 1), ('receipt', 0, a), ('receipt', 1, 'f' * 64),
+                                  ('receipt', 4, 195), ('intent', 3, 'd' * 32), ('intent', 0, c)]:
+            p = f / ('switch.' + key)
+            saved = r.read(p)
+            broken = saved.copy()
+            broken[index] = value
+            dump(p, broken)
+            with self.assertRaises(r.Hold):
+                r.cup_window_history(c, 102, f'{3:032x}')
+            dump(p, saved)
+        (f / 'rollback.intent').touch()
+        with self.assertRaisesRegex(r.Hold, 'incomplete-cup-switch'):
+            list(r.receipt_switches())
+        (f / 'rollback.intent').unlink()
+        (f / 'switch.receipt').unlink()
+        with self.assertRaisesRegex(r.Hold, 'incomplete-cup-switch'):
+            list(r.receipt_switches())
+
+    def test_saved_switch_unit_and_manifest_are_verified(self):
+        f = self.list_switch(1, 'a' * 40, 'b' * 40, nested=True)
+        unit = f / 'prior.unit'
+        orig = unit.read_text()
+        unit.write_text(orig + 'WorkingDirectory=/other\n')
+        with self.assertRaisesRegex(r.Hold, 'ambiguous-cup-switch-unit'):
+            list(r.receipt_switches())
+        unit.write_text(orig)
+        f.parent.chmod(0o755)
+        with self.assertRaisesRegex(r.Hold, 'cup-switch-owner'):
+            list(r.receipt_switches())
+        f.parent.chmod(0o700)
+        (r.CUP / ('ph-admin-backend-' + 'b' * 40) / 'runtime-manifest.json').write_text('{}')
+        with self.assertRaisesRegex(r.Hold, 'cup-switch-manifest'):
+            list(r.receipt_switches())
+
+    def fleet(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for attr, name in [('OPT', 'opt'), ('UNITS', 'etc/systemd/system'), ('PROC', 'proc'),
+                           ('SNAPSHOTS', 'mirror-history')]:
+            path = self.root / name
+            path.mkdir(mode=0o700, parents=True)
+            stack.enter_context(patch.object(r, attr, path))
+        self.versions = []
+        for digit in 'abcdef':
+            sha = digit * 40
+            folder = r.OPT / ('phab-mirrors-' + sha[:12])
+            folder.mkdir()
+            self.versions.append(folder)
+            snapshot = r.SNAPSHOTS / folder.name
+            snapshot.mkdir(mode=0o700)
+            payload = self.complete_cup_release(sha)
+            (payload / 'runtime-manifest.json').rename(folder / 'runtime-manifest.json')
+            payload.rename(folder / 'runtime')
+            for station in r.STATIONS:
+                unit = 'phab-' + station + '-mirror.service'
+                suffix = '' if station == 'zavidovo' else ' run'
+                (folder / unit).write_text('ExecStart=!/usr/bin/python3 -I -B /opt/' + folder.name
+                                           + '/' + station + '.py' + suffix + '\n')
+                host = folder / 'runtime' / (station + '.cjs')
+                host.write_text('pass')
+                man = r.digest(folder / 'runtime-manifest.json')
+                (folder / (station + '.py')).write_text(
+                    f"require(checksum(manifest)=='{man}')\n"
+                    f"require(checksum(runtime/'{station}.cjs')=='{r.digest(host)}')\n")
+                (snapshot / station).mkdir()
+                (snapshot / (station + '.attempt')).write_text('previous')
+                (snapshot / station / unit).write_text('previous')
+        # A single-station bundle still ships three runtime hosts.
+        candidate = self.versions[-1]
+        for station in ('lyubertsy', 'zavidovo'):
+            (candidate / (station + '.py')).unlink()
+            (candidate / ('phab-' + station + '-mirror.service')).unlink()
+            (r.SNAPSHOTS / candidate.name / (station + '.attempt')).unlink()
+        r.time.sleep(0.01)
+        successor = r.SNAPSHOTS / self.versions[3].name
+        (successor / 'piter.attempt').write_text('started later')
+        (successor / 'piter/phab-piter-mirror.service').write_bytes(
+            (candidate / 'phab-piter-mirror.service').read_bytes())
+        (successor / 'piter/permit').write_text('f' * 40 + ' run\n')
+        services = {}
+        for j, station in enumerate(r.STATIONS):
+            # Shared predecessor of Zavidovo is still the active Lyubertsy version.
+            active, previous = [(0, 3), (1, 4), (2, 1)][j]
+            now, before = self.versions[active], self.versions[previous]
+            unit = 'phab-' + station + '-mirror.service'
+            live = r.UNITS / unit
+            live.write_bytes((now / unit).read_bytes())
+            snap = r.SNAPSHOTS / now.name / station
+            (snap / unit).write_bytes((before / unit).read_bytes())
+            if station != 'zavidovo':
+                gate = r.UNITS.parent.parent / ('phab-' + station + '-mirror.enabled')
+                gate.write_text(now.name[-1] * 40 + ' run\n')
+                (snap / 'permit').write_text(before.name[-1] * 40 + ' run\n')
+            pid = str(500 + j)
+            proc = r.PROC / pid
+            proc.mkdir()
+            (proc / 'cwd').symlink_to(now / 'runtime')
+            (proc / 'cmdline').write_bytes(os.fsencode(now / 'runtime' / (station + '.cjs')) + b'\0')
+            services[unit] = ('Job=\nActiveState=active\nSubState=running\nNeedDaemonReload=no\n'
+                              f'MainPID={pid}\nFragmentPath={live}\nDropInPaths=\n'
+                              f'ExecStart={now}/{station}.py\n')
+        stack.enter_context(patch.object(r.subprocess, 'check_output', side_effect=lambda argv, **_: services[argv[2]]))
+        return self.versions[-1]
+
+    def test_attempt_without_later_displacement_is_not_eligible(self):
+        target = self.fleet()
+        successor = r.SNAPSHOTS / self.versions[3].name
+        (successor / 'piter/phab-piter-mirror.service').write_text('different')
+        self.assertEqual(r.mirror_plan(), [])
+        self.assertTrue((target / 'runtime').exists())
+
+    def test_changed_mirror_host_never_archived(self):
+        d = self.fleet()
+        (d / 'runtime/piter.cjs').write_text('broken')
+        with self.assertRaisesRegex(r.Hold, 'mirror-launcher-drift'):
+            r.mirror_plan()
+
+    def test_truncated_gzip_trailer_refused(self):
+        target = self.fleet()
+        tree = r.fileset(target / 'runtime', 'mirror')
+        archive = self.root / 'truncated.tar.gz'
+        with archive.open('xb') as f:
+            r.prepare(target / 'runtime', tree, archive, f)
+        archive.write_bytes(archive.read_bytes()[:-8])
+        with self.assertRaises(EOFError):
+            r.verify_archive(archive, tree, 'runtime')
+
+    def test_archived_historical_switch_can_still_be_verified(self):
+        src = 'f' * 40
+        self.list_switch(1, 'a' * 40, src)
+        d = r.CUP / ('ph-admin-backend-' + src)
+        name = d.name
+        archive = r.STATE / (name + '.tar.gz')
+        with archive.open('xb') as f:
+            checksum = r.prepare(d, r.fileset(d, 'cup'), archive, f)
+        dump(r.STATE / (name + '.json'), dict(kind='cup', name=name, sha256=checksum))
+        d.rename(self.root / 'away')
+        self.assertEqual([x.after for x in r.receipt_switches()], [src])
+        archive.write_bytes(b'changed')
+        with self.assertRaisesRegex(r.Hold, 'cup-switch-archive'):
+            list(r.receipt_switches())
+
+    def test_mirror_scope_and_pins(self):
+        target = self.fleet()
+        self.assertEqual(r.mirror_plan(), [target.name])
+        with patch.object(r, 'references', return_value={target.name}):
+            self.assertEqual(r.mirror_plan(), [])
+        with patch.object(r, 'MIRROR_AGE', 30 * r.DAY):
+            self.assertEqual(r.mirror_plan(), [])
+        for token in [target.name, 'f' * 40, 'f' * 7]:
+            r.PINS.write_text('# host ' + os.uname().nodename + '\n' + token + '\n')
+            self.assertEqual(r.mirror_plan(), [])
+
+    def test_mirror_preserves_unknown_and_unstarted_versions(self):
+        d = self.fleet()
+        (r.SNAPSHOTS / d.name / 'piter.attempt').unlink()
+        self.assertEqual(r.mirror_plan(), [])
+        (r.OPT / (d.name + '.staging')).mkdir()
+        with self.assertRaisesRegex(r.Hold, 'mirror-staging'):
+            r.mirror_plan()
+
+    def test_mirror_pid_and_permit(self):
+        self.fleet()
+        (r.PROC / '500/cmdline').write_bytes(b'wrong')
+        with self.assertRaisesRegex(r.Hold, 'mirror-process-mismatch'):
+            r.mirror_plan()
+        permit = r.SNAPSHOTS / self.versions[1].name / 'lyubertsy/permit'
+        permit.write_text('other')
+        with self.assertRaisesRegex(r.Hold, 'mirror-permit-drift'):
+            r.station_pair('lyubertsy')
+
+    def test_mirror_attempt_with_unknown_predecessor(self):
+        self.fleet()
+        (r.SNAPSHOTS / self.versions[2].name / 'zavidovo/phab-zavidovo-mirror.service').write_text('invalid')
+        with self.assertRaisesRegex(r.Hold, 'ambiguous-mirror-unit'):
+            r.mirror_plan()
+
+    def test_mirror_extra_payload_and_bad_hash_veto(self):
+        target = self.fleet()
+        extra = target / 'runtime/extra'
+        extra.write_text('extra')
+        with self.assertRaisesRegex(r.Hold, 'unknown-member'):
+            r.mirror_plan()
+        extra.unlink()
+        (target / 'runtime/dist/main.js').write_text('changed')
+        with self.assertRaisesRegex(r.Hold, 'hash-mismatch'):
+            r.mirror_plan()
+
+    def test_mirror_switch_busy(self):
+        d = self.fleet()
+        with r.mirror_locks(), self.assertRaises(BlockingIOError):
+            r.archive_mirror(d.name[-12:])
+        self.assertTrue((d / 'runtime').is_dir())
+        self.assertFalse(list(r.STATE.iterdir()))
+
+    def test_mirror_archives_only_runtime_and_proves_restore(self):
+        target = self.fleet()
+        inventory = r.fileset(target / 'runtime', 'mirror')
+        r.archive_mirror(target.name[-12:])
+        self.assertFalse((target / 'runtime').exists())
+        self.assertTrue((target / 'runtime-manifest.json').exists())
+        for d in self.versions[:-1]:
+            self.assertTrue((d / 'runtime/dist/main.js').exists())
+        r.verify_archive(r.STATE / (target.name + '.tar.gz'), inventory, 'runtime')
+        self.assertEqual(r.mirror_plan(), [])
+        (r.STATE / (target.name + '.tar.gz')).write_bytes(b'broken')
+        with self.assertRaisesRegex(r.Hold, 'mirror-archive-drift'):
+            r.mirror_plan()
+
+    def test_mirror_qc_failure_preserves_original(self):
+        target = self.fleet()
+        with patch.object(r, 'verify_moved', side_effect=r.Hold('drift')), self.assertRaises(r.Hold):
+            r.archive_mirror(target.name[-12:])
+        self.assertTrue((target / 'runtime/dist/main.js').is_file())
+        self.assertFalse((target / '.runtime.moving').exists())
+
+    def test_mirror_late_pin_stops_cleanup(self):
+        target = self.fleet()
+        with patch.object(r, 'references', side_effect=[set(), {target.name}]), self.assertRaises(r.Hold):
+            r.archive_mirror(target.name[-12:])
+        self.assertTrue((target / 'runtime').is_dir())
+        self.assertFalse(list(r.STATE.iterdir()))
+
 
 if __name__ == '__main__':
     unittest.main()

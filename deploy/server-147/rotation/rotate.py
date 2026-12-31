@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -27,6 +28,13 @@ CUP_DROPINS = Path('/etc/systemd/system/phab-api-cup206.service.d')
 ECP = Path('/root')
 ECP_ID = re.compile(r'ecp-\d+-([a-f0-9]{7,40})(?:-[a-zA-Z0-9._-]+)?')
 DAY, MIB = 86400, 1048576
+OPT = Path('/opt')
+SNAPSHOTS = Path('/var/backups')
+UNITS = Path('/etc/systemd/system')
+PROC = Path('/proc')
+STATIONS = ('piter', 'lyubertsy', 'zavidovo')
+MIRROR_ID = re.compile('phab-mirrors-([a-f0-9]{12})')
+MIRROR_AGE = 2 * DAY
 MIN_AGE, KEEP = 14 * DAY, 10
 LK_ID = re.compile(r'[0-9a-f]{40}-[0-9a-f]{16}')
 CUP_ID = re.compile(r'ph-admin-backend-([0-9a-f]{40})')
@@ -147,6 +155,18 @@ def fileset(d, kind, aged=True):
                 and state['version'] == m['version'] and m['sourceDirty'] is False
                 and set(state['hashes']) == STATIC, 'unconfirmed-release')
         expected = state['hashes']
+    elif kind == 'mirror':
+        require(d.name == 'runtime', 'invalid-mirror-path')
+        mirror_source(d.parent)
+        m = read(d.parent / 'runtime-manifest.json')
+        expected = {r['path']: r['sha256'] for r in m['files']}
+        require(len(expected) == len(m['files']) and CUP_REQUIRED <= expected.keys(), 'manifest')
+        for station in STATIONS:
+            name = station + '.cjs'
+            require(name not in expected, 'duplicate-mirror-host')
+            expected[name] = digest(d / name)
+            if os.path.lexists(d.parent / (station + '.py')):
+                verify_host(d.parent, station, expected[name])
     else:
         f = d / 'runtime-manifest.json'
         m = read(f)
@@ -169,7 +189,7 @@ def fileset(d, kind, aged=True):
         directory = name in dirs
         require(directory or name in expected, 'unknown-member')
         st = secure(path, directory)
-        require(st.st_dev == d.stat().st_dev and (not aged or old(st)), 'young-or-mounted')
+        require(st.st_dev == d.stat().st_dev and (not aged or old(st, MIRROR_AGE if kind == 'mirror' else MIN_AGE)), 'young-or-mounted')
         require(not os.listxattr(path, follow_symlinks=False), 'extended-attributes')
         if directory:
             for child in sorted(entries(path)):
@@ -336,6 +356,74 @@ def cup_window(folder):
     return steps
 
 
+def receipt_manifest(source_id, expected):
+    name = 'ph-admin-backend-' + source_id
+    release = CUP / name
+    if os.path.lexists(release):
+        trusted(release, True)
+        manifest = release / 'runtime-manifest.json'
+        require(digest(manifest) == expected and read(manifest)['sourceCommit'] == source_id,
+                'cup-switch-manifest')
+        return
+    # Retired, non-current steps must still have a verifiable evidence chain.
+    report = read(STATE / (name + '.json'))
+    backup = STATE / (name + '.tar.gz')
+    require(report['kind'] == 'cup' and report['name'] == name and digest(backup) == report['sha256'],
+            'cup-switch-archive')
+    with tarfile.open(backup, 'r:gz') as archive:
+        record = archive.getmember(name + '/runtime-manifest.json')
+        require(record.isfile() and record.size <= 16 * MIB, 'cup-switch-archive')
+        data = archive.extractfile(record).read()
+        require(hashlib.sha256(data).hexdigest() == expected and json.loads(data)['sourceCommit'] == source_id,
+                'cup-switch-manifest')
+
+
+def receipt_switches():
+    """Recognize the direct and dated cycle layouts of the CUP switch protocol."""
+    trusted(ECP, True)
+    fields = {'prior.unit', 'switch.intent', 'switch.receipt'}
+    for base in entries(ECP):
+        if not re.fullmatch(r'ecp-\d+-[a-zA-Z0-9._-]+', base.name) or not base.is_dir():
+            continue
+        folders = [base]
+        for date in entries(base):
+            if re.fullmatch('[a-z]{3}[0-9]{1,2}', date.name) and date.is_dir():
+                folders.extend(f for f in entries(date) if re.fullmatch('cycle[0-9]+', f.name))
+        for folder in folders:
+            names = {p.name for p in entries(folder)}
+            if not names & fields:
+                continue
+            parent = folder
+            while parent != ECP:
+                require(stat.S_IMODE(trusted(parent, True).st_mode) == 0o700, 'cup-switch-owner')
+                parent = parent.parent
+            require(fields <= names and not any(n.startswith(('rollback.', 'restore.')) for n in names),
+                    'incomplete-cup-switch')
+            for name in fields:
+                st = trusted(folder / name)
+                require(stat.S_IMODE(st.st_mode) == 0o600 and st.st_size <= MIB, 'cup-switch-mode')
+            plan = read(folder / 'switch.intent')
+            result = read(folder / 'switch.receipt')
+            require(isinstance(plan, list) and len(plan) == 5 and isinstance(result, list)
+                    and len(result) == 6 and result[-1] is True, 'invalid-cup-switch')
+            before, after, manifest, origin, start = plan
+            dest, checksum, pid, gen, end, _ = result
+            require(all(re.fullmatch('[a-f0-9]{40}', s) for s in (before, after))
+                    and before != after and (after, manifest) == (dest, checksum)
+                    and all(re.fullmatch('[a-f0-9]{32}', g) for g in (origin, gen))
+                    and re.fullmatch('[1-9][0-9]*', pid) and origin != gen
+                    and type(start) in (float, int) and type(end) in (float, int)
+                    and 0 < start < end <= time.time(), 'invalid-cup-switch')
+            path = '/opt/ph-admin-releases/ph-admin-backend-' + before
+            require(re.fullmatch(
+                r'\[Service\]\nWorkingDirectory=' + re.escape(path) + r'\nExecStart=\n'
+                r'ExecStart=/[a-zA-Z0-9_./-]+/node ' + re.escape(path) + r'/dist/main\.js\n'
+                r'(?:EnvironmentFile=-?/[a-zA-Z0-9_./-]+\n)?',
+                (folder / 'prior.unit').read_text()), 'ambiguous-cup-switch-unit')
+            receipt_manifest(after, manifest)
+            yield CupStep(start, end, before, after, origin, gen, pid, False)
+
+
 def cup_window_history(src, pid, invocation):
     trusted(HANDOFF, True)
     steps = []
@@ -343,6 +431,8 @@ def cup_window_history(src, pid, invocation):
         if folder.name.startswith('ecp178-') and '-window-' in folder.name:
             require(CUP_WINDOW.fullmatch(folder.name), 'unknown-cup-window')
             steps.extend(cup_window(folder))
+    switches = list(receipt_switches())
+    steps.extend(switches)
     if not steps:
         return set(), set()
     steps.sort(key=lambda step: step.start)
@@ -491,7 +581,226 @@ def duplicate(stage):
     raise Hold('no-completed-backup')
 
 
+def verify_host(folder, station, checksum):
+    launcher = folder / (station + '.py')
+    trusted(launcher)
+    lines = [line.strip() for line in launcher.read_text().splitlines()]
+    require(lines.count(f"require(checksum(manifest)=='{digest(folder / 'runtime-manifest.json')}')") == 1
+            and lines.count(f"require(checksum(runtime/'{station}.cjs')=='{checksum}')") == 1,
+            'mirror-launcher-drift')
+
+
+def displaced(folder, station, backups):
+    unit = 'phab-' + station + '-mirror.service'
+    require(mirror_unit(folder / unit, station)[0] == folder, 'mirror-launcher-path')
+    attempt = trusted(SNAPSHOTS / folder.name / (station + '.attempt'))
+    for backup in backups:
+        copy = backup / station / unit
+        if backup.name == folder.name or not copy.is_file() or digest(copy) != digest(folder / unit):
+            continue
+        trusted(backup / station, True)
+        trusted(copy)
+        later = backup / (station + '.attempt')
+        if not later.is_file() or trusted(later).st_ctime_ns <= attempt.st_ctime_ns:
+            continue
+        if station != 'zavidovo':
+            permit = backup / station / 'permit'
+            trusted(permit)
+            require(permit.read_bytes() == (mirror_source(folder) + ' run\n').encode(), 'mirror-permit-drift')
+        return True
+    return False
+
+
+def mirror_source(folder):
+    trusted(folder, True)
+    manifest = read(folder / 'runtime-manifest.json')
+    sha = manifest['sourceCommit']
+    require(re.fullmatch('[a-f0-9]{40}', sha) and folder.name == 'phab-mirrors-' + sha[:12]
+            and manifest['schema'] == 'PHAB_CUP_RUNTIME_RELEASE_V1'
+            and manifest['repository'] == 'Z6v6e6r/ph-admin'
+            and manifest['configurationIncluded'] is False and manifest['databaseChanges'] is False,
+            'invalid-mirror-release')
+    return sha
+
+
+def mirror_unit(unit, station):
+    trusted(unit)
+    paths = re.findall(r'^ExecStart=!?/usr/bin/python3 -I -B (/opt/phab-mirrors-[a-f0-9]{12})/'
+                       + station + (r'\.py$' if station == 'zavidovo' else r'\.py run$'), unit.read_text(), re.MULTILINE)
+    require(len(paths) == 1, 'ambiguous-mirror-unit')
+    folder = OPT / Path(paths[0]).name
+    version = mirror_source(folder)
+    require(digest(unit) == digest(folder / ('phab-' + station + '-mirror.service')), 'mirror-unit-drift')
+    trusted(folder / (station + '.py'))
+    trusted(folder / 'runtime', True)
+    trusted(folder / 'runtime' / (station + '.cjs'))
+    return folder, version
+
+
+def station_pair(station):
+    unit = 'phab-' + station + '-mirror.service'
+    raw = subprocess.check_output(['systemctl', 'show', unit, '-p', 'Job,ActiveState,SubState,MainPID,'
+                                   'NeedDaemonReload,FragmentPath,DropInPaths,ExecStart'], text=True, timeout=8)
+    props = dict(line.split('=', 1) for line in raw.splitlines())
+    require(not props['Job'] and props['ActiveState'] == 'active' and props['SubState'] == 'running'
+            and props['NeedDaemonReload'] == 'no' and not props['DropInPaths']
+            and props['FragmentPath'] == str(UNITS / unit) and int(props['MainPID']) > 0,
+            'unstable-mirror')
+    live, current = mirror_unit(UNITS / unit, station)
+    proc = PROC / props['MainPID']
+    require(str(live / (station + '.py')) in props['ExecStart']
+            and (proc / 'cwd').resolve(strict=True) == live / 'runtime'
+            and os.fsencode(live / 'runtime' / (station + '.cjs')) in (proc / 'cmdline').read_bytes().split(b'\0'),
+            'mirror-process-mismatch')
+    evidence = SNAPSHOTS / live.name
+    trusted(evidence, True)
+    trusted(evidence / station, True)
+    trusted(evidence / (station + '.attempt'))
+    old, prior = mirror_unit(evidence / station / unit, station)
+    require(old != live, 'mirror-self-predecessor')
+    if station != 'zavidovo':
+        for permit, source_id in ((UNITS.parent.parent / ('phab-' + station + '-mirror.enabled'), current),
+                                  (evidence / station / 'permit', prior)):
+            trusted(permit)
+            require(permit.read_bytes() == (source_id + ' run\n').encode(), 'mirror-permit-drift')
+    return live, old
+
+
+def mirror_backups():
+    trusted(SNAPSHOTS, True)
+    folders = sorted(SNAPSHOTS.glob('phab-mirrors-*'))
+    for folder in folders:
+        require(MIRROR_ID.fullmatch(folder.name) and stat.S_IMODE(trusted(folder, True).st_mode) == 0o700,
+                'unknown-mirror-backup')
+        require(not any(f.name.endswith('.restoring') for f in entries(folder)), 'mirror-restore')
+    return folders
+
+
+@contextlib.contextmanager
+def mirror_locks():
+    # The existing switch and recovery operators flock the new release's backup directory.
+    snapshots = mirror_backups()
+    with contextlib.ExitStack() as stack:
+        for folder in snapshots:
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            require(os.path.samestat(trusted(folder, True), os.fstat(fd)), 'mirror-lock-drift')
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(mirror_backups() == snapshots, 'mirror-deploy')
+        yield snapshots
+
+
+def mirror_candidates(owned=None):
+    trusted(OPT, True)
+    protected = {d for station in STATIONS for d in station_pair(station)}
+    keep = pins()
+    backups = set(mirror_backups())
+    require(not any(f.name.endswith('.pending') and f != owned for f in entries(STATE)),
+            'interrupted-rotation')
+    choices = []
+    for folder in sorted(OPT.glob('phab-mirrors-*')):
+        if folder.name.endswith('.staging-interrupted') and MIRROR_ID.fullmatch(folder.name.split('.')[0]):
+            trusted(folder, True)
+            require(not entries(folder), 'mirror-staging')
+            continue
+        require(MIRROR_ID.fullmatch(folder.name), 'mirror-staging')
+        trusted(folder, True)
+        absent(folder / '.runtime.moving')
+        if folder in protected:
+            continue
+        if not os.path.lexists(folder / 'runtime'):
+            # A completed archive leaves the tiny launchers and manifest at their immutable name.
+            receipt = read(STATE / (folder.name + '.json'))
+            require(receipt['kind'] == 'mirror' and receipt['name'] == folder.name
+                    and receipt['sha256'] == digest(STATE / (folder.name + '.tar.gz')), 'mirror-archive-drift')
+            continue
+        version = mirror_source(folder)
+        snapshot = SNAPSHOTS / folder.name
+        if (matches(folder.name, version, keep) or snapshot not in backups
+                or not old(folder.lstat(), MIRROR_AGE)):
+            continue
+        # An attempt precedes start. A later switch must have saved this exact
+        # unit (and its permit, where applicable) as its own predecessor.
+        served = [s for s in STATIONS if (folder / ('phab-' + s + '-mirror.service')).is_file()]
+        if not served or any(not (snapshot / (s + '.attempt')).is_file() for s in served):
+            continue
+        for station in served:
+            trusted(snapshot / (station + '.attempt'))
+            trusted(snapshot / station / ('phab-' + station + '-mirror.service'))
+        if all(displaced(folder, s, backups) for s in served):
+            choices.append(folder)
+    return sorted(choices, key=lambda d: d.lstat().st_ctime_ns)
+
+
+def mirror_plan():
+    possible = mirror_candidates()
+    veto = references('mirror', [d.name for d in possible], True)
+    planned = []
+    for folder in possible:
+        if folder.name not in veto:
+            fileset(folder / 'runtime', 'mirror')
+            planned.append(folder.name)
+            if len(planned) == 4:
+                break
+    emit(kind='mirror', planned=planned, referenced=len(veto))
+    return planned
+
+
+def mirror_recheck(folder, pending, snapshots):
+    require(folder in mirror_candidates(pending) and not references('mirror', [folder.name], False)
+            and mirror_backups() == snapshots, 'mirror-no-longer-eligible')
+
+
+def archive_mirror(identifier):
+    # Running as an instance unit, only this one version and the archive store are writable.
+    require(re.fullmatch('[a-f0-9]{12}', identifier), 'invalid-mirror-id')
+    folder = OPT / ('phab-mirrors-' + identifier)
+    require(folder.name in mirror_plan(), 'mirror-no-longer-eligible')
+    runtime = folder / 'runtime'
+    tree = fileset(runtime, 'mirror')
+    pending = STATE / (folder.name + '.pending')
+    final = STATE / (folder.name + '.tar.gz')
+    receipt = STATE / (folder.name + '.json')
+    shadow = folder / '.runtime.moving'
+    absent(pending, final, receipt, shadow)
+    capacity = 1536 * MIB - sum(p.stat().st_size for p in entries(STATE))
+    require(capacity > 0, 'archive-capacity-transfer-required')
+    with pending.open('xb') as fd:
+        try:
+            checksum = prepare(runtime, tree, pending, fd)
+            require(pending.stat().st_size + 4096 <= capacity, 'archive-capacity-transfer-required')
+            with mirror_locks() as snapshots:
+                require(fileset(runtime, 'mirror') == tree and digest(pending) == checksum, 'preimage-changed')
+                mirror_recheck(folder, pending, snapshots)
+                os.rename(pending, final)
+                sync_dir(STATE)
+                publish(receipt, json.dumps(dict(kind='mirror', name=folder.name, sha256=checksum,
+                                                 source=mirror_source(folder), created=int(time.time()),
+                                                 manifest=digest(folder / 'runtime-manifest.json'),
+                                                 hosts={s: tree[s + '.cjs'][-1] for s in STATIONS})))
+                os.rename(runtime, shadow)
+                sync_dir(folder)
+                try:
+                    require(mirror_backups() == snapshots and
+                            all(folder not in station_pair(station) for station in STATIONS),
+                            'mirror-deploy')
+                    verify_moved(shadow, tree)
+                except Exception:
+                    absent(runtime)
+                    os.rename(shadow, runtime)
+                    sync_dir(folder)
+                    raise
+                erase_moved(shadow, tree)
+                sync_dir(folder)
+            emit(kind='mirror', event='archived', name=folder.name, checksum=checksum)
+        finally:
+            if pending.is_file() and not pending.is_symlink():
+                pending.unlink()
+
+
 def source(kind, name):
+    if kind == 'mirror':
+        return MIRROR_ID.fullmatch(name)[1]
     return name[:40] if kind == 'lk' else name[-40:] if kind == 'cup' else name
 
 
@@ -575,7 +884,12 @@ def references(kind, names, deep):
             continue
         try:
             for file in ('cmdline', 'maps'):
-                scan((proc / file).read_bytes())
+                data = (proc / file).read_bytes()
+                if kind == 'mirror' and file == 'cmdline' and data in {
+                        os.fsencode('systemctl\0start\0phab-mirror-rotation@' + source(kind, n) + '.service\0')
+                        for n in names}:
+                    continue
+                scan(data)
             for f in [proc / 'exe', proc / 'cwd', *entries(proc / 'fd')]:
                 try:
                     scan(os.readlink(f).encode(errors='surrogateescape'))
@@ -583,7 +897,8 @@ def references(kind, names, deep):
                     pass
         except (FileNotFoundError, ProcessLookupError):
             continue
-    scan(Path('/proc/self/mountinfo').read_bytes())
+    # The per-release sandbox bind-mounts the selected directory itself.
+    scan(Path('/proc/1/mountinfo' if kind == 'mirror' else '/proc/self/mountinfo').read_bytes())
     # No release payloads are interpreted. Inspect live definitions and retained rollback files.
     roots = ['/usr/lib/systemd/system', '/etc/cron.daily', '/etc/cron.hourly', '/etc/cron.weekly',
              '/etc/cron.monthly', '/etc/systemd/system', '/run/systemd/system', '/etc/cron.d', '/var/spool/cron',
@@ -623,6 +938,10 @@ def references(kind, names, deep):
             continue
         for parent, dirs, files in os.walk(folder, onerror=fail):
             dirs[:] = [d for d in dirs if d not in ('node_modules', '.git', '__pycache__')]
+            if kind == 'mirror' and Path(parent) == SNAPSHOTS:
+                # Historical station snapshots are retained. The immediate rollback
+                # dependencies were resolved from the actual live units above.
+                dirs[:] = [d for d in dirs if not MIRROR_ID.fullmatch(d)]
             for dirname in dirs:
                 if (Path(parent) / dirname).is_symlink():
                     scan(os.fsencode(os.path.realpath(Path(parent) / dirname)))
@@ -635,6 +954,13 @@ def references(kind, names, deep):
                 elif f.suffix not in ('.gz', '.tgz', '.tar', '.zst', '.zip', '.crt', '.key',
                                        '.pem', '.sqlite', '.log', '.png', '.pdf', '.db'):
                     scanfile(f)
+    if kind == 'mirror':
+        for d in {d for s in STATIONS for d in station_pair(s)}:
+            for file in entries(d):
+                if file.suffix in ('.service', '.py'):
+                    scanfile(file)
+            for station in STATIONS:
+                scanfile(d / 'runtime' / (station + '.cjs'))
     for f in entries(Path('/root')):
         if f.suffix in ('.py', '.sh', '.mjs', '.cjs', '.service') and not f.is_symlink():
             scanfile(f)
@@ -663,6 +989,10 @@ def sync_dir(d):
 
 def verify_archive(path, tree, name):
     found = set()
+    # tar parsing alone stops at the zero blocks before the gzip CRC and length.
+    with gzip.open(path, 'rb') as stream:
+        while stream.read(MIB):
+            pass
     with tarfile.open(path, 'r:gz') as archive:
         for record in archive:
             require(record.name == name or record.name.startswith(name + '/'), 'archive-root')
@@ -702,6 +1032,23 @@ def publish(path, text):
     sync_dir(path.parent)
 
 
+def verify_moved(shadow, tree):
+    for key, row in tree.items():
+        f = shadow / key
+        st = secure(f, row[-1] is None)
+        require(st.st_ino == row[0] and (key == '.' or st.st_ctime_ns == row[1]), 'quarantine-drift')
+
+
+def erase_moved(shadow, tree):
+    for key, row in tree.items():
+        f = shadow / key
+        if row[-1] is None:
+            f.rmdir()
+        else:
+            require(secure(f).st_ino == row[0], 'inode-drift')
+            f.unlink()
+
+
 def retire(d, kind, tree, pending, checksum):
     final = STATE / (d.name + '.tar.gz')
     receipt = STATE / (d.name + '.json')
@@ -723,22 +1070,13 @@ def retire(d, kind, tree, pending, checksum):
     sync_dir(STATE)
     # A renamed root gets a fresh ctime. All members must remain byte-for-byte identical.
     try:
-        for key, row in tree.items():
-            f = shadow / key
-            st = secure(f, row[-1] is None)
-            require(st.st_ino == row[0] and (key == '.' or st.st_ctime_ns == row[1]), 'quarantine-drift')
+        verify_moved(shadow, tree)
     except Exception:
         absent(d)
         os.rename(shadow, d)
         sync_dir(d.parent)
         raise
-    for key, row in tree.items():
-        f = shadow / key
-        if row[-1] is None:
-            f.rmdir()
-        else:
-            require(secure(f).st_ino == row[0], 'inode-drift')
-            f.unlink()
+    erase_moved(shadow, tree)
     sync_dir(d.parent)
     emit(event='archived', name=d.name, checksum=checksum, kind=kind)
 
@@ -837,17 +1175,25 @@ def main():
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--apply", action="store_true")
     action.add_argument("--plan", action="store_true")
+    action.add_argument('--archive-mirror', metavar='SHA12')
     args = parser.parse_args()
     os.umask(0o077)
     require(os.getuid() == OWNER, 'wrong-host')
     require(stat.S_IMODE(trusted(STATE, True).st_mode) == 0o700, 'state-mode')
     status = 0
+    planned = []
     fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for kind in ('lk', 'cup', 'nr'):
+        if args.archive_mirror is not None:
+            archive_mirror(args.archive_mirror)
+            return 0
+        for kind in ('lk', 'cup', 'nr', 'mirror'):
             try:
-                rotate(kind, args.apply)
+                if kind == 'mirror':
+                    planned = mirror_plan()
+                else:
+                    rotate(kind, args.apply)
             except BlockingIOError:
                 emit(kind=kind, skipped='busy')
             except Exception as exc:
@@ -855,6 +1201,13 @@ def main():
                 status = 1
     finally:
         os.close(fd)
+    if args.apply:
+        # Child reacquires the state lock and repeats eligibility inside its own namespace.
+        for name in planned:
+            unit = 'phab-mirror-rotation@' + source('mirror', name) + '.service'
+            if subprocess.run(['systemctl', 'start', unit]).returncode:
+                emit(kind='mirror', blocked='mirror-instance-failed', name=name)
+                return 1
     return status
 
 
