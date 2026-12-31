@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Collection } from 'mongodb';
-import { VivaAdminService } from '../integrations/viva/viva-admin.service';
+import { VivaTournamentsService } from '../integrations/viva/viva-tournaments.service';
 import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
 import { TournamentsService } from './tournaments.service';
 import { TournamentsPersistenceService } from './tournaments-persistence.service';
@@ -66,7 +66,7 @@ export class HomeEventsService implements OnModuleInit, OnModuleDestroy {
   private next = 0;
   private readonly logger = new Logger(HomeEventsService.name);
 
-  constructor(private readonly store: TournamentsPersistenceService, private readonly viva: VivaAdminService,
+  constructor(private readonly store: TournamentsPersistenceService, private readonly viva: VivaTournamentsService,
     private readonly governor: VivaRequestGovernorService, private readonly tournaments: TournamentsService) {}
 
   onModuleInit() {

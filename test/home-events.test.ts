@@ -4,7 +4,6 @@ import { homeDates, projectExercises, projectTournaments, mergeRegions } from '.
 import { HomeEventsService, publishDay } from '../src/tournaments/home-events.service';
 import { TournamentsService } from '../src/tournaments/tournaments.service';
 import { VivaTournamentsService } from '../src/integrations/viva/viva-tournaments.service';
-import { VivaAdminService } from '../src/integrations/viva/viva-admin.service';
 
 async function main() {
   const now = Date.now();
@@ -209,9 +208,7 @@ async function main() {
       assert.ok(init?.signal);
       return Response.json([event]);
     };
-    const viva = Object.assign(Object.create(VivaAdminService.prototype),{
-      requireAccessToken:async()=>{throw Error('Admin access not allowed');}
-    }) as VivaAdminService;
+    const viva = new VivaTournamentsService();
     await assert.rejects(viva.homeScheduleExercises('bad',new AbortController().signal,'spb'));
     assert.deepEqual(await viva.homeScheduleExercises(date,new AbortController().signal,'spb'),[event]);
     assert.equal(calls,1);
@@ -220,6 +217,10 @@ async function main() {
       globalThis.fetch=async()=>Response.json([],init);
       await assert.rejects(viva.homeScheduleExercises(date,signal,'default'),/INCOMPLETE/);
     }
+    globalThis.fetch=async()=>new Response(null,{status:429,headers:{'retry-after':'120'}});
+    await assert.rejects(viva.homeScheduleExercises(date,signal,'spb'),{status:429,retryAfterMs:120000});
+    globalThis.fetch=async()=>new Response('[]',{headers:{'Content-Type':'text/html'}});
+    await assert.rejects(viva.homeScheduleExercises(date,signal,'default'),/PAYLOAD/);
     for (const station of ['Lyubertsy','Zavidovo'] as const) {
       globalThis.fetch=async (input,init)=>{
         const url=new URL(String(input));
