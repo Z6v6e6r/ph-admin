@@ -211,3 +211,25 @@ test('lost reply uses the matching receipt, malformed confirmation remains uncer
   different.port.lookup = async () => { throw Error('unavailable'); };
   await assert.rejects(different.submit(), error('ROSTER_UNKNOWN'));
 });
+
+test('D11 invitation reservation stops at recruitment close and expires before dispatch', async () => {
+  for (const drift of ['none', 'expired', 'backwards', 'revoked']) {
+    const { state, port, submit, calls } = setup();
+    state.now = Date.parse(at('15:58'));
+    let checks = 0;
+    port.reserveInvite = async ref => {
+      assert.ok(Object.isFrozen(ref));
+      assert.equal(ref.issuedAt, new Date(state.now).toISOString());
+      assert.equal(ref.expiresAt, new Date(at('16:00')).toISOString());
+      checks++;
+      if (drift === 'expired') state.now = Date.parse(at('16:00'));
+      if (drift === 'backwards') state.now--;
+      if (drift === 'revoked') state.live = false;
+      return 'inserted';
+    };
+    if (drift === 'none') await submit();
+    else await assert.rejects(submit(), error(drift === 'revoked' ? 'ROSTER_FORBIDDEN' : 'ROSTER_UNKNOWN'));
+    assert.equal(checks, 1);
+    assert.equal(calls.length, drift === 'none' ? 1 : 0);
+  }
+});

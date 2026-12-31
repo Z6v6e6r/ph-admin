@@ -27,12 +27,16 @@ type Invitation = Readonly<{ expectedVersion: number; seat: number; applicationI
 export interface RosterDispatch extends Target {
   body: Invitation; idempotencyKey: string; correlationId: string; fingerprint: string;
 }
+export type InviteReference = Readonly<Target & {
+  key: string; issuedAt: string; expiresAt: string; fingerprint: string;
+}>;
 export interface RosterPort {
   // D08 binds these server-only functions to the same personal session and LK2 tenant.
   current(target: Target, grant: Grant): boolean;
   load(target: Target): Promise<{ tenantId: string; actorId: string; roster: AdminOpenGameRoster }>;
   // Only a committed receipt from the original owner is admissible. No in-memory journal here.
   lookup?(target: Target, key: string): Promise<{ fingerprint: string; rosterVersion: number } | null>;
+  reserveInvite?(ref: InviteReference): Promise<'inserted' | 'existing'>;
   invite?(command: RosterDispatch): Promise<AdminOpenGameRoster>;
 }
 
@@ -195,19 +199,55 @@ export class PilotRosterService {
     const fingerprint = invitationFingerprint(t, body);
     const row = await this.load(t);
     authorize(true);
-    let receipt;
-    try { receipt = await this.port.lookup!(t, key); }
-    catch { throw new RosterError('ROSTER_UNKNOWN'); }
-    authorize(true);
-    const view = project(t, row, this.clock(), true);
-    if (receipt !== null) {
-      check(receipt && receipt.fingerprint === fingerprint, 'IDEMPOTENCY_KEY_REUSED');
+    const lookup = async () => {
+      authorize(true);
+      try { return await this.port.lookup!(t, key); }
+      catch { throw new RosterError('ROSTER_UNKNOWN'); }
+      finally { authorize(true); }
+    };
+    const replay = (receipt: { fingerprint: string; rosterVersion: number }, current: AdminOpenGameRoster) => {
+      const view = project(t, current, this.clock(), true);
+      check(receipt.fingerprint === fingerprint, 'IDEMPOTENCY_KEY_REUSED');
       check(receipt.rosterVersion === body.expectedVersion + 1 && view.rosterVersion >= receipt.rosterVersion,
         'ROSTER_UNKNOWN');
       return { replayed: true, rosterVersion: receipt.rosterVersion };
+    };
+    // A competing request or an ambiguous return can only resolve from D07.
+    const reconcile = async () => {
+      const receipt = await lookup();
+      check(receipt, 'ROSTER_UNKNOWN');
+      const current = await this.load(t);
+      authorize(true);
+      return replay(receipt, current);
+    };
+    const receipt = await lookup();
+    authorize(true);
+    if (receipt !== null) return replay(receipt, row);
+    function eligible(view: ReturnType<typeof project>) {
+      check(view.offer && view.offer.expectedVersion === body.expectedVersion &&
+        view.offer.applicationId === body.applicationId && view.offer.seat === body.seat, 'ROSTER_CONFLICT');
     }
-    check(view.offer && view.offer.expectedVersion === body.expectedVersion &&
-      view.offer.applicationId === body.applicationId && view.offer.seat === body.seat, 'ROSTER_CONFLICT');
+    const now = this.clock();
+    const view = project(t, row, now, true);
+    eligible(view);
+    if (this.port.reserveInvite) {
+      const expires = Math.min(now + 300000, instant(view.recruitmentClosesAt));
+      const reference = Object.freeze({ ...t, key, fingerprint, issuedAt: new Date(now).toISOString(),
+        expiresAt: new Date(expires).toISOString() });
+      let result;
+      try { result = await this.port.reserveInvite(reference); }
+      catch { return reconcile(); }
+      authorize(true);
+      if (result !== 'inserted') return reconcile();
+      const refreshed = await this.load(t);
+      authorize(true);
+      const at = this.clock();
+      check(at >= now && at < expires, 'ROSTER_UNKNOWN');
+      const current = project(t, refreshed, at, true);
+      check(current.bookingId === view.bookingId && current.courtId === view.courtId &&
+        current.startsAt === view.startsAt, 'ROSTER_CONFLICT');
+      eligible(current);
+    }
     // LK2 checks the first queued application, version, deadline and grant atomically with the receipt.
     let response: AdminOpenGameRoster;
     try {
@@ -216,6 +256,7 @@ export class PilotRosterService {
       const status = (error as { status?: number })?.status;
       if (status === 409) throw new RosterError('ROSTER_CONFLICT');
       if (status === 401 || status === 403) throw new RosterError('ROSTER_FORBIDDEN');
+      if (this.port.reserveInvite) return reconcile();
       throw new RosterError('ROSTER_UNKNOWN');
     }
     authorize(true);

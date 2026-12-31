@@ -4,7 +4,7 @@ import {
 import type { RequestUser } from '../common/rbac/request-user.interface';
 import { uuid, version, type DeskScope } from '../pilot-desk/shift';
 import {
-  invitationFingerprint, PilotRosterService, RosterError, type AdminOpenGameRoster,
+  invitationFingerprint, PilotRosterService, RosterError, type AdminOpenGameRoster, type InviteReference,
   rosterSchedule, type RosterDay, type RosterSchedule, type RosterDispatch, type RosterPort
 } from '../pilot-roster/roster';
 
@@ -16,7 +16,6 @@ type Invitation = RosterDispatch['body'];
 type Station = { tenantId: string; stationId: string; environment: 'test' | 'production' };
 
 type CourtDirectory = RosterDay & { courts: readonly { courtId: string; name: string }[] };
-type InviteReference = Target & { key: string; issuedAt: string; expiresAt: string; fingerprint: string };
 type ShiftRow = ReturnType<typeof rosterSchedule>[number] & { courtName?: string };
 
 function namedRows(t: RosterDay, page: CourtDirectory, rows: ShiftRow[]) {
@@ -64,6 +63,8 @@ interface RosterOwner extends Subject {
   courts?(target: RosterDay): Promise<CourtDirectory>;
   // Null means the trusted source has no outstanding or recent reference.
   recentInvite?(target: Target): Promise<InviteReference | null>;
+  // The LK2 host owns the transaction and keeps unresolved keys across session changes.
+  reserveInvite?(ref: InviteReference): Promise<'inserted' | 'existing'>;
   // D07 readOpenInvite. Only confirmed absence permits a new dispatch.
   lookup?(target: Target, key: string): Promise<(Invitation & { rosterVersion: number }) | null>;
 }
@@ -76,10 +77,14 @@ export interface BoundRoster extends RosterPort {
 }
 
 export function bindRoster(owner: RosterOwner): BoundRoster {
-  const { tenantId, stationId, actorId, client, lookup, list, courts, recentInvite } = owner;
+  const { tenantId, stationId, actorId, client, lookup, list, courts, recentInvite, reserveInvite } = owner;
+  const send = client?.invite, load = client?.roster;
   const writable = typeof lookup === 'function' && typeof client?.invite === 'function';
   const allowed = (subject: Subject, grant: Grant) =>
     owner.environment === 'test' && owner.client === client && owner.lookup === lookup &&
+    owner.reserveInvite === reserveInvite && (reserveInvite === undefined ||
+      (typeof reserveInvite === 'function' && !!recentInvite && writable &&
+       client.invite === send && client.roster === load)) &&
     owner.courts === courts && (courts === undefined || (typeof courts === 'function' && !!list)) &&
     owner.recentInvite === recentInvite && (recentInvite === undefined || (typeof recentInvite === 'function' && !!list)) &&
     owner.list === list && (list === undefined || typeof list === 'function') &&
@@ -124,6 +129,13 @@ export function bindRoster(owner: RosterOwner): BoundRoster {
       assertReference(target, ref);
       return Object.freeze({ ...ref });
     };
+    if (reserveInvite) port.reserveInvite = async ref => {
+      verify(ref, true);
+      assertReference(ref, ref);
+      const result = await reserveInvite(ref);
+      verify(ref, true);
+      return result;
+    };
     port.lookup = async (target, key) => {
       verify(target, true);
       const receipt = await lookup!(target, key);
@@ -155,7 +167,8 @@ export function rosterAccess(owner: BoundRoster | undefined, user: RequestUser, 
   return { roster: true as const, rosterInvite: mayInvite,
     ...(typeof owner.list === 'function' ? { rosterList: true as const } : {}),
     ...(owner.hasCourtNames ? { rosterNames: true as const } : {}),
-    ...(mayInvite && owner.recentInvite ? { rosterRecovery: true as const } : {}) };
+    ...(mayInvite && owner.recentInvite ? { rosterRecovery: true as const } : {}),
+    ...(mayInvite && owner.reserveInvite ? { rosterReservation: true as const } : {}) };
 }
 
 export async function rosterOperation(owner: BoundRoster, station: Omit<DeskScope, 'day'>, raw: unknown,
@@ -173,6 +186,7 @@ export async function rosterOperation(owner: BoundRoster, station: Omit<DeskScop
   if (op === 'list' && !owner.list) throw new ForbiddenException();
   const scope = { ...station, day };
   let listed: ShiftRow | undefined;
+  let reserved: InviteReference | undefined;
   let previous: InviteReference | null = null;
   let verified: { fingerprint: string; rosterVersion: number } | null = null;
   const service = new PilotRosterService({
@@ -195,9 +209,42 @@ export async function rosterOperation(owner: BoundRoster, station: Omit<DeskScop
         // Never re-dispatch a key whose original receipt has just been read.
         return previous?.key === token ? Promise.resolve(verified) : owner.lookup!(t, token);
       },
+      ...(owner.reserveInvite ? {
+        reserveInvite: async (ref: InviteReference) => {
+          active();
+          if (!owner.recentInvite || !owner.list || !listed || listed.gameId !== ref.gameId)
+            throw new RosterError('ROSTER_FORBIDDEN');
+          const result = await owner.reserveInvite!(ref);
+          active();
+          if (result !== 'inserted') return result;
+          // Re-read the owner pointer and the current station day after the atomic insert.
+          const { tenantId, stationId, actorId, gameId, day } = ref;
+          const current = await owner.recentInvite(Object.freeze({ tenantId, stationId, actorId, gameId, day }));
+          active();
+          if (!current || current.key !== ref.key || current.fingerprint !== ref.fingerprint ||
+              current.issuedAt !== ref.issuedAt || current.expiresAt !== ref.expiresAt)
+            throw new RosterError('ROSTER_UNKNOWN');
+          assertReference(ref, current);
+          const items = await owner.list(Object.freeze({ tenantId, stationId, actorId, day }));
+          active();
+          const item = items.find(row => row.gameId === gameId);
+          if (!item || item.courtId !== listed.courtId || item.courtName !== listed.courtName ||
+              Date.parse(item.startsAt) !== Date.parse(listed.startsAt) || item.rosterVersion < listed.rosterVersion)
+            throw new RosterError('ROSTER_UNKNOWN');
+          listed = item;
+          reserved = ref;
+          return result;
+        }
+      } : {}),
       invite: item => {
         active();
         if (previous) assertReference(item, previous);
+        if (owner.reserveInvite) {
+          if (!reserved || reserved.key !== item.idempotencyKey || reserved.fingerprint !== item.fingerprint)
+            throw new RosterError('ROSTER_UNKNOWN');
+          assertReference(item, reserved);
+          reserved = undefined;
+        }
         return owner.invite!(item);
       }
     } : {})

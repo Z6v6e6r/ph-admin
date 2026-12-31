@@ -1104,3 +1104,209 @@ test('D10 a fresh request cannot silently drop a bound journal or directory', as
     assert.equal(f.rosterState.journal + f.rosterState.calls, 0);
   }
 });
+
+type Reference = Parameters<NonNullable<Parameters<typeof bindRoster>[0]['reserveInvite']>>[0];
+
+function reservationFixture() {
+  const f = shiftSchedule();
+  const data = {
+    reserves: 0, reads: 0, stored: null as Reference | null, onReserve: () => {}, onReadback: () => {}
+  };
+  f.owner.recentInvite = async target => {
+    assert.deepEqual(target, { tenantId, stationId, actorId, gameId, day: gameDay });
+    data.reads++;
+    if (data.stored) data.onReadback();
+    return data.stored;
+  };
+  f.owner.reserveInvite = async ref => {
+    data.reserves++;
+    if (data.stored) return 'existing';
+    data.stored = { ...ref };
+    data.onReserve();
+    return 'inserted';
+  };
+  const bind = () => { f.session.roster = bindRoster(f.owner); };
+  bind();
+  return { ...f, data, bind };
+}
+
+test('D11 inserts the scoped reference before the only dispatch and restores through a new binding', async () => {
+  const f = reservationFixture();
+  const view = await f.preview();
+  assert.ok(view?.rosterRecovery && view.rosterReservation);
+  const target = { tenantId, stationId, actorId, gameId, day: gameDay };
+  const start = Date.now();
+  f.data.onReserve = () => {
+    assert.equal(f.rosterState.calls, 0);
+    assert.equal(f.rosterState.journal, 1);
+  };
+  const result = await f.run('roster', issueInvite);
+  assert.deepEqual(result, { rosterVersion: 5, replayed: false, day: gameDay, gameId, stationId });
+  const issued = Date.parse(f.data.stored!.issuedAt);
+  assert.ok(issued >= start && issued <= Date.now());
+  assert.deepEqual(f.data.stored, { ...target, key, fingerprint: invitationFingerprint(target, invitation),
+    issuedAt: new Date(issued).toISOString(), expiresAt: new Date(issued + 300000).toISOString() });
+  assert.equal(f.data.reads, 2);
+  assert.equal(f.schedule.lists, 2);
+  f.bind();
+  const card = await f.run('roster', readRoster);
+  assert.ok('inviteReceipt' in card && card.inviteReceipt === 'confirmed');
+  for (const hidden of [actorId, tenantId, key, f.data.stored!.fingerprint, invitation.applicationId])
+    assert.ok(!JSON.stringify([result, card]).includes(hidden));
+  assert.deepEqual(await f.run('roster', issueInvite), { ...result, replayed: true });
+  assert.equal(f.data.reserves, 1);
+  assert.equal(f.rosterState.calls, 1);
+});
+
+test('D11 concurrent submissions elect one sender', async () => {
+  const f = reservationFixture();
+  let unblock!: () => void;
+  const barrier = new Promise<void>(resolve => { unblock = resolve; });
+  const reserve = f.owner.reserveInvite!;
+  let waiting = 0;
+  f.owner.reserveInvite = async ref => {
+    if (++waiting === 2) unblock();
+    await barrier;
+    return reserve(ref);
+  };
+  f.bind();
+  await f.preview();
+  const submits = await Promise.allSettled([f.run('roster', issueInvite), f.run('roster', issueInvite)]);
+  assert.equal(waiting, 2);
+  assert.equal(f.data.reserves, 2);
+  assert.equal(f.rosterState.calls, 1);
+  assert.equal(submits.filter(r => r.status === 'fulfilled' && 'replayed' in r.value && !r.value.replayed).length, 1);
+  for (const r of submits) if (r.status === 'rejected') assert.match(r.reason.message, /UNAVAILABLE/);
+});
+
+test('D11 duplicate, lost reservation or missing readback cannot send, even after expiry or key change', async () => {
+  for (const kind of ['existing', 'lost', 'missing', 'changed', 'malformed', 'absent']) {
+    const f = reservationFixture();
+    f.owner.reserveInvite = async ref => {
+      f.data.reserves++;
+      if (kind !== 'missing' && kind !== 'absent') f.data.stored = { ...ref };
+      if (kind === 'lost' || kind === 'absent') throw Error('private');
+      if (kind === 'changed') f.data.stored = { ...ref, fingerprint: '0'.repeat(64) };
+      if (kind === 'malformed') return 'ok' as 'inserted';
+      return kind === 'existing' ? 'existing' : 'inserted';
+    };
+    f.bind();
+    await f.preview();
+    await assert.rejects(f.run('roster', issueInvite), /UNAVAILABLE/);
+    assert.equal(f.rosterState.journal, 2);
+    if (f.data.stored) {
+      f.bind();
+      for (const token of [key, id(92)]) {
+        f.headers['Idempotency-Key'] = token;
+        await assert.rejects(f.run('roster', issueInvite), /UNAVAILABLE/);
+      }
+      f.data.stored = { ...f.data.stored, issuedAt: new Date(Date.now() - 300001).toISOString(),
+        expiresAt: new Date(Date.now() - 1).toISOString() };
+      await assert.rejects(f.run('roster', issueInvite), /UNAVAILABLE/);
+    }
+    assert.equal(f.data.reserves, 1);
+    assert.equal(f.rosterState.calls, 0);
+  }
+});
+
+test('D11 reconciles committed keys on a lost response at either hop and never replays the invitation', async () => {
+  for (const kind of ['existing', 'reserve', 'invite', 'unconfirmed']) {
+    const f = reservationFixture();
+    if (kind === 'invite' || kind === 'unconfirmed') {
+      f.rosterState.lose = true;
+      if (kind === 'unconfirmed') {
+        const send = f.owner.client.invite!;
+        f.owner.client.invite = async (...args) => {
+          try { return await send(...args); } finally { f.receipt.value = null; }
+        };
+      }
+    } else {
+      f.owner.reserveInvite = async ref => {
+        f.data.stored = ref;
+        f.rosterState.version = 5;
+        f.receipt.value = { ...invitation, rosterVersion: 5 };
+        if (kind === 'reserve') throw Error('reply lost');
+        return 'existing';
+      };
+    }
+    f.bind();
+    await f.preview();
+    if (kind === 'unconfirmed') {
+      await assert.rejects(f.run('roster', issueInvite), /UNAVAILABLE/);
+      const card = await f.run('roster', readRoster);
+      assert.ok('inviteReceipt' in card && card.inviteReceipt === 'unresolved' && 'offer' in card && !card.offer);
+      await assert.rejects(f.run('roster', issueInvite), /UNAVAILABLE/);
+    } else {
+      assert.deepEqual(await f.run('roster', issueInvite),
+        { rosterVersion: 5, replayed: true, day: gameDay, gameId, stationId });
+    }
+    if (kind === 'invite') {
+      assert.equal(f.rosterState.journal, 2);
+      f.bind();
+      f.headers['Idempotency-Key'] = id(96);
+      await f.preview();
+      const card = await f.run('roster', readRoster);
+      assert.ok('inviteReceipt' in card && card.inviteReceipt === 'confirmed' &&
+        'rosterVersion' in card && card.rosterVersion === 5);
+      assert.equal(f.rosterState.journal, 3);
+      assert.equal(f.data.reserves, 1);
+    }
+    assert.equal(f.rosterState.calls, kind === 'invite' || kind === 'unconfirmed' ? 1 : 0);
+  }
+});
+
+test('D11 rechecks both grants, station day, actor, court and roster after the journal wait', async () => {
+  for (const reason of ['session','access','actor','station','day','slot','revision','port','client','readback']) {
+    const f = reservationFixture();
+    f.data.onReserve = () => {
+      if (reason === 'session') f.state.active = false;
+      if (reason === 'access') f.rosterState.denyInvite = true;
+      if (reason === 'actor') Object.assign(f.owner, { actorId: id(85) });
+      if (reason === 'station') Object.assign(f.owner, { stationId: id(86) });
+      if (reason === 'day') f.day.day = '2098-12-11';
+      if (reason === 'slot') f.day.items = [{ ...slot, courtId: id(87) }];
+      if (reason === 'revision') f.rosterState.version = 5;
+      if (reason === 'port') f.owner.reserveInvite = undefined;
+      if (reason === 'client') f.owner.client.invite = async () => { throw Error('unexpected'); };
+      if (reason === 'readback') f.data.onReadback = () => { f.state.active = false; };
+    };
+    await f.preview();
+    await assert.rejects(f.run('roster', issueInvite), /FORBIDDEN|UNAVAILABLE|RECHECK/);
+    assert.equal(f.data.reserves, 1);
+    assert.equal(f.rosterState.calls, 0);
+  }
+});
+
+test('D11 refuses a partial binding, stale panel, revoked grants and ineligible requests before reservation', async () => {
+  for (const missing of ['list','lookup','recentInvite'] as const) {
+    const f = reservationFixture();
+    f.owner[missing] = undefined;
+    f.bind();
+    assert.equal(await f.preview(), undefined);
+    await assert.rejects(f.run('roster', issueInvite), /FORBIDDEN/);
+    assert.equal(f.data.reserves, 0);
+  }
+  for (const reason of ['downgrade','rights','stale','wrong-day','unknown']) {
+    const f = reservationFixture();
+    await f.preview();
+    if (reason === 'downgrade') { f.owner.reserveInvite = undefined; f.bind(); }
+    if (reason === 'rights') f.session.grants = [rosterRead];
+    if (reason === 'stale') f.rosterState.version = 5;
+    if (reason === 'wrong-day') f.day.day = '2098-12-11';
+    if (reason === 'unknown') f.rosterState.noJournal = true;
+    await assert.rejects(f.run('roster', issueInvite), /FORBIDDEN|UNAVAILABLE|RECHECK/);
+    assert.equal(f.data.reserves + f.rosterState.calls, 0);
+  }
+});
+
+test('D11 changing the reservation capability inside a request invalidates the unchanged session', async () => {
+  const f = reservationFixture();
+  const bound = { ...f.session.roster! };
+  f.session.roster = bound;
+  assert.ok((await f.preview())?.rosterReservation);
+  // Only the capability changes while the shift list is in flight. All other grants stay active.
+  f.schedule.onList = () => { delete bound.reserveInvite; };
+  await assert.rejects(f.run('roster', issueInvite), /GAME_SALES_FORBIDDEN/);
+  assert.equal(f.schedule.lists, 1);
+  assert.equal(f.data.reads + f.data.reserves + f.rosterState.journal + f.rosterState.calls, 0);
+});
