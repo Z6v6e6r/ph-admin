@@ -8482,3 +8482,68 @@ index ac33bdd061c590f870ee95e059c60ddae5585298..de4aee08321e13dc11a4b740f11a52de
 -      this.readString(exercise.clubId) ??
 -      this.readString(exercise.club_id);
 +    const studioId = this.readStudioId(exercise);
+diff --git a/src/integrations/viva/viva-tournaments.service.ts b/src/integrations/viva/viva-tournaments.service.ts
+index de4aee0..eb8c308 100644
+--- a/src/integrations/viva/viva-tournaments.service.ts
++++ b/src/integrations/viva/viva-tournaments.service.ts
+@@ -51,0 +52,4 @@ const VIVA_TOURNAMENT_DATE_FAN_IN_STUDIO_IDS_BY_WIDGET: Readonly<
++const HOME_STUDIOS = {
++  Lyubertsy: '0ee051b1-53e2-443f-941c-9168e7b22245',
++  Zavidovo: '35a83a42-cf68-4c1c-ba1a-7fb5f1c744e9'
++} as const;
+@@ -53,4 +57 @@ const VIVA_TOURNAMENT_STUDIO_CALENDARS: Readonly<Record<string, readonly string[
+-  iSkq6G: [
+-    '0ee051b1-53e2-443f-941c-9168e7b22245', // Люберцы
+-    '35a83a42-cf68-4c1c-ba1a-7fb5f1c744e9'  // Завидово
+-  ]
++  iSkq6G: [HOME_STUDIOS.Lyubertsy, HOME_STUDIOS.Zavidovo]
+@@ -831,0 +833,49 @@ export class VivaTournamentsService {
++  // The Home mirror reads only the anonymous public calendars. Never attach
++  // a viewer or administrator credential, or switch to an admin catalogue on error.
++  async homeScheduleExercises(date: string, signal: AbortSignal, region: 'default' | 'spb' | 'Lyubertsy' | 'Zavidovo'): Promise<unknown> {
++    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw Error('VIVA_SCHEDULE_QUERY');
++    const url = new URL('https://api.vivacrm.ru/end-user/api/v1/iSkq6G/exercises');
++    url.searchParams.set('date', date);
++    if (region === 'spb') url.searchParams.set('city', 'Санкт-Петербург');
++    if (region === 'Lyubertsy' || region === 'Zavidovo')
++      url.searchParams.set('studioId', HOME_STUDIOS[region]);
++    const response = await fetch(url, { method: 'GET', signal, redirect: 'error',
++      headers: { Accept: 'application/json', 'User-Agent': 'PadlHub/1.0' }
++    });
++    if (response.ok && (response.status !== 200 || response.headers.has('content-range'))) {
++      await response.body?.cancel().catch(() => undefined);
++      throw new Error('SCHEDULE_INCOMPLETE');
++    }
++    if (!response.ok || !response.headers.get('content-type')?.includes('application/json') || !response.body) {
++      await response.body?.cancel().catch(() => undefined);
++      if (!response.ok) throw this.buildVivaRequestError('home-schedule', response);
++      throw new Error('SCHEDULE_PAYLOAD');
++    }
++    const reader = response.body.getReader();
++    const chunks: Uint8Array[] = [];
++    let length = 0;
++    try {
++      for (;;) {
++        const part = await reader.read();
++        if (part.done) break;
++        length += part.value.length;
++        if (length > 8 * 1024 * 1024) throw Error('SCHEDULE_SIZE');
++        chunks.push(part.value);
++      }
++    } finally {
++      await reader.cancel().catch(() => undefined);
++    }
++    const payload: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
++    if (region === 'Lyubertsy' || region === 'Zavidovo') {
++      if (!Array.isArray(payload) || payload.some(row => row?.studio?.id !== HOME_STUDIOS[region]))
++        throw new Error('SCHEDULE_STUDIO');
++    }
++    return payload;
++  }
++
++  // Reuse the public tournament mapper for an already fetched Home calendar.
++  // Never perform participant/detail I/O for this projection.
++  homeTournament(row: Record<string, unknown>): Tournament | null {
++    return this.toTournament(row, new Map(), new Map(), new Map());
++  }
++
