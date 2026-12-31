@@ -16261,7 +16261,7 @@
 
   function mountGameSalesPilot(toolbar, pilot) {
     if (!pilot || pilot.version !== 1 || !/^[a-f0-9]{64}$/.test(pilot.context) ||
-        ![pilot.seller, pilot.catalog, pilot.finance, pilot.desk, pilot.reports].includes(true)) return null;
+        ![pilot.seller, pilot.catalog, pilot.finance, pilot.desk, pilot.reports, pilot.roster].includes(true)) return null;
     var element = function (tag, text) {
       var node = document.createElement(tag);
       if (text !== undefined) node.textContent = text;
@@ -16309,6 +16309,7 @@
     var active;
     var cleanups = [];
     var sessionChannel;
+    var rosterRecovery = {};
 
     function clear() {
       if (active) active.abort();
@@ -16325,6 +16326,7 @@
       }
     }
     function lock() {
+      rosterRecovery = {};
       trigger.disabled = true;
       stationLabel.textContent = '';
       clear();
@@ -16367,6 +16369,8 @@
           error.status = response.status;
           if (response.status === 409) error.code = feature === 'desk' ? 'DESK_CONFLICT' : 'CATALOG_STALE';
           if (feature === 'desk' && response.status === 400) error.code = 'DESK_INVALID';
+          if (feature === 'roster' && response.status === 409) error.code = 'ROSTER_CONFLICT';
+          if (feature === 'roster' && response.status === 400) error.code = 'ROSTER_INVALID';
           throw error;
         }
         if (response.headers.get('X-Game-Sales-Version') !== '1') { lock(); throw new Error(); }
@@ -16376,7 +16380,7 @@
       }
       // One active shift/report pane. Disposing it invalidates stale requests,
       // including a late return from another service day or a closed order.
-      if (pilot.desk === true || pilot.reports === true) {
+      if (pilot.desk === true || pilot.reports === true || pilot.roster === true) {
         var workplace = section();
         var nav = element('div');
         nav.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0';
@@ -16415,7 +16419,8 @@
           });
           title.hidden = mode === 'reports' || mode === 'desk';
           title.textContent = mode === 'reports' ? 'Сверка за день' : mode === 'case' ? 'Задача по заказу' :
-            mode === 'finance' ? 'Спорные операции за сегодня' : 'Заказы смены';
+            mode === 'finance' ? 'Спорные операции за сегодня' :
+              mode === 'roster' ? 'Открытые игры · Тестовая смена' : 'Заказы смены';
           chosen.disabled = mode === 'finance';
           function valid() { return active === controller && generation === own; }
           async function call(feature, op, fields, key) {
@@ -16428,6 +16433,19 @@
               throw Error();
             }
             return value;
+          }
+          function roster() {
+            async function action(op, id, fields, key) {
+              var row = await call('roster', op, Object.assign({ gameId: id }, fields), key);
+              if (row.gameId !== id) { lock(); throw Error(); }
+              return row;
+            }
+            return window.PHABPilotRoster.workspace(pane, {
+              card: function (id) { return action('card', id); },
+              invite: pilot.rosterInvite === true ? function (id, command, key) {
+                return action('invite', id, { command: command }, key);
+              } : undefined
+            }, day, rosterRecovery);
           }
           function reports() {
             return window.PHABPilotReports.create(pane, {
@@ -16492,7 +16510,7 @@
             }, { id: pilot.stationId, day: day, timeZone: pilot.timeZone });
           }
           try {
-            currentView = mode === 'reports' ? reports() : mode === 'desk' ? desk() : task();
+            currentView = mode === 'reports' ? reports() : mode === 'desk' ? desk() : mode === 'roster' ? roster() : task();
             currentView.load();
           } catch (_) {
             resetPane();
@@ -16507,13 +16525,14 @@
           nav.append(button);
         }
         if (pilot.desk === true) switchTab('desk', 'Смена');
+        if (pilot.roster === true) switchTab('roster', 'Открытые игры');
         if (pilot.reports === true) switchTab('reports', 'Сверка');
         if (pilot.finance === true) switchTab('finance', 'Спорные операции');
         chosen.addEventListener('change', function () {
-          show(tab === 'reports' ? 'reports' : 'desk', chosen.value || pilot.day);
+          show(tab === 'roster' ? 'roster' : tab === 'reports' || !pilot.desk ? 'reports' : 'desk', chosen.value || pilot.day);
         });
         nav.append(chosen);
-        show(pilot.desk === true ? 'desk' : 'reports', pilot.day);
+        show(pilot.desk === true ? 'desk' : pilot.reports === true ? 'reports' : 'roster', pilot.day);
       }
       if (pilot.seller === true) {
         var seller = section();
@@ -16568,7 +16587,7 @@
           }));
         } else catalog.appendChild(message('Модуль расписания недоступен.'));
       }
-      if (pilot.finance === true && pilot.desk !== true && pilot.reports !== true) {
+      if (pilot.finance === true && pilot.desk !== true && pilot.reports !== true && pilot.roster !== true) {
         var finance = section();
         if (window.PHABPilotFinance && typeof window.PHABPilotFinance.create === 'function') {
           var queue = window.PHABPilotFinance.create(finance, {

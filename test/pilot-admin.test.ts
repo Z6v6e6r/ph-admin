@@ -12,6 +12,8 @@ import { gameSalesAccess } from '../src/common/rbac/game-sales-access';
 import type { SellerPublication } from '../src/legal-entities/seller-publication.service';
 import { PilotAdminController } from '../src/pilot-admin/pilot-admin.controller';
 import { PilotAdminService, PilotBinding, PilotSession } from '../src/pilot-admin/pilot-admin.service';
+import { bindRoster } from '../src/pilot-admin/roster-adapter';
+import type { AdminOpenGameRoster } from '../src/pilot-roster/roster';
 import { bindCatalog } from '../src/pilot-admin/catalog-adapter';
 import type { FinanceOwner } from '../src/pilot-admin/finance-adapter';
 import type { FinanceRefund } from '../src/pilot-finance/finance-queue';
@@ -703,4 +705,168 @@ test('MVP1 uses the actual C05 and C07 services with one mapped actor, no port o
   assert.ok('payment' in detail && detail.payment?.paymentStatus==='captured');
   assert.doesNotMatch(JSON.stringify([summary,link,detail]), /private|payerId|providerResponse|actorId|tenantId|entries/);
   assert.deepEqual(f.writes,[]);
+});
+
+const rosterRead = 'game_sales.roster.read', rosterInvite = 'game_sales.roster.invite';
+const gameId = id(73), gameDay = '2098-12-10', key = id(91);
+const readRoster = { op: 'card', day: gameDay, gameId };
+const invitation = { expectedVersion: 4, applicationId: id(82), seat: 4 };
+const issueInvite = { op: 'invite', day: gameDay, gameId, command: invitation };
+
+function rosterFixture() {
+  const f = fixture();
+  f.headers['Idempotency-Key'] = key;
+  f.staff.permissions = [rosterRead, rosterInvite];
+  f.roles[0].permissions = [rosterRead, rosterInvite];
+  f.session.grants = [rosterRead, rosterInvite];
+  f.staff.permissionStationScopes = { [rosterRead]: [cupStationKey], [rosterInvite]: [cupStationKey] };
+  const time = (hm: string) => gameDay + 'T' + hm + ':00+03:00';
+  const state = { allowed: true, lose: false, foreign: false, stale: false, revokedOnLookup: false,
+    noJournal: false, denyInvite: false, reads: 0, journal: 0, calls: 0, version: 4 };
+  const receipt: { value: (typeof invitation & { rosterVersion: number }) | null } = { value: null };
+  const read = async (target: string): Promise<AdminOpenGameRoster> => {
+    state.reads++;
+    assert.equal(target, gameId);
+    const invited = state.version === 5 && !state.stale;
+    return {
+      gameId, stationId: state.foreign ? id(89) : stationId, courtId: id(74), bookingId: id(75),
+      status: 'recruiting', rosterVersion: invited ? 5 : 4, startsAt: time('18:00'),
+      recruitmentClosesAt: time('16:00'), topUpExpiresAt: time('16:15'),
+      seats: [1,2,3,4].map(seat => ({ seat, seatVersion: 1,
+        state: seat === 4 ? (invited ? 'invited' : 'available') : 'paid' })),
+      applications: [
+        ...[1,2,3].map(seat => ({ applicationId: id(75 + seat), applicationVersion: 1, seat,
+          state: 'paid' as const, payer: 'private' })),
+        { applicationId: invitation.applicationId, applicationVersion: invited ? 2 : 1,
+          ...(invited ? { seat: 4, state: 'invited' as const, expiresAt: time('15:55') } :
+            { state: 'queued' as const, queuePosition: 1 }) }
+      ]
+    };
+  };
+  const owner: Parameters<typeof bindRoster>[0] = {
+    tenantId, stationId, actorId, environment: 'test',
+    current: grant => state.allowed && !(grant === rosterInvite && state.denyInvite),
+    client: {
+      roster: read,
+      async invite(target, body, token) {
+        state.calls++;
+        assert.equal(target, gameId);
+        assert.equal(token, key);
+        assert.deepEqual(body, invitation);
+        assert.equal(state.version, invitation.expectedVersion);
+        state.version++;
+        receipt.value = { ...invitation, rosterVersion: state.version };
+        if (state.lose) throw Error('private');
+        return read(target);
+      }
+    },
+    async lookup(target, token) {
+      state.journal++;
+      assert.deepEqual(target, { tenantId, stationId, actorId, gameId, day: gameDay });
+      assert.equal(token, key);
+      if (state.revokedOnLookup) f.state.active = false;
+      if (state.noJournal) throw Error('private journal');
+      return receipt.value;
+    }
+  };
+  f.session.roster = bindRoster(owner);
+  return { ...f, owner, receipt, rosterState: state };
+}
+
+test('D08 test-only roster tab needs independent explicit grants in both systems and the right identity', async () => {
+  for (const change of ['production', 'foreign', 'actor', 'scope', 'role', 'token', 'upstream', 'wildcard']) {
+    const f = rosterFixture();
+    if (change === 'production') {
+      f.session.environment = f.route.environment = 'production';
+      Object.assign(f.identity, { environment: 'production' });
+    }
+    if (change === 'foreign') f.session.roster = bindRoster({ ...f.owner, tenantId: id(80) });
+    if (change === 'actor') f.session.roster = bindRoster({ ...f.owner, actorId: id(81) });
+    if (change === 'scope') f.staff.permissionStationScopes![rosterRead] = ['other'];
+    if (change === 'role') f.roles[0].stationIds = ['other'];
+    if (change === 'token') f.state.revoked = true;
+    if (change === 'upstream') f.session.grants = [rosterInvite];
+    if (change === 'wildcard') f.roles[0].permissions = ['*'];
+    assert.equal(await f.preview(), undefined);
+    await assert.rejects(f.run('roster', readRoster), /FORBIDDEN|SESSION/);
+    assert.equal(f.rosterState.reads, 0);
+  }
+});
+
+test('D08 serves only the enabled SDK, delegates an exact D02 command and projects only allowed fields', async () => {
+  const f = rosterFixture();
+  const view = await f.preview();
+  assert.ok(view?.roster && view.rosterInvite && !view.finance && !view.desk);
+  let page = '';
+  await new UiController(f.auth, f.service).adminPanel(f.req, {
+    setHeader() {}, send(value: string) { page = value; }
+  } as unknown as Response, {});
+  assert.match(page, /client-script\/pilot-roster\.js/);
+  assert.doesNotMatch(page, /client-script\/pilot-(desk|finance)\.js/);
+  const card = await f.run('roster', readRoster);
+  assert.ok('offer' in card && 'day' in card && card.day === gameDay);
+  assert.deepEqual(card.offer, invitation);
+  assert.doesNotMatch(JSON.stringify(card), /private|payer|amountMinor|actorId|tenantId|applications/);
+  assert.deepEqual(await f.run('roster', issueInvite),
+    { rosterVersion: 5, replayed: false, day: gameDay, gameId, stationId });
+  assert.equal(f.rosterState.calls, 1);
+});
+
+test('D08 lost response resolves by original owner receipt, rejecting key drift and a stale read', async () => {
+  const f = rosterFixture();
+  await f.preview();
+  f.rosterState.lose = true;
+  await assert.rejects(f.run('roster', issueInvite), /GAME_SALES_UNAVAILABLE/);
+  f.rosterState.stale = true;
+  await assert.rejects(f.run('roster', issueInvite), /GAME_SALES_UNAVAILABLE/);
+  f.rosterState.stale = false;
+  assert.deepEqual(await f.run('roster', issueInvite),
+    { replayed: true, rosterVersion: 5, day: gameDay, gameId, stationId });
+  await assert.rejects(f.run('roster', { ...issueInvite, command: { ...invitation, seat: 2 } }), /RECHECK/);
+  assert.equal(f.rosterState.calls, 1);
+  assert.equal(f.rosterState.journal, 4);
+});
+
+test('D08 missing write permission or receipt reader produces a read-only card', async () => {
+  for (const source of ['session','role','owner','reader']) {
+    const f = rosterFixture();
+    if (source === 'session') f.session.grants = [rosterRead];
+    if (source === 'role') f.roles[0].permissions = [rosterRead];
+    if (source === 'owner') f.rosterState.denyInvite = true;
+    if (source === 'reader') f.session.roster = bindRoster({ ...f.owner, lookup: undefined });
+    const view = await f.preview();
+    assert.ok(view?.roster && !view.rosterInvite);
+    const card = await f.run('roster', readRoster);
+    assert.ok('offer' in card && card.offer === null);
+    await assert.rejects(f.run('roster', issueInvite), /FORBIDDEN/);
+    assert.equal(f.rosterState.journal, 0);
+    assert.equal(f.rosterState.calls, 0);
+  }
+});
+
+test('D08 unknown receipt, foreign data, expired session and stale versions cannot dispatch', async () => {
+  for (const reason of ['unknown', 'foreign', 'revoke', 'changed', 'version', 'receipt']) {
+    const f = rosterFixture();
+    await f.preview();
+    if (reason === 'unknown') f.rosterState.noJournal = true;
+    if (reason === 'foreign') f.rosterState.foreign = true;
+    if (reason === 'revoke') f.rosterState.revokedOnLookup = true;
+    if (reason === 'changed') f.session.grants = [rosterRead];
+    if (reason === 'version') f.rosterState.version = 5;
+    if (reason === 'receipt') f.receipt.value = { ...invitation, rosterVersion: 8 };
+    await assert.rejects(f.run('roster', issueInvite), /FORBIDDEN|UNAVAILABLE|RECHECK/);
+    assert.equal(f.rosterState.calls, 0);
+  }
+});
+
+test('D08 rejects hidden scope, sender fields, untrusted station/day, unknown flags and GET', async () => {
+  const f = rosterFixture();
+  await f.preview();
+  for (const body of [undefined, { ...readRoster, command: invitation }, { ...readRoster, day: '2098-02-31' },
+    { ...readRoster, actorId }, { ...readRoster, stationId }, { ...readRoster, gameId: 'viva_123' },
+    { ...readRoster, op: 'refund' }, { ...issueInvite, command: { ...invitation, payerId: actorId } }]) {
+    await assert.rejects(f.run('roster', body), /INVALID/);
+  }
+  assert.equal(f.rosterState.reads, 0);
+  assert.equal(f.rosterState.calls, 0);
 });

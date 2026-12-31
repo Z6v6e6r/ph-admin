@@ -218,3 +218,28 @@ test('seller displays no direct route settings, needs explicit consent and keeps
   assert.ok(controls.some(n => n.textContent?.includes('ЛК2 подтвердил')));
   dispose();
 });
+
+test('D08 pilot navigation forwards one exact invitation and locks on a foreign response', async () => {
+  const { mount, window, toolbar, document, sent, pending, config } = setup();
+  let workspace;
+  window.PHABPilotRoster = {
+    workspace(_, api, day, recovery) { workspace = { api, day, recovery }; return { load() {}, destroy() {} }; }
+  };
+  const dispose = mount({ roster: true, rosterInvite: true });
+  const nodes = () => document.body.nodes();
+  toolbar.children[0].listeners.click();
+  assert.ok(nodes().some(el => el.textContent === 'Открытые игры'));
+  assert.equal(workspace.day, config.day);
+  assert.equal(sent.length, 0);
+  const target = { stationId: config.stationId, day: config.day, gameId: 'game-1' };
+  const command = { expectedVersion: 4, applicationId: 'app-1', seat: 4 };
+  pending.push({ status: 200, body: target }, { status: 409 }, { status: 200, body: { ...target, gameId: 'foreign' } });
+  await workspace.api.card(target.gameId);
+  await assert.rejects(workspace.api.invite(target.gameId, command, 'same-key'), e => e.code === 'ROSTER_CONFLICT');
+  assert.equal(sent[1].options.headers['Idempotency-Key'], 'same-key');
+  assert.deepEqual(JSON.parse(sent[1].options.body), { day: target.day, gameId: target.gameId, op: 'invite', command });
+  assert.ok(sent.every(r => r.path === '/api/pilot/game-sales/roster' && r.options.mode === 'same-origin'));
+  await assert.rejects(workspace.api.card(target.gameId));
+  assert.equal(toolbar.children[0].disabled, true);
+  dispose();
+});

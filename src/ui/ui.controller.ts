@@ -574,6 +574,7 @@ export class UiController {
     </script>
     ${customerStation ? '<script src="/api/client-script/customers.js"></script>' : ''}
     ${pilot?.finance ? '<script src="/api/client-script/pilot-finance.js"></script>' : ''}
+    ${pilot?.roster ? '<script src="/api/client-script/pilot-roster.js"></script>' : ''}
     ${pilot?.desk ? '<script src="/api/client-script/pilot-desk.js"></script>' : ''}
     ${pilot?.reports ? '<script src="/api/client-script/pilot-reports.js"></script>' : ''}
     ${pilot?.catalog ? '<script src="/api/client-script/pilot-catalog.js"></script>' : ''}

@@ -116,6 +116,13 @@ function parse(input: unknown): Invitation {
   return Object.freeze({ expectedVersion: cmd.expectedVersion, seat: cmd.seat, applicationId: cmd.applicationId });
 }
 
+export function invitationFingerprint(t: Target, body: Invitation) {
+  const { tenantId, stationId, day, actorId, gameId } = t;
+  const { expectedVersion, seat, applicationId } = body;
+  return createHash('sha256').update(JSON.stringify([invite, { tenantId, stationId, day, actorId, gameId },
+    { expectedVersion, seat, applicationId }])).digest('hex');
+}
+
 export class PilotRosterService {
   constructor(private readonly port: RosterPort, private readonly clock: () => number = Date.now) {}
 
@@ -163,7 +170,7 @@ export class PilotRosterService {
     authorize(true);
     const body = parse(input);
     check(uuid(key) && uuid(correlationId), 'ROSTER_INVALID');
-    const fingerprint = createHash('sha256').update(JSON.stringify([invite, t, body])).digest('hex');
+    const fingerprint = invitationFingerprint(t, body);
     const row = await this.load(t);
     authorize(true);
     let receipt;
@@ -173,7 +180,8 @@ export class PilotRosterService {
     const view = project(t, row, this.clock(), true);
     if (receipt !== null) {
       check(receipt && receipt.fingerprint === fingerprint, 'IDEMPOTENCY_KEY_REUSED');
-      check(receipt.rosterVersion === body.expectedVersion + 1, 'ROSTER_UNKNOWN');
+      check(receipt.rosterVersion === body.expectedVersion + 1 && view.rosterVersion >= receipt.rosterVersion,
+        'ROSTER_UNKNOWN');
       return { replayed: true, rosterVersion: receipt.rosterVersion };
     }
     check(view.offer && view.offer.expectedVersion === body.expectedVersion &&

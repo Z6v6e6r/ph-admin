@@ -36,7 +36,7 @@
   }
 
   // One mount per authorized session, tenant and station. No local calendar or payment authority.
-  function create(root, adapter) {
+  function create(root, adapter, recovery) {
     var closed = false, busy = false, timer, pending, selected, epoch = 0, minimum = 0;
     var box = el('section', null, 'box-sizing:border-box;max-width:780px;margin:auto;padding:16px;' +
       'border:1px solid #d5e0dc;border-radius:16px;background:white;color:#18362e;' +
@@ -64,7 +64,7 @@
     }
     async function load(gameId) {
       if (closed || busy || pending || !gameId) return;
-      if (selected !== gameId) minimum = 0;
+      if (selected !== gameId) minimum = recovery ? recovery.latest.get(gameId) || 0 : 0;
       selected = gameId;
       start('Получаем состав…');
       var sentAt = Date.now();
@@ -75,6 +75,7 @@
         if (row.gameId !== gameId || !Number.isInteger(row.rosterVersion) || row.rosterVersion < minimum ||
             !Array.isArray(row.seats) || row.seats.length !== 4 || !Object.hasOwn(stages, row.status)) throw Error();
         minimum = row.rosterVersion;
+        if (recovery) recovery.latest.set(gameId, minimum);
         render(row, sentAt);
         finish('Состав №' + row.rosterVersion + ' · Данные на ' + clock.format(new Date(row.asOf)) + ' МСК');
       } catch {
@@ -85,6 +86,20 @@
       }
     }
 
+    function remember(value) {
+      pending = value;
+      if (recovery) recovery.remember(value);
+    }
+    function unresolved(command) {
+      finish('Ответ не подтверждён. Проверьте прежнее приглашение тем же ключом.');
+      body.replaceChildren(button('Повторить с тем же ключом', function () { return send(command); }, true));
+    }
+    if (recovery && recovery.pending) {
+      selected = recovery.pending.gameId;
+      remember(recovery.pending);
+      unresolved(pending);
+    }
+
     async function send(command) {
       if (busy || closed || pending !== command) return;
       start('Проверяем очередь и резерв места…');
@@ -93,19 +108,19 @@
         if (closed) return;
         if (!result || result.rosterVersion !== command.body.expectedVersion + 1) throw Error();
         minimum = result.rosterVersion;
-        pending = null;
+        if (recovery) recovery.latest.set(command.gameId, minimum);
+        remember(null);
         finish('Приглашение подтверждено.');
         return load(selected);
       } catch (error) {
         if (closed) return;
         var code = error && error.code;
         if (['ROSTER_FORBIDDEN', 'ROSTER_CONFLICT', 'ROSTER_INVALID', 'IDEMPOTENCY_KEY_REUSED'].includes(code)) {
-          pending = null;
+          remember(null);
           return finish(code === 'ROSTER_FORBIDDEN' ? 'Доступ к игре закрыт.' :
             'Не удалось подтвердить приглашение. Обновите состав и проверьте очередь.');
         }
-        finish('Ответ не подтверждён. Проверьте прежнее приглашение тем же ключом.');
-        body.replaceChildren(button('Повторить с тем же ключом', function () { return send(command); }, true));
+        unresolved(command);
       }
     }
 
@@ -115,7 +130,7 @@
       var paid = row.seats.filter(function (s) { return s.state === 'paid'; }).length;
       var covered = row.seats.filter(function (s) { return s.state === 'covered'; }).length;
       var vacant = 4 - paid - covered;
-      var title = el('header', null);
+      var title = el('header', null, 'display:block');
       title.append(el('div', stages[row.status], 'color:#146349;font-weight:650'),
         el('h2', day.format(new Date(row.startsAt)) + ' · ' + clock.format(new Date(row.startsAt)) + ' МСК',
           'margin:4px 0;font:700 23px/1.25 system-ui'),
@@ -152,15 +167,19 @@
         'и оформляет положенные возвраты после сверки.'),
         el('div', 'Одному игроку нужно отдельно подтвердить аренду всего корта. Покрытые места не продаются повторно.'),
         el('div', 'Смена контролирует очередь. Выход игрока не снимает бронь корта.'));
-      body.append(title, summary, grid, rules);
+      var pendingCount = row.seats.filter(function (s) { return s.state === 'pending'; }).length;
+      var shares = el('div', 'Доли по составу · Покрыто ' + (paid + covered) + ' из 4 · На сверке ' +
+        pendingCount + ' · Без подтверждения ' + (vacant - pendingCount),
+        'font-size:14px;color:#405b53');
+      body.append(title, summary, grid, shares, rules);
       var action = null;
       if (row.offer && row.status === 'recruiting' && !row.reconcile && row.queueLength > 0 &&
           row.seats[row.offer.seat - 1].state === 'available' && row.offer.expectedVersion === row.rosterVersion &&
           typeof adapter.invite === 'function') {
         action = button('Пригласить первого из очереди на место ' + row.offer.seat, function () {
           if (busy || closed || epoch !== version || pending || !tick()) return;
-          pending = Object.freeze({ gameId: selected, body: Object.freeze({ expectedVersion: row.rosterVersion,
-            seat: row.offer.seat, applicationId: row.offer.applicationId }), key: crypto.randomUUID() });
+          remember(Object.freeze({ gameId: selected, body: Object.freeze({ expectedVersion: row.rosterVersion,
+            seat: row.offer.seat, applicationId: row.offer.applicationId }), key: crypto.randomUUID() }));
           return send(pending);
         }, true);
         body.append(action);
@@ -185,5 +204,70 @@
       root.replaceChildren();
     } };
   }
-  global.PHABPilotRoster = { create: create };
+  // Recovery belongs to this panel session only. A revisit offers a manual
+  // check of the exact command, never an automatic second invitation.
+  function workspace(root, adapter, day, recovery) {
+    var form = el('form', null, 'display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin:12px 0');
+    var label = el('label', 'Идентификатор игры ЛК2', 'font-weight:600');
+    var input = el('input', null, 'display:block;width:100%;margin-top:5px;border:1px solid #879da8;' +
+      'border-radius:10px;padding:10px 12px;font:inherit;min-height:44px');
+    input.type = 'text';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.maxLength = 36;
+    input.placeholder = 'UUID из карточки игры';
+    label.append(input);
+    var open = button('Открыть состав', function () {}, false);
+    open.type = 'submit';
+    var note = el('div', 'Укажите игру за выбранный день. Суммы и чеки в этот раздел не передаются.',
+      'font-size:14px;color:#405b53');
+    note.setAttribute('role', 'status');
+    form.append(label, open, note);
+    var card = el('div', null);
+    root.replaceChildren(form, card);
+    var control, closed = false;
+    if (!recovery.latest) recovery.latest = new Map();
+    function remember(value) {
+      recovery.command = value;
+      recovery.day = value ? day : null;
+      input.disabled = open.disabled = !!value;
+    }
+    function select(id, pending) {
+      if (closed) return;
+      if (control) control.destroy();
+      control = create(card, adapter, { pending: pending, remember: remember, latest: recovery.latest });
+      if (!pending) return control.load(id);
+    }
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      if (closed || recovery.command) return;
+      var id = input.value.trim().toLowerCase();
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) {
+        note.textContent = 'Укажите UUID игры из ЛК2.';
+        if (control) control.destroy();
+        return;
+      }
+      note.textContent = 'Сверка по состояниям мест. Суммы и чеки в этот раздел не передаются.';
+      return select(id);
+    });
+    return {
+      load: function () {
+        if (closed || !recovery.command) return;
+        input.disabled = open.disabled = true;
+        if (day !== recovery.day || !adapter.invite) {
+          note.textContent = 'Осталось неподтверждённое приглашение за ' +
+            recovery.day.split('-').reverse().join('.') + '. Проверьте дату и права смены.';
+          return;
+        }
+        input.value = recovery.command.gameId;
+        select(input.value, recovery.command);
+      },
+      destroy: function () {
+        closed = true;
+        if (control) control.destroy();
+        root.replaceChildren();
+      }
+    };
+  }
+  global.PHABPilotRoster = { create: create, workspace: workspace };
 })(window);

@@ -6,7 +6,7 @@ import { Role, STAFF_ROLES } from './role.enum';
 
 const stationKeys = ['shift.read', 'refund.read', 'refund.request', 'refund.decide',
   'refund.record', 'refund.verify', 'attendance.write', 'attendance.correct',
-  'reports.read', 'reports.export'].map(key => 'game_sales.' + key);
+  'reports.read', 'reports.export', 'roster.read', 'roster.invite'].map(key => 'game_sales.' + key);
 
 export interface StationAuthority {
   cupStationKey: string;

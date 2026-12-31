@@ -37,7 +37,8 @@ function mount(adapter = {}) {
     card: async () => structuredClone(row), invite: async () => ({ rosterVersion: 6 }), ...adapter
   });
   const all = element => [element, ...element.children.flatMap(all)];
-  return { ...control, text: () => all(main).map(n => n.textContent).join(' '),
+  return { ...control, find: tag => all(main).find(n => n.tag === tag),
+    workspace: (...args) => window.PHABPilotRoster.workspace(main, ...args), text: () => all(main).map(n => n.textContent).join(' '),
     button: label => all(main).find(n => n.tag === 'button' && n.textContent.startsWith(label)),
     advance(ms) { now += ms; tick?.(); } };
 }
@@ -142,5 +143,71 @@ test('empty, mismatched and unavailable snapshots fail without leaking details',
     assert.equal(ui.button('Пригласить'), undefined);
     assert.doesNotMatch(ui.text(), /private|000123/);
     assert.ok(ui.button('Обновить'));
+  }
+});
+
+test('D08 keeps one outstanding invitation across workspace changes and never posts on mount', async () => {
+  const calls = [];
+  const recovery = {};
+  const id = '00000000-0000-4000-8000-000000000033';
+  const day = '2030-01-16';
+  const host = {
+    async card(gameId) {
+      return { ...row, gameId, rosterVersion: calls.length > 1 ? 6 : 5, offer: calls.length > 1 ? null : offer };
+    },
+    async invite(...args) {
+      calls.push(args);
+      if (calls.length === 1) throw Error();
+      return { replayed: true, rosterVersion: 6 };
+    }
+  };
+  const ui = mount();
+  const open = date => {
+    const view = ui.workspace(host, date, recovery);
+    view.load();
+    return view;
+  };
+  const first = open(day);
+  ui.find('input').value = 'a private value';
+  await ui.find('form').submit({ preventDefault() {} });
+  assert.match(ui.text(), /Укажите UUID/);
+  ui.find('input').value = id;
+  await ui.find('form').submit({ preventDefault() {} });
+  assert.match(ui.text(), /Покрыто 3 из 4/);
+  await ui.button('Пригласить').click();
+  assert.equal(ui.find('input').disabled, true);
+  assert.equal(recovery.command.key, calls[0][2]);
+  first.destroy();
+  const wrongDay = open('2030-01-17');
+  assert.match(ui.text(), /16.01.2030/);
+  assert.equal(ui.button('Повторить'), undefined);
+  wrongDay.destroy();
+  const again = open(day);
+  assert.equal(calls.length, 1);
+  await ui.button('Повторить').click();
+  assert.deepEqual(calls[0], calls[1]);
+  assert.match(ui.text(), /Состав №6/);
+  assert.equal(recovery.command, null);
+  assert.equal(ui.find('input').disabled, false);
+  assert.equal(ui.button('Пригласить'), undefined);
+  again.destroy();
+});
+
+test('D08 a newer roster cannot be replaced by an older reply after reopening a tab', async () => {
+  const ui = mount();
+  const recovery = {};
+  let sequence = 5;
+  for (const n of [5,4]) {
+    const view = ui.workspace({ card: async gameId => ({ ...row, gameId, rosterVersion: sequence-- }),
+      invite: async () => { throw Error('unexpected invitation'); } }, '2030-01-16', recovery);
+    view.load();
+    ui.find('input').value = '00000000-0000-4000-8000-000000000033';
+    await ui.find('form').submit({ preventDefault() {} });
+    if (n === 5) assert.ok(ui.button('Пригласить'));
+    else {
+      assert.equal(ui.button('Пригласить'), undefined);
+      assert.match(ui.text(), /актуальную версию/);
+    }
+    view.destroy();
   }
 });
