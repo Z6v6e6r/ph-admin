@@ -280,9 +280,14 @@ export class TelegramConnectorService implements OnModuleInit {
     if (!outcome?.handled) return false;
     for (const reply of outcome.replies) {
       const payload: Record<string, unknown> = { text: reply.text };
-      if (reply.returnUrl) {
+      const copyCode = reply.privateProof && reply.copyCode && /^\d{6}$/.test(reply.copyCode)
+        ? reply.copyCode : undefined;
+      if (copyCode || reply.returnUrl) {
         payload.reply_markup = {
-          inline_keyboard: [[{ text: 'Войти в ПадлХАБ', url: reply.returnUrl }]]
+          inline_keyboard: [
+            ...(copyCode ? [[{ text: 'Скопировать код', copy_text: { text: copyCode } }]] : []),
+            ...(reply.returnUrl ? [[{ text: 'Вернуться в ЛК', url: reply.returnUrl }]] : [])
+          ]
         };
       } else if (reply.requestContact) {
         payload.reply_markup = {
