@@ -128,6 +128,35 @@ async function main() {
   assert.deepEqual(Object.keys(window.validUntil),[date]);
   assert.equal((await list.homeWindow(dates,now+600001)).items.length,0);
 
+  // A fast regional error must not let shutdown detach the sibling read or
+  // publish an empty day. No timers, live services or external sockets.
+  let settleSibling!: () => void;
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered=resolve; });
+  const held = new Promise<unknown[]>(resolve => { settleSibling=()=>resolve([event]); });
+  let completed = false;
+  const worker = new HomeEventsService({homeScheduleDays:async()=>mongo} as never,{
+    homeScheduleExercises:async (_date:string,_signal:AbortSignal,region:string)=>{
+      if(region==='default') throw Error('synthetic failure');
+      entered();
+      return held;
+    }
+  } as never,{
+    run:async (request: { execute:(signal:AbortSignal)=>Promise<unknown> }) => {
+      try { return await request.execute(new AbortController().signal); }
+      finally { completed=true; }
+    }
+  } as never,forbidden as never);
+  clock=Date.now();
+  (worker as unknown as {tick():void}).tick();
+  await started;
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.equal(completed,false);
+  settleSibling();
+  await worker.onModuleDestroy();
+  assert.equal(completed,true);
+  assert.deepEqual(row.exercises,[]);
+
   const previous = globalThis.fetch;
   try {
     let calls=0;

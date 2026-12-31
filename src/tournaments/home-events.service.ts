@@ -114,11 +114,16 @@ export class HomeEventsService implements OnModuleInit, OnModuleDestroy {
       .then(days => publishDay(days, date, () => this.governor.run({
         key: 'home-schedule:' + date, bucket: 'home-schedule', priority: 'catalog', timeoutMs: 9000,
         execute: async signal => {
-          const regions = await Promise.all([
+          // The governor clears its deadline when execute settles. Keep the
+          // deadline alive for the sibling transport even if one region fails early.
+          const regions = await Promise.allSettled([
             this.viva.homeScheduleExercises(date, signal, 'default'),
             this.viva.homeScheduleExercises(date, signal, 'spb')
           ]);
-          return mergeRegions(regions, date);
+          return mergeRegions(regions.map(result => {
+            if (result.status === 'rejected') throw result.reason;
+            return result.value;
+          }), date);
         }
       })))
       .then(outcome => {
