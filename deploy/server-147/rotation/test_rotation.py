@@ -44,7 +44,22 @@ class Rotation(unittest.TestCase):
         self.current = r.WEB / 'lk-frontend-current'
         self.current.symlink_to(self.ds[-1])
 
+    def next_tick(self):
+        # Linux can assign the very same ctime to consecutive writes. Advance
+        # the fixture's filesystem clock without weakening the production checks.
+        probe = self.root / 'timestamp-probe'
+        probe.touch()
+        stamp = probe.stat().st_ctime_ns
+        for _ in range(100):
+            r.time.sleep(0.002)
+            probe.touch()
+            if probe.stat().st_ctime_ns > stamp:
+                return
+        self.fail('fixture filesystem clock did not advance')
+
     def release(self, i):
+        if i >= 10:
+            self.next_tick()
         source = hashlib.sha1(str(i).encode()).hexdigest()
         d = r.LK / (source + '-' + '0' * 16)
         d.mkdir()
@@ -60,6 +75,7 @@ class Rotation(unittest.TestCase):
         return d
 
     def full(self, **fields):
+        self.next_tick()
         d = self.ds[-1]
         assets = {k: dict(sourceCommit=d.name[:40], sha256=r.digest(d / k))
                   for k in r.STATIC if k.endswith('.js')}
@@ -109,6 +125,7 @@ class Rotation(unittest.TestCase):
         with self.assertRaisesRegex(r.Hold, 'missing-publication-receipt'):
             r.lk_policy()
         gap.rmdir()
+        self.next_tick()
         (r.LK / (self.ds[1].name + '.receipt.json')).touch()
         self.full()
         with self.assertRaisesRegex(r.Hold, 'ambiguous-full-predecessor'):
@@ -764,7 +781,7 @@ class Rotation(unittest.TestCase):
             (candidate / (station + '.py')).unlink()
             (candidate / ('phab-' + station + '-mirror.service')).unlink()
             (r.SNAPSHOTS / candidate.name / (station + '.attempt')).unlink()
-        r.time.sleep(0.01)
+        self.next_tick()
         successor = r.SNAPSHOTS / self.versions[3].name
         (successor / 'piter.attempt').write_text('started later')
         (successor / 'piter/phab-piter-mirror.service').write_bytes(
