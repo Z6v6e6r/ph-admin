@@ -140,6 +140,8 @@ async function main() {
     assert.equal(contact.handled, true);
     assert.match(contact.replies[0]?.text ?? '', /654321/);
     assert.equal(contact.replies[0]?.privateProof, true);
+    assert.equal(contact.replies[0]?.copyCode, '654321');
+    assert.match(contact.replies[0]?.text ?? '', /Вернуться в ЛК/);
     assert.equal(contact.replies[0]?.returnUrl, 'https://web.example.test/#bot-return=' + attemptId + '.' + returnToken);
     assert.ok(!contact.replies[0]?.text.includes(returnToken));
     const phoneBody = JSON.parse(String(calls.at(-1)?.init?.body));
@@ -435,6 +437,7 @@ async function main() {
       chatId: '777', userId: '777', contactUserId: '777', phoneNumber: testPhone,
     });
     assert.equal(fallback.replies[0]?.returnUrl, undefined);
+    assert.match(fallback.replies[0]?.copyCode ?? '', /^\d{6}$/);
     assert.match(fallback.replies[0]?.text ?? '', /456789/);
     assert.ok(!JSON.stringify(fallback).includes(returnToken));
 
