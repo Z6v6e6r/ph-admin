@@ -67,6 +67,8 @@ export const MEDIA_COMMUNITY_POINTS_CANDIDATE_SDK_SHA256 = 'f66747cd95a6b3220f1d
 // C06 adds the optional sales panel. Recovery still serves the historical photo SDK.
 export const MEDIA_GAME_SALES_CANDIDATE_SDK_SHA256 = 'c1f26d3e160644afc4b9bf2779e928e55326374a128f17dc4e916de157436f95';
 export const MEDIA_GAME_WORKPLACE_CANDIDATE_SDK_SHA256 = '8a8ed5fb440de0ced36ab565599567e0c2cb28ec92c2cdf14258618c00d3301f';
+// D10 opens the day schedule on the test-only shift. The recovery SDK stays historical.
+export const MEDIA_GAME_ROSTER_LIST_CANDIDATE_SDK_SHA256 = '0150fba9c19b8b86e7d0c4a1195ef5aa6e9526edc13d7c36cbdee3965067322f';
 // D08 adds the test-only roster tab and explicit role editor options to the candidate panel.
 export const MEDIA_GAME_ROSTER_CANDIDATE_SDK_SHA256 = 'd11556b3b46d787a7210834baca0ac0b460285019ae241015c96b66b716c0230';
 export const MEDIA_GAME_MVP1_CANDIDATE_SDK_SHA256 = '8b82d33f6f9086458f0d65fd9aa63c8e2f3accf498077919b260f90d03f67689';
@@ -121,6 +123,7 @@ export function verifyMediaRecoveryCandidateHash(name, candidateSha256, recovery
       MEDIA_GAME_WORKPLACE_CANDIDATE_SDK_SHA256,
       MEDIA_GAME_MVP1_CANDIDATE_SDK_SHA256,
       MEDIA_GAME_ROSTER_CANDIDATE_SDK_SHA256,
+      MEDIA_GAME_ROSTER_LIST_CANDIDATE_SDK_SHA256,
       MEDIA_CUSTOMER_DIALOGS_CANDIDATE_SDK_SHA256,
       MEDIA_CUSTOMER_PILOT_CANDIDATE_SDK_SHA256,
       MEDIA_COMMUNITY_POINTS_CANDIDATE_SDK_SHA256,

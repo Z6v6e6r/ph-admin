@@ -38,6 +38,7 @@ function mount(adapter = {}) {
   });
   const all = element => [element, ...element.children.flatMap(all)];
   return { ...control, find: tag => all(main).find(n => n.tag === tag),
+    schedule: (...args) => window.PHABPilotRoster.schedule(main, ...args),
     workspace: (...args) => window.PHABPilotRoster.workspace(main, ...args), text: () => all(main).map(n => n.textContent).join(' '),
     button: label => all(main).find(n => n.tag === 'button' && n.textContent.startsWith(label)),
     advance(ms) { now += ms; tick?.(); } };
@@ -210,4 +211,112 @@ test('D08 a newer roster cannot be replaced by an older reply after reopening a 
     }
     view.destroy();
   }
+});
+
+const day = '2030-01-16';
+const entry = { gameId: '00000000-0000-4000-8000-000000000022',
+  courtId: '00000000-0000-4000-8000-000000000003', startsAt: row.startsAt, rosterVersion: 5 };
+const page = { day, complete: true, items: [entry] };
+const card = { ...row, ...entry };
+test('D10 lists a day, opens a roster without a manual ID and drops old controls on back', async () => {
+  const ui = mount();
+  let selected = 0;
+  const view = ui.schedule({ list: async () => page, card: async id => {
+    assert.equal(id, entry.gameId);
+    selected++;
+    return card;
+  } }, day, {});
+  await view.load();
+  assert.equal(ui.find('input'), undefined);
+  const old = ui.button('18:00 МСК · Корт');
+  assert.ok(old);
+  await old.click();
+  assert.match(ui.text(), /Покрыто 3 из 4/);
+  assert.equal(ui.button('Пригласить'), undefined);
+  await ui.button('К расписанию').click();
+  assert.doesNotMatch(ui.text(), /Покрыто/);
+  await old.click();
+  assert.equal(selected, 1);
+  view.destroy();
+});
+
+test('D10 incomplete, stale or foreign lists do not offer a manual bypass, an empty list is explicit', async () => {
+  const ui = mount();
+  const recovery = {};
+  let data = page;
+  const view = ui.schedule({ list: async () => data }, day, recovery);
+  await view.load();
+  for (const patch of [{ complete: false }, { day: '2030-01-17' }, { items: [entry, entry] },
+    { items: [{ ...entry, gameId: 'viva_123' }] }, { items: [{ ...entry, rosterVersion: 4 }] },
+    { items: [{ ...entry, startsAt: '2030-01-16T21:00:00Z' }] }]) {
+    data = { ...page, ...patch };
+    await ui.button('Обновить расписание').click();
+    assert.match(ui.text(), /Не удалось проверить расписание/);
+    assert.equal(ui.find('input'), undefined);
+    assert.equal(ui.button('18:00'), undefined);
+  }
+  data = { ...page, items: [] };
+  await view.load();
+  assert.match(ui.text(), /открытых игр нет/);
+  view.destroy();
+});
+
+test('D10 a late list or card callback cannot paint over the selected day', async () => {
+  const ui = mount();
+  for (const waitForCard of [false, true]) {
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const first = ui.schedule({ list: async () => waitForCard ? page : pending, card: async () => pending }, day, {});
+    let stale = first.load();
+    if (waitForCard) {
+      await stale;
+      stale = ui.button('18:00').click();
+    }
+    first.destroy();
+    const next = ui.schedule({ list: async () => ({ day: '2030-01-17', complete: true, items: [] }) },
+      '2030-01-17', {});
+    await next.load();
+    finish(waitForCard ? card : page);
+    await stale;
+    assert.match(ui.text(), /открытых игр нет/);
+    assert.doesNotMatch(ui.text(), /Корт|Покрыто/);
+    next.destroy();
+  }
+});
+
+test('D10 prevents a stale slot/card mismatch and allows only the same invitation after day change', async () => {
+  const ui = mount(), recovery = {}, calls = [];
+  let details = { ...card, courtId: entry.gameId };
+  const host = { list: async () => page, card: async () => details,
+    async invite(...args) {
+      calls.push(args);
+      if (calls.length === 1) throw Error();
+      details = { ...card, rosterVersion: 6, offer: null };
+      return { replayed: true, rosterVersion: 6 };
+    }
+  };
+  const first = ui.schedule(host, day, recovery);
+  await first.load();
+  await ui.button('18:00').click();
+  assert.equal(ui.button('Пригласить'), undefined);
+  details = card;
+  await ui.button('Обновить состав').click();
+  await ui.button('Пригласить').click();
+  assert.equal(ui.button('К расписанию').disabled, true);
+  first.destroy();
+  let backTo;
+  const other = ui.schedule({ ...host, returnToDay: d => { backTo = d; } }, '2030-01-17', recovery);
+  await other.load();
+  assert.equal(ui.button('Повторить'), undefined);
+  await ui.button('Вернуться к приглашению').click();
+  assert.equal(backTo, day);
+  other.destroy();
+  const back = ui.schedule(host, day, recovery);
+  await back.load();
+  assert.equal(calls.length, 1);
+  await ui.button('Повторить').click();
+  assert.deepEqual(calls[0], calls[1]);
+  assert.match(ui.text(), /Состав №6/);
+  assert.equal(recovery.command, null);
+  back.destroy();
 });

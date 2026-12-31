@@ -269,5 +269,100 @@
       }
     };
   }
-  global.PHABPilotRoster = { create: create, workspace: workspace };
+  // The host chooses this entry point only with an authorized, complete day reader.
+  // Never fall back to a game ID field when that reader is unavailable.
+  function schedule(root, adapter, date, recovery) {
+    var closed = false, epoch = 0, current;
+    if (!recovery.latest) recovery.latest = new Map();
+    var note = el('div', '', 'font-size:14px;color:#405b53');
+    note.setAttribute('role', 'status');
+    var choices = el('div', null, 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:8px');
+    var content = el('div', null);
+    var back = button('Обновить расписание', load);
+    var controls = el('div', null, 'display:grid;gap:12px;margin:12px 0');
+    controls.append(note, choices, back);
+    root.replaceChildren(controls, content);
+
+    function remember(value) {
+      recovery.command = value;
+      recovery.day = value ? date : null;
+      back.disabled = !!value;
+    }
+    function select(item, pending) {
+      epoch++;
+      choices.replaceChildren();
+      note.textContent = pending ? 'Восстановление приглашения за выбранный день.' : '';
+      back.textContent = 'К расписанию';
+      var target = pending ? pending.gameId : item.gameId;
+      current = create(content, {
+        card: async function (id) {
+          var row = await adapter.card(id);
+          if (item && (row.courtId !== item.courtId || Date.parse(row.startsAt) !== Date.parse(item.startsAt) ||
+              row.rosterVersion < item.rosterVersion)) throw Error();
+          return row;
+        },
+        invite: adapter.invite
+      }, { pending: pending, remember: remember, latest: recovery.latest });
+      if (!pending) return current.load(target);
+    }
+    function validate(item, seen) {
+      var uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+      if (!item || typeof item.gameId !== 'string' || !uuid.test(item.gameId) || seen.has(item.gameId) ||
+          typeof item.courtId !== 'string' || !uuid.test(item.courtId) ||
+          !Number.isSafeInteger(item.rosterVersion) || item.rosterVersion < 1 ||
+          item.rosterVersion < (recovery.latest.get(item.gameId) || 0) ||
+          typeof item.startsAt !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(item.startsAt) ||
+          new Date(Date.parse(item.startsAt) + 10800000).toISOString().slice(0, 10) !== date) throw Error();
+      seen.add(item.gameId);
+    }
+    async function load() {
+      if (closed) return;
+      var own = ++epoch;
+      if (current) { current.destroy(); current = null; }
+      choices.replaceChildren();
+      back.disabled = true;
+      if (recovery.command) {
+        if (date === recovery.day && adapter.invite) return select(null, recovery.command);
+        note.textContent = 'Осталось неподтверждённое приглашение за ' +
+          recovery.day.split('-').reverse().join('.') + '. Сначала проверьте его результат.';
+        if (date !== recovery.day && adapter.returnToDay) {
+          choices.append(button('Вернуться к приглашению', function () {
+            if (!closed && epoch === own && recovery.command) adapter.returnToDay(recovery.day);
+          }));
+        }
+        return;
+      }
+      back.textContent = 'Обновить расписание';
+      note.textContent = 'Загружаем игры смены…';
+      try {
+        var page = await adapter.list();
+        if (closed || epoch !== own) return;
+        if (!page || page.day !== date || page.complete !== true || !Array.isArray(page.items) ||
+            page.items.length > 100) throw Error();
+        var seen = new Set();
+        for (var item of page.items) validate(item, seen);
+        page.items.forEach(function (item) {
+          recovery.latest.set(item.gameId, item.rosterVersion);
+          var label = clock.format(new Date(item.startsAt)) + ' МСК · Корт ' +
+            item.courtId.slice(-6) + ' · Игра ' + item.gameId.slice(-6);
+          choices.append(button(label, function () {
+            if (!closed && epoch === own && !recovery.command) return select(item, null);
+          }));
+        });
+        note.textContent = page.items.length ? 'Выберите игру, чтобы проверить состав и очередь.' :
+          'На выбранный день открытых игр нет.';
+      } catch {
+        if (closed || epoch !== own) return;
+        choices.replaceChildren();
+        note.textContent = 'Не удалось проверить расписание. Обновите список игр.';
+      }
+      back.disabled = false;
+    }
+    return { load: load, destroy: function () {
+      closed = true;
+      if (current) current.destroy();
+      root.replaceChildren();
+    } };
+  }
+  global.PHABPilotRoster = { create: create, workspace: workspace, schedule: schedule };
 })(window);

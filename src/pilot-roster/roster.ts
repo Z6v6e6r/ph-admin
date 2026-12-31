@@ -19,6 +19,10 @@ export interface AdminOpenGameRoster {
   seats: readonly { seat: number; state: SeatState; seatVersion: number }[];
   applications: readonly Application[];
 }
+type ShiftItem = Pick<AdminOpenGameRoster, 'gameId' | 'courtId' | 'startsAt' | 'rosterVersion'>;
+export type RosterDay = Omit<Target, 'gameId'>;
+export type RosterSchedule = RosterDay & { complete: true; items: readonly ShiftItem[] };
+
 type Invitation = Readonly<{ expectedVersion: number; seat: number; applicationId: string }>;
 export interface RosterDispatch extends Target {
   body: Invitation; idempotencyKey: string; correlationId: string; fingerprint: string;
@@ -47,6 +51,24 @@ function instant(value: unknown) {
     new Date(value.slice(0, 10)).toISOString().slice(0, 10) === value.slice(0, 10));
   return Date.parse(value);
 }
+// A complete station day or no projection. Never return the identity envelope or owner extras.
+export function rosterSchedule(target: RosterDay, page: RosterSchedule): ShiftItem[] {
+  check(page?.tenantId === target.tenantId && page.actorId === target.actorId &&
+    page.stationId === target.stationId && page.day === target.day && page.complete === true &&
+    Array.isArray(page.items) && page.items.length <= 100);
+  const seen = new Set<string>();
+  const entries: ShiftItem[] = [];
+  for (const row of page.items) {
+    check(row && uuid(row.gameId) && !seen.has(row.gameId) && uuid(row.courtId) && version(row.rosterVersion));
+    const at = instant(row.startsAt);
+    check(new Date(at + 3 * 3600000).toISOString().slice(0, 10) === target.day);
+    seen.add(row.gameId);
+    entries.push({ gameId: row.gameId, courtId: row.courtId, startsAt: row.startsAt, rosterVersion: row.rosterVersion });
+  }
+  return entries.sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt) ||
+    a.courtId.localeCompare(b.courtId) || a.gameId.localeCompare(b.gameId));
+}
+
 const isSeat = (n: unknown): n is number => version(n) && n <= 4;
 
 function project(t: Target, row: AdminOpenGameRoster, now: number, canInvite: boolean) {

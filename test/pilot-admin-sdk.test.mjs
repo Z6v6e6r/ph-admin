@@ -243,3 +243,39 @@ test('D08 pilot navigation forwards one exact invitation and locks on a foreign 
   assert.equal(toolbar.children[0].disabled, true);
   dispose();
 });
+
+test('D10 selects the day from shift navigation, rejects a stale or revoked roster list', async () => {
+  const { mount, window, toolbar, document, sent, pending, config } = setup();
+  let host;
+  const empty = { load() {}, destroy() {} };
+  window.PHABPilotDesk = { create() { return empty; } };
+  window.PHABPilotRoster = {
+    schedule(_, api, day) { host = { api, day }; return empty; },
+    workspace() { assert.fail('Manual entry must not be used'); }
+  };
+  const dispose = mount({ desk: true, roster: true, rosterList: true });
+  toolbar.children[0].listeners.click();
+  const nodes = () => document.body.nodes();
+  const date = nodes().find(el => el.type === 'date');
+  const day = '2030-01-16';
+  date.value = day;
+  date.listeners.change();
+  nodes().find(el => el.textContent === 'Открытые игры').listeners.click();
+  assert.equal(host.day, day);
+  assert.equal(host.api.invite, undefined);
+  const page = { day, stationId: config.stationId, complete: true, items: [] };
+  pending.push({ status: 200, body: page });
+  assert.deepEqual(await host.api.list(), page);
+  assert.deepEqual(JSON.parse(sent[0].options.body), { day, op: 'list' });
+  assert.equal(sent[0].path, '/api/pilot/game-sales/roster');
+  const old = host.api;
+  date.value = config.day;
+  date.listeners.change();
+  await assert.rejects(old.list());
+  pending.push({ status: 200, body: page });
+  await assert.rejects(host.api.list());
+  assert.equal(toolbar.children[0].disabled, true);
+  await assert.rejects(host.api.list());
+  assert.equal(sent.length, 2);
+  dispose();
+});

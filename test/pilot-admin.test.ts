@@ -870,3 +870,108 @@ test('D08 rejects hidden scope, sender fields, untrusted station/day, unknown fl
   assert.equal(f.rosterState.reads, 0);
   assert.equal(f.rosterState.calls, 0);
 });
+
+const listRoster = { op: 'list', day: gameDay };
+const slot = { gameId, courtId: id(74), startsAt: gameDay + 'T18:00:00+03:00', rosterVersion: 4 };
+
+function shiftSchedule() {
+  const f = rosterFixture();
+  const day = { tenantId, actorId, stationId, day: gameDay as string, complete: true as const, items: [slot] };
+  const state = { lists: 0, onList: () => {} };
+  f.owner.list = async target => {
+    assert.deepEqual(target, { tenantId, actorId, stationId, day: gameDay });
+    state.lists++;
+    state.onList();
+    return day;
+  };
+  f.session.roster = bindRoster(f.owner);
+  return { ...f, day, schedule: state };
+}
+
+test('D10 lists only the current staff station day in Moscow and permits read-only drill-down', async () => {
+  const f = shiftSchedule();
+  f.session.grants = [rosterRead];
+  const early = { ...slot, gameId: id(77), startsAt: '2098-12-09T21:00:00Z' };
+  f.day.items = [Object.assign({ privateNote: 'must not escape' }, slot), early];
+  const manifest = await f.preview();
+  assert.ok(manifest?.rosterList && !manifest.rosterInvite);
+  assert.deepEqual(await f.run('roster', listRoster),
+    { stationId, day: gameDay, complete: true, items: [early, slot] });
+  assert.equal(f.rosterState.reads, 0);
+  const card = await f.run('roster', readRoster);
+  assert.ok('offer' in card && !card.offer);
+  await assert.rejects(f.run('roster', issueInvite), /FORBIDDEN/);
+  assert.equal(f.schedule.lists, 2);
+  assert.equal(f.rosterState.calls, 0);
+});
+
+test('D10 rejects foreign, malformed, incomplete or stale day data and blocks direct ID bypass', async () => {
+  for (const patch of [
+    { tenantId: id(4) }, { actorId: id(5) }, { stationId: id(6) }, { day: '2098-12-11' }, { complete: false },
+    { items: [slot, slot] }, { items: [{ ...slot, courtId: 'viva_123' }] },
+    { items: [{ ...slot, gameId: 'viva_123' }] }, { items: [{ ...slot, rosterVersion: 0 }] },
+    ...['2098-12-09T20:59:59Z', '2098-12-10T21:00:00Z', '2098-12-10T18:00:00',
+      '2098-11-40T18:00:00+03:00'].map(startsAt => ({ items: [{ ...slot, startsAt }] })),
+    { items: Array.from({ length: 101 }, (_, i) => ({ ...slot, gameId: id(300 + i) })) }
+  ]) {
+    const f = shiftSchedule();
+    await f.preview();
+    Object.assign(f.day, patch);
+    for (const body of [listRoster, readRoster, issueInvite])
+      await assert.rejects(f.run('roster', body), /UNAVAILABLE/);
+    assert.equal(f.rosterState.reads + f.rosterState.calls + f.rosterState.journal, 0);
+  }
+  for (const patch of [{ courtId: id(92) }, { startsAt: gameDay + 'T18:01:00+03:00' }, { rosterVersion: 5 }]) {
+    const f = shiftSchedule();
+    await f.preview();
+    f.day.items = [{ ...slot, ...patch }];
+    for (const body of [readRoster, issueInvite])
+      await assert.rejects(f.run('roster', body), /UNAVAILABLE/);
+    assert.equal(f.rosterState.calls + f.rosterState.journal, 0);
+  }
+});
+
+test('D10 distinguishes an empty day from an incomplete result and accepts exactly 100 entries', async () => {
+  const f = shiftSchedule();
+  await f.preview();
+  f.day.items = [];
+  assert.deepEqual(await f.run('roster', listRoster), { day: gameDay, stationId, complete: true, items: [] });
+  for (const body of [readRoster, issueInvite]) await assert.rejects(f.run('roster', body), /FORBIDDEN/);
+  assert.equal(f.rosterState.reads + f.rosterState.calls, 0);
+  f.day.items = Array.from({ length: 100 }, (_, i) => ({ ...slot, gameId: id(300 + i) }));
+  const result = await f.run('roster', listRoster);
+  assert.ok('items' in result && result.items?.length === 100);
+});
+
+test('D10 checks revocation across list await, closed old binding, exact fields and no default grants', async () => {
+  const legacy = rosterFixture();
+  assert.equal((await legacy.preview())?.rosterList, undefined);
+  await assert.rejects(legacy.run('roster', listRoster), /FORBIDDEN/);
+  for (const kind of ['staff', 'owner', 'swap', 'session']) {
+    const f = shiftSchedule();
+    await f.preview();
+    for (const attack of [{ tenantId }, { actorId }, { stationId }, { gameId }, { day: '2098-02-31' }, { command: invitation }])
+      await assert.rejects(f.run('roster', { ...listRoster, ...attack }), /INVALID/);
+    assert.equal(f.schedule.lists, 0);
+    f.schedule.onList = () => {
+      if (kind === 'staff') f.session.grants = [];
+      if (kind === 'owner') f.rosterState.allowed = false;
+      if (kind === 'swap') f.owner.list = undefined;
+      if (kind === 'session') f.state.active = false;
+    };
+    await assert.rejects(f.run('roster', listRoster), /FORBIDDEN/);
+    assert.equal(f.schedule.lists, 1);
+  }
+});
+
+test('D10 same-key recovery after a day lookup preserves the first committed invitation', async () => {
+  const f = shiftSchedule();
+  await f.preview();
+  f.rosterState.lose = true;
+  await assert.rejects(f.run('roster', issueInvite), /UNAVAILABLE/);
+  f.day.items = [{ ...slot, rosterVersion: 5 }];
+  assert.deepEqual(await f.run('roster', issueInvite),
+    { rosterVersion: 5, replayed: true, day: gameDay, gameId, stationId });
+  assert.equal(f.rosterState.calls, 1);
+  assert.equal(f.schedule.lists, 2);
+});

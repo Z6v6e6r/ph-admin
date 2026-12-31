@@ -16442,7 +16442,10 @@
               if (row.gameId !== id) { lock(); throw Error(); }
               return row;
             }
-            return window.PHABPilotRoster.workspace(pane, {
+            var workspace = pilot.rosterList === true ? window.PHABPilotRoster.schedule : window.PHABPilotRoster.workspace;
+            return workspace(pane, {
+              list: pilot.rosterList === true ? function () { return call('roster', 'list'); } : undefined,
+              returnToDay: function (date) { if (valid()) show('roster', date); },
               card: function (id) { return action('card', id); },
               invite: pilot.rosterInvite === true ? function (id, command, key) {
                 return action('invite', id, { command: command }, key);
