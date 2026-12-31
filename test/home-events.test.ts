@@ -19,9 +19,17 @@ async function main() {
   assert.doesNotMatch(JSON.stringify(levelOnly),/private/);
   const clean = projectExercises([event], date);
   assert.equal(clean.length,1);
-  assert.deepEqual(mergeRegions([[event],[event]],date),clean);
-  assert.throws(()=>mergeRegions([[event],null],date));
-  assert.throws(()=>mergeRegions([[event],[{...event,freePlaces:2}]],date));
+  assert.deepEqual(mergeRegions([[event],[event],[],[]],date),clean);
+  assert.equal(mergeRegions([[],[],[event],[{...event,id:'other'}]],date).length,2);
+  assert.throws(()=>mergeRegions([[event],[]],date));
+  assert.throws(()=>mergeRegions([[event],[],null,[]],date));
+  assert.throws(()=>mergeRegions([[event],[],[],[{...event,freePlaces:2}]],date));
+  assert.deepEqual(projectExercises([{id:'match',exerciseTypeId:839,status:'OPEN'},event],date),clean);
+  for (const hidden of [{...event,canceled:true},{...event,isPublic:false}]) {
+    assert.deepEqual(mergeRegions([[event],[],[hidden],[event]],date),[]);
+    assert.deepEqual(mergeRegions([[hidden],[],[],[event]],date),[]);
+  }
+  assert.throws(()=>projectExercises([{...event,type:{id:605}}],date));
   assert.doesNotMatch(JSON.stringify(clean),/private/);
   const expert = projectExercises([{...event,isPublic:true,type:{name:'Тренировка Эксперт'}}],date);
   assert.equal(expert.length,1);
@@ -40,6 +48,9 @@ async function main() {
   const tournament = {id:'tournament',name:'Open',status:'REGISTRATION',startsAt:event.timeFrom,
     endsAt:event.timeTo,participantsCount:1,maxPlayers:8, participants:[{name:'private'}]};
   assert.doesNotMatch(JSON.stringify(projectTournaments([tournament],dates)),/private/);
+  for (const rawStatus of ['OPEN','REG_OPEN','OPEN_REGISTRATION','AVAILABLE','ENROLLMENT'])
+    assert.equal(projectTournaments([{...tournament,rawStatus}],dates).length,1);
+  assert.equal(projectTournaments([{...tournament,rawStatus:'CLOSED'}],dates).length,0);
   for (const fields of [{isPublic:false},{status:'CANCELED'},{details:{sourceTournamentSnapshot:{status:'CANCELED'}}},
     {details:{sourceTournamentSnapshot:{isPublic:false}}}])
     assert.deepEqual(projectTournaments([{...tournament,...fields}],dates),[]);
@@ -180,6 +191,24 @@ async function main() {
     await assert.rejects(viva.homeScheduleExercises('bad',new AbortController().signal,'spb'));
     assert.deepEqual(await viva.homeScheduleExercises(date,new AbortController().signal,'spb'),[event]);
     assert.equal(calls,1);
+    const signal=new AbortController().signal;
+    for (const init of [{status:206},{headers:{'Content-Range':'items 0-1/50'}}]) {
+      globalThis.fetch=async()=>Response.json([],init);
+      await assert.rejects(viva.homeScheduleExercises(date,signal,'default'),/INCOMPLETE/);
+    }
+    for (const station of ['Lyubertsy','Zavidovo'] as const) {
+      globalThis.fetch=async (input,init)=>{
+        const url=new URL(String(input));
+        assert.equal(url.searchParams.has('city'),false);
+        assert.equal(new Headers(init?.headers).has('Authorization'),false);
+        const id=url.searchParams.get('studioId');
+        assert.equal(id,station==='Lyubertsy'?'0ee051b1-53e2-443f-941c-9168e7b22245':'35a83a42-cf68-4c1c-ba1a-7fb5f1c744e9');
+        return Response.json([{...event,studio:{id,name:'Club'}}]);
+      };
+      await viva.homeScheduleExercises(date,signal,station);
+      globalThis.fetch=async()=>Response.json([event]);
+      await assert.rejects(viva.homeScheduleExercises(date,signal,station),/STUDIO/);
+    }
   } finally { globalThis.fetch=previous; }
   delete process.env.CUP_HOME_EVENTS_TOKEN;
   console.log('Home events projection, concurrency, freshness, privacy, GET isolation and mock transport passed');

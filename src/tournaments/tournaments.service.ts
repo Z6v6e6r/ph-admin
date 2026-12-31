@@ -1,4 +1,4 @@
-import { moscowDate } from './home-events';
+import { moscowDate, openRegistration } from './home-events';
 import { fprEventDigest } from './residency-fpr-v5';
 import { LocalOperation, commandInput, commandIdentity, digest, object, uuid, assertLocalOnly, operations, operationView, LOCAL_OPERATION_LIMIT } from './tournament-local-operation.contract';
 import {
@@ -841,7 +841,7 @@ export class TournamentsService {
       validUntil[date] = stamp + 600000;
     }
     const rows = (snapshot?.tournaments ?? []).filter(t => t.isPublic !== false &&
-      t.status === TournamentStatus.REGISTRATION && (!t.rawStatus || t.rawStatus === 'REGISTRATION') &&
+      t.status === TournamentStatus.REGISTRATION && openRegistration(t.rawStatus ?? t.status) &&
       t.startsAt && Number.isFinite(Date.parse(t.startsAt)) && validUntil[moscowDate(Date.parse(t.startsAt))])
       .map(t => this.withoutSnapshotLevels(t));
     const ids = new Set(rows.map(t => t.id));

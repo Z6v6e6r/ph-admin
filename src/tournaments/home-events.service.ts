@@ -116,14 +116,19 @@ export class HomeEventsService implements OnModuleInit, OnModuleDestroy {
         execute: async signal => {
           // The governor clears its deadline when execute settles. Keep the
           // deadline alive for the sibling transport even if one region fails early.
-          const regions = await Promise.allSettled([
-            this.viva.homeScheduleExercises(date, signal, 'default'),
-            this.viva.homeScheduleExercises(date, signal, 'spb')
-          ]);
-          return mergeRegions(regions.map(result => {
-            if (result.status === 'rejected') throw result.reason;
-            return result.value;
-          }), date);
+          // Lyubertsy and Zavidovo are absent from the network feed. Use two
+          // bounded batches and the same deadline for the whole publication.
+          const payloads: unknown[] = [];
+          for (const pair of [['default', 'spb'], ['Lyubertsy', 'Zavidovo']] as const) {
+            signal.throwIfAborted();
+            const results = await Promise.allSettled(pair.map(region =>
+              this.viva.homeScheduleExercises(date, signal, region)));
+            for (const result of results) {
+              if (result.status === 'rejected') throw result.reason;
+              payloads.push(result.value);
+            }
+          }
+          return mergeRegions(payloads, date);
         }
       })))
       .then(outcome => {

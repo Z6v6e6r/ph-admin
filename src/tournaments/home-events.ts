@@ -28,7 +28,7 @@ function count(x: unknown) {
 
 // Whitelist a public schedule projection. Never persist the response, clients, rosters,
 // notes, credentials, pictures or financial data. LK2 retains its own eligibility rules.
-export function projectExercises(payload: unknown, date: string) {
+export function projectExercises(payload: unknown, date: string, seen = new Set<string>()) {
   const page = record(payload);
   const items = Array.isArray(payload) ? payload : page?.content ?? page?.items;
   if (!Array.isArray(items) || items.length >= 1000 ||
@@ -39,12 +39,16 @@ export function projectExercises(payload: unknown, date: string) {
       (page?.totalPages != null && page.totalPages !== 1 && page.totalPages !== 0) ||
       (page?.totalElements != null && page.totalElements !== items.length) ||
       (page?.number != null && page.number !== 0)) throw Error('SCHEDULE_INCOMPLETE');
-  const seen = new Set<string>();
   return items.flatMap((item: unknown) => {
     const row = record(item);
     const id = text(row?.id);
     if (!row || !id || seen.has(id)) throw Error('SCHEDULE_ID');
     seen.add(id);
+    const type = named(row.type) ?? named({ id: row.exerciseTypeId });
+    const direction = named(row.direction) ?? named({ id: row.directionId });
+    // The widget also emits minimal tournament rows without a nested type.
+    if (['839', '1013', '840', '2349'].includes(type?.id ?? '') ||
+        ['2617', '3284', '4769', '5278'].includes(direction?.id ?? '')) return [];
     for (const key of ['isPublic', 'isPublished']) {
       if (row[key] === false) return [];
       if (row[key] !== undefined && row[key] !== true) throw Error('SCHEDULE_VISIBILITY');
@@ -61,12 +65,12 @@ export function projectExercises(payload: unknown, date: string) {
       if (!code || !['ACTIVE','SCHEDULED','CONFIRMED','REGISTRATION','PLANNED'].includes(code))
         throw Error('SCHEDULE_STATUS');
     }
-    const type = named(row.type);
-    const direction = named(row.direction);
     if (!type?.id && !type?.name && !direction?.name && !direction?.id) throw Error('SCHEDULE_TYPE');
     const marker = [type?.name, direction?.name].join(' ');
     if (/персонал|индивидуал|закрыт|приват|private|personal|individual|турнир|tournament/iu.test(marker)) return [];
-    if (!/трен|группов|сплит|training|coach|split/iu.test(marker)) return [];
+    if (!/трен|групп|сплит|training|coach|split|group/iu.test(marker) &&
+        !['605', '847', '963', '1208'].includes(type?.id ?? '')) return [];
+    if (!type?.name && !direction?.name) throw Error('SCHEDULE_TITLE');
     // Only the level labels in a free-text name may leave the provider boundary.
     const labels = [row.name, row.title].flatMap(x => typeof x === 'string'
       ? Array.from(x.toUpperCase().matchAll(/(?:^|[^A-ZА-Я0-9+])([DCBA](?:\+)?)(?=$|[^A-ZА-Я0-9+])/gu), m => m[1])
@@ -92,16 +96,27 @@ export function projectExercises(payload: unknown, date: string) {
   });
 }
 
-// Both public regions must validate before one day is published. Identical cross-region
+// All four public calendars must validate before a day is published. Identical cross-region
 // rows are normal. Conflicting rows fail the whole day instead of mixing two versions.
 export function mergeRegions(payloads: readonly unknown[], date: string) {
-  if (payloads.length !== 2) throw Error('SCHEDULE_REGIONS');
+  if (payloads.length !== 4) throw Error('SCHEDULE_REGIONS');
   const unique = new Map<string, ReturnType<typeof projectExercises>[number]>();
+  const excluded = new Set<string>();
   for (const payload of payloads) {
-    for (const event of projectExercises(payload, date)) {
+    const seen = new Set<string>();
+    const events = projectExercises(payload, date, seen);
+    for (const event of events) {
+      seen.delete(event.id);
+      if (excluded.has(event.id)) continue;
       const prior = unique.get(event.id);
       if (prior && JSON.stringify(prior) !== JSON.stringify(event)) throw Error('SCHEDULE_CONFLICT');
       unique.set(event.id, event);
+    }
+    // A public row in one calendar can be cancelled or hidden in another.
+    // Suppress it in both orders, including when a later region still lists it.
+    for (const id of seen) {
+      excluded.add(id);
+      unique.delete(id);
     }
   }
   return [...unique.values()];
@@ -119,12 +134,17 @@ export type HomeScheduleDay = {
   tournamentWindow?: { validUntil: Record<string,number>; rows: ReturnType<typeof projectTournaments> };
 };
 
+export function openRegistration(raw: unknown) {
+  return typeof raw === 'string' && ['REGISTRATION', 'ENROLLMENT', 'OPEN_REGISTRATION',
+    'REG_OPEN', 'AVAILABLE', 'OPEN'].includes(raw.trim().toUpperCase());
+}
+
 export function projectTournaments(rows: readonly (Pick<Tournament, 'id' | 'name'> &
     Partial<Omit<Tournament, 'status'>> & { status: string; localOnly?: boolean })[], dates: readonly string[]) {
   return rows.flatMap(t => {
     const original = record(t.details?.sourceTournamentSnapshot);
-    if (original?.isPublic === false || (original?.status && original.status !== 'REGISTRATION') ||
-        t.status !== 'REGISTRATION' || t.isPublic === false || (t.rawStatus ?? t.status) !== 'REGISTRATION' ||
+    if (original?.isPublic === false || (original?.status && !openRegistration(original.status)) ||
+        t.status !== 'REGISTRATION' || t.isPublic === false || !openRegistration(t.rawStatus ?? t.status) ||
         !t.startsAt || !Number.isFinite(Date.parse(t.startsAt)) ||
         !dates.includes(moscowDate(Date.parse(t.startsAt)))) return [];
     return [{

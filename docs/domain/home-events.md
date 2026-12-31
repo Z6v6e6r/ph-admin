@@ -11,11 +11,13 @@ validate registration, price, player level and capacity when a user takes an act
   covers today and the next 14 Moscow calendar days.
 - Every four seconds a worker considers the next day. One Mongo lease per date fences
   overlapping processes. A process waits for its own previous read. The nearest three
-  days normally renew once per minute, later days every three minutes. The two public
-  Viva calendars (default and St Petersburg) are fetched without credentials. Each
+  days normally renew once per minute, later days every three minutes. The public
+  Viva calendars (network, St Petersburg, Lyubertsy and Zavidovo) are fetched in
+  two pairs without credentials. The last two require a studio-specific request. Each
   attempt has a nine-second governor deadline, with circuit breaking and backoff.
-  Both regions must validate. Failed requests, partial pages and conflicting duplicates
-  leave the published version intact. A successful empty day clears cancellations.
+  All four calendars must validate. Failed requests, partial pages and conflicting duplicates
+  leave the published version intact. A cancellation or hidden copy suppresses the event
+  in all calendars. A successful empty day clears cancellations.
 - Every minute CUP also publishes its public tournament list from a single persisted
   tournament snapshot and the local custom tournament collection. The existing
   tournament snapshot producer remains responsible for refreshing that source.
@@ -66,7 +68,7 @@ db.home_schedule_days_v1.find(
 4. Verify a warm week, a date crossing midnight, an empty date and a simulated outage.
    Then release the LK2 API before its Web client. Older clients keep their protocol.
    Check that opening Home cannot trigger provider traffic. Review the background
-   switch and the two-region feed when CUP takes primary ownership of training events.
+   switch and the four calendars when CUP takes primary ownership of training events.
 5. Roll back the Web consumer first, then the LK2 API. Disable publication and return
    to the previous CUP code if needed. The additive collection can stay in place.
    Expired leases recover automatically. Rebuild stale slots via the publisher.

@@ -1131,17 +1131,28 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
 
   #scheduleStation: MirrorStation = 'Zavidovo';
 
-  // The Home mirror reads only the two anonymous public catalogues. Never attach
+  // The Home mirror reads only the anonymous public calendars. Never attach
   // a viewer or administrator credential, or switch to an admin catalogue on error.
-  async homeScheduleExercises(date: string, signal: AbortSignal, region: 'default' | 'spb'): Promise<unknown> {
+  async homeScheduleExercises(date: string, signal: AbortSignal, region: 'default' | 'spb' | 'Lyubertsy' | 'Zavidovo'): Promise<unknown> {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw Error('VIVA_SCHEDULE_QUERY');
     const url = new URL('https://api.vivacrm.ru/end-user/api/v1/iSkq6G/exercises');
     url.searchParams.set('date', date);
     if (region === 'spb') url.searchParams.set('city', 'Санкт-Петербург');
+    if (region === 'Lyubertsy' || region === 'Zavidovo')
+      url.searchParams.set('studioId', mirrorStations[region].studio);
     const response = await fetch(url, { method: 'GET', signal, redirect: 'error',
       headers: { Accept: 'application/json', 'User-Agent': SCHEDULE_USER_AGENT }
     });
-    return this.schedulePayload(response);
+    if (response.ok && (response.status !== 200 || response.headers.has('content-range'))) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error('SCHEDULE_INCOMPLETE');
+    }
+    const payload = await this.schedulePayload(response);
+    if (region === 'Lyubertsy' || region === 'Zavidovo') {
+      if (!Array.isArray(payload) || payload.some(row => row?.studio?.id !== mirrorStations[region].studio))
+        throw new Error('SCHEDULE_STUDIO');
+    }
+    return payload;
   }
 
   // The reader is scoped to the existing Viva admin connection. Never hand a credential to a caller.
