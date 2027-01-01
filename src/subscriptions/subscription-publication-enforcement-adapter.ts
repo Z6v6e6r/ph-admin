@@ -1,3 +1,4 @@
+import { ORBIT_ADAPTER, ORBIT_COMPATIBILITY, ORBIT_PRODUCT_ID, orbitPolicyMatches, usesOrbitMode } from './orbit-booking-policy';
 import { compileSubscriptionRuntimeProjection } from './subscription-runtime-projection';
 import { LK_NODE_RED_RESIDENCY_BOOKING_V1, LK_NODE_RED_RESIDENCY_BOOKING_V2, RESIDENCY_PRODUCT_ID, RESIDENCY_BOOKING_COMPATIBILITY, RESIDENCY_TOURNAMENT_COMPATIBILITY, residencyBookingPolicyBlockers } from './residency-booking-policy';
 import { createHash } from 'node:crypto';
@@ -6,7 +7,7 @@ import { SubscriptionPolicyVersion, SubscriptionRuntimeCompatibility } from './s
 
 export const LK_NODE_RED_ANNUAL_BOOKING_V1 = 'LK_NODE_RED_ANNUAL_BOOKING_V1' as const;
 
-type PublicationEnforcementAdapterVersion = typeof LK_NODE_RED_ANNUAL_BOOKING_V1 | typeof LK_NODE_RED_RESIDENCY_BOOKING_V1 | typeof LK_NODE_RED_RESIDENCY_BOOKING_V2;
+type PublicationEnforcementAdapterVersion = typeof ORBIT_ADAPTER | typeof LK_NODE_RED_ANNUAL_BOOKING_V1 | typeof LK_NODE_RED_RESIDENCY_BOOKING_V1 | typeof LK_NODE_RED_RESIDENCY_BOOKING_V2;
 
 const PITER_PRODUCT_ID = '8bf334ba-3050-4017-b40a-7eef2db1eb16';
 const HUB_PRODUCT_ID = 'db7a5250-7369-4f43-8ac5-9111be24bc74';
@@ -104,6 +105,7 @@ export class SubscriptionPublicationAdapterError extends Error {
  */
 export function requirePublicationEnforcementAdapter(): PublicationEnforcementAdapterVersion {
   const configured = String(process.env.SUBSCRIPTIONS_PUBLICATION_ENFORCEMENT_ADAPTER_VERSION ?? '').trim();
+  if (configured === ORBIT_ADAPTER) return ORBIT_ADAPTER;
   if (configured === LK_NODE_RED_ANNUAL_BOOKING_V1 || configured === LK_NODE_RED_RESIDENCY_BOOKING_V1 || configured === LK_NODE_RED_RESIDENCY_BOOKING_V2) return configured;
   throw new SubscriptionPublicationAdapterError(
     configured || null,
@@ -114,6 +116,7 @@ export function requirePublicationEnforcementAdapter(): PublicationEnforcementAd
 export function publicationAdapterRuntimeCompatibility(
   adapterVersion: PublicationEnforcementAdapterVersion
 ): SubscriptionRuntimeCompatibility {
+  if (adapterVersion === ORBIT_ADAPTER) return { ...ORBIT_COMPATIBILITY };
   if (adapterVersion === LK_NODE_RED_RESIDENCY_BOOKING_V1) return { ...RESIDENCY_BOOKING_COMPATIBILITY };
   if (adapterVersion === LK_NODE_RED_RESIDENCY_BOOKING_V2) return { ...RESIDENCY_TOURNAMENT_COMPATIBILITY };
   if (adapterVersion !== LK_NODE_RED_ANNUAL_BOOKING_V1) {
@@ -130,6 +133,15 @@ export function assertPolicySupportedByPublicationAdapter(
   adapterVersion: PublicationEnforcementAdapterVersion,
   policy: SubscriptionPolicyVersion
 ): void {
+  if (adapterVersion === ORBIT_ADAPTER || policy.providerBinding?.externalId === ORBIT_PRODUCT_ID || usesOrbitMode(policy)) {
+    if (adapterVersion !== ORBIT_ADAPTER || policy.providerBinding?.externalId !== ORBIT_PRODUCT_ID
+      || policy.applyTo !== 'ACTIVE_AND_NEW' || policy.maxActiveServices !== policy.activeServicesLimit?.max
+      || policy.activeServiceScope !== policy.activeServicesLimit?.scope
+      || !orbitPolicyMatches(compileSubscriptionRuntimeProjection({ ...policy, status: 'PUBLISHED' }))) {
+      throw new SubscriptionPublicationAdapterError(adapterVersion, ['ORBIT_POLICY_UNSUPPORTED']);
+    }
+    return;
+  }
   if (adapterVersion === LK_NODE_RED_RESIDENCY_BOOKING_V1 || adapterVersion === LK_NODE_RED_RESIDENCY_BOOKING_V2) {
     const projection = compileSubscriptionRuntimeProjection({...policy,status:'PUBLISHED'});
     const blockers = residencyBookingPolicyBlockers(projection);

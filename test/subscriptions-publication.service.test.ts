@@ -2,7 +2,11 @@ import { buildResidencyPolicyCandidate, RESIDENCY_BOOKING_COMPATIBILITY, RESIDEN
 import { parseQuarterDescriptor, quarterDescriptorDigest, quarterDictionaryRevision, quarterDictionaryEvidence } from '../src/subscriptions/subscription-create-quarter-contract';
 import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { ORBIT_ADAPTER, ORBIT_PRODUCT_ID, ORBIT_TYPE, ORBIT_COMPATIBILITY, buildOrbitPolicyCandidate } from '../src/subscriptions/orbit-booking-policy';
+import { defaultSubscriptionCapabilities, SubscriptionsService } from '../src/subscriptions/subscriptions.service';
+import { CreatePolicyVersionDto } from '../src/subscriptions/dto/create-policy-version.dto';
+import { SubscriptionRuntimeContextService } from '../src/subscriptions/subscription-runtime-context.service';
 import {
   ConflictException,
   ForbiddenException,
@@ -827,6 +831,100 @@ async function expectException(action: () => Promise<unknown>, type: Function): 
   assert.fail(`Expected ${type.name}`);
 }
 
+async function verifyOrbitPolicy() {
+  process.env.SUBSCRIPTIONS_PUBLICATION_COMMAND_ENABLED = 'true';
+  process.env.SUBSCRIPTIONS_PUBLICATION_ENFORCEMENT_ADAPTER_VERSION = ORBIT_ADAPTER;
+  const { repository, service } = createService();
+  const id = 'subscription_type:orbit';
+  repository.type = { ...repository.type, ...ORBIT_TYPE, codeNorm: ORBIT_TYPE.code, subscriptionTypeId: id };
+  const draft = buildOrbitPolicyCandidate(repository.policy.effectiveAt, defaultSubscriptionCapabilities());
+  const dto = plainToInstance(CreatePolicyVersionDto, draft);
+  assert.deepEqual(await validate(dto, { whitelist: true, forbidNonWhitelisted: true }), []);
+  let inserts = 0;
+  const catalog = new SubscriptionsService(Object.assign(repository, {
+    policyByIdempotency: async () => null, latestPolicyVersion: async () => inserts,
+    insertPolicyVersion: async (row: StoredSubscriptionPolicyVersion) => { inserts++; repository.policy = row; }
+  }) as unknown as SubscriptionsRepository);
+  const admin: RequestUser = { ...globalAdmin, permissions: ['subscriptions:catalog:write'],
+    permissionStationScopes: { 'subscriptions:catalog:write': null } };
+  await assert.rejects(catalog.createPolicyVersion(id, { ...dto, providerBinding: undefined }, headers('other'), admin));
+  await assert.rejects(catalog.createPolicyVersion(id, { ...dto, dailyUsageLimit: 2 }, headers('bad-day'), admin));
+  assert.equal(inserts, 0);
+  await catalog.createPolicyVersion(id, dto, headers('orbit-draft'), admin);
+  await assert.rejects(catalog.createPolicyVersion(id, dto, headers('other-draft'), admin), ConflictException);
+  assert.equal(inserts, 1);
+  const saved = structuredClone(repository.policy);
+  for (const change of [
+    (p: StoredSubscriptionPolicyVersion) => { p.activeServicesLimit!.max = 9; },
+    (p: StoredSubscriptionPolicyVersion) => { p.activeServicesLimit!.limitExceeded = 'BLOCK'; },
+    (p: StoredSubscriptionPolicyVersion) => { p.dailyUsageLimit = 2; },
+    (p: StoredSubscriptionPolicyVersion) => { p.benefitRules[0].percentage = 50; },
+    (p: StoredSubscriptionPolicyVersion) => { p.providerBinding!.externalId = RESIDENCY_PRODUCT_ID; },
+    (p: StoredSubscriptionPolicyVersion) => { p.benefitRules[1].externalEventTypeIds = ['viva:direction:3686:type:605']; }
+  ]) {
+    change(repository.policy);
+    await assert.rejects(service.preview(id, '1', previewDto(), globalAdmin));
+    repository.policy = structuredClone(saved);
+  }
+  await assert.rejects(service.preview(id, '1', previewDto(), stationAdmin));
+  const result = await service.preview(id, '1', previewDto(), globalAdmin);
+  assert.deepEqual(result.runtimeCompatibility, ORBIT_COMPATIBILITY);
+  assert.equal(result.providerProductId, ORBIT_PRODUCT_ID);
+  const command = { ...previewDto(), expectedPolicyDigest: result.policyDigest,
+    expectedImpactPreviewRef: result.impactPreviewRef, approvalReason: 'Synthetic Orbit invariant test for LK1' };
+  const output = await service.publish(id, '1', command, headers('orbit'), globalAdmin);
+  assert.equal(output.item.mapping.state, 'VERIFIED');
+  assert.equal((await service.publish(id, '1', command, headers('orbit'), globalAdmin)).replayed, true);
+  assert.equal(repository.publishCalls, 1);
+  process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_ENABLED = 'true';
+  const integration = randomBytes(32).toString('hex');
+  process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN = integration;
+  const reader = new SubscriptionRuntimeContextService({} as never, repository as unknown as SubscriptionsRepository);
+  await assert.rejects(reader.orbitBookingPolicy(undefined), ForbiddenException);
+  await assert.rejects(reader.orbitBookingPolicy('wrong'), ForbiddenException);
+  const context = await reader.orbitBookingPolicy(integration);
+  assert.equal(context.policyDigest, result.policyDigest);
+  assert.deepEqual(context.rule, {
+    productId: ORBIT_PRODUCT_ID, maxActiveBookings: 8, includedMinutes: 60, dailyVisits: 1, timeZone: 'Europe/Moscow',
+    limitExceeded: 'KEEP_CATEGORY_DISCOUNT', eligibility: 'viva:eligible',
+    gameOverageDiscountPercent: 30, groupTrainingDiscountPercent: 50, tournamentDiscountPercent: 50
+  });
+  const pub = repository.publication!;
+  const mapping = repository.mapping!;
+  const invalid = async () => assert.rejects(reader.orbitBookingPolicy(integration), ServiceUnavailableException);
+  repository.publication = { ...pub, policyDigest: `sha256:${HASH}` };
+  await invalid();
+  repository.publication = { ...pub, mappingId: 'mapping:other' };
+  await invalid();
+  repository.publication = { ...pub, state: 'SUPERSEDED' };
+  await invalid();
+  repository.publication = { ...pub, publishedAt: '2099-12-01T10:00:00.000Z' };
+  await invalid();
+  repository.publication = pub;
+  repository.mapping = { ...mapping, state: 'DISABLED' };
+  await invalid();
+  repository.mapping = { ...mapping, verifiedAt: '2099-12-01T10:00:00.000Z' };
+  await invalid();
+  repository.mapping = { ...mapping, tenantId: 'tenant:other' };
+  await invalid();
+  repository.mapping = mapping;
+  repository.type.currentPolicyVersion = 2;
+  await invalid();
+  repository.type.currentPolicyVersion = 1;
+  repository.policy.maxActiveServices = 11;
+  await invalid();
+  repository.policy.maxActiveServices = 8;
+  repository.policy.activeServiceScope = 'ALL_BOOKINGS';
+  await invalid();
+  repository.policy.activeServiceScope = 'SUBSCRIPTION_BENEFIT_ONLY';
+  repository.policy.benefitRules[0].percentage = 99;
+  await invalid();
+  repository.mapping = null;
+  await invalid();
+  delete process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_INTEGRATION_TOKEN;
+  delete process.env.SUBSCRIPTIONS_RUNTIME_CONTEXT_ENABLED;
+}
+
 async function main(): Promise<void> {
   process.env.SUBSCRIPTIONS_ADMIN_ENABLED = 'true';
   process.env.SUBSCRIPTIONS_RUNTIME_CONTRACTS_ENABLED = 'true';
@@ -1602,6 +1700,7 @@ async function main(): Promise<void> {
     ServiceUnavailableException
   );
 
+  await verifyOrbitPolicy();
   {
   process.env.SUBSCRIPTIONS_PUBLICATION_COMMAND_ENABLED = 'true';
   process.env.SUBSCRIPTIONS_PUBLICATION_ENFORCEMENT_ADAPTER_VERSION = LK_NODE_RED_RESIDENCY_BOOKING_V1;

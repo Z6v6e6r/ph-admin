@@ -78,8 +78,8 @@ export class DailyUsagePolicyDto {
     | 'PURCHASE_ADD_ON_PRODUCT'
   >;
 
-  @IsIn(['BLOCK', 'PERCENT_DISCOUNT'])
-  limitExceeded!: 'BLOCK' | 'PERCENT_DISCOUNT';
+  @IsIn(['BLOCK', 'PERCENT_DISCOUNT', 'KEEP_CATEGORY_DISCOUNT'])
+  limitExceeded!: 'BLOCK' | 'PERCENT_DISCOUNT' | 'KEEP_CATEGORY_DISCOUNT';
 
   @IsOptional()
   @IsInt()
@@ -217,8 +217,8 @@ export class ActiveServicesLimitDto {
    * ordinary paid booking instead of the benefit.
    */
   @IsOptional()
-  @IsIn(['BLOCK', 'FULL_PRICE_WITHOUT_SUBSCRIPTION'])
-  limitExceeded?: 'BLOCK' | 'FULL_PRICE_WITHOUT_SUBSCRIPTION';
+  @IsIn(['BLOCK', 'FULL_PRICE_WITHOUT_SUBSCRIPTION', 'KEEP_CATEGORY_DISCOUNT'])
+  limitExceeded?: 'BLOCK' | 'FULL_PRICE_WITHOUT_SUBSCRIPTION' | 'KEEP_CATEGORY_DISCOUNT';
 }
 
 export class BookingWindowDto {

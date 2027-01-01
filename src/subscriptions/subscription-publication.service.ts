@@ -37,6 +37,7 @@ import {
   SubscriptionPublicationAdapterError
 } from './subscription-publication-enforcement-adapter';
 import { SubscriptionsRepository } from './subscriptions.repository';
+import { ORBIT_PRODUCT_ID, ORBIT_TYPE } from './orbit-booking-policy';
 import {
   StoredSubscriptionPolicyPublication,
   StoredSubscriptionPolicyVersion,
@@ -354,6 +355,10 @@ export class SubscriptionPublicationService {
         code: 'SUBSCRIPTIONS_PROVIDER_BINDING_CANDIDATE_REQUIRED',
         message: 'Publication requires one exact unverified Viva product candidate'
       });
+    }
+    if ((type.code === ORBIT_TYPE.code) !== (binding.externalId === ORBIT_PRODUCT_ID)
+      || (type.code === ORBIT_TYPE.code && (publicationMode !== 'INITIAL' || input.createQuarterDescriptor))) {
+      throw new UnprocessableEntityException({ code: 'ORBIT_PUBLICATION_SCOPE_INVALID' });
     }
     const runtimeCompatibility = this.publicationAdapterRuntimeCompatibility(adapterVersion);
     const providerScope = this.providerScope(policy.stationAccessRules ?? [], tenantId);

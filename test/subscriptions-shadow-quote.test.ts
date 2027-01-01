@@ -289,6 +289,12 @@ class FixedClockShadowQuoteService extends SubscriptionShadowQuoteService {
 }
 
 async function run(): Promise<void> {
+  const orbit = publicationFixture();
+  orbit.runtimeCompatibility = { adapterId: 'LK1_ORBIT_BOOKING', contractVersion: 1, capabilityDigest: `sha256:${HASH}` };
+  const withoutViva = evaluate(orbit);
+  assert.equal(withoutViva.eligible, false);
+  assert.equal(withoutViva.decision, null);
+  assert.ok(hasBlocker(withoutViva, 'ORBIT_LK1_EVIDENCE_REQUIRED'));
   const happy = evaluate();
   assert.equal(happy.eligible, true);
   assert.equal(happy.nonBinding, true);

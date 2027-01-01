@@ -17,6 +17,8 @@ import { CreatePolicyVersionDto } from './dto/create-policy-version.dto';
 import { CreateReleaseProgramDto } from './dto/create-release-program.dto';
 import { CreateSubscriptionTypeDto } from './dto/create-subscription-type.dto';
 import { SubscriptionsRepository } from './subscriptions.repository';
+import { ORBIT_ADAPTER, ORBIT_PRODUCT_ID, ORBIT_TYPE, usesOrbitMode } from './orbit-booking-policy';
+import { assertPolicySupportedByPublicationAdapter } from './subscription-publication-enforcement-adapter';
 import {
   BenefitRule,
   BenefitCategory,
@@ -38,7 +40,7 @@ import {
 const PAGE_SIZE = 50;
 const POLICY_VERSION_INSERT_ATTEMPTS = 5;
 
-const defaultSubscriptionCapabilities = (): SubscriptionCapabilities => ({
+export const defaultSubscriptionCapabilities = (): SubscriptionCapabilities => ({
   lifecycle: {
     activationMode: 'PURCHASE',
     activationWindowDays: 0,
@@ -289,6 +291,11 @@ export class SubscriptionsService implements OnModuleDestroy {
         correlationId: command.correlationId
       }
     });
+    const orbit = parent.code === ORBIT_TYPE.code;
+    if (orbit !== (normalized.providerBinding?.externalId === ORBIT_PRODUCT_ID)
+      || (orbit && parent.state !== 'DRAFT')) {
+      throw this.domainError('ORBIT_TYPE_MISMATCH', 'Для «Орбиты» нужен отдельный тип и единственная начальная версия');
+    }
     if (parent.state === 'ACTIVE') {
       if (!Number.isSafeInteger(parent.currentPolicyVersion)
         || Number(parent.currentPolicyVersion) < 1) {
@@ -351,6 +358,11 @@ export class SubscriptionsService implements OnModuleDestroy {
     for (let attempt = 0; attempt < POLICY_VERSION_INSERT_ATTEMPTS; attempt += 1) {
       const version = (await this.call(() => this.repository.latestPolicyVersion(normalizedTypeId))) + 1;
       const row = buildRow(version);
+      if (orbit) {
+        if (version !== 1) throw this.conflict('ORBIT_DRAFT_EXISTS', 'Для «Орбиты» уже есть версия правил');
+        try { assertPolicySupportedByPublicationAdapter(ORBIT_ADAPTER, row); }
+        catch { throw this.domainError('ORBIT_POLICY_INVALID', 'Проверьте условия и лимиты «Орбиты» до сохранения'); }
+      }
       try {
         await this.call(() => this.repository.insertPolicyVersion(row));
         return { item: this.publicPolicy(row), replayed: false, correlationId: command.correlationId };
@@ -643,6 +655,11 @@ export class SubscriptionsService implements OnModuleDestroy {
   }
 
   private validateRawPolicyControls(dto: CreatePolicyVersionDto): void {
+    if (usesOrbitMode(dto) && (dto.providerBinding?.externalId !== ORBIT_PRODUCT_ID
+      || dto.dailyUsagePolicy?.limitExceeded !== 'KEEP_CATEGORY_DISCOUNT'
+      || dto.dailyUsagePolicy.percentage != null || dto.activeServicesLimit?.limitExceeded !== 'KEEP_CATEGORY_DISCOUNT')) {
+      throw this.domainError('ORBIT_POLICY_REQUIRED', 'Скидка по формату доступна только в отдельном правиле «Орбиты»');
+    }
     if (dto.dailyUsagePolicy) {
       if (dto.dailyUsagePolicy.actions.length === 0) {
         throw this.domainError(

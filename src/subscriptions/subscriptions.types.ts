@@ -29,7 +29,7 @@ export type SubscriptionAction =
   | 'BOOK_GROUP_TRAINING'
   | 'BOOK_TOURNAMENT'
   | 'PURCHASE_ADD_ON_PRODUCT';
-export type DailyUsageLimitExceededMode = 'BLOCK' | 'PERCENT_DISCOUNT';
+export type DailyUsageLimitExceededMode = 'BLOCK' | 'PERCENT_DISCOUNT' | 'KEEP_CATEGORY_DISCOUNT';
 export type EventCategory = 'GAME' | 'GROUP_TRAINING' | 'TOURNAMENT';
 export type BenefitCategory = EventCategory | 'ADD_ON_PRODUCT';
 export type BenefitKind =
@@ -205,7 +205,7 @@ export interface SubscriptionPolicyVersion {
     enabled: boolean;
     max: number | null;
     scope: ActiveServiceScope;
-    limitExceeded?: 'BLOCK' | 'FULL_PRICE_WITHOUT_SUBSCRIPTION';
+    limitExceeded?: 'BLOCK' | 'FULL_PRICE_WITHOUT_SUBSCRIPTION' | 'KEEP_CATEGORY_DISCOUNT';
   };
   bookingWindow?: {
     enabled: boolean;
@@ -654,6 +654,7 @@ export interface StoredSubscriptionProviderMapping {
 }
 
 export interface SubscriptionRuntimeProjectionSnapshot {
+  orbitVisit?: { eligibility: 'VIVA'; includedMinutes: number; overage: 'PROPORTIONAL' };
   runtimeSchemaVersion: 1;
   subscriptionTypeId: string;
   policyVersion: number;
