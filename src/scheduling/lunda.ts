@@ -584,7 +584,7 @@ export class LundaClub {
           await club.verifyCourts(true,current && !!link.slot);
           // Only no-op comparisons use the same GET pacing as the original day
           // details. Keep both reads and the longer spacing for command checks.
-          const dayDetail=station==='Piter' && current && !!link.slot;
+          const dayDetail=dedicated(station) && current && !!link.slot;
           const byExternal=await club.load('externalId='+link.origin,dayDetail);
           const byUid=await club.load('uid='+link.remote,dayDetail);
           if (!link.slot) return !!(!byExternal && !byUid && link.previous && link.proof) &&
@@ -769,7 +769,7 @@ export class LundaClub {
     const page=typeof dayDetail==='object' ? dayDetail : undefined;
     let release:(()=>void)|undefined;
     if (page) {
-      ensure(card && this.station==='Piter');
+      ensure(card);
       release=await this.admitDetail(page);
     } else await this.reserve();
     if (pinned && !page) {
@@ -1032,7 +1032,8 @@ export class LundaClub {
     trace?: LundaDayTrace, pass?: DayRead, span=1): Promise<Reservation[]> {
     if (span!==1) ensure(Number.isInteger(span) && span>=2 && span<=4 && this.shared &&
       this.mode==='observe' && this.standalone && !this.singleCourtPilot && joint?.fresh && cancelled && !pass);
-    const deadline = Date.now() + 22000;
+    const started=Date.now();
+    const deadline = started + 22000;
     await this.verifyCourts(!!joint,!!pass && (!this.pinnedMirror || !!pass.cards));
     const day = Date.parse(date + 'T00:00:00Z');
     // Include the previous operational day for slots crossing midnight.
@@ -1047,7 +1048,7 @@ export class LundaClub {
       const page = await this.request('bookings?' + query);
       ensure(Array.isArray(page?.items) && typeof page.hasNext === 'boolean' && page.items.length <= 100);
       ensure(offset === 0 || page.items.length > 0);
-      const dense=cancelled && pass && this.pinnedMirror && this.station==='Piter' &&
+      const dense=cancelled && pass && this.pinnedMirror && dedicated(this.station) &&
         page.items.length>=40 && !pass.cards && !pass.control && !this.shared;
       if (dense) {
         if (trace) trace.phase='DETAIL';
@@ -1191,7 +1192,18 @@ export class LundaClub {
           }
         }
       }
-      if (!page.hasNext) return [...found.values()];
+      if (!page.hasNext) {
+        if (this.station==='Lyubertsy' && this.pinnedMirror && cancelled && pass) {
+          // The last serial GET can finish after the deadline on a short page.
+          const finished=Date.now();
+          if (finished>=deadline) throw new LundaWindowExpired();
+          if (/^\d{4}-\d\d-\d\d$/.test(date)) {
+            try { console.info('LUNDA_DAY_READ '+JSON.stringify({date,count:listed.size,elapsedMs:finished-started})); }
+            catch { /* Diagnostics cannot affect a day read. */ }
+          }
+        }
+        return [...found.values()];
+      }
       ensure(page.items.length);
       offset += page.items.length;
     }
