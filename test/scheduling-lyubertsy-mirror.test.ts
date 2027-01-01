@@ -49,6 +49,7 @@ let record:any, older:any, dailyLookup=false, breaks:any[]=[];
 let checkingBreaks=false,changedBreak=false,readBreaks=0;
 let hiddenActive=false,technicalName='',overnight=false,rescheduled=false,historyDown=false;
 let exerciseDate=date, courtIndex=5, exerciseCourt=5, duplicate=false, denyRemove=false, loseUpdate=false;
+let rejectActive=false;
 let loseCancel=false, rejectAfterRemove=false, changedAtSend=false, removePending=false;
 const excluded=new Set<string>();
 const keyFor=(day:string)=>station+':'+day;
@@ -170,6 +171,7 @@ const transport:typeof fetch=async(target,init)=>{
   if (url.pathname==='/v1/bookings/update') {
     const begin=exerciseDate+(moved?'T09:00:00':'T07:00:00');
     assert.deepEqual(parameters,{uid:'owned-block',slots:[{courtUid:courts[exerciseCourt],begin,duration:60}]});
+    if(rejectActive) return Response.json({messages:[{message:'private-name: slot in past'}]},{status:400});
     record={...record,slots:parameters.slots,begin,end:exerciseDate+(moved?'T10:00:00':'T08:00:00'),updatedAt:stamp()};
     if (loseUpdate) { delayed=true;throw Error('private-update'); }
     return provider(record);
@@ -489,9 +491,36 @@ async function run(){
     assert.deepEqual(writes.slice(count),[createPath]);
     worker.close();
   }
+  deps.isolateErrors=true;
+  {
+    clock=Date.parse('2030-12-29T04:00:00Z');
+    exercise=true; record=undefined; courtIndex=exerciseCourt=1;
+    moved=firstOccupied=secondExercise=cancelled=assigned=customer=delayed=lost=removePending=false;
+    const before=writes.length,offset=logs.length;
+    worker=create('active-refusal');
+    assert.equal(await worker.syncNext(date),'SYNCED');
+    exerciseCourt=0;rejectActive=true;
+    clock=Date.parse(date+'T07:05:00+03:00');
+    assert.equal(await worker.syncNext(date),'UNKNOWN');
+    const events=(tag:string)=>logs.slice(offset).filter(line=>line.startsWith(tag+' ')).map(line=>JSON.parse(line.slice(tag.length+1)));
+    assert.deepEqual(events('LUNDA_ERROR'),[{phase:'UPDATE',status:400,reason:'PAST_START'}]);
+    const move={date,previousDate:date,fromCourt:2,toCourt:1,fromStart:420,fromEnd:480,start:420,end:480};
+    assert.deepEqual(events('MIRROR_ACTIVE_MOVE'),[{...move,reason:'REVIEW'}]);
+    assert.equal(await worker.syncNext(date,true),'UNKNOWN');
+    worker.holdPending();worker.close();worker=open('active-refusal');
+    assert.equal(await worker.syncNext(date),'UNKNOWN');
+    const {ageMs,...hint}=events('MIRROR_ACTIVE_MOVE').at(-1);
+    assert(ageMs>=0 && ageMs<30000);
+    assert.deepEqual(hint,{...move,reason:'CANDIDATE',remainingStart:450,remainingEnd:480});
+    clock=Date.parse(date+'T07:38:00+03:00');
+    assert.equal(await worker.syncNext(date),'UNKNOWN');
+    assert.equal(events('MIRROR_ACTIVE_MOVE').at(-1).reason,'NO_WINDOW');
+    assert.equal(worker.heldCount(),1);
+    assert.deepEqual(writes.slice(before),[createPath,updatePath]);
+    worker.close();rejectActive=false;
+  }
   // The full first court stays occupied. A different court on this
   // same date still receives exactly one hold, even over a lost receipt.
-  deps.isolateErrors=true;
   clock=Date.parse('2030-12-29T04:00:00Z');
   exercise=secondExercise=moved=firstOccupied=lost=true;
   cancelled=assigned=customer=delayed=removePending=false;

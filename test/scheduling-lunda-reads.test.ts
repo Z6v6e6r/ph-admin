@@ -387,7 +387,9 @@ async function traffic() {
   config.fail=false;
   await writer.changes(cursor);
   writer.flushCounts();
-  const counts=logs.slice(start).map(line=>JSON.parse(line.split(' ')[1]));
+  const entries=(tag:string)=>logs.slice(start).filter(line=>line.startsWith(tag+' ')).map(line=>JSON.parse(line.slice(tag.length+1)));
+  assert.deepEqual(entries('LUNDA_ERROR'),[{phase:'READ',status:429,reason:'NO_BODY'}]);
+  const counts=entries('LUNDA_REQUESTS');
   assert.deepEqual(counts.map(c=>[c.role,c.courts,c.changes]),[['mirror',1,2],['mirror',1,1]]);
   assert(!logs.some(line=>/private|cursor|uid|2030|\/v1\//i.test(line)));
 }

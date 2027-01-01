@@ -35,6 +35,7 @@ let record:any, others:any[]=[], breaks:any[]=[], fail='',wrong=false,stale=fals
 const booking=(time:string)=>({uid:'foreign-booking',updatedAt:stamp(),status:'NOT_PAID',placeholder:false,
   customer:{name:'sensitive-name',phone:'sensitive-phone'},payedSum:0,payments:[],forSplitGame:false,
   slots:[{courtUid:courts[0],begin:date+'T'+time+':00',duration:60}]});
+let refusal:(()=>Response)|undefined;
 const transport:typeof fetch=async (target,init)=>{
   const u=new URL(String(target)),op=u.pathname.split('/').pop();
   assert.equal(u.origin,'https://partner-api.lundapadel.app');
@@ -107,6 +108,7 @@ const transport:typeof fetch=async (target,init)=>{
       return provider({});
     }
     assert.equal(op,'update');
+    if(refusal) return refusal();
     if (fail==='move-400') return provider({message:'private'},400);
     if (fail==='move-429') return provider({},429);
     if (fail==='move-401') return provider({message:'private'},401);
@@ -597,6 +599,74 @@ async function run(){
     const saved=clock;
     const at=(time:string)=>Date.parse(date+'T'+time+':00+03:00');
     const second=(minute:number)=>({...game(minute),courtId:'court-2'});
+    // A provider refusal is evidence for an operator only. No fallback POST,
+    // implicit release, raw error text, or claim of a successful move.
+    const rejections:[string,()=>Response,string,number][]=[
+      ['past',()=>Response.json({errorType:'private-name',userErrorMessage:'Начало в прошлом private-phone'}, {status:400}),'PAST_START',400],
+      ['step',()=>Response.json({messages:[{message:'private: multiple of 30'}]}, {status:400}),'TIME_STEP',400],
+      ['duration',()=>Response.json({message:'Неверная длительность занятия'}, {status:400}),'SLOT',400],
+      ['occupied',()=>Response.json({message:'Корт занят'}, {status:400}),'OCCUPIED',400],
+      ['oversize',()=>Response.json({message:'private'.repeat(1500)}, {status:400}),'TOO_LARGE',400],
+      ['invalid',()=>new Response('private',{status:400,headers:{'content-type':'application/json'}}),'UNREADABLE',400],
+      ['html',()=>new Response('<html>private</html>',{status:500}),'NON_JSON',500],
+      ['business',()=>Response.json({errorType:'SLOT_IN_PAST',message:'private'}),'PAST_START',200],
+      ['late',()=>new Response(null,{status:503}),'NO_BODY',503],
+      ['slow',()=>new Response(new ReadableStream(),{status:400,headers:{'content-type':'application/json'}}),'BODY_TIMEOUT',400]
+    ];
+    for(const [scenario,deny,reason,status] of rejections) {
+      const before:number=writes.length,info=console.info,warn=console.warn,events:string[]=[];
+      const cfg=settings('active-'+scenario);
+      clock=saved;record=undefined;exercise={...second(780),durationMinutes:120};
+      prepareZavidovoMirror(cfg);
+      const reopen=()=>openZavidovoMirror(cfg,{store,admin,viva,transport,authorize:()=>true,isolateErrors:true});
+      worker=reopen();
+      assert.equal(await worker.syncNext(date),'SYNCED');
+      const original=record;
+      exercise={...game(780),durationMinutes:120};
+      clock=at(scenario==='past'?'14:38':'13:05');
+      console.info=console.warn=(line:string)=>{events.push(line);};
+      const readLog=(tag:string)=>events.filter(e=>e.startsWith(tag+' ')).map(e=>JSON.parse(e.slice(tag.length+1)));
+      try {
+        refusal=deny;
+        assert.equal(await worker.syncNext(date),'UNKNOWN');
+        assert.deepEqual(readLog('LUNDA_ERROR'),[{phase:'UPDATE',status,reason}]);
+        const move={date,previousDate:date,fromCourt:2,toCourt:1,fromStart:780,fromEnd:900,start:780,end:900};
+        assert.deepEqual(readLog('MIRROR_ACTIVE_MOVE'),[{...move,reason:scenario==='past'?'NO_WINDOW':'REVIEW'}]);
+        if(scenario==='late') {
+          // A delayed provider update becomes visible after the initial mismatch.
+          record={...original,slots:[{courtUid:courts[0],begin:date+'T13:00:00',duration:120}],updatedAt:stamp()};
+          worker.close();worker=reopen();
+          assert.equal(await worker.syncNext(date,true),'SYNCED');
+          assert.deepEqual(readLog('MIRROR_ACTIVE_MOVE').at(-1),{...move,reason:'RESOLVED'});
+          assert.equal(worker.pendingDate(),undefined);
+          assert.deepEqual(writes.slice(before),['LUNDA create','LUNDA update']);
+          continue;
+        }
+        assert.equal(await worker.syncNext(date,true),'UNKNOWN');
+        worker.holdPending();worker.close();worker=reopen();
+        assert.equal(await worker.syncNext(date),'UNKNOWN');
+        const latest=()=>readLog('MIRROR_ACTIVE_MOVE').at(-1);
+        if(scenario==='past') assert.equal(latest().reason,'NO_WINDOW');
+        else {
+          const {ageMs,...hint}=latest();
+          assert(ageMs>=0 && ageMs<30000);
+          assert.deepEqual(hint,{...move,reason:'CANDIDATE',remainingStart:810,remainingEnd:900});
+          others=[booking('14:00')];
+          await worker.syncNext(date);
+          assert.equal(latest().reason,'OCCUPIED');
+          others=[];exercise=null;
+          await worker.syncNext(date);
+          assert.equal(latest().reason,'REVIEW');
+        }
+        assert.equal(worker.heldCount(),1);
+        assert.equal(record,original);
+        assert.deepEqual(writes.slice(before),['LUNDA create','LUNDA update']);
+        assert(!/private|sensitive|fixture-mirror|foreign-booking/.test(events.join('')));
+      } finally {
+        worker.close();console.info=info;console.warn=warn;refusal=undefined;clock=saved;
+        exercise=record=undefined;others=[];
+      }
+    }
     // Regression: the same Viva key moved from 20:00 to 17:30 at 18:01.
     for (const scenario of ['disjoint','both-running','previous-ended','other-court','expired','lost','cutoff']) {
       clock=saved;record=undefined;exercise=second(scenario==='both-running'?1055:scenario==='previous-ended'?900:1200);

@@ -34,8 +34,15 @@ def dedicated(host, station, commit):
     old, = re.findall(r"const sha='([0-9a-f]{40})';", host)
     host = once(host, old, commit)
     host = once(host, "['MIRROR_DAY',", "['MIRROR_PAUSE','MIRROR_HELD','MIRROR_DAY',")
-    host = once(host, "['MIRROR_PAUSE',", "['MIRROR_GRID','MIRROR_PAUSE',")
-    host = once(host, "    line(tag,clean);", """    if(tag==='MIRROR_GRID') {
+    host = once(host, "['MIRROR_PAUSE',", "['LUNDA_ERROR','MIRROR_ACTIVE_MOVE','MIRROR_GRID','MIRROR_PAUSE',")
+    host = once(host, "    line(tag,clean);", """    if(tag==='MIRROR_ACTIVE_MOVE') {
+      if(typeof d.previousDate==='string' && /^\\d{4}-\\d\\d-\\d\\d$/.test(d.previousDate))
+        clean.previousDate=d.previousDate;
+      if(Number.isSafeInteger(d.ageMs) && d.ageMs>=0 && d.ageMs<30000)clean.ageMs=d.ageMs;
+      for(const field of ['fromCourt','toCourt','fromStart','fromEnd','start','end','remainingStart','remainingEnd'])
+        if(Number.isSafeInteger(d[field]) && d[field]>=0 && d[field]<=1440)clean[field]=d[field];
+    }
+    if(tag==='MIRROR_GRID') {
       const slots=d.conflicts;
       if(clean.date && Array.isArray(slots) && slots.length<=1000 && slots.every(row=>
         Array.isArray(row) && row.length===3 && row.every(Number.isSafeInteger) &&

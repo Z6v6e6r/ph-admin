@@ -261,6 +261,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
   let trace:ReadTrace;
   let fastRead=false,retryAt=0;
   let command:{link:Link;sentAt:number}|undefined;
+  let recovering:Link|undefined;
   function markSent(seq:number,link:Link) {
     check(!scope?.touches(link));
     const position=journal.append(seq,'SENT',link);
@@ -671,6 +672,47 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
   }
 
   type Frame=Awaited<ReturnType<typeof read>>;
+  // Only an advisory for an operator. Never turn a failed move into a
+  // second POST or release either side of the journal fence. The first
+  // signal needs no network. A later full pass can refine the assessment.
+  function activeMove(link:Link,resolved=false,frame?:Frame) {
+    try {
+      const {previous,slot:target}=link;
+      const now=Date.now();
+      if (!isolate || link.source!=='VIVA' || link.closure || !previous || !target ||
+          !runningSlot(target,now) || !mapped(previous)) return;
+      const midnight=Date.parse(target.date+'T00:00:00+03:00');
+      const end=target.startMinute+target.durationMinutes;
+      const next=(Math.floor((now-midnight)/1800000)+1)*30;
+      const until=Math.floor(end/30)*30;
+      const remainder={...target,startMinute:next,durationMinutes:until-next};
+      const event={
+        date:target.date,previousDate:previous.date,
+        fromCourt:Number(previous.courtId.slice(6)),toCourt:Number(target.courtId.slice(6)),
+        fromStart:previous.startMinute,fromEnd:previous.startMinute+previous.durationMinutes,
+        start:target.startMinute,end
+      };
+      const emit=(reason:string,ageMs?:number)=>warnRead('MIRROR_ACTIVE_MOVE',{...event,reason,ageMs,
+        ...(reason==='CANDIDATE'?{remainingStart:next,remainingEnd:until}:{})});
+      if(resolved) return emit('RESOLVED');
+      if(!eligibleClosure(remainder,now,station)) return emit('NO_WINDOW');
+      if(!frame || frame.historyFailed || previous.date!==target.date || link.pair || link.coverage)
+        return emit('REVIEW');
+      fresh(frame.started);
+      fresh(Date.parse(frame.snapshot.checkedAt));
+      const source=frame.inputs.find(i=>i.source==='VIVA' && i.key===link.key);
+      if(!source?.slot || source.closure || !same(source.slot,target) ||
+          !frame.holdVersion({...link,slot:previous})) return emit('REVIEW');
+      const ageMs=Date.now()-Math.min(frame.started,Date.parse(frame.snapshot.checkedAt));
+      if(ageMs<0 || ageMs>=30000) return emit('REVIEW');
+      const touches=(s:Interval)=>overlaps(remainder,s);
+      const current=frame.vivaGrid.filter(touches);
+      if(current.length!==1 || !same(current[0],target) ||
+          frame.lunda.some(touches) || frame.occupied.some(touches)) return emit('OCCUPIED',ageMs);
+      emit('CANDIDATE',ageMs);
+    } catch { /* An incomplete observation never establishes availability. */ }
+  }
+
   type Checked={key:string;start:number;seq?:number};
 
   // A single previously protected interval may be replaced by two adjacent
@@ -827,6 +869,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
   async function step(date:string,recoverOnly:boolean,checkedCancel?:Checked,page?:ChangePage):Promise<State> {
     let {seq,links,pending,deferred}=journal.snapshot();
     if (pending) {
+      recovering=pending.link;
       trace.phase='RECOVERY';
       if ((pending.link.slot ?? pending.link.previous)?.date!==date) return 'UNKNOWN';
       if (pending.link.previous && pending.link.slot && pending.link.previous.date!==pending.link.slot.date)
@@ -847,6 +890,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     if (checkedCancel?.seq!==undefined && seq!==checkedCancel.seq) return 'REVIEW';
     focus=undefined;
     const frame=await read(date,page,!checkedCancel);
+    for(const held of deferred) if(held.slot?.date===date) activeMove(held,false,frame);
     const {inputs,snapshot,vivaGrid,lunda,occupied,started,bookings}=frame;
     const targets={VIVA:lunda,LUNDA:[...snapshot.slots,...snapshot.closures!]};
     let issue:State='CURRENT';
@@ -1224,7 +1268,9 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         catch {return 'UNKNOWN';}
       } finally {
         if (command) reportSync(command.link,started,command.sentAt,state);
-        command=undefined;focus=undefined;scope=undefined;
+        if(command && state!=='SYNCED') activeMove(command.link);
+        if(recovering) activeMove(recovering,state==='SYNCED');
+        command=undefined;recovering=undefined;focus=undefined;scope=undefined;
         running=false;
       }
     },

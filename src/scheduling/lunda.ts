@@ -381,6 +381,71 @@ async function boundedJson(response: Response, maxBytes: number, page?:DetailPag
   } finally { await reader.cancel().catch(() => undefined); }
 }
 
+// Classify a small, untrusted error envelope in memory. Never emit its values,
+// identifiers, free text, URLs, credentials or arbitrary provider error codes.
+function problemKind(data:unknown) {
+  const hints:string[]=[];
+  function collect(value:unknown) {
+    if(typeof value==='string') hints.push(value.slice(0,512));
+    else if(value && typeof value==='object') {
+      const row=value as Record<string,unknown>;
+      for(const field of ['errorType','userErrorMessage','developerErrorMessage','message','code','text','field']) {
+        const part=row[field];
+        if(typeof part==='string') hints.push(part.slice(0,512));
+      }
+    }
+  }
+  collect(data);
+  const items=(data as {messages?:unknown})?.messages;
+  if(Array.isArray(items)) items.slice(0,8).forEach(collect);
+  const text=hints.join(' ').toLowerCase().replace(/[_-]/g,' ');
+  if(/в прошлом|прошедш|уже нача|in (?:the )?past|past (time|date|slot)|already started|start.{0,30}before now/.test(text)) return 'PAST_START';
+  if(/кратн|шаг времени|multiple of|time step|slot step/.test(text)) return 'TIME_STEP';
+  if(/глубин|горизонт|booking horizon|booking depth/.test(text)) return 'HORIZON';
+  if(/(?:^|[^а-яё])занят(?:а|о|ы)?(?:$|[^а-яё])|пересеч|overlap|occupied|already booked/.test(text)) return 'OCCUPIED';
+  if(/корт|court/.test(text)) return 'COURT';
+  if(/врем|длительн|слот|slot|duration|begin|start time/.test(text)) return 'SLOT';
+  if(/цен|стоимост|оплат|корректиров|price|payment|adjustment/.test(text)) return 'PRICE_OR_PAYMENT';
+  return 'UNCLASSIFIED';
+}
+
+async function problemBody(response:Response,drain:boolean) {
+  // A slow or malformed error must not consume the command's recovery budget.
+  const reader=response.body?.getReader();
+  if(!reader) return 'NO_BODY';
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  try {
+    if(!response.headers.get('content-type')?.toLowerCase().includes('application/json')) return 'NON_JSON';
+    const limit=8192,buffer=Buffer.alloc(limit);
+    const read=async()=>{
+      let length=0;
+      for(let chunks=0;chunks<128;chunks++){
+        const item=await reader.read();
+        if(item.done) return problemKind(JSON.parse(buffer.subarray(0,length).toString('utf8')));
+        if(length+item.value.length>limit) return 'TOO_LARGE';
+        buffer.set(item.value,length);
+        length+=item.value.length;
+      }
+      return 'TOO_LARGE';
+    };
+    return await Promise.race([read(),new Promise<string>(resolve=>{
+      timer=setTimeout(()=>resolve('BODY_TIMEOUT'),150);
+    })]);
+  } finally {
+    clearTimeout(timer);
+    // Concurrent detail reads must finish draining before a failed page returns.
+    const cancelled=reader.cancel().catch(()=>undefined);
+    if(drain) await cancelled;
+  }
+}
+
+function reportProblem(path:string,status:number,reason:string) {
+  const phase=path==='bookings/update'?'UPDATE':path==='bookings/create'?'CREATE':
+    path==='bookings/cancel'?'CANCEL':'READ';
+  try { console.info('LUNDA_ERROR '+JSON.stringify({phase,status,reason})); }
+  catch { /* Observability cannot change a provider outcome. */ }
+}
+
 // One client per club. Never forward provider payloads, errors, or identifiers to the browser.
 export class LundaClub {
   private readonly binding: string;
@@ -768,9 +833,17 @@ export class LundaClub {
         if (page) page.stop(response.status===404 ? new LundaError(404,this.pauseUntil) :
           new LundaHttpError(response.status,response.headers.has('retry-after'),this.pauseUntil));
         if (publishPause) await this.govern?.(this.station, this.pauseUntil);
+        if(this.pinnedMirror && response.status===404 && parameters) reportProblem(path,404,'NOT_FOUND');
+        if(this.pinnedMirror && response.status!==404) {
+          let reason='UNREADABLE';
+          try {reason=await problemBody(response,!parameters);} catch { /* Preserve original HTTP status. */ }
+          reportProblem(path,response.status,reason);
+          if(!parameters) throw new LundaHttpError(response.status,response.headers.has('retry-after'),this.pauseUntil);
+          throw new LundaError(response.status,this.pauseUntil);
+        }
         // A 404 can contribute to absence evidence in the mirror. Keep its
         // strict body handling, including failures while discarding that body.
-        if (this.mode==='observe' || (this.pinnedMirror && !parameters && response.status!==404)) {
+        if (this.mode==='observe') {
           // A failure discarding an error body must not mask a denial or a server backoff.
           await response.body?.cancel().catch(()=>undefined);
           throw new LundaHttpError(response.status,response.headers.has('retry-after'),this.pauseUntil);
@@ -779,6 +852,7 @@ export class LundaClub {
         throw new LundaError(response.status,this.pauseUntil);
       }
       const payload = await boundedJson(response, path === 'courts' ? 1048576 : 262144,page);
+      if(this.pinnedMirror && payload?.errorType) reportProblem(path,200,problemKind(payload));
       if (this.pinnedMirror && path==='bookings/cancel' && payload?.errorType) throw new LundaError(400);
       businessError=!!payload?.errorType;
       ensure(payload && typeof payload === 'object' && !businessError);
