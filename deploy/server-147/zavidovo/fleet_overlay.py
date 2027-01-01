@@ -65,8 +65,7 @@ def dedicated(host, station, commit):
     host = once(host, 'row.user_version===2 && /^v2:', '[2,3].includes(row.user_version) && '
                 'row.binding.startsWith("v"+row.user_version+":") && /^v[23]:')
     host = once(host, 'replace(/^v2:/', 'replace(/^v[23]:/')
-    if station == 'lyubertsy':
-        host = once(host, "['LUNDA_ERROR',", "['LUNDA_DAY_READ','LUNDA_ERROR',")
+    host = once(host, "['LUNDA_ERROR',", "['LUNDA_DAY_READ','LUNDA_ERROR',")
     if station == 'piter':
         host = once(host, "['SYNCED','OBSERVED'].includes(initial.phase)",
                     "['SYNCED','OBSERVED','ACK','SENT'].includes(initial.phase)")
