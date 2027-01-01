@@ -9,7 +9,7 @@ import {
   ServiceUnavailableException
 } from '@nestjs/common';
 import { CommunityType, CommunityTypeSettings, communityType, parseCommunityTypeSettings } from './community-policy';
-import { stationLifetime, stationLifetimePresent, stationLifetimeEnabled, stationLifetimeFence, stationModerationTransition } from './station-membership-lifetime';
+import { stationPlayerId, stationLifetime, stationLifetimePresent, stationLifetimeEnabled, stationLifetimeFence, stationModerationTransition } from './station-membership-lifetime';
 import { CommunityResultsExportSource } from './community-results-export';
 import { CommunityRatingSnapshot } from './canonical-rating/aggregates';
 import { CommunityRatingFact } from './canonical-rating/facts';
@@ -447,6 +447,18 @@ export class CommunitiesPersistenceService implements OnModuleDestroy {
     const now = new Date().toISOString();
     const actor = this.toActorRecord(mutation.actor, now);
 
+    const sharedChat = match.document.communityType !== 'STATION' && stationLifetimeEnabled(match.document);
+    if (sharedChat) {
+      stationLifetime(match.document);
+      const expected = mutation.action === 'APPROVE' || String(mutation.action) === 'REJECT'
+        ? pendingMembers : mutation.action === 'UNBAN' ? bannedMembers : members;
+      const matches = members.length - membersFiltered.length + pendingMembers.length - pendingFiltered.length
+        + bannedMembers.length - bannedFiltered.length;
+      if (matches !== 1 || !existingMember || !expected.includes(existingMember) ||
+        !stationPlayerId(existingMember) || stationPlayerId(existingMember) !== stationPlayerId(mutation.member)) {
+        throw new ConflictException('COMMUNITY_MEMBERS_CHANGED');
+      }
+    }
     updated.members = membersFiltered;
     updated.pendingMembers = pendingFiltered;
     updated.bannedMembers = bannedFiltered;
@@ -519,6 +531,10 @@ export class CommunitiesPersistenceService implements OnModuleDestroy {
 
     const lifetime = stationModerationTransition(match.document, mutation.action, existingMember ?? mutation.member);
     if (lifetime !== undefined) updated.stationMembershipLifetime = lifetime;
+    if (sharedChat) {
+      try { stationLifetime(updated); }
+      catch { throw new ConflictException('COMMUNITY_MEMBERS_CHANGED'); }
+    }
     await this.persistDocument(updated, match.collection, match.document);
     return this.toCommunity(updated);
   }
