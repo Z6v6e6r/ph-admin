@@ -5,6 +5,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openTestReviewJournal, prepareTestReviewJournal, type TestReviewAuthority } from '../src/pilot-admin/review-journal';
+import { openReviewTestHost } from './fixtures/pilot-review.host';
 import { Role } from '../src/common/rbac/role.enum';
 import { PilotReportsService, ReportPort, ReportScope } from '../src/pilot-reports/report-service';
 import { ReportError } from '../src/pilot-reports/report';
@@ -624,7 +625,9 @@ function persistent(t: TestContext) {
     return journal;
   };
   const bind = (journal: ReviewJournal = open()) => bindReviewWorkplace(data.host, data.who, data.pilot, journal, clock);
-  return { ...data, owner, control, open, bind };
+  const options = { enableDecisions: true as const, location, authority: owner,
+    workplace: data.host, scope: data.who, pilot: data.pilot, clock };
+  return { ...data, owner, control, open, bind, options };
 }
 
 for (const section of ['sales', 'profiles'] as const) {
@@ -788,4 +791,84 @@ test('decision permission is checked before any lookup and again after the last 
   control.permitted = true;
   assert.equal((await bind().decision(...args)).status, 'resolved');
   assert.equal((await api.decision(...args)).status, 'forbidden');
+});
+
+for (const section of ['profiles', 'sales'] as const) {
+  test('explicit decision host restores ' + section + ' without sending or importing again', async t => {
+    const { options, selected, control, first, owner } = persistent(t);
+    first.reasons = ['PAYOUT_MISMATCH'];
+    const args = await selected(section);
+    const permissions = { request: false, read: true };
+    owner.decisionsAllowed = (_, confirm) => confirm ? permissions.request : permissions.read;
+    const host = openReviewTestHost(options);
+    t.after(host.close);
+    assert.deepEqual(Object.keys(host.api), ['read', 'handoff', 'receipt', 'decision', 'requestReview']);
+    const view = await host.api.read(section);
+    assert.ok('items' in view && view.items[0]?.proof === args[2]);
+    assert.deepEqual(await host.api.decision(...args), { status: 'missing' });
+    const ack = await host.api.handoff(...args);
+    assert.ok(ack.status === 'accepted');
+    assert.deepEqual(await host.api.decision(...args), { status: 'pending', canRequest: false, receipt: ack.receipt });
+    assert.equal((await host.api.requestReview(...args)).status, 'forbidden');
+    permissions.request = true;
+    assert.deepEqual(await host.api.decision(...args), { status: 'pending', canRequest: true, receipt: ack.receipt });
+    assert.equal(control.reads, 0);
+    control.change = { outcome: section === 'sales' ? 'rejected' : 'resolved' };
+    const decision = await host.api.requestReview(...args);
+    assert.equal(decision.status, control.change.outcome);
+    assert.equal(control.reads, 1);
+    host.close();
+    assert.equal((await host.api.read(section)).status, 'forbidden');
+    assert.equal((await host.api.requestReview(...args)).status, 'forbidden');
+    permissions.request = false;
+    const next = openReviewTestHost(options);
+    t.after(next.close);
+    assert.deepEqual(await next.api.decision(...args), decision);
+    assert.deepEqual(await next.api.receipt(...args), ack);
+    permissions.read = false;
+    assert.deepEqual(await next.api.decision(...args), { status: 'forbidden' });
+    assert.equal(control.reads, 1);
+  });
+}
+
+test('host rejects extra fields and changed source revision on both sides of the owner read', async t => {
+  const { options, owner, selected, first, control, bind } = persistent(t);
+  assert.throws(() => openReviewTestHost({ ...options, enableDecisions: false as true }));
+  assert.throws(() => openReviewTestHost({ ...options, workplace: { ...options.workplace, environment: 'live' as 'test' } }));
+  first.reasons = ['PAYOUT_MISMATCH'];
+  const args = await selected('sales');
+  const read = owner.readVerified;
+  owner.readVerified = async receipt => {
+    const row = await read(receipt);
+    first.orderVersion++;
+    return row;
+  };
+  const host = openReviewTestHost(options);
+  t.after(host.close);
+  const api = host.api;
+  await api.handoff(...args);
+  assert.equal((await Reflect.apply(api.requestReview, null, [...args, { outcome: 'resolved' }])).status, 'forbidden');
+  assert.equal((await Reflect.apply(api.requestReview, null, ['invalid', args[1], args[2]])).status, 'forbidden');
+  assert.equal(control.reads, 0);
+  assert.deepEqual(await api.requestReview(...args), { status: 'recheck' });
+  assert.equal(control.reads, 1);
+  assert.deepEqual(await api.requestReview(...args), { status: 'recheck' });
+  assert.equal(control.reads, 1);
+  assert.deepEqual(await bind().decision(...args), { status: 'pending' });
+});
+
+test('closing the test host while the independent read is in flight blocks the late import', async t => {
+  const { options, owner, selected, bind } = persistent(t);
+  const args = await selected('profiles');
+  const read = owner.readVerified;
+  owner.readVerified = async receipt => {
+    const decision = await read(receipt);
+    host.close();
+    return decision;
+  };
+  const host = openReviewTestHost(options);
+  t.after(host.close);
+  await host.api.handoff(...args);
+  assert.deepEqual(await host.api.requestReview(...args), { status: 'forbidden' });
+  assert.deepEqual(await bind().decision(...args), { status: 'pending' });
 });

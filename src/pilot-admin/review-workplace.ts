@@ -27,7 +27,8 @@ export interface ReviewJournal {
   // Optional server-only extension. Confirmation consults the independent owner.
   // Readback never calls the owner or changes the journal.
   decisionAllowed?(command: ReviewHandoff, confirm: boolean): boolean;
-  decision?(command: ReviewHandoff, confirm: boolean, guard: () => void): Promise<ReviewDecision | null>;
+  decision?(command: ReviewHandoff, confirm: boolean, guard: () => void,
+    verify?: () => Promise<void>): Promise<ReviewDecision | null>;
 }
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 export function handoffKey(target: ReportTarget, section: Queue, ref: string, proof: string) {
@@ -89,12 +90,13 @@ export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test
     } catch { return { section, ...denied, items: [] }; }
   }
 
-  async function operation(action: 'handoff' | 'receipt' | 'decision' | 'confirm', section: Queue, ref: string, proof: string) {
+  async function operation(action: 'handoff' | 'receipt' | 'decision' | 'confirm' | 'inspect',
+    section: Queue, ref: string, proof: string) {
     if (!journal || typeof ref !== 'string' || !/^[0-9a-f]{12}$/.test(ref) ||
         typeof proof !== 'string' || !/^[0-9a-f]{64}$/.test(proof)) return denied;
     try {
       const { target, check } = service.reviewGuard(scope, section);
-      const resolve = action === 'decision' || action === 'confirm';
+      const resolve = action === 'decision' || action === 'inspect' || action === 'confirm';
       const key = handoffKey(target, section, ref, proof);
       const command: ReviewHandoff = Object.freeze({ ...target, environment: 'test', section, ref, proof, key });
       const guard = () => {
@@ -128,8 +130,16 @@ export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test
             typeof row.acceptedAt !== 'string' || !Number.isFinite(Date.parse(row.acceptedAt)) ||
             new Date(row.acceptedAt).toISOString() !== row.acceptedAt || Date.parse(row.acceptedAt) > now) return unknown;
         if (resolve) {
-          const outcome = await journal.decision!(command, action === 'confirm', guard);
+          // A request can import an independent decision only for the visible revision.
+          // Pure journal reads remain possible without the task source or reviewer.
+          if (action === 'confirm') await verify();
+          const outcome = await journal.decision!(command, action === 'confirm', guard, verify);
           guard();
+          if (outcome === null && action === 'inspect') {
+            const canRequest = journal.decisionAllowed!(command, true) === true;
+            guard();
+            return { status: 'pending', canRequest, receipt: digest([key, row.receiptId]).slice(0, 12) } as const;
+          }
           if (outcome === null) return { status: 'pending' } as const;
           if (!validReviewDecision(outcome, row as ReviewReceipt, clock())) return unknown;
           return { status: outcome.outcome, receipt: digest([key, row.receiptId, outcome.decisionId]).slice(0, 12) } as const;
@@ -161,6 +171,7 @@ export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test
     handoff: (section: Queue, ref: string, proof: string) => operation('handoff', section, ref, proof),
     receipt: (section: Queue, ref: string, proof: string) => operation('receipt', section, ref, proof),
     decision: (section: Queue, ref: string, proof: string) => operation('decision', section, ref, proof),
+    inspectDecision: (section: Queue, ref: string, proof: string) => operation('inspect', section, ref, proof),
     confirmDecision: (section: Queue, ref: string, proof: string) => operation('confirm', section, ref, proof)
   });
 }

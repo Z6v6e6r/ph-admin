@@ -187,3 +187,98 @@ test('rejected handoff wipes the affected panel, foreign tokens and late acknowl
   await action;
   assert.equal(ui.text().trim(), '');
 });
+
+function decisions(section = 'profiles') {
+  const calls = [];
+  const state = { stored: { status: 'missing' } };
+  const expected = [section, section === 'profiles' ? profile.ref : sale.ref, 'f'.repeat(64)];
+  const action = method => async (...args) => {
+    calls.push([method, args]);
+    if (method === 'handoff') {
+      state.stored = { status: 'pending', canRequest: true, receipt: 'a'.repeat(12) };
+      return { status: 'accepted', receipt: state.stored.receipt };
+    }
+    if (method === 'requestReview') {
+      state.stored = { status: section === 'sales' ? 'rejected' : 'resolved', receipt: 'b'.repeat(12), internal: 'private' };
+    }
+    return state.stored;
+  };
+  const actions = Object.fromEntries(['handoff', 'receipt', 'decision', 'requestReview'].map(m => [m, action(m)]));
+  const ui = mount({ actions });
+  ui.values[section].items = [{ ...ui.values[section].items[0], proof: expected[2] }];
+  const button = label => ui.buttons().find(b => b.textContent === label);
+  const refresh = async () => { await ui.load(); await new Promise(resolve => setImmediate(resolve)); };
+  return { ui, calls, state, expected, button, refresh };
+}
+const send = 'Передать на разбор', ask = 'Запросить проверку', read = 'Прочитать решение';
+
+for (const section of ['profiles', 'sales']) {
+  test('explicit decision UI restores ' + section + ' by read only and never submits a verdict', async () => {
+    const { ui, calls, expected, button, refresh } = decisions(section);
+    await refresh();
+    assert.ok(button(send));
+    assert.ok(!button(ask));
+    await Promise.all([button(send).click(), button(send).click()]);
+    assert.match(ui.text(), /Передача подтверждена.*Решения в журнале пока нет/);
+    assert.ok(!button(send));
+    await button(read).click();
+    assert.ok(button(ask));
+    await Promise.all([button(ask).click(), button(ask).click()]);
+    const final = section === 'sales' ? /отклонил обращение/ : /отметил «Решено»/;
+    assert.match(ui.text(), final);
+    assert.ok(!button(ask));
+    await refresh();
+    assert.match(ui.text(), final);
+    assert.ok(!button(send) && !button(ask));
+    await button(read).click();
+    assert.deepEqual(calls.map(c => c[0]), ['decision', 'handoff', 'decision', 'decision', 'requestReview',
+      'decision', 'decision']);
+    for (const [, args] of calls) assert.deepEqual(args, expected);
+    assert.doesNotMatch(ui.text(), /private|f{64}|internal|orderId|закрыта/);
+  });
+}
+
+test('unknown outcome permits journal reads only, a read-only grant hides the independent request', async () => {
+  const { ui, button, refresh, state } = decisions();
+  state.stored = { status: 'pending', canRequest: false, receipt: 'a'.repeat(12) };
+  await refresh();
+  assert.ok(!button(ask) && !button(send) && button(read));
+  state.stored.canRequest = true;
+  await button(read).click();
+  ui.api.requestReview = () => { throw Error('private'); };
+  await button(ask).click();
+  assert.match(ui.text(), /Результат не подтверждён/);
+  assert.ok(!button(ask) && !button(send));
+  for (const item of [{ status: 'missing' }, { status: 'resolved', receipt: 'private' },
+    { status: 'pending', canRequest: true }, { status: 'unknown' }]) {
+    state.stored = item;
+    await button(read).click();
+    assert.ok(!button(ask) && !button(send));
+    assert.doesNotMatch(ui.text(), /Решено|private/);
+  }
+  state.stored = { status: 'forbidden' };
+  await button(read).click();
+  assert.match(ui.text(), /Нет доступа/);
+  assert.doesNotMatch(ui.text(), /A00000000001/);
+  assert.ok(!button(read));
+});
+
+test('expiry and teardown invalidate old buttons and independent responses, without a delayed request', async () => {
+  const { ui, button, refresh, state, calls } = decisions('sales');
+  state.stored = { status: 'pending', canRequest: true, receipt: 'a'.repeat(12) };
+  await refresh();
+  const old = button(ask);
+  Array.from(ui.timers.values()).find(timer => timer.duration === 30000).fn();
+  await old.click();
+  assert.deepEqual(calls.map(c => c[0]), ['decision']);
+  assert.match(ui.text(), /Данные устарели/);
+  await refresh();
+  let resolve;
+  ui.api.requestReview = () => new Promise(done => { resolve = done; });
+  const result = button(ask).click();
+  await Promise.resolve();
+  ui.destroy();
+  resolve({ status: 'resolved', receipt: 'a'.repeat(12) });
+  await result;
+  assert.equal(ui.text().trim(), '');
+});

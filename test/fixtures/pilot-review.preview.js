@@ -108,6 +108,8 @@
     }
     const day = scope.day;
     const review = typeof api.handoff === 'function' && typeof api.receipt === 'function';
+    const decisions = review && typeof api.requestReview === 'function' && typeof api.decision === 'function';
+    const revisions = [0, 0];
     let active = true;
     let generation = 0;
     let expiry;
@@ -133,13 +135,83 @@
       grid.append(card);
       return body;
     });
-    panel.append(head, grid, node('p', review ?
+    panel.append(head, grid, node('p', decisions ?
+      'Проверяющий принимает решение отдельно. Запись в журнале не меняет профили, заказы или платежи.' : review ?
       'Подтверждённая передача оставляет задачу открытой. Изменения профилей и платежей недоступны.' :
       'Для разбора передайте номер задачи ответственному сотруднику.', 'phr-sub'));
     const style = node('style', css);
 
+    // Only the explicit decision host exposes these methods. Restore visible
+    // rows from the journal, never by repeating a handoff or an owner request.
+    function decisionActions(index, task, row) {
+      const request = generation, revision = revisions[index];
+      const current = () => active && !document.hidden && request === generation && revision === revisions[index];
+      const note = node('p', '', 'phr-result');
+      note.setAttribute('role', 'status');
+      const group = node('div', '', 'phr-actions');
+      const send = node('button', 'Передать на разбор');
+      const ask = node('button', 'Запросить проверку');
+      const read = node('button', 'Прочитать решение', 'phr-more');
+      for (const button of [send, ask, read]) {
+        button.type = 'button';
+        button.hidden = true;
+        group.append(button);
+      }
+      row.append(note, group);
+      let busy = false, attempted = false;
+      async function run(method, button) {
+        if (!current() || busy || (button && (button.hidden || button.disabled))) return;
+        busy = true;
+        if (method === 'handoff') attempted = true;
+        send.disabled = ask.disabled = read.disabled = true;
+        note.textContent = method === 'handoff' ? 'Передаём задачу…' :
+          method === 'requestReview' ? 'Запрашиваем заключение…' : 'Читаем журнал…';
+        const call = name => bounded(() => current() && api[name](sections[index], task.ref, task.proof));
+        let result = await call(method);
+        if (!current()) return;
+        const hasReceipt = value => typeof value?.receipt === 'string' && /^[a-f0-9]{12}$/.test(value.receipt);
+        if ((method === 'handoff' && result?.status === 'accepted' && hasReceipt(result)) ||
+            (method === 'requestReview' && result?.status === 'pending')) {
+          method = 'decision';
+          result = await call(method);
+          if (!current()) return;
+        }
+        if (result?.status === 'forbidden' || result?.status === 'recheck') {
+          if (index === 1) global.clearTimeout(expiry);
+          show(index, result);
+          return;
+        }
+        send.hidden = ask.hidden = true;
+        read.hidden = false;
+        if (method === 'decision' && result?.status === 'missing' && !attempted) {
+          note.textContent = 'Ещё не передано';
+          send.hidden = false;
+          read.hidden = true;
+        } else if (method === 'decision' && result?.status === 'pending' && hasReceipt(result)) {
+          attempted = true;
+          note.textContent = 'Передача подтверждена · Квитанция ' + result.receipt.toUpperCase() +
+            '. Решения в журнале пока нет.';
+          ask.hidden = result.canRequest !== true;
+        } else if (method !== 'handoff' && ['resolved', 'rejected'].includes(result?.status) && hasReceipt(result)) {
+          attempted = true;
+          note.textContent = (result.status === 'resolved' ? 'Проверяющий отметил «Решено»' :
+            'Проверяющий отклонил обращение') + ' · Решение ' + result.receipt.toUpperCase();
+        } else {
+          note.textContent = 'Результат не подтверждён. Прочитайте решение из журнала.';
+        }
+        busy = false;
+        send.disabled = ask.disabled = read.disabled = false;
+        if (button && button.hidden) (ask.hidden ? read : ask).focus?.();
+      }
+      send.addEventListener('click', () => run('handoff', send));
+      ask.addEventListener('click', () => run('requestReview', ask));
+      read.addEventListener('click', () => run('decision', read));
+      void run('decision');
+    }
+
     function actions(index, task, row) {
       if (!review || !task.proof) return;
+      if (decisions) return decisionActions(index, task, row);
       const request = generation;
       const group = node('div', '', 'phr-actions');
       const send = node('button', 'Передать на разбор');
@@ -178,6 +250,7 @@
     }
 
     function show(index, data) {
+      revisions[index]++;
       const body = bodies[index];
       const { status, items } = data;
       if (status !== 'open') {

@@ -165,7 +165,7 @@ export function openTestReviewJournal(location: Location, owner: TestReviewAutho
         ensureReport(receipt(command), 'REPORT_UNAVAILABLE');
       });
     },
-    async decision(command, confirm, guard) {
+    async decision(command, confirm, guard, verify) {
       function current() {
         guard();
         check(command);
@@ -185,6 +185,10 @@ export function openTestReviewJournal(location: Location, owner: TestReviewAutho
         response = await Promise.race([owner.readVerified(prior), deadline]);
       } finally {
         clearTimeout(timeout);
+        current();
+      }
+      if (verify) {
+        await verify();
         current();
       }
       if (response === null) return outcome(prior);

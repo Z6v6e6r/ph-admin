@@ -146,7 +146,7 @@ const actions = { read: window.readPilotTasks, handoff: window.sendForReview, re
    синхронно проверяет действующий доступ. Одна строка содержит команду и квитанцию.
    При потере ответа вызывать только `api.receipt(section, ref, proof)`.
 4. Для отдельного решения сервера использовать `api.confirmDecision(section, ref, proof)`.
-   Передать браузеру только предусмотренные ранее операции. Оператор не задаёт вердикт,
+   Не выдавать этот метод напрямую в браузер. Оператор не задаёт вердикт,
    проверяющего, номер квитанции или дату. Тестовый владелец обеспечивает `authorized`,
    отдельные разрешения `decisionsAllowed(command, false)` для чтения и
    `decisionsAllowed(command, true)` для подтверждения. Подтверждение требует обоих разрешений.
@@ -170,3 +170,44 @@ const actions = { read: window.readPilotTasks, handoff: window.sendForReview, re
 `npx ts-node test/pilot-reports.test.ts`. Испытания используют одноразовые базы, включая два
 отдельных конкурирующих процесса и прерывания до и после COMMIT. Восстановление с резервной
 копии, распределённый доступ и подключение реального владельца решений не проверялись.
+
+## Чтение решений на рабочем месте смены
+
+В автономном Chrome можно выбрать `openReviewTestHost` из `test/fixtures/pilot-review.host.ts`.
+Включать его только для теста со специально подготовленным выше журналом. Обычная панель и
+предыдущие варианты экрана остаются без кнопок запросов. Хост и владелец работают в Node.
+Пример для одного изолированного документа `about:blank` с отключённой сетью в Playwright.
+
+```js
+const host = openReviewTestHost({ enableDecisions: true, location, authority, workplace, scope, pilot, clock });
+try {
+  for (const [name, call] of Object.entries(host.api)) await page.exposeFunction('review_' + name, call);
+  await page.setContent('<main id="tasks"></main>');
+  await page.addScriptTag({ path: 'test/fixtures/pilot-review.preview.js' });
+  await page.evaluate(async day => {
+    const actions = {
+      read: window.review_read, handoff: window.review_handoff, receipt: window.review_receipt,
+      decision: window.review_decision, requestReview: window.review_requestReview
+    };
+    window.tasks = PHABPilotReview.create(document.querySelector('#tasks'), actions, { environment: 'test', day });
+    await window.tasks.load();
+  }, scope.day);
+  // Дождаться загрузки видимых строк и провести проверку.
+} finally {
+  host.close();
+  await page.close();
+}
+```
+
+- При открытии, обновлении и показе следующей группы строк экран проверяет журнал для каждой
+  видимой задачи. Без квитанции доступна «Передать на разбор». Повторное открытие того же
+  журнала восстанавливает номер передачи или заключения. Автоматической передачи и запроса нет.
+- «Запросить проверку» доступна при подтверждённой передаче и отдельных разрешениях на чтение
+  и импорт. Перед запросом и после ответа владельца хост сверяет актуальность задачи.
+  При изменении редакции обновить список. Повторный разбор относится к новой редакции.
+- «Прочитать решение» сверяет только журнал. При неопределённом исходе использовать эту кнопку.
+  Просмотр результата не обращается к проверяющему. Оператор видит только результат и короткий
+  номер. Итог рассмотрения хранится отдельно от статуса спора в исходной системе.
+- При отказе в доступе раздел скрывается. При отзыве всей сессии сразу закрыть хост и страницу.
+  Подключение новой сессии требует нового документа. Для отключения вернуться к чтению задач
+  без хоста. Не удалять журнал и его сохранённое описание.
