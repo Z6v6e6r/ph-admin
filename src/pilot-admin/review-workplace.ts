@@ -9,6 +9,13 @@ type Queue = 'profiles' | 'sales';
 export type ReviewHandoff = Readonly<ReportTarget & {
   section: Queue; ref: string; proof: string; key: string; environment: 'test';
 }>;
+export type ReviewReceipt = Readonly<ReviewHandoff & {
+  state: 'accepted'; receiptId: string; acceptedAt: string;
+}>;
+export type ReviewDecision = Readonly<{
+  key: string; receiptId: string; reviewerId: string; decisionId: string;
+  outcome: 'resolved' | 'rejected'; decidedAt: string;
+}>;
 export interface ReviewJournal {
   environment: 'test';
   authorized(target: ReportTarget, section: Queue): boolean;
@@ -16,9 +23,27 @@ export interface ReviewJournal {
   lookup(command: ReviewHandoff): Promise<unknown>;
   // The test owner rechecks authority and revision before atomically accepting
   // a unique key and recording its audit receipt. A transport ACK is not proof.
-  acceptOnce(command: ReviewHandoff, verify: () => Promise<void>): Promise<void>;
+  acceptOnce(command: ReviewHandoff, verify: () => Promise<void>, guard?: () => void): Promise<void>;
+  // Optional server-only extension. Confirmation consults the independent owner.
+  // Readback never calls the owner or changes the journal.
+  decisionAllowed?(command: ReviewHandoff, confirm: boolean): boolean;
+  decision?(command: ReviewHandoff, confirm: boolean, guard: () => void): Promise<ReviewDecision | null>;
 }
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
+export function handoffKey(target: ReportTarget, section: Queue, ref: string, proof: string) {
+  const { tenantId, stationId, sellerId, day, actorId } = target;
+  return digest(['review.handoff', { tenantId, stationId, sellerId, day, actorId }, section, ref, proof]);
+}
+
+export function validReviewDecision(row: ReviewDecision, receipt: ReviewReceipt, now: number) {
+  return row && row.key === receipt.key && row.receiptId === receipt.receiptId &&
+    uuid(row.decisionId) && uuid(row.reviewerId) && row.reviewerId !== receipt.actorId &&
+    (row.outcome === 'resolved' || row.outcome === 'rejected') && Number.isSafeInteger(now) &&
+    typeof row.decidedAt === 'string' && Number.isFinite(Date.parse(row.decidedAt)) &&
+    new Date(row.decidedAt).toISOString() === row.decidedAt &&
+    Date.parse(receipt.acceptedAt) <= Date.parse(row.decidedAt) && Date.parse(row.decidedAt) <= now;
+}
+
 const denied = { status: 'forbidden' } as const;
 const unknown = { status: 'unknown' } as const;
 
@@ -29,7 +54,7 @@ export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test
   const { tenantId, stationId, day } = scope;
   const actorId = scope.user.id;
   const { listProfiles, readVerified } = pilot;
-  const { authorized, lookup, acceptOnce } = journal || {};
+  const { authorized, lookup, acceptOnce, decisionAllowed, decision } = journal || {};
   ensureReport(reports && owner.environment === 'test' && pilot.environment === 'test', 'REPORT_FORBIDDEN');
   const reportCurrent = reports.current;
   const service = new PilotReportsService({
@@ -64,18 +89,22 @@ export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test
     } catch { return { section, ...denied, items: [] }; }
   }
 
-  async function operation(send: boolean, section: Queue, ref: string, proof: string) {
+  async function operation(action: 'handoff' | 'receipt' | 'decision' | 'confirm', section: Queue, ref: string, proof: string) {
     if (!journal || typeof ref !== 'string' || !/^[0-9a-f]{12}$/.test(ref) ||
         typeof proof !== 'string' || !/^[0-9a-f]{64}$/.test(proof)) return denied;
     try {
       const { target, check } = service.reviewGuard(scope, section);
+      const resolve = action === 'decision' || action === 'confirm';
+      const key = handoffKey(target, section, ref, proof);
+      const command: ReviewHandoff = Object.freeze({ ...target, environment: 'test', section, ref, proof, key });
       const guard = () => {
         check();
-        ensureReport(allowed(target, section), 'REPORT_FORBIDDEN');
+        ensureReport(allowed(target, section) && (!resolve || (typeof decision === 'function' &&
+          journal.decision === decision && typeof decisionAllowed === 'function' &&
+          journal.decisionAllowed === decisionAllowed && journal.decisionAllowed(command, action === 'confirm') === true)),
+          'REPORT_FORBIDDEN');
       };
       guard();
-      const key = digest(['review.handoff', target, section, ref, proof]);
-      const command: ReviewHandoff = Object.freeze({ ...target, environment: 'test', section, ref, proof, key });
       const verify = async () => {
         guard();
         const view = await service.previewTasks(scope, section, true);
@@ -98,16 +127,23 @@ export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test
             !Object.entries(command).every(([name, v]) => row[name] === v) ||
             typeof row.acceptedAt !== 'string' || !Number.isFinite(Date.parse(row.acceptedAt)) ||
             new Date(row.acceptedAt).toISOString() !== row.acceptedAt || Date.parse(row.acceptedAt) > now) return unknown;
+        if (resolve) {
+          const outcome = await journal.decision!(command, action === 'confirm', guard);
+          guard();
+          if (outcome === null) return { status: 'pending' } as const;
+          if (!validReviewDecision(outcome, row as ReviewReceipt, clock())) return unknown;
+          return { status: outcome.outcome, receipt: digest([key, row.receiptId, outcome.decisionId]).slice(0, 12) } as const;
+        }
         return { status: 'accepted', receipt: digest([key, row.receiptId]).slice(0, 12) } as const;
       };
-      if (send) await verify();
+      if (action === 'handoff') await verify();
       const prior = await recorded();
       guard();
       if (prior) return prior;
-      if (!send) return { status: 'missing' } as const;
+      if (action !== 'handoff') return { status: 'missing' } as const;
       await verify();
       guard();
-      try { await journal.acceptOnce(command, verify); }
+      try { await journal.acceptOnce(command, verify, guard); }
       catch { /* Lost response: only authoritative readback can confirm acceptance. */ }
       guard();
       const result = await recorded();
@@ -122,7 +158,9 @@ export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test
 
   return Object.freeze({
     read,
-    handoff: (section: Queue, ref: string, proof: string) => operation(true, section, ref, proof),
-    receipt: (section: Queue, ref: string, proof: string) => operation(false, section, ref, proof)
+    handoff: (section: Queue, ref: string, proof: string) => operation('handoff', section, ref, proof),
+    receipt: (section: Queue, ref: string, proof: string) => operation('receipt', section, ref, proof),
+    decision: (section: Queue, ref: string, proof: string) => operation('decision', section, ref, proof),
+    confirmDecision: (section: Queue, ref: string, proof: string) => operation('confirm', section, ref, proof)
   });
 }

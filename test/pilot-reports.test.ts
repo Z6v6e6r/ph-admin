@@ -1,11 +1,15 @@
 import * as assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openTestReviewJournal, prepareTestReviewJournal, type TestReviewAuthority } from '../src/pilot-admin/review-journal';
 import { Role } from '../src/common/rbac/role.enum';
 import { PilotReportsService, ReportPort, ReportScope } from '../src/pilot-reports/report-service';
 import { ReportError } from '../src/pilot-reports/report';
 import type { PilotReviewPort } from '../src/pilot-reports/review';
-import { bindReviewWorkplace, type ReviewHandoff, type ReviewJournal } from '../src/pilot-admin/review-workplace';
+import { bindReviewWorkplace, type ReviewDecision, type ReviewHandoff, type ReviewJournal } from '../src/pilot-admin/review-workplace';
 
 const id = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const tenantId = id(2), stationId = id(3), sellerId = id(5), orderId = id(8);
@@ -593,4 +597,195 @@ test('journal permission never follows from read access and all checks repeat ar
   assert.equal(data.audit.size, 0);
   Object.assign(data.host, { environment: 'production' });
   assert.throws(data.bind, error('REPORT_FORBIDDEN'));
+});
+
+function persistent(t: TestContext) {
+  const data = reviewWorkplaceFixture();
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), 'cup-review-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const location = prepareTestReviewJournal(directory);
+  const control = { permitted: true, reads: 0, pending: false, change: {} as Partial<ReviewDecision> };
+  const expected = new Date(data.state.now).toISOString();
+  const owner: TestReviewAuthority = {
+    environment: 'test',
+    authorized: data.journal.authorized,
+    decisionsAllowed: () => control.permitted,
+    async readVerified(prior) {
+      control.reads++;
+      if (control.pending) return null;
+      return { key: prior.key, receiptId: prior.receiptId, decisionId: id(450), reviewerId: id(222),
+        decidedAt: expected, outcome: 'resolved', ...control.change };
+    }
+  };
+  const clock = () => data.state.now;
+  const open = () => {
+    const journal = openTestReviewJournal(location, owner, clock);
+    t.after(() => journal.close());
+    return journal;
+  };
+  const bind = (journal: ReviewJournal = open()) => bindReviewWorkplace(data.host, data.who, data.pilot, journal, clock);
+  return { ...data, owner, control, open, bind };
+}
+
+for (const section of ['sales', 'profiles'] as const) {
+  test('durable ' + section + ' receipt stays separate from a verified independent outcome', async t => {
+    const data = persistent(t);
+    const { control, bind, selected, first, gate } = data;
+    first.reasons = ['PAYOUT_MISMATCH'];
+    const args = await selected(section);
+    const one = bind(), two = bind();
+    assert.equal((await one.confirmDecision(...args)).status, 'missing');
+    const [sent, duplicate] = await Promise.all([one.handoff(...args), two.handoff(...args)]);
+    assert.equal(sent.status, 'accepted');
+    assert.deepEqual(duplicate, sent);
+    assert.deepEqual(await two.decision(...args), { status: 'pending' });
+    assert.equal(control.reads, 0);
+    control.permitted = false;
+    assert.equal((await one.confirmDecision(...args)).status, 'forbidden');
+    assert.equal(control.reads, 0);
+    assert.deepEqual(await two.receipt(...args), sent);
+    control.permitted = true;
+    control.pending = true;
+    assert.equal((await one.confirmDecision(...args)).status, 'pending');
+    control.pending = false;
+    control.change = { outcome: section === 'sales' ? 'rejected' : 'resolved' };
+    const [a, b] = await Promise.all([one.confirmDecision(...args), two.confirmDecision(...args)]);
+    assert.equal(a.status, control.change.outcome);
+    assert.match('receipt' in a ? a.receipt : '', /^[a-f0-9]{12}$/);
+    assert.deepEqual(a, b);
+    assert.doesNotMatch(JSON.stringify(a), /actorId|receiptId|decisionId|key|proof|Minor/);
+    const count = control.reads;
+    assert.deepEqual(await bind().decision(...args), a);
+    assert.deepEqual(await bind().confirmDecision(...args), a);
+    assert.equal(control.reads, count);
+    assert.deepEqual(await bind().receipt(...args), sent);
+    assert.equal((await one.read(section)).status, 'open'); // journal never changes the source
+    gate.current = false;
+    assert.equal((await two.decision(...args)).status, 'forbidden');
+    gate.current = true;
+    control.permitted = false;
+    assert.equal((await one.decision(...args)).status, 'forbidden');
+    assert.deepEqual(data.events, []);
+  });
+}
+
+test('wrong revision, reviewer, proof, receipt, timestamps and owner failure never resolve a case', async t => {
+  const { bind, owner, control, selected, state } = persistent(t);
+  const args = await selected('profiles');
+  const api = bind();
+  await api.handoff(...args);
+  for (const change of [{ receiptId: id(405) }, { reviewerId: id(90) }, { reviewerId: 'private' },
+    { decisionId: 'invalid' }, { key: 'f'.repeat(64) }, { decidedAt: new Date(state.now - 1).toISOString() },
+    { decidedAt: new Date(state.now + 1).toISOString() }, { outcome: 'anything' as 'resolved' }]) {
+    control.change = change;
+    assert.equal((await api.confirmDecision(...args)).status, 'unknown');
+    assert.equal((await bind().decision(...args)).status, 'pending');
+  }
+  assert.equal((await api.decision('sales', args[1], args[2])).status, 'missing');
+  assert.equal((await api.decision(args[0], args[1], '0'.repeat(64))).status, 'missing');
+  owner.readVerified = async () => { throw Error('private'); };
+  assert.deepEqual(await bind().confirmDecision(...args), { status: 'unknown' });
+  assert.equal((await bind().decision(...args)).status, 'pending');
+});
+
+test('revocation while verifying the decision blocks durable insertion and replay', async t => {
+  const { owner, bind, control, selected } = persistent(t);
+  const args = await selected('profiles');
+  const read = owner.readVerified;
+  owner.readVerified = async receipt => { const result = await read(receipt); control.permitted = false; return result; };
+  const api = bind();
+  await api.handoff(...args);
+  assert.deepEqual(await api.confirmDecision(...args), { status: 'forbidden' });
+  control.permitted = true;
+  assert.equal((await bind().decision(...args)).status, 'pending');
+});
+
+test('reopening after lost acknowledgements needs no repeat handoff or decision import', async t => {
+  const { bind, selected, open, control } = persistent(t);
+  const args = await selected('profiles');
+  const sqlite = open();
+  let unreadable = false;
+  const host = bind({ ...sqlite,
+    async acceptOnce(...input) { await sqlite.acceptOnce(...input); unreadable = true; throw Error('lost'); },
+    async lookup(command) { if (unreadable) throw Error('read outage'); return sqlite.lookup(command); },
+    async decision(...input) { await sqlite.decision!(...input); throw Error('lost'); }
+  });
+  assert.deepEqual(await host.handoff(...args), { status: 'unknown' });
+  assert.equal((await bind().receipt(...args)).status, 'accepted');
+  unreadable = false;
+  assert.deepEqual(await host.confirmDecision(...args), { status: 'unknown' });
+  assert.equal((await bind().decision(...args)).status, 'resolved');
+  assert.equal(control.reads, 1);
+});
+
+test('one independent decision cannot be attached to a second sales revision', async t => {
+  const { first, selected, bind } = persistent(t);
+  first.reasons = ['PAYOUT_MISMATCH'];
+  const api = bind();
+  const old = await selected('sales');
+  await api.handoff(...old);
+  assert.equal((await api.confirmDecision(...old)).status, 'resolved');
+  first.orderVersion++;
+  const changed = await selected('sales');
+  assert.equal((await api.handoff(...changed)).status, 'accepted');
+  assert.equal((await api.confirmDecision(...changed)).status, 'unknown');
+  assert.equal((await bind().decision(...changed)).status, 'pending');
+  assert.equal((await bind().decision(...old)).status, 'resolved');
+});
+
+test('decision read and import require separate authority even on a previously confirmed case', async t => {
+  const { bind, owner, selected, control } = persistent(t);
+  const permissions = { read: true, import: false };
+  owner.decisionsAllowed = (_, confirm) => confirm ? permissions.import : permissions.read;
+  const args = await selected('profiles'), api = bind();
+  await api.handoff(...args);
+  assert.equal((await api.decision(...args)).status, 'pending');
+  assert.equal((await api.confirmDecision(...args)).status, 'forbidden');
+  assert.equal(control.reads, 0);
+  permissions.import = true;
+  assert.equal((await api.confirmDecision(...args)).status, 'resolved');
+  permissions.read = false;
+  assert.equal((await api.confirmDecision(...args)).status, 'forbidden');
+  assert.equal((await api.decision(...args)).status, 'forbidden');
+  assert.equal(control.reads, 1);
+});
+
+test('a timed-out owner with a late confirmation never mutates the journal', async t => {
+  const { owner, selected, bind } = persistent(t);
+  const good = owner.readVerified;
+  let finish!: () => void;
+  owner.readVerified = async receipt => {
+    await new Promise<void>(resolve => { finish = resolve; });
+    return good(receipt);
+  };
+  const args = await selected('profiles'), api = bind();
+  await api.handoff(...args);
+  assert.deepEqual(await api.confirmDecision(...args), { status: 'unknown' });
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(await bind().decision(...args), { status: 'pending' });
+});
+
+test('decision permission is checked before any lookup and again after the last asynchronous read', async t => {
+  const { bind, open, selected, control } = persistent(t);
+  const sqlite = open(), args = await selected('profiles');
+  let lookups = 0;
+  const api = bind({ ...sqlite,
+    async lookup(command) { lookups++; return sqlite.lookup(command); },
+    async decision(...input) {
+      const row = await sqlite.decision!(...input);
+      control.permitted = false;
+      return row;
+    }
+  });
+  control.permitted = false;
+  assert.equal((await api.decision(...args)).status, 'forbidden');
+  assert.equal((await api.confirmDecision(...args)).status, 'forbidden');
+  assert.equal(lookups, 0);
+  control.permitted = true;
+  await api.handoff(...args);
+  assert.equal((await api.confirmDecision(...args)).status, 'forbidden');
+  control.permitted = true;
+  assert.equal((await bind().decision(...args)).status, 'resolved');
+  assert.equal((await api.decision(...args)).status, 'forbidden');
 });
