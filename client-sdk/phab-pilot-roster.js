@@ -135,7 +135,10 @@
       var version = epoch;
       var timers = [];
       var paid = row.seats.filter(function (s) { return s.state === 'paid'; }).length;
-      var covered = row.seats.filter(function (s) { return s.state === 'covered'; }).length;
+      // A top-up reserves these seats before the bank outcome is known.
+      var reserved = row.seats.filter(function (s) { return s.state === 'covered'; }).length;
+      var held = row.status === 'reconciling' ? reserved : 0;
+      var covered = reserved - held;
       var vacant = 4 - paid - covered;
       var title = el('header', null, 'display:block');
       title.append(el('div', stages[row.status], 'color:#146349;font-weight:650'),
@@ -146,7 +149,7 @@
       var grid = el('div', null, 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:10px');
       row.seats.forEach(function (seat, i) {
         if (!seat || seat.seat !== i + 1 || !Object.hasOwn(states, seat.state)) throw Error();
-        var state = states[seat.state];
+        var state = held && seat.state === 'covered' ? ['Удержано до сверки', '#654108', '#fff4d9'] : states[seat.state];
         var cell = el('article', null, 'padding:12px;border-radius:12px;color:' + state[1] + ';background:' + state[2]);
         cell.append(el('div', 'Место ' + seat.seat, 'font-size:13px'), el('strong', state[0]));
         if (seat.replacement) cell.append(el('div', 'Замена после выхода', 'font-size:13px'));
@@ -157,7 +160,8 @@
         }
         grid.append(cell);
       });
-      var summary = el('div', 'Оплатили ' + paid + ' из 4 · Покрыто доплатой ' + covered +
+      var summary = el('div', 'Оплатили ' + paid + ' из 4' +
+        (held ? ' · Мест на сверке доплаты ' + held : ' · Покрыто доплатой ' + covered) +
         ' · В очереди ' + row.queueLength, 'font-weight:600');
       var rules = el('div', null, 'border-left:3px solid #abc8bd;padding-left:12px;display:grid;gap:4px');
       var closes = Date.parse(row.recruitmentClosesAt), until = Date.parse(row.topUpExpiresAt);
@@ -169,12 +173,29 @@
         rules.append(deadline);
         timers.push([deadline, row.status === 'topup' ? until : closes, row.status === 'topup' ? 'На доплату' : 'До конца набора']);
       }
-      rules.append(el('div', 'Набор до ' + clock.format(new Date(closes)) + ' МСК. При недоборе организатор может ' +
+      var review = row.topUpReview;
+      if (review !== undefined) {
+        if (!review || !held || row.reconcile !== true || row.offer !== null ||
+            Object.keys(review).length !== 2 || !Object.hasOwn(review, 'reason') || !Object.hasOwn(review, 'amountMinor') ||
+            !['LATE_CAPTURE', 'UNKNOWN_ATTEMPT'].includes(review.reason) ||
+            !Number.isSafeInteger(review.amountMinor) || review.amountMinor < 1 || review.amountMinor > 10000000) throw Error();
+        var amount = new Intl.NumberFormat('ru-RU', { currency: 'RUB', style: 'currency' }).format(review.amountMinor / 100);
+        var notice = el('aside', null, 'background:#fff4d9;color:#654108;padding:12px;border-radius:10px');
+        notice.setAttribute('role', 'status');
+        notice.append(el('strong', review.reason === 'LATE_CAPTURE'
+          ? 'Доплата поступила, но места не подтверждены · ' + amount
+          : 'Списание не подтверждено · Сумма заказа ' + amount),
+          el('div', 'Попросите финансовую смену сверить доплату организатора с банком и кассой. ' +
+            'Не запрашивайте оплату повторно и не оформляйте возврат доли.'));
+        rules.append(notice);
+      } else if (row.status === 'reconciling') {
+        rules.append(el('div', 'Пока идёт сверка, не запрашивайте оплату повторно. Результат уточните у финансовой смены.'));
+      } else rules.append(el('div', 'Набор до ' + clock.format(new Date(closes)) + ' МСК. При недоборе организатор может ' +
         'добровольно доплатить до ' + clock.format(new Date(until)) + ' МСК. Без согласия ЛК2 отменяет игру ' +
         'и оформляет положенные возвраты после сверки.'),
         el('div', 'Одному игроку нужно отдельно подтвердить аренду всего корта. Покрытые места не продаются повторно.'),
         el('div', 'Смена контролирует очередь. Выход игрока не снимает бронь корта.'));
-      var pendingCount = row.seats.filter(function (s) { return s.state === 'pending'; }).length;
+      var pendingCount = held + row.seats.filter(function (s) { return s.state === 'pending'; }).length;
       var shares = el('div', 'Доли по составу · Покрыто ' + (paid + covered) + ' из 4 · На сверке ' +
         pendingCount + ' · Без подтверждения ' + (vacant - pendingCount),
         'font-size:14px;color:#405b53');

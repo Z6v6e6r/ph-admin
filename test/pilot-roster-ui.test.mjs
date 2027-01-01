@@ -365,3 +365,68 @@ test('D10 journal uncertainty suppresses invitations, changed names and malforme
     assert.match(ui.text(), /Не удалось проверить расписание/);
   }
 });
+
+const topUpSeats = paid => [1, 2, 3, 4].map(seat => ({ seat, state: seat <= paid ? 'paid' : 'covered' }));
+
+test('technical coverage is held for review even without finance access, and confirmed coverage stays visible', async () => {
+  for (const paid of [2, 1]) {
+    const card = { ...row, offer: null, seats: topUpSeats(paid), status: 'reconciling', reconcile: true };
+    const ui = mount({ card: () => card });
+    await ui.load(gameId);
+    assert.equal(ui.text().match(/Удержано до сверки/g).length, 4 - paid);
+    assert.doesNotMatch(ui.text(), /Покрыто доплатой|Покрыто 4 из 4|На сверке 0|₽/);
+    card.status = paid === 1 ? 'converted' : 'confirmed';
+    card.reconcile = false;
+    await ui.load(gameId);
+    assert.match(ui.text(), /Покрыто 4 из 4 · На сверке 0/);
+    assert.match(ui.text(), new RegExp('Покрыто доплатой ' + (4 - paid)));
+    assert.doesNotMatch(ui.text(), /Удержано до сверки/);
+  }
+});
+
+test('reviewing a late top-up and checking an uncertain amount are read-only and distinct', async () => {
+  for (const paid of [2, 1]) for (const reason of ['LATE_CAPTURE', 'UNKNOWN_ATTEMPT']) {
+    const ui = mount({ card: () => ({ ...row, status: 'reconciling', reconcile: true, offer: null,
+      seats: topUpSeats(paid), topUpReview: { reason, amountMinor: 5001 } }) });
+    await ui.load(gameId);
+    assert.match(ui.text(), /50,01\s₽/);
+    assert.equal(ui.text().match(/Удержано до сверки/g).length, 4 - paid);
+    assert.match(ui.text(), new RegExp('Покрыто ' + paid + ' из 4 · На сверке ' + (4 - paid)));
+    assert.doesNotMatch(ui.text(), /Покрыто доплатой|Покрыто 4 из 4|На сверке 0/);
+    assert.match(ui.text(), /Не запрашивайте оплату повторно/);
+    assert.match(ui.text(), /возврат доли/);
+    assert.match(ui.text(), /Только просмотр/);
+    assert.doesNotMatch(ui.text(), /добровольно доплатить/);
+    if (reason === 'LATE_CAPTURE') {
+      assert.match(ui.text(), /Доплата поступила, но места не подтверждены/);
+      assert.doesNotMatch(ui.text(), /Сумма заказа/);
+    } else {
+      assert.match(ui.text(), /Сумма заказа/);
+      assert.match(ui.text(), /Списание не подтверждено/);
+      assert.doesNotMatch(ui.text(), /Доплата поступила/);
+    }
+    for (const action of ['Пригласить', 'Вернуть', 'Оплатить']) assert.equal(ui.button(action), undefined);
+  }
+});
+
+test('review details clear after a new observation, and invalid amounts or a conflicting card fail closed', async () => {
+  const review = { reason: 'LATE_CAPTURE', amountMinor: 5000 };
+  const card = { ...row, seats: topUpSeats(2), offer: null, status: 'reconciling', reconcile: true, topUpReview: review };
+  let current = card;
+  const ui = mount({ card: () => current });
+  await ui.load(gameId);
+  assert.match(ui.text(), /50,00\s₽/);
+  current = { ...card, topUpReview: undefined };
+  await ui.load(gameId);
+  assert.doesNotMatch(ui.text(), /₽|Доплата поступила/);
+  assert.match(ui.text(), /Сначала нужна сверка/);
+  for (const invalid of [{ status: 'recruiting' }, { seats: row.seats }, { offer }, { reconcile: false }, { topUpReview: null },
+    ...[{ amountMinor: 0 }, { amountMinor: 501.9 }, { amountMinor: 10000001 }, { reason: 'private' },
+        { orderId: 'private' }].map(patch => ({ topUpReview: { ...review, ...patch } }))]) {
+    current = { ...card, ...invalid };
+    await ui.load(gameId);
+    assert.match(ui.text(), /Не удалось/);
+    assert.doesNotMatch(ui.text(), /₽|private/);
+    assert.equal(ui.button('Пригласить'), undefined);
+  }
+});
