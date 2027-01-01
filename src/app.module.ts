@@ -28,6 +28,8 @@ import { TournamentsModule } from './tournaments/tournaments.module';
 import { TrainingRestrictionsModule } from './training-restrictions/training-restrictions.module';
 import { CustomersController } from './customers/customers.controller';
 import { UiController } from './ui/ui.controller';
+import { PilotAdminController } from './pilot-admin/pilot-admin.controller';
+import { PilotAdminService } from './pilot-admin/pilot-admin.service';
 import { WebPushModule } from './web-push/web-push.module';
 import { TrafficModule } from './traffic/traffic.module';
 
@@ -57,8 +59,9 @@ import { TrafficModule } from './traffic/traffic.module';
     WebPushModule,
     TrafficModule
   ],
-  controllers: [SystemController, UiController, CustomersController],
+  controllers: [SystemController, UiController, CustomersController, PilotAdminController],
   providers: [
+    PilotAdminService,
     RequestMetricsService,
     {
       provide: APP_GUARD,

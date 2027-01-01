@@ -1,4 +1,4 @@
-import { Controller, Get, Res } from '@nestjs/common';
+import { Controller, Get, NotFoundException, Res } from '@nestjs/common';
 import { Response } from 'express';
 import { existsSync } from 'fs';
 import { readFile } from 'fs/promises';
@@ -29,6 +29,34 @@ export class ClientScriptController {
     response.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     response.setHeader('Cache-Control', 'no-store, max-age=0');
     response.sendFile(filePath);
+  }
+
+  @Get('pilot-desk.js')
+  streamPilotDesk(@Res() response: Response): void {
+    this.streamPilot('phab-pilot-desk.js', response);
+  }
+
+  @Get('pilot-reports.js')
+  streamPilotReports(@Res() response: Response): void {
+    this.streamPilot('phab-pilot-reports.js', response);
+  }
+
+  @Get('pilot-finance.js')
+  streamPilotFinance(@Res() response: Response): void {
+    this.streamPilot('phab-pilot-finance.js', response);
+  }
+
+  @Get('pilot-catalog.js')
+  streamPilotCatalog(@Res() response: Response): void {
+    this.streamPilot('phab-pilot-catalog.js', response);
+  }
+
+  private streamPilot(file: string, response: Response): void {
+    const path = this.resolveScriptFile(file);
+    if (!existsSync(path)) throw new NotFoundException();
+    response.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    response.setHeader('Cache-Control', 'no-store, max-age=0');
+    response.sendFile(path);
   }
 
   @Get('customers.js')

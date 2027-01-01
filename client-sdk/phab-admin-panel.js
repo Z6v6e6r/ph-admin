@@ -224,6 +224,16 @@
     ['schedule:read', 'Расписание — просмотр'],
     ['schedule:write', 'Расписание — создание и изменение событий'],
     ['schedule:cancel', 'Расписание — отмена событий'],
+    ['game_sales.shift.read', 'Продажи игр — просмотр смены'],
+    ['game_sales.attendance.write', 'Продажи игр — отметка явки и услуги'],
+    ['game_sales.attendance.correct', 'Продажи игр — исправление отметки по основанию'],
+    ['game_sales.reports.read', 'Продажи игр — просмотр сверки дня'],
+    ['game_sales.reports.export', 'Продажи игр — выгрузка реестра'],
+    ['game_sales.refund.read', 'Продажи игр — просмотр возвратов'],
+    ['game_sales.refund.request', 'Продажи игр — запрос возврата'],
+    ['game_sales.refund.decide', 'Продажи игр — решение о возврате'],
+    ['game_sales.refund.record', 'Продажи игр — запись подтверждения банка'],
+    ['game_sales.refund.verify', 'Продажи игр — независимая проверка возврата'],
     ['advertising:read', 'Реклама — просмотр'],
     ['advertising:write', 'Реклама — изменение'],
     ['qr:read', 'QR-коды — просмотр, статистика и выгрузка изображения'],
@@ -16249,12 +16259,352 @@
     return createNotificationScenariosPane(host, api, expired);
   }
 
+  function mountGameSalesPilot(toolbar, pilot) {
+    if (!pilot || pilot.version !== 1 || !/^[a-f0-9]{64}$/.test(pilot.context) ||
+        ![pilot.seller, pilot.catalog, pilot.finance, pilot.desk, pilot.reports].includes(true)) return null;
+    var element = function (tag, text) {
+      var node = document.createElement(tag);
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
+    var trigger = element('button');
+    trigger.type = 'button';
+    trigger.className = 'phab-admin-btn-secondary phab-admin-toolbar-btn';
+    trigger.title = 'Продажи игр';
+    trigger.setAttribute('aria-label', trigger.title);
+    trigger.setAttribute('aria-haspopup', 'dialog');
+    var icon = element('span', '₽');
+    icon.setAttribute('aria-hidden', 'true');
+    icon.className = 'phab-admin-btn-icon';
+    var label = element('span', trigger.title);
+    label.className = 'phab-admin-btn-label';
+    trigger.append(icon, label);
+    toolbar.appendChild(trigger);
+    var dialog = element('dialog');
+    dialog.className = 'phab-game-sales';
+    dialog.setAttribute('aria-label', 'Продажи игр');
+    var css = element('style', [
+      '.phab-game-sales{box-sizing:border-box;width:min(760px,94vw);max-height:88dvh;border:0;border-radius:20px;padding:20px;color:#142f40;background:#fff;font:15px/1.45 system-ui;overflow-wrap:anywhere}',
+      '.phab-game-sales::backdrop{background:#0b243c80}',
+      '.phab-game-sales header{display:flex;align-items:center;justify-content:space-between;gap:12px}',
+      '.phab-game-sales h2,.phab-game-sales h3{margin:0;font-size:1.2em}',
+      '.phab-game-sales button{font:inherit;min-height:42px;padding:8px 14px;border:1px solid #294d64;border-radius:10px;color:#143a53;background:white;cursor:pointer}',
+      '.phab-game-sales button:disabled{opacity:.55;cursor:default}',
+      '.phab-game-sales button:focus-visible{outline:3px solid #157dd7;outline-offset:2px}',
+      '.phab-game-sales button[aria-pressed=true]{color:white;background:#143a53}',
+      '.phab-game-sales input[type=date]{min-height:42px;padding:8px 12px;border:1px solid #879da8;border-radius:10px;font:inherit;color:inherit}',
+      '.phab-game-sales>div>section{padding:18px 0;border-top:1px solid #cbd9e0;min-width:0}',
+      '.phab-game-sales input{max-width:100%;box-sizing:border-box}',
+      '.phab-game-sales label{display:block;margin:10px 0}'
+    ].join(''));
+    var header = element('header');
+    var close = element('button', 'Закрыть');
+    close.type = 'button';
+    close.addEventListener('click', function () { dialog.close(); });
+    header.append(element('h2', 'Продажи игр'), close);
+    var content = element('div');
+    var stationLabel = element('p', pilot.stationName + ' · ' + pilot.day + ' · МСК');
+    dialog.append(css, header, stationLabel, content);
+    document.body.appendChild(dialog);
+    var active;
+    var cleanups = [];
+    var sessionChannel;
+
+    function clear() {
+      if (active) active.abort();
+      active = null;
+      content.replaceChildren();
+      cleanups.splice(0).forEach(function (dispose) { dispose(); });
+    }
+    function detachSession() {
+      window.removeEventListener('pagehide', lock);
+      if (sessionChannel) {
+        sessionChannel.onmessage = null;
+        sessionChannel.close();
+        sessionChannel = null;
+      }
+    }
+    function lock() {
+      trigger.disabled = true;
+      stationLabel.textContent = '';
+      clear();
+      detachSession();
+      content.appendChild(message('Доступ закрыт. Обновите страницу для проверки прав и станции.'));
+    }
+    function message(text) {
+      var line = element('p', text);
+      line.setAttribute('role', 'status');
+      return line;
+    }
+    function open() {
+      if (trigger.disabled) return;
+      clear();
+      var controller = new AbortController();
+      active = controller;
+      dialog.showModal();
+      function section() {
+        var node = element('section');
+        content.appendChild(node);
+        return node;
+      }
+      async function request(feature, body, key) {
+        if (active !== controller) throw new Error();
+        var headers = { 'X-Game-Sales-Version': '1', 'X-Game-Sales-Context': pilot.context };
+        if (body !== undefined) {
+          headers['Content-Type'] = 'application/json';
+          headers['Idempotency-Key'] = key;
+        }
+        var response = await window.fetch('/api/pilot/game-sales/' + feature, {
+          method: body === undefined ? 'GET' : 'POST',
+          mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+          headers: headers, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
+          body: body === undefined ? undefined : JSON.stringify(body)
+        });
+        if (active !== controller) throw new Error();
+        if (!response.ok) {
+          if ([401, 403, 404].includes(response.status)) lock();
+          var error = new Error();
+          error.status = response.status;
+          if (response.status === 409) error.code = feature === 'desk' ? 'DESK_CONFLICT' : 'CATALOG_STALE';
+          if (feature === 'desk' && response.status === 400) error.code = 'DESK_INVALID';
+          throw error;
+        }
+        if (response.headers.get('X-Game-Sales-Version') !== '1') { lock(); throw new Error(); }
+        var data = await response.json();
+        if (active !== controller) throw new Error();
+        return data;
+      }
+      // One active shift/report pane. Disposing it invalidates stale requests,
+      // including a late return from another service day or a closed order.
+      if (pilot.desk === true || pilot.reports === true) {
+        var workplace = section();
+        var nav = element('div');
+        nav.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0';
+        var chosen = element('input');
+        chosen.type = 'date';
+        chosen.value = pilot.day;
+        chosen.setAttribute('aria-label', 'Дата смены или сверки');
+        var pane = element('div');
+        var title = element('h3');
+        var summary = message('');
+        workplace.append(title, nav, summary, pane);
+        var currentView, generation = 0, tab, tabs = [];
+        var paymentLabels = { captured: 'Оплачено', registered: 'Ожидает оплаты', unknown: 'Платёж уточняется',
+          refunded: 'Возврат подтверждён', partial: 'Частичный возврат',
+          registration_unknown: 'Регистрация уточняется', authorized: 'Сумма зарезервирована',
+          declined: 'Платёж отклонён', not_started: 'Оплата не начата' };
+
+        function resetPane() {
+          generation++;
+          if (currentView) currentView.destroy();
+          currentView = null;
+          summary.textContent = '';
+          pane.replaceChildren();
+        }
+        cleanups.push(resetPane);
+        function show(mode, day, focus) {
+          if (active !== controller) return;
+          resetPane();
+          var own = generation;
+          tab = mode;
+          chosen.value = day;
+          stationLabel.textContent = pilot.stationName + ' · ' + day.split('-').reverse().join('.') + ' · МСК';
+          dialog.scrollTop = 0;
+          tabs.forEach(function (item) {
+            item.button.setAttribute('aria-pressed', String(item.mode === (mode === 'case' ? 'finance' : mode)));
+          });
+          title.hidden = mode === 'reports' || mode === 'desk';
+          title.textContent = mode === 'reports' ? 'Сверка за день' : mode === 'case' ? 'Задача по заказу' :
+            mode === 'finance' ? 'Спорные операции за сегодня' : 'Заказы смены';
+          chosen.disabled = mode === 'finance';
+          function valid() { return active === controller && generation === own; }
+          async function call(feature, op, fields, key) {
+            if (!valid()) throw Error();
+            var value = await request(feature, Object.assign({ op: op, day: day }, fields), key || window.crypto.randomUUID());
+            if (!valid()) throw Error();
+            if (op !== 'submit' && op !== 'caseSubmit' && op !== 'export' &&
+                (value.stationId !== pilot.stationId || value.day !== day)) {
+              lock();
+              throw Error();
+            }
+            return value;
+          }
+          function reports() {
+            return window.PHABPilotReports.create(pane, {
+              read: function () { return call('reports', 'read'); },
+              order: function (id) { return call('reports', 'order', { orderId: id }); },
+              openOrder: function (link) {
+                if (valid()) show('desk', link.serviceDay, link);
+              },
+              exportRegister: pilot.canExport === true ? function (review) {
+                return call('reports', 'export', { review: review });
+              } : undefined
+            }, { stationId: pilot.stationId, sellerId: pilot.sellerId, day: day, stationName: pilot.stationName });
+          }
+          function desk() {
+            async function detail(id) {
+              summary.textContent = '';
+              var row = await call('desk', 'order', { orderId: id });
+              if (row.orderId !== id) throw Error();
+              var payment = row.payment;
+              if (payment && paymentLabels[payment.paymentStatus] && Number.isSafeInteger(payment.amountMinor)) {
+                summary.textContent = 'Заказ ' + id.slice(-6) + ' · ' + paymentLabels[payment.paymentStatus] + ' · Стоимость заказа ' +
+                  new Intl.NumberFormat('ru-RU', { currency: 'RUB', style: 'currency' }).format(payment.amountMinor / 100);
+              }
+              return row;
+            }
+            return window.PHABPilotDesk.create(pane, {
+              list: async function () {
+                summary.textContent = '';
+                var list = await call('desk', 'list');
+                if (!focus) return list;
+                var orders = list.orders.filter(function (row) { return row.orderId === focus.orderId; });
+                if (orders.length !== 1) throw Error();
+                var current = await detail(focus.orderId);
+                if (current.version !== orders[0].version) { summary.textContent = ''; throw Error(); }
+                return Object.assign({}, list, { orders: orders });
+              },
+              order: detail,
+              handoff: pilot.finance === true ? function (id, differenceId) {
+                return call('desk', 'handoff', { orderId: id, differenceId: differenceId });
+              } : undefined,
+              openCase: function (link) { if (valid()) show('case', day, link); },
+              submit: pilot.attendance === true ? function (command, key) {
+                return call('desk', 'submit', { command: command }, key);
+              } : undefined
+            });
+          }
+          function task() {
+            if (!focus) {
+              return window.PHABPilotFinance.create(pane, {
+                list: function () { return request('finance'); },
+                submit: function (command, key) { return request('finance', command, key); }
+              }, { id: pilot.stationId, day: pilot.day, timeZone: pilot.timeZone });
+            }
+            var subject = { orderId: focus.orderId, differenceId: focus.differenceId };
+            return window.PHABPilotFinance.create(pane, {
+              list: function () {
+                return call('desk', 'case', Object.assign({ destination: focus.destination }, subject));
+              },
+              submit: function (command, key) {
+                return call('desk', 'caseSubmit', Object.assign({ command: command }, subject), key);
+              }
+            }, { id: pilot.stationId, day: day, timeZone: pilot.timeZone });
+          }
+          try {
+            currentView = mode === 'reports' ? reports() : mode === 'desk' ? desk() : task();
+            currentView.load();
+          } catch (_) {
+            resetPane();
+            pane.append(message('Раздел недоступен. Проверьте версию панели и подключение.'));
+          }
+        }
+        function switchTab(mode, label) {
+          var button = element('button', label);
+          button.type = 'button';
+          tabs.push({ mode: mode, button: button });
+          button.addEventListener('click', function () { show(mode, mode === 'finance' ? pilot.day : chosen.value || pilot.day); });
+          nav.append(button);
+        }
+        if (pilot.desk === true) switchTab('desk', 'Смена');
+        if (pilot.reports === true) switchTab('reports', 'Сверка');
+        if (pilot.finance === true) switchTab('finance', 'Спорные операции');
+        chosen.addEventListener('change', function () {
+          show(tab === 'reports' ? 'reports' : 'desk', chosen.value || pilot.day);
+        });
+        nav.append(chosen);
+        show(pilot.desk === true ? 'desk' : 'reports', pilot.day);
+      }
+      if (pilot.seller === true) {
+        var seller = section();
+        var status = message('Проверяем подготовленную версию…');
+        seller.append(element('h3', 'Профиль продавца'), status);
+        request('seller').then(function (view) {
+          if (active !== controller) return;
+          var revoke = view.state === 'revoked';
+          var action = revoke ? 'Отозвать версию' : 'Опубликовать версию';
+          var date = new Intl.DateTimeFormat('ru-RU', { timeZone: pilot.timeZone, dateStyle: 'medium', timeStyle: 'short' });
+          status.textContent = (view.environment === 'production' ? 'Рабочая среда' : 'Тестовая среда') +
+            ' · профиль ' + view.profileVersion + ' · услуга ' + view.serviceVersion + ' · ' +
+            date.format(new Date(view.effectiveFrom)) + ' — ' + date.format(new Date(view.effectiveUntil));
+          var consent = element('label');
+          var checkbox = element('input');
+          checkbox.type = 'checkbox';
+          consent.append(checkbox, ' Подтверждаю действие с указанной версией');
+          var send = element('button', action);
+          send.type = 'button';
+          send.disabled = true;
+          checkbox.addEventListener('change', function () { send.disabled = !checkbox.checked; });
+          var key = window.crypto.randomUUID();
+          send.addEventListener('click', async function () {
+            if (send.disabled || !checkbox.checked || active !== controller) return;
+            send.disabled = checkbox.disabled = true;
+            try {
+              var result = await request('seller', { expectedRevision: view.expectedRevision, review: view.review }, key);
+              if (result.acknowledged !== true || result.revision !== view.expectedRevision + 1) throw new Error();
+              status.textContent = 'ЛК2 подтвердил изменение. Редакция ' + result.revision + '.';
+              send.remove();
+              consent.remove();
+            } catch (error) {
+              if (active !== controller) return;
+              if ([400, 409].includes(error.status)) {
+                status.textContent = 'Версия изменилась. Заново откройте раздел и проверьте данные.';
+                return;
+              }
+              status.textContent = 'Подтверждения пока нет. Сверьте результат по исходной команде.';
+              send.textContent = 'Проверить с прежним ключом';
+              send.disabled = false;
+            }
+          });
+          seller.append(consent, send);
+        }).catch(function () { status.textContent = 'Подготовленная версия недоступна.'; });
+      }
+      if (pilot.catalog === true) {
+        var catalog = section();
+        if (window.PhabPilotCatalog && typeof window.PhabPilotCatalog.mount === 'function') {
+          cleanups.push(window.PhabPilotCatalog.mount(catalog, {
+            read: function () { return request('catalog'); },
+            publish: function (draft, key) { return request('catalog', draft, key); }
+          }));
+        } else catalog.appendChild(message('Модуль расписания недоступен.'));
+      }
+      if (pilot.finance === true && pilot.desk !== true && pilot.reports !== true) {
+        var finance = section();
+        if (window.PHABPilotFinance && typeof window.PHABPilotFinance.create === 'function') {
+          var queue = window.PHABPilotFinance.create(finance, {
+            list: function () { return request('finance'); },
+            submit: function (command, key) { return request('finance', command, key); }
+          }, { id: pilot.stationId, day: pilot.day, timeZone: pilot.timeZone });
+          cleanups.push(queue.destroy);
+          queue.load();
+        } else finance.appendChild(message('Модуль сверки недоступен.'));
+      }
+    }
+    window.addEventListener('pagehide', lock);
+    try {
+      sessionChannel = new window.BroadcastChannel('phab-admin-session');
+      sessionChannel.onmessage = function (event) {
+        if (event.data === 'changed' || event.data === 'logout') lock();
+      };
+    } catch (_error) { /* Current access is still required on every server request. */ }
+    dialog.addEventListener('close', clear);
+    trigger.addEventListener('click', open);
+    return function () {
+      trigger.disabled = true;
+      detachSession();
+      clear();
+      dialog.remove();
+      trigger.remove();
+    };
+  }
+
   function panelInstance(rawConfig) {
     var cfg = normalizeConfig(rawConfig);
     ensureStyle();
 
     var root = createRoot(cfg);
     var dom = createLayout(root, cfg);
+    var closeSalesPilot = mountGameSalesPilot(dom.logoutBtn.parentNode, cfg.gameSalesPilot);
     var customersPreview = null;
     var customers = null;
     var api = createApi(cfg);
@@ -43281,6 +43631,7 @@
 
     async function logout() {
       state.tournamentEditorLoggingOut = true;
+      if (closeSalesPilot) closeSalesPilot();
       closeTournamentEditorModal();
       dom.logoutBtn.disabled = true;
       dom.refreshBtn.disabled = true;
@@ -44768,6 +45119,7 @@
 
     function destroy() {
       trafficPane.setActive(false);
+      if (closeSalesPilot) closeSalesPilot();
       if (customers) customers.destroy();
       if (customersPreview) customersPreview.destroy();
       if (communityResultsExportDialog) communityResultsExportDialog.close();
