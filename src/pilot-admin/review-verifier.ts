@@ -26,8 +26,7 @@ function instant(value: string) {
   return ms;
 }
 
-function assignment(source: TestReviewerSource, reference: Reference, receipt: ReviewReceipt, now: number) {
-  const grant = source.current(reference);
+export function validateReviewerAssignment(grant: ReviewerAssignment | null, receipt: ReviewReceipt, now: number) {
   ensureReport(grant && grant.environment === 'test' && grant.purpose === 'review.decision' &&
     grant.key === receipt.key && grant.receiptId === receipt.receiptId && grant.section === receipt.section &&
     uuid(grant.grantId), 'REPORT_UNAVAILABLE');
@@ -58,11 +57,11 @@ export function bindTestReviewer(source: TestReviewerSource | undefined, clock: 
   function verify(receipt: ReviewReceipt) {
     ensureReport(source && configured(), 'REPORT_UNAVAILABLE');
     const reference = Object.freeze({ key: receipt.key, receiptId: receipt.receiptId, section: receipt.section });
-    const first = assignment(source, reference, receipt, clock());
+    const first = validateReviewerAssignment(source.current(reference), receipt, clock());
     const query = Object.freeze({ ...reference, grantId: first.grantId });
     function check() {
       ensureReport(source && configured(), 'REPORT_UNAVAILABLE');
-      const latest = assignment(source, reference, receipt, clock());
+      const latest = validateReviewerAssignment(source.current(reference), receipt, clock());
       ensureReport(first.grantId === latest.grantId && first.reviewerId === latest.reviewerId &&
         first.start === latest.start && first.end === latest.end, 'REPORT_UNAVAILABLE');
     }

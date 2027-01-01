@@ -1,23 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { writeFileSync } from 'node:fs';
+import { connect, identity, pathFor, type Database } from './review-storage';
 import { bindTestReviewer, type TestReviewerSource } from './review-verifier';
 import { uuid } from '../pilot-desk/shift';
 import { ensureReport, validDay } from '../pilot-reports/report';
 import { handoffKey, validReviewDecision, type ReviewDecision, type ReviewHandoff,
   type ReviewJournal, type ReviewReceipt } from './review-workplace';
 
-// Node 22.13+ test host only, lazy-loaded like the isolated scheduling desk.
-// No connection to the application database, network listener or startup hook.
-type Database = {
-  exec(sql: string): void;
-  prepare(sql: string): {
-    get<T>(...args: string[]): T | undefined;
-    all<T>(): T[];
-    run(...args: string[]): unknown;
-  };
-  close(): void;
-};
 type Location = Readonly<{ directory: string; journalId: string; environment: 'test' }>;
 export type ReviewCheckpoint = Readonly<{
   journalId: string; version: number; handoffs: number; decisions: number; rowsSha256: string;
@@ -62,28 +51,6 @@ export interface TestReviewAuthority {
   decisionsAllowed(command: ReviewHandoff, confirm: boolean): boolean;
 }
 
-function pathFor(directory: string) {
-  const stat = lstatSync(directory);
-  ensureReport(isAbsolute(directory) && realpathSync(directory) === directory &&
-    stat.isDirectory() && stat.uid === process.getuid?.() && !(stat.mode & 0o077), 'REPORT_FORBIDDEN');
-  return join(directory, 'cup-review.sqlite');
-}
-
-function identity(file: string) {
-  const stat = lstatSync(file, { bigint: true });
-  ensureReport(stat.isFile() && stat.nlink === 1n && Number(stat.uid) === process.getuid?.() &&
-    (stat.mode & 0o077n) === 0n, 'REPORT_FORBIDDEN');
-  return `${stat.dev}/${stat.ino}`;
-}
-
-function connect(file: string): Database {
-  const db: Database = new (require('node:sqlite').DatabaseSync)(file);
-  try {
-    db.exec('PRAGMA busy_timeout=100; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;');
-    return db;
-  } catch (error) { db.close(); throw error; }
-}
-
 // The operator retains the returned identity outside the journal. Never prepare on
 // startup or on read failure. A missing database must not look like an empty one.
 export function prepareTestReviewJournal(directory: string): Location & { initial: ReviewAnchor } {
@@ -120,6 +87,28 @@ function payload(command: ReviewHandoff) {
     typeof ref === 'string' && /^[0-9a-f]{12}$/.test(ref) && typeof proof === 'string' &&
     /^[0-9a-f]{64}$/.test(proof) && handoffKey(command, section, ref, proof) === key, 'REPORT_INVALID');
   return JSON.stringify({ tenantId, stationId, sellerId, day, actorId, section, ref, proof, key, environment });
+}
+
+// Only the trusted test dispatcher and the isolated register use this exact-key
+// receipt check. No listing capability is passed to the operator or reviewer.
+export function readAcceptedTestReceipt(location: Location & Readonly<{ identity: string }>, key: string, clock: () => number): ReviewReceipt {
+  ensureReport(location.environment === 'test' && uuid(location.journalId) && typeof key === 'string' &&
+    /^[a-f0-9]{64}$/.test(key), 'REPORT_FORBIDDEN');
+  const file = pathFor(location.directory);
+  ensureReport(identity(file) === location.identity, 'REPORT_UNAVAILABLE');
+  const db = connect(file, true);
+  try {
+    ensureReport(db.prepare('PRAGMA user_version').get<{ user_version: number }>()?.user_version === 1 &&
+      db.prepare('SELECT id FROM journal').get<{ id: string }>()?.id === location.journalId, 'REPORT_UNAVAILABLE');
+    const row = db.prepare('SELECT payload, receiptId, acceptedAt FROM handoffs WHERE commandKey=?')
+      .get<{ payload: string; receiptId: string; acceptedAt: string }>(key);
+    ensureReport(row && uuid(row.receiptId) && Date.parse(row.acceptedAt) <= clock() &&
+      new Date(row.acceptedAt).toISOString() === row.acceptedAt, 'REPORT_RECHECK');
+    const command: ReviewHandoff = JSON.parse(row.payload);
+    ensureReport(command.key === key && payload(command) === row.payload &&
+      pathFor(location.directory) === file && identity(file) === location.identity, 'REPORT_UNAVAILABLE');
+    return Object.freeze({ ...command, receiptId: row.receiptId, acceptedAt: row.acceptedAt, state: 'accepted' });
+  } finally { db.close(); }
 }
 
 export function openTestReviewJournal(location: Location, owner: TestReviewAuthority, clock = Date.now,
