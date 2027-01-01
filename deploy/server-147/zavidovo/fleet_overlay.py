@@ -86,11 +86,14 @@ def dedicated(host, station, commit):
 
 
 def zavidovo(host):
-    host = once(host, '  const authorize=(op)=>{', """  const {eligibleClosure}=req('./dist/scheduling/viva-break-command.js');
+    host = once(host, '  const authorize=(op)=>{', """  const {eligibleClosure,runningBreakChange}=req('./dist/scheduling/viva-break-command.js');
   const authorize=(op)=>{
-    if(op.technical===true && (op.target!=='LUNDA'||![op.previous,op.desired].filter(Boolean)
+    if(op.runningBreak===true){
+      if(op.technical!==true || op.target!=='LUNDA' || !op.previous ||
+          op.action!==(op.desired?'MOVE':'REMOVE') || !runningBreakChange(op.previous,op.desired,Date.now()))return false;
+    }else if(op.technical===true && (op.target!=='LUNDA'||![op.previous,op.desired].filter(Boolean)
         .every(s=>eligibleClosure(s,Date.now(),'Zavidovo'))))return false;""")
-    host = once(host, 'rollingDateMoves:true', 'rollingDateMoves:true,isolateErrors:true,mirrorClosures:true')
+    host = once(host, 'rollingDateMoves:true', 'rollingDateMoves:true,isolateErrors:true,mirrorClosures:true,runningBreaks:true')
     host = once(host, '  let unavailable=0;\n', '')
     host = once(host, "    if(state==='UNAVAILABLE'){ if(++unavailable>=3) stopAfter(worker.pendingDate()?1:75); } else unavailable=0;\n", '')
     host = once(host, "    if(['REVIEW','CONFLICT','UNKNOWN','BUSY'].includes(state)) stopAfter(1);\n", '')
