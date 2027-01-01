@@ -35,3 +35,17 @@ export function connect(file: string, readOnly = false): Database {
     return db;
   } catch (error) { db.close(); throw error; }
 }
+
+// The application_id header is unused (zero) in original test files. Never
+// change user_version or tables. A closed source and its copies deny normal use.
+export function reviewFileState(generation: number, phase: 'active' | 'sealed' | 'retired') {
+  ensureReport(Number.isInteger(generation) && generation >= 0 && generation <= 0xffffff,
+    'REPORT_UNAVAILABLE');
+  if (generation === 0 && phase === 'active') return 0;
+  return { active: 0x41000000, sealed: 0x42000000, retired: 0x43000000 }[phase] + generation;
+}
+
+export function requireActiveReviewFile(db: Database, generation = 0) {
+  ensureReport(db.prepare('PRAGMA main.application_id').get<{ application_id: number }>()?.application_id ===
+    reviewFileState(generation, 'active'), 'REPORT_UNAVAILABLE');
+}

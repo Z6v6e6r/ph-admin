@@ -4,11 +4,11 @@ import { uuid } from '../pilot-desk/shift';
 import { ensureReport } from '../pilot-reports/report';
 import type { ReportScope } from '../pilot-reports/report-service';
 import { readAcceptedTestReceipt } from './review-journal';
-import { connect, identity, pathFor, type Database } from './review-storage';
+import { connect, identity, pathFor, requireActiveReviewFile, type Database } from './review-storage';
 import { validateReviewerAssignment, type ReviewQuery, type TestReviewerSource } from './review-verifier';
 import { validReviewDecision, type ReviewDecision, type ReviewReceipt } from './review-workplace';
 
-type Location = Readonly<{
+export type ReviewRegisterLocation = Readonly<{
   environment: 'test'; directory: string; identity: string;
   journal: Parameters<typeof readAcceptedTestReceipt>[0];
 }>;
@@ -29,10 +29,12 @@ const fileFor = (directory: string) => pathFor(directory, 'cup-review-register.s
 
 // One private, disposable register per test. It never shares a schema or tables
 // with the operator journal. No creation on startup or fallback on read failure.
-export function prepareTestReviewRegister(directory: string, origin: Omit<Location['journal'], 'identity'>): Location {
+export function prepareTestReviewRegister(directory: string, origin: Omit<ReviewRegisterLocation['journal'], 'identity'>): ReviewRegisterLocation {
   const { journalId, directory: source, environment } = origin;
   ensureReport(environment === 'test' && uuid(journalId) && directory !== source, 'REPORT_FORBIDDEN');
   const sourceIdentity = identity(pathFor(source));
+  const original = connect(pathFor(source), true);
+  try { requireActiveReviewFile(original); } finally { original.close(); }
   const file = fileFor(directory);
   writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
   const db = connect(file);
@@ -50,7 +52,7 @@ export function prepareTestReviewRegister(directory: string, origin: Omit<Locati
     journal: Object.freeze({ directory: source, journalId, environment, identity: sourceIdentity }) });
 }
 
-function register<T>(location: Location, writable: boolean, action: (db: Database) => T): T {
+function register<T>(location: ReviewRegisterLocation, writable: boolean, action: (db: Database) => T): T {
   const file = fileFor(location.directory);
   const check = () => ensureReport(location.environment === 'test' && location.journal.environment === 'test' &&
     fileFor(location.directory) === file && identity(file) === location.identity &&
@@ -60,6 +62,7 @@ function register<T>(location: Location, writable: boolean, action: (db: Databas
   try {
     db.exec(writable ? 'BEGIN IMMEDIATE' : 'BEGIN');
     check();
+    requireActiveReviewFile(db, location.journal.generation);
     ensureReport(db.prepare('PRAGMA user_version').get<{ user_version: number }>()?.user_version === 1,
       'REPORT_UNAVAILABLE');
     const result = action(db);
@@ -77,7 +80,7 @@ function fetchRow(db: Database, query: Reference, journalId: string) {
   return row;
 }
 
-function authorized(location: Location, directory: ReviewDirectory, row: Row, clock: () => number,
+function authorized(location: ReviewRegisterLocation, directory: ReviewDirectory, row: Row, clock: () => number,
   session?: () => ReportScope | null) {
   const receipt = readAcceptedTestReceipt(location.journal, row.key, clock);
   ensureReport(directory.environment === 'test' && row.revokedAt === null &&
@@ -104,7 +107,7 @@ function authorized(location: Location, directory: ReviewDirectory, row: Row, cl
 
 // Keep these functions in the dispatcher's private process. Neither test page
 // gets assignment, revocation or arbitrary employee selection capabilities.
-export function testReviewDispatcher(location: Location, directory: ReviewDirectory,
+export function testReviewDispatcher(location: ReviewRegisterLocation, directory: ReviewDirectory,
   mayDispatch: (receipt: ReviewReceipt, reviewerId: string, action: 'assign' | 'revoke') => boolean,
   clock = Date.now) {
   function assign(key: string, reviewerId: string, expiresAt: string): ReviewQuery {
@@ -142,7 +145,7 @@ export function testReviewDispatcher(location: Location, directory: ReviewDirect
 
 // Bind one immutable assignment and one server-side reviewer session. BEGIN
 // IMMEDIATE serializes rival outcomes. Lost replies are recovered via read().
-export function testReviewDesk(location: Location, directory: ReviewDirectory, query: ReviewQuery,
+export function testReviewDesk(location: ReviewRegisterLocation, directory: ReviewDirectory, query: ReviewQuery,
   session: () => ReportScope | null, clock = Date.now) {
   const target = Object.freeze({ ...query });
   ensureReport(uuid(target.grantId) && typeof session === 'function', 'REPORT_FORBIDDEN');
@@ -174,7 +177,7 @@ export function testReviewDesk(location: Location, directory: ReviewDirectory, q
 }
 
 // The operator gets this read-only port, never the dispatcher's or reviewer's methods.
-export function testReviewSource(location: Location, directory: ReviewDirectory, clock = Date.now): TestReviewerSource {
+export function testReviewSource(location: ReviewRegisterLocation, directory: ReviewDirectory, clock = Date.now): TestReviewerSource {
   function read(reference: Reference) {
     return register(location, false, db => authorized(location, directory,
       fetchRow(db, reference, location.journal.journalId), clock));

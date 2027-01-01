@@ -1,0 +1,246 @@
+import * as assert from 'node:assert/strict';
+import { copyFileSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { openCheckedReviewJournal, prepareTestReviewJournal } from '../src/pilot-admin/review-journal';
+import { bindTestReviewRecovery, type ReviewRecoveryOwner } from '../src/pilot-admin/review-recovery';
+import { prepareTestReviewRegister, testReviewDesk, testReviewDispatcher, testReviewSource,
+  type ReviewDirectory, type ReviewRegisterLocation } from '../src/pilot-admin/review-register';
+import { connect, identity, pathFor } from '../src/pilot-admin/review-storage';
+import { handoffKey } from '../src/pilot-admin/review-workplace';
+import { reviewerFixture } from './fixtures/pilot-review.reviewer';
+
+const id = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
+const context = { tenantId: id(1), stationId: id(2), sellerId: id(3), day: '2030-01-15', actorId: id(4) };
+const clock = () => Date.parse('2030-01-15T10:00:00Z');
+const expires = new Date(clock() + 60000).toISOString();
+const employee = () => reviewerFixture(context, id(5), async () => null, clock()).scope;
+const commands = [1, 2, 3, 4, 5].map(n => {
+  const section = n % 2 ? 'profiles' as const : 'sales' as const;
+  const ref = String(n).repeat(12), proof = String(n).repeat(64);
+  return Object.freeze({ ...context, environment: 'test' as const, section, ref, proof,
+    key: handoffKey(context, section, ref, proof) });
+});
+const directory: ReviewDirectory = {
+  environment: 'test', currentTask: receipt => commands.some(c => c.key === receipt.key),
+  staff: reviewer => reviewer === id(5) ? employee() : null
+};
+const authority = { environment: 'test' as const, authorized: () => true, decisionsAllowed: () => true };
+const regFile = (dir: string) => pathFor(dir, 'cup-review-register.sqlite');
+type Permit = NonNullable<ReturnType<ReviewRecoveryOwner['current']>>;
+const recover = (permit: Permit | null) => bindTestReviewRecovery({ environment: 'test', current: () => permit }, clock);
+
+async function setup(t: TestContext) {
+  function temp() {
+    const dir = mkdtempSync(join(realpathSync(tmpdir()), 'cup-recovery-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  }
+  const journal = prepareTestReviewJournal(temp());
+  const source = prepareTestReviewRegister(temp(), journal);
+  function backup(from = source) {
+    const directory = temp(), other = temp();
+    copyFileSync(pathFor(from.journal.directory), pathFor(other));
+    copyFileSync(regFile(from.directory), regFile(directory));
+    return { directory, identity: identity(regFile(directory)),
+      journal: { directory: other, identity: identity(pathFor(other)) } };
+  }
+  const operator = openCheckedReviewJournal(journal, authority, journal.initial.checkpoint,
+    journal.initial.trustedDigest, clock, testReviewSource(source, directory, clock));
+  t.after(() => operator.close());
+  for (const command of commands) await operator.acceptOnce(command, async () => {}, () => {});
+  const dispatch = testReviewDispatcher(source, directory, () => true, clock);
+  const qs = commands.slice(0, 4).map(c => dispatch.assign(c.key, id(5), expires));
+  const desk = (location: ReviewRegisterLocation, i: number) =>
+    testReviewDesk(location, directory, qs[i], employee, clock);
+  desk(source, 0).decide('resolved');
+  const original = await operator.decision!(commands[0], true, () => {});
+  const stale = backup();
+  // One imported verdict, one awaiting import, one revoked, one pending,
+  // and a queue item without an assignment.
+  desk(source, 1).decide('rejected');
+  dispatch.revoke(qs[2]);
+  const anchor = operator.exportCheckpoint();
+  const plan = { action: 'plan', environment: 'test', purpose: 'review.recovery', ownerId: id(9), leaseId: id(10),
+    generation: 1, exclusive: true, writersStopped: true, expiresAt: clock() + 60000,
+    source, journalDigest: anchor.trustedDigest } as const;
+  const grant = { ...plan, action: 'seal' as const, trustedDigest: recover(plan).plan().trustedDigest };
+  function seal() {
+    const checkpoint = recover(grant).seal();
+    assert.deepEqual(recover(grant).seal(), checkpoint);
+    const destination = backup();
+    return { ...grant, action: 'restore' as const, trustedDigest: checkpoint.trustedDigest,
+      destination, checkpoint };
+  }
+  return { journal, source, operator, desk, qs, original, backup, stale, grant, seal, anchor };
+}
+
+test('standby copy has no rights until the independent custodian approves the full pair', async t => {
+  const { source, operator, desk, qs, original, seal, anchor } = await setup(t);
+  const permit = seal();
+  const { checkpoint, destination } = permit;
+  assert.deepEqual(checkpoint.anchor, anchor);
+  assert.deepEqual([anchor.checkpoint.handoffs, anchor.checkpoint.decisions,
+    checkpoint.assignments, checkpoint.decisions, checkpoint.revoked], [5, 1, 4, 2, 1]);
+  await assert.rejects(operator.lookup(commands[0]));
+  assert.throws(() => desk(source, 3).decide('resolved'));
+  const clone = { ...source, ...destination, journal: { ...source.journal, ...destination.journal } };
+  assert.throws(() => desk(clone, 3).read());
+  assert.throws(() => openCheckedReviewJournal(clone.journal, authority, anchor.checkpoint, anchor.trustedDigest));
+  const restored = recover(permit).restore();
+  assert.deepEqual(recover(permit).restore(), restored); // lost reply after commit
+  const { location } = restored;
+  assert.equal(location.journal.generation, 1);
+  assert.throws(() => desk(source, 3).read());
+  assert.throws(() => desk(location, 2).read());
+  assert.equal(desk(location, 3).read().status, 'pending');
+  assert.equal(desk(location, 0).decide('resolved').status, 'resolved');
+  assert.throws(() => desk(location, 0).decide('rejected'));
+  const replacement = openCheckedReviewJournal(location.journal, authority, anchor.checkpoint, anchor.trustedDigest,
+    clock, testReviewSource(location, directory, clock));
+  try {
+    assert.deepEqual(await replacement.decision!(commands[0], true, () => {}), original);
+    assert.deepEqual(replacement.exportCheckpoint(), anchor);
+    assert.equal((await replacement.decision!(commands[1], true, () => {}))?.outcome, 'rejected');
+    assert.equal(desk(location, 3).decide('resolved').status, 'resolved');
+    assert.equal((await replacement.decision!(commands[3], true, () => {}))?.outcome, 'resolved');
+    const issuer = testReviewDispatcher(location, directory, () => true, clock);
+    assert.deepEqual(issuer.assign(commands[0].key, id(5), expires), qs[0]);
+    assert.throws(() => issuer.assign(commands[2].key, id(5), expires));
+    assert.ok(issuer.assign(commands[4].key, id(5), expires));
+    assert.equal(replacement.exportCheckpoint().checkpoint.decisions, 3);
+    assert.throws(() => recover(permit).restore()); // do not republish a stale binding
+  } finally { replacement.close(); }
+});
+
+test('rejects self-approval, absent, expired, changed, non-exclusive and out-of-order grants', async t => {
+  const { grant, source, desk } = await setup(t);
+  assert.throws(() => recover(null).seal());
+  for (const change of [{ ownerId: id(4) }, { ownerId: id(5) }, { expiresAt: clock() },
+    { generation: 2 }, { journalDigest: 'a'.repeat(64) }, { exclusive: false }, { writersStopped: false }]) {
+    assert.throws(() => recover({ ...grant, ...change } as Permit).seal());
+  }
+  let reads = 0;
+  const owner: ReviewRecoveryOwner = { environment: 'test', current: () => ++reads === 4 ? null : grant };
+  assert.throws(() => bindTestReviewRecovery(owner, clock).seal());
+  assert.equal(reads, 4);
+  assert.equal(desk(source, 3).read().status, 'pending');
+});
+
+test('stale, mixed, altered, replaced and unapproved copies never reopen either side', async t => {
+  const { seal, stale, backup, source, desk } = await setup(t);
+  const current = seal();
+  const { destination } = current;
+  assert.throws(() => recover({ ...current, trustedDigest: '0'.repeat(64) }).restore());
+  assert.throws(() => recover({ ...current, ownerId: id(5) }).restore());
+  assert.throws(() => recover({ ...current, destination: source }).restore());
+  for (const pair of [stale, { ...destination, journal: stale.journal }, { ...stale, journal: destination.journal }]) {
+    assert.throws(() => recover({ ...current, destination: pair }).restore());
+  }
+  for (const [table, mutation] of [
+    ['registry', 'UPDATE assignments SET revokedAt=NULL WHERE revokedAt IS NOT NULL'],
+    ['registry', "UPDATE assignments SET outcome='resolved' WHERE outcome='rejected'"],
+    ['registry', "UPDATE assignments SET reviewerId='00000000-0000-4000-8000-000000000033' WHERE revokedAt IS NULL"],
+    ['journal', "UPDATE handoffs SET acceptedAt='2030-01-15T09:30:00.000Z'"],
+    ['journal', "UPDATE decisions SET recordedAt='2030-01-15T09:30:00.000Z'"]
+  ]) {
+    const pair = backup();
+    const db = connect(table === 'registry' ? regFile(pair.directory) : pathFor(pair.journal.directory));
+    try { db.exec(mutation); } finally { db.close(); }
+    assert.throws(() => recover({ ...current, destination: pair }).restore());
+  }
+  const file = regFile(destination.directory);
+  renameSync(file, file + '.old');
+  copyFileSync(file + '.old', file);
+  assert.throws(() => recover(current).restore());
+  assert.throws(() => desk(source, 3).read());
+});
+
+test('writer conflict and permission loss roll back all four files, then permit a clean retry', async t => {
+  const { source, seal, desk } = await setup(t);
+  const permit = seal();
+  for (const file of [pathFor(source.journal.directory), regFile(source.directory),
+    pathFor(permit.destination.journal.directory), regFile(permit.destination.directory)]) {
+    const writer = connect(file);
+    try {
+      writer.exec('BEGIN IMMEDIATE');
+      assert.throws(() => recover(permit).restore(), /locked/);
+    } finally { writer.close(); }
+  }
+  let reads = 0;
+  const owner: ReviewRecoveryOwner = { environment: 'test', current: () => ++reads === 4 ? null : permit };
+  assert.throws(() => bindTestReviewRecovery(owner, clock).restore());
+  assert.equal(reads, 4);
+  assert.throws(() => desk(source, 3).read());
+  const { location } = recover(permit).restore();
+  assert.equal(desk(location, 3).read().status, 'pending');
+});
+
+test('explicit cancellation resumes the original at a higher generation and invalidates its old copies', async t => {
+  const { source, seal, desk, grant } = await setup(t);
+  const permit = seal();
+  const cancel = { ...grant, action: 'cancel' as const, trustedDigest: permit.trustedDigest };
+  const { location } = recover(cancel).cancel();
+  assert.throws(() => desk(source, 3).read());
+  assert.equal(desk(location, 3).read().status, 'pending');
+  assert.throws(() => recover(permit).restore());
+  assert.throws(() => recover(grant).seal());
+  const next = { ...grant, action: 'plan' as const, source: location, generation: 2, leaseId: id(11) };
+  const second = { ...next, action: 'seal' as const, trustedDigest: recover(next).plan().trustedDigest };
+  const checkpoint = recover(second).seal();
+  assert.equal(checkpoint.generation, 2);
+  assert.throws(() => recover({ ...second, action: 'restore', destination: permit.destination,
+    trustedDigest: checkpoint.trustedDigest }).restore());
+});
+
+test('the owner must save the full reference first, even a registry-only edit invalidates it', async t => {
+  const { grant, source, desk, operator, anchor } = await setup(t);
+  desk(source, 3).decide('resolved');
+  assert.deepEqual(operator.exportCheckpoint(), anchor);
+  assert.throws(() => recover(grant).seal());
+  assert.equal(desk(source, 3).read().status, 'resolved');
+  assert.throws(() => recover({ ...grant, ownerId: id(4), action: 'plan' }).plan());
+  assert.throws(() => recover({ ...grant, ownerId: id(5), action: 'plan' }).plan());
+});
+
+test('a lost reply following COMMIT returns the same binding only after reauthorization', async t => {
+  const { seal, source, desk } = await setup(t);
+  const grant = seal();
+  let reads = 0;
+  const owner: ReviewRecoveryOwner = { environment: 'test', current: () => ++reads === 5 ? null : grant };
+  assert.throws(() => bindTestReviewRecovery(owner, clock).restore());
+  assert.equal(reads, 5);
+  assert.throws(() => desk(source, 3).read());
+  assert.throws(() => recover({ ...grant, action: 'cancel' }).cancel());
+  const { location } = recover(grant).restore();
+  assert.equal(desk(location, 3).read().status, 'pending');
+});
+
+test('valid copies in one destination folder or in the opposite source folder are rejected', async t => {
+  const { seal, source, desk } = await setup(t);
+  const grant = seal();
+  const { destination } = grant;
+  const journal = pathFor(destination.journal.directory);
+  for (const dir of [destination.directory, source.directory]) {
+    const file = pathFor(dir);
+    copyFileSync(journal, file);
+    const pin = { directory: dir, identity: identity(file) };
+    assert.notEqual(pin.identity, destination.journal.identity);
+    const denied = { ...grant, destination: { ...destination, journal: pin } };
+    assert.throws(() => recover(denied).restore(), { code: 'REPORT_FORBIDDEN' });
+  }
+  assert.throws(() => desk(source, 3).read());
+  assert.equal(desk(recover(grant).restore().location, 3).read().status, 'pending');
+});
+
+test('generation zero accepts the legacy descriptor but enforces an explicit identity', async t => {
+  const { journal, source, anchor, backup } = await setup(t);
+  const copied = backup().journal;
+  const open = (descriptor: Parameters<typeof openCheckedReviewJournal>[0]) =>
+    openCheckedReviewJournal(descriptor, authority, anchor.checkpoint, anchor.trustedDigest);
+  open(journal).close();
+  open({ ...source.journal, generation: 0 }).close();
+  assert.throws(() => open({ ...source.journal, directory: copied.directory }));
+  assert.throws(() => open({ ...source.journal, generation: 0, directory: copied.directory }));
+});

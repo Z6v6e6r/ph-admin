@@ -1,13 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
-import { connect, identity, pathFor, type Database } from './review-storage';
+import { connect, identity, pathFor, requireActiveReviewFile, type Database } from './review-storage';
 import { bindTestReviewer, type TestReviewerSource } from './review-verifier';
 import { uuid } from '../pilot-desk/shift';
 import { ensureReport, validDay } from '../pilot-reports/report';
 import { handoffKey, validReviewDecision, type ReviewDecision, type ReviewHandoff,
   type ReviewJournal, type ReviewReceipt } from './review-workplace';
 
-type Location = Readonly<{ directory: string; journalId: string; environment: 'test' }>;
+type Location = Readonly<{
+  directory: string; journalId: string; environment: 'test'; generation?: number; identity?: string;
+}>;
 export type ReviewCheckpoint = Readonly<{
   journalId: string; version: number; handoffs: number; decisions: number; rowsSha256: string;
 }>;
@@ -25,23 +27,30 @@ function checkpointDigest(value: ReviewCheckpoint) {
 function snapshot(db: Database, journalId: string): ReviewAnchor {
   db.exec('BEGIN');
   try {
-    const version = db.prepare('PRAGMA user_version').get<{ user_version: number }>()?.user_version;
-    const ids = db.prepare('SELECT id FROM journal').all<{ id: string }>();
-    const check = db.prepare('PRAGMA integrity_check').all<{ integrity_check: string }>();
-    ensureReport(version === 1 && ids.length === 1 && ids[0].id === journalId &&
-      check.length === 1 && check[0].integrity_check === 'ok' &&
-      db.prepare('PRAGMA foreign_key_check').all().length === 0, 'REPORT_UNAVAILABLE');
-    const schema = db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all();
-    const handoffs = db.prepare('SELECT * FROM handoffs ORDER BY commandKey').all();
-    const decisions = db.prepare('SELECT * FROM decisions ORDER BY commandKey').all();
-    const checkpoint = Object.freeze({ journalId, version, handoffs: handoffs.length, decisions: decisions.length,
-      rowsSha256: digest([schema, ids, handoffs, decisions]) });
+    const state = reviewJournalState(db, journalId, 'main');
     db.exec('COMMIT');
-    return Object.freeze({ checkpoint, trustedDigest: checkpointDigest(checkpoint) });
+    return state;
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   }
+}
+
+// The pair recovery owner already holds a transaction over both files.
+export function reviewJournalState(db: Database, journalId: string, alias: 'main' | 'restored'): ReviewAnchor {
+  ensureReport(alias === 'main' || alias === 'restored', 'REPORT_FORBIDDEN');
+  const version = db.prepare(`PRAGMA ${alias}.user_version`).get<{ user_version: number }>()?.user_version;
+  const ids = db.prepare(`SELECT id FROM ${alias}.journal`).all<{ id: string }>();
+  const check = db.prepare(`PRAGMA ${alias}.integrity_check`).all<{ integrity_check: string }>();
+  ensureReport(version === 1 && ids.length === 1 && ids[0].id === journalId &&
+    check.length === 1 && check[0].integrity_check === 'ok' &&
+    db.prepare(`PRAGMA ${alias}.foreign_key_check`).all().length === 0, 'REPORT_UNAVAILABLE');
+  const schema = db.prepare(`SELECT type, name, tbl_name, sql FROM ${alias}.sqlite_schema ORDER BY type, name`).all();
+  const handoffs = db.prepare(`SELECT * FROM ${alias}.handoffs ORDER BY commandKey`).all();
+  const decisions = db.prepare(`SELECT * FROM ${alias}.decisions ORDER BY commandKey`).all();
+  const checkpoint = Object.freeze({ journalId, version, handoffs: handoffs.length, decisions: decisions.length,
+    rowsSha256: digest([schema, ids, handoffs, decisions]) });
+  return Object.freeze({ checkpoint, trustedDigest: checkpointDigest(checkpoint) });
 }
 
 export interface TestReviewAuthority {
@@ -98,6 +107,7 @@ export function readAcceptedTestReceipt(location: Location & Readonly<{ identity
   ensureReport(identity(file) === location.identity, 'REPORT_UNAVAILABLE');
   const db = connect(file, true);
   try {
+    requireActiveReviewFile(db, location.generation);
     ensureReport(db.prepare('PRAGMA user_version').get<{ user_version: number }>()?.user_version === 1 &&
       db.prepare('SELECT id FROM journal').get<{ id: string }>()?.id === location.journalId, 'REPORT_UNAVAILABLE');
     const row = db.prepare('SELECT payload, receiptId, acceptedAt FROM handoffs WHERE commandKey=?')
@@ -134,7 +144,7 @@ export function openCheckedReviewJournal(location: Location, owner: TestReviewAu
 
 function connectJournal(location: Location, owner: TestReviewAuthority, clock: () => number,
   reviewer?: TestReviewerSource): VerifiedJournal {
-  const { directory, journalId } = location;
+  const { directory, journalId, generation = 0, identity: binding } = location;
   const { authorized, decisionsAllowed } = owner;
   // No fallback to an author-provided readVerified or a client-supplied verdict.
   const independent = bindTestReviewer(reviewer === (owner as unknown) ? undefined : reviewer, clock);
@@ -143,7 +153,9 @@ function connectJournal(location: Location, owner: TestReviewAuthority, clock: (
   const original = identity(file);
   const db = connect(file);
   function attached() {
-    ensureReport(pathFor(directory) === file && identity(file) === original &&
+    requireActiveReviewFile(db, generation);
+    ensureReport(((generation === 0 && binding === undefined) || binding === original) &&
+      pathFor(directory) === file && identity(file) === original &&
       db.prepare('PRAGMA user_version').get<{ user_version: number }>()?.user_version === 1 &&
       db.prepare('SELECT id FROM journal').get<{ id: string }>()?.id === journalId, 'REPORT_UNAVAILABLE');
   }
