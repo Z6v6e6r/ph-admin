@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { bindTestReviewer, type TestReviewerSource } from './review-verifier';
 import { uuid } from '../pilot-desk/shift';
 import { ensureReport, validDay } from '../pilot-reports/report';
 import { handoffKey, validReviewDecision, type ReviewDecision, type ReviewHandoff,
@@ -59,8 +60,6 @@ export interface TestReviewAuthority {
   authorized: ReviewJournal['authorized'];
   // Separate authorization for importing and reading independent decisions.
   decisionsAllowed(command: ReviewHandoff, confirm: boolean): boolean;
-  // Trusted reader, scoped and time-bounded by the host. Null is confirmed pending.
-  readVerified(receipt: ReviewReceipt): Promise<ReviewDecision | null>;
 }
 
 function pathFor(directory: string) {
@@ -123,29 +122,33 @@ function payload(command: ReviewHandoff) {
   return JSON.stringify({ tenantId, stationId, sellerId, day, actorId, section, ref, proof, key, environment });
 }
 
-export function openTestReviewJournal(location: Location, owner: TestReviewAuthority, clock = Date.now):
+export function openTestReviewJournal(location: Location, owner: TestReviewAuthority, clock = Date.now,
+  reviewer?: TestReviewerSource):
     ReviewJournal & { close(): void } {
-  const journal = connectJournal(location, owner, clock);
+  const journal = connectJournal(location, owner, clock, reviewer);
   const { exportCheckpoint: _export, ...port } = journal;
   return Object.freeze(port);
 }
 
 // Only a previously admitted source can export the next checkpoint for this test host.
 export function openCheckedReviewJournal(location: Location, owner: TestReviewAuthority,
-  expected: ReviewCheckpoint, trustedDigest: string, clock = Date.now): VerifiedJournal {
+  expected: ReviewCheckpoint, trustedDigest: string, clock = Date.now, reviewer?: TestReviewerSource): VerifiedJournal {
   ensureReport(expected && expected.journalId === location.journalId && expected.version === 1 &&
     typeof trustedDigest === 'string' && /^[a-f0-9]{64}$/.test(trustedDigest) &&
     checkpointDigest(expected) === trustedDigest, 'REPORT_UNAVAILABLE');
-  const journal = connectJournal(location, owner, clock);
+  const journal = connectJournal(location, owner, clock, reviewer);
   try {
     ensureReport(journal.exportCheckpoint().trustedDigest === trustedDigest, 'REPORT_UNAVAILABLE');
     return journal;
   } catch (error) { journal.close(); throw error; }
 }
 
-function connectJournal(location: Location, owner: TestReviewAuthority, clock: () => number): VerifiedJournal {
+function connectJournal(location: Location, owner: TestReviewAuthority, clock: () => number,
+  reviewer?: TestReviewerSource): VerifiedJournal {
   const { directory, journalId } = location;
-  const { authorized, decisionsAllowed, readVerified } = owner;
+  const { authorized, decisionsAllowed } = owner;
+  // No fallback to an author-provided readVerified or a client-supplied verdict.
+  const independent = bindTestReviewer(reviewer === (owner as unknown) ? undefined : reviewer, clock);
   ensureReport(location.environment === 'test' && owner.environment === 'test' && uuid(journalId), 'REPORT_FORBIDDEN');
   const file = pathFor(directory);
   const original = identity(file);
@@ -202,8 +205,8 @@ function connectJournal(location: Location, owner: TestReviewAuthority, clock: (
 
   function decisionAllowed(command: ReviewHandoff, confirm: boolean) {
     return owner.environment === 'test' && owner.decisionsAllowed === decisionsAllowed &&
-      owner.readVerified === readVerified && owner.decisionsAllowed(command, false) === true &&
-      (!confirm || owner.decisionsAllowed(command, true) === true);
+      owner.decisionsAllowed(command, false) === true &&
+      (!confirm || (independent.configured() && owner.decisionsAllowed(command, true) === true));
   }
 
   return Object.freeze({
@@ -222,23 +225,27 @@ function connectJournal(location: Location, owner: TestReviewAuthority, clock: (
       });
     },
     async decision(command, confirm, guard, verify) {
+      let reviewerCheck: (() => void) | undefined;
       function current() {
         guard();
         check(command);
         ensureReport(decisionAllowed(command, confirm), 'REPORT_FORBIDDEN');
+        reviewerCheck?.();
       }
       current();
       const prior = receipt(command);
       ensureReport(prior, 'REPORT_RECHECK');
       const recorded = outcome(prior);
       if (recorded || !confirm) return recorded;
+      const lookup = independent.verify(prior);
+      reviewerCheck = lookup.check;
       let timeout: ReturnType<typeof setTimeout> | undefined;
       let response: ReviewDecision | null;
       try {
         const deadline = new Promise<never>((_, reject) => {
           timeout = setTimeout(() => reject(new Error('REVIEW_TIMEOUT')), 4000);
         });
-        response = await Promise.race([owner.readVerified(prior), deadline]);
+        response = await Promise.race([lookup.read(), deadline]);
       } finally {
         clearTimeout(timeout);
         current();

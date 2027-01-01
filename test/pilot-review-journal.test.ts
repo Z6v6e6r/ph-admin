@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { openTestReviewJournal, prepareTestReviewJournal, type TestReviewAuthority } from '../src/pilot-admin/review-journal';
+import { reviewerFixture } from './fixtures/pilot-review.reviewer';
 import { handoffKey, type ReviewHandoff, type ReviewReceipt } from '../src/pilot-admin/review-workplace';
 
 const id = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
@@ -18,10 +19,10 @@ const owner: TestReviewAuthority = {
   authorized: (scope, section) => section === 'profiles' && scope.tenantId === target.tenantId &&
     scope.stationId === target.stationId && scope.actorId === target.actorId && scope.day === target.day &&
     scope.sellerId === target.sellerId,
-  decisionsAllowed: () => true,
-  readVerified: async receipt => ({ key: receipt.key, receiptId: receipt.receiptId,
-    outcome: 'resolved', reviewerId: id(13), decisionId: id(14), decidedAt: receipt.acceptedAt })
+  decisionsAllowed: () => true
 };
+const { reviewer } = reviewerFixture(target, id(13), async receipt => ({ key: receipt.key, receiptId: receipt.receiptId,
+  outcome: 'resolved', reviewerId: id(13), decisionId: id(14), decidedAt: new Date().toISOString() }), Date.now());
 type Location = ReturnType<typeof prepareTestReviewJournal>;
 
 function setup(t: TestContext) {
@@ -46,7 +47,7 @@ async function race(location: Location, ...modes: string[]) {
 
 if (process.argv[2] === '--journal-worker') {
   process.once('message', async ({ location, mode }: { location: Location; mode: string }) => {
-    const journal = openTestReviewJournal(location, owner);
+    const journal = openTestReviewJournal(location, owner, Date.now, reviewer);
     let count = 0;
     await journal.acceptOnce(command, async () => {}, () => {
       // Second check executes inside the write transaction, after the insert.
@@ -63,7 +64,7 @@ if (process.argv[2] === '--journal-worker') {
       const journal = openTestReviewJournal(location, owner);
       try {
         const receipt = await journal.lookup(command);
-        const decision = receipt && await journal.decision!(command, false, () => {});
+        const decision = receipt ? await journal.decision!(command, false, () => {}) : null;
         return { receipt, decision };
       } finally { journal.close(); }
     };
@@ -76,7 +77,10 @@ if (process.argv[2] === '--journal-worker') {
     assert.deepEqual(await race(location, 'resolve'), [72]);
     const confirmed = await read();
     assert.deepEqual(confirmed.receipt, accepted.receipt);
-    assert.deepEqual(confirmed.decision, await owner.readVerified(accepted.receipt as ReviewReceipt));
+    const before = accepted.receipt as ReviewReceipt;
+    assert.ok(confirmed.decision && Date.parse(confirmed.decision.decidedAt) >= Date.parse(before.acceptedAt));
+    assert.deepEqual(confirmed.decision, { key: command.key, receiptId: before.receiptId, outcome: 'resolved',
+      reviewerId: id(13), decisionId: id(14), decidedAt: confirmed.decision.decidedAt });
   });
 
   test('revocation immediately before commit rolls back the insert and invalid commands are refused', async t => {

@@ -5,6 +5,7 @@ import { copyFileSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFil
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openTestReviewJournal, prepareTestReviewJournal, type TestReviewAuthority } from '../src/pilot-admin/review-journal';
+import { reviewerFixture } from './fixtures/pilot-review.reviewer';
 import { openReviewTestHost } from './fixtures/pilot-review.host';
 import { Role } from '../src/common/rbac/role.enum';
 import { PilotReportsService, ReportPort, ReportScope } from '../src/pilot-reports/report-service';
@@ -610,24 +611,24 @@ function persistent(t: TestContext) {
   const owner: TestReviewAuthority = {
     environment: 'test',
     authorized: data.journal.authorized,
-    decisionsAllowed: () => control.permitted,
-    async readVerified(prior) {
-      control.reads++;
-      if (control.pending) return null;
-      return { key: prior.key, receiptId: prior.receiptId, decisionId: id(450), reviewerId: id(222),
-        decidedAt: expected, outcome: 'resolved', ...control.change };
-    }
+    decisionsAllowed: () => control.permitted
   };
+  const { reviewer, scope: reviewScope } = reviewerFixture(data.who, id(222), async prior => {
+    control.reads++;
+    if (control.pending) return null;
+    return { key: prior.key, receiptId: prior.receiptId, decisionId: id(450), reviewerId: id(222),
+      decidedAt: expected, outcome: 'resolved', ...control.change };
+  }, data.state.now);
   const clock = () => data.state.now;
   const open = () => {
-    const journal = openTestReviewJournal(location, owner, clock);
+    const journal = openTestReviewJournal(location, owner, clock, reviewer);
     t.after(() => journal.close());
     return journal;
   };
   const bind = (journal: ReviewJournal = open()) => bindReviewWorkplace(data.host, data.who, data.pilot, journal, clock);
-  const options = { enableDecisions: true as const, location, ...location.initial, authority: owner,
+  const options = { enableDecisions: true as const, location, ...location.initial, authority: owner, reviewer,
     workplace: data.host, scope: data.who, pilot: data.pilot, clock };
-  return { ...data, owner, control, open, bind, options };
+  return { ...data, owner, reviewer, reviewScope, control, open, bind, options };
 }
 
 for (const section of ['sales', 'profiles'] as const) {
@@ -673,7 +674,7 @@ for (const section of ['sales', 'profiles'] as const) {
 }
 
 test('wrong revision, reviewer, proof, receipt, timestamps and owner failure never resolve a case', async t => {
-  const { bind, owner, control, selected, state } = persistent(t);
+  const { bind, reviewer, control, selected, state } = persistent(t);
   const args = await selected('profiles');
   const api = bind();
   await api.handoff(...args);
@@ -686,16 +687,16 @@ test('wrong revision, reviewer, proof, receipt, timestamps and owner failure nev
   }
   assert.equal((await api.decision('sales', args[1], args[2])).status, 'missing');
   assert.equal((await api.decision(args[0], args[1], '0'.repeat(64))).status, 'missing');
-  owner.readVerified = async () => { throw Error('private'); };
+  reviewer.lookup = async () => { throw Error('private'); };
   assert.deepEqual(await bind().confirmDecision(...args), { status: 'unknown' });
   assert.equal((await bind().decision(...args)).status, 'pending');
 });
 
 test('revocation while verifying the decision blocks durable insertion and replay', async t => {
-  const { owner, bind, control, selected } = persistent(t);
+  const { reviewer, bind, control, selected } = persistent(t);
   const args = await selected('profiles');
-  const read = owner.readVerified;
-  owner.readVerified = async receipt => { const result = await read(receipt); control.permitted = false; return result; };
+  const read = reviewer.lookup;
+  reviewer.lookup = async receipt => { const result = await read(receipt); control.permitted = false; return result; };
   const api = bind();
   await api.handoff(...args);
   assert.deepEqual(await api.confirmDecision(...args), { status: 'forbidden' });
@@ -754,10 +755,10 @@ test('decision read and import require separate authority even on a previously c
 });
 
 test('a timed-out owner with a late confirmation never mutates the journal', async t => {
-  const { owner, selected, bind } = persistent(t);
-  const good = owner.readVerified;
+  const { reviewer, selected, bind } = persistent(t);
+  const good = reviewer.lookup;
   let finish!: () => void;
-  owner.readVerified = async receipt => {
+  reviewer.lookup = async receipt => {
     await new Promise<void>(resolve => { finish = resolve; });
     return good(receipt);
   };
@@ -835,13 +836,13 @@ for (const section of ['profiles', 'sales'] as const) {
 }
 
 test('host rejects extra fields and changed source revision on both sides of the owner read', async t => {
-  const { options, owner, selected, first, control, bind } = persistent(t);
+  const { options, reviewer, selected, first, control, bind } = persistent(t);
   assert.throws(() => openReviewTestHost({ ...options, enableDecisions: false as true }));
   assert.throws(() => openReviewTestHost({ ...options, workplace: { ...options.workplace, environment: 'live' as 'test' } }));
   first.reasons = ['PAYOUT_MISMATCH'];
   const args = await selected('sales');
-  const read = owner.readVerified;
-  owner.readVerified = async receipt => {
+  const read = reviewer.lookup;
+  reviewer.lookup = async receipt => {
     const row = await read(receipt);
     first.orderVersion++;
     return row;
@@ -861,10 +862,10 @@ test('host rejects extra fields and changed source revision on both sides of the
 });
 
 test('closing the test host while the independent read is in flight blocks the late import', async t => {
-  const { options, owner, selected, bind } = persistent(t);
+  const { options, reviewer, selected, bind } = persistent(t);
   const args = await selected('profiles');
-  const read = owner.readVerified;
-  owner.readVerified = async receipt => {
+  const read = reviewer.lookup;
+  reviewer.lookup = async receipt => {
     const decision = await read(receipt);
     host.close();
     return decision;
@@ -966,12 +967,12 @@ test('one denied task is removed before serialization, including after a queued 
 });
 
 test('losing access to one row during an owner read prevents import while the other task remains visible', async t => {
-  const { options, owner, task, page, bind } = persistent(t);
+  const { options, reviewer, owner, task, page, bind } = persistent(t);
   page.items.push({ ...task, taskId: id(52) });
   let blocked = '';
   owner.decisionsAllowed = cmd => cmd.ref !== blocked;
-  const prior = owner.readVerified;
-  owner.readVerified = async receipt => { blocked = receipt.ref; return prior(receipt); };
+  const prior = reviewer.lookup;
+  reviewer.lookup = async receipt => { blocked = one.ref!; return prior(receipt); };
   const host = openReviewTestHost(options);
   t.after(host.close);
   const result = await host.api.read('profiles');
@@ -1014,9 +1015,9 @@ test('global identity, station and token revocation differ from an independent s
 });
 
 test('loss of confirmed rights during reviewer lookup invalidates both panels without recording a decision', async t => {
-  const { options, who, owner, selected, bind } = persistent(t);
-  const original = owner.readVerified;
-  owner.readVerified = async receipt => {
+  const { options, who, reviewer, selected, bind } = persistent(t);
+  const original = reviewer.lookup;
+  reviewer.lookup = async receipt => {
     const value = await original(receipt);
     who.user.storedRightsConfirmed = false;
     return value;
@@ -1030,4 +1031,104 @@ test('loss of confirmed rights during reviewer lookup invalidates both panels wi
   assert.equal((await host.api.read('sales')).status, 'session_revoked');
   who.user.storedRightsConfirmed = true;
   assert.deepEqual(await bind().decision(...args), { status: 'pending' });
+});
+
+test('operator permission and a self-declared verdict cannot substitute for a reviewer on the host or raw journal', async t => {
+  const { options, owner, selected, control, bind, state } = persistent(t);
+  const spoofed = { ...owner, readVerified: async () => { throw Error('unexpected author verdict'); } };
+  const host = openReviewTestHost({ ...options, authority: spoofed, reviewer: undefined });
+  t.after(host.close);
+  const args = await selected('profiles');
+  const sent = await host.api.handoff(...args);
+  assert.ok(sent.status === 'accepted');
+  assert.deepEqual(await host.api.decision(...args), { status: 'pending', canRequest: false, receipt: sent.receipt });
+  assert.equal((await host.api.requestReview(...args)).status, 'request_forbidden');
+  const raw = openTestReviewJournal(options.location, spoofed, () => state.now);
+  t.after(() => raw.close());
+  assert.equal((await bind(raw).confirmDecision(...args)).status, 'forbidden');
+  assert.equal(control.reads, 0);
+  assert.equal(host.exportCheckpoint().checkpoint.decisions, 0);
+});
+
+for (const section of ['sales', 'profiles'] as const) {
+  test('reviewer assignment, identity and station permissions are mandatory for ' + section, async t => {
+    const { reviewer, reviewScope, first, options, selected, control, state, who } = persistent(t);
+    first.reasons = ['PAYOUT_MISMATCH'];
+    const args = await selected(section);
+    const start = reviewer.current;
+    let patch = {};
+    reviewer.current = reference => ({ ...start(reference)!, ...patch });
+    const host = openReviewTestHost(options);
+    t.after(host.close);
+    await host.api.handoff(...args);
+    for (const [subject, diff] of [
+      [reviewScope.user, { id: who.user.id }], [reviewScope.user, { roles: [Role.CLIENT] }],
+      [reviewScope.user, { authSource: 'headers' }], [reviewScope.user, { storedRightsConfirmed: false }],
+      [reviewScope.user, { permissions: section === 'sales' ? [shift] : [read, shift] }],
+      [reviewScope.user, { stationIds: [id(301)] }], [reviewScope.user, { permissionStationScopes: {} }],
+      [reviewScope, { tenantId: id(331) }], [reviewScope, { stationId: id(332) }],
+      [reviewScope, { sellerId: id(333) }], [reviewScope, { day: '2030-01-16' }]
+    ] as const) {
+      const original = { ...subject };
+      Object.assign(subject, diff);
+      assert.deepEqual(await host.api.requestReview(...args), { status: 'unknown' });
+      Object.assign(subject, original);
+    }
+    for (patch of [{ key: 'f'.repeat(64) }, { receiptId: id(700) }, { purpose: 'read' }, { environment: 'live' },
+      { grantId: 'private' }, { section: section === 'sales' ? 'profiles' : 'sales' },
+      { expiresAt: new Date(state.now).toISOString() }, { validFrom: new Date(state.now + 1).toISOString() }]) {
+      assert.deepEqual(await host.api.requestReview(...args), { status: 'unknown' });
+    }
+    assert.equal(control.reads, 0);
+    assert.equal(host.exportCheckpoint().checkpoint.decisions, 0);
+    patch = {};
+    assert.equal((await host.api.requestReview(...args)).status, 'resolved');
+    assert.equal(control.reads, 1);
+    const latest = host.exportCheckpoint();
+    host.close();
+    const restarted = openReviewTestHost({ ...options, ...latest, reviewer: undefined });
+    t.after(restarted.close);
+    assert.equal((await restarted.api.decision(...args)).status, 'resolved');
+    control.permitted = false;
+    assert.deepEqual(await restarted.api.decision(...args), { status: 'row_forbidden' });
+    assert.equal(control.reads, 1);
+  });
+}
+
+test('ambiguous answers and grant changes during both awaited reads cannot be accepted', async t => {
+  const { reviewer, reviewScope, selected, options, state, pilot } = persistent(t);
+  const args = await selected('profiles');
+  const original = reviewer.lookup, assigned = reviewer.current, list = pilot.listProfiles!;
+  let mode = '', changed = false;
+  reviewer.current = reference => ({ ...assigned(reference)!, ...(changed ? { grantId: id(625) } : {}) });
+  reviewer.lookup = async query => {
+    const page = await original(query);
+    const [row] = page.decisions;
+    if (mode === 'revoke') reviewScope.user.storedRightsConfirmed = false;
+    if (mode === 'replace') changed = true;
+    if (mode === 'wrong-grant') return { ...page, grantId: id(626) };
+    if (mode === 'other') return { ...page, decisions: [{ ...row, reviewerId: id(627) }] };
+    if (mode === 'conflict') return { ...page, decisions: [row, { ...row, outcome: 'rejected' }] };
+    if (mode === 'incomplete') return { ...page, complete: false as true };
+    if (mode === 'injected') return { ...page, accepted: true };
+    if (mode === 'expired') state.now += 60000;
+    if (mode === 'source') mode = 'next-read';
+    return page;
+  };
+  pilot.listProfiles = async input => {
+    const page = await list(input);
+    if (mode === 'next-read') reviewScope.user.storedRightsConfirmed = false;
+    return page;
+  };
+  const now = state.now;
+  const host = openReviewTestHost(options);
+  t.after(host.close);
+  await host.api.handoff(...args);
+  for (mode of ['wrong-grant', 'other', 'conflict', 'incomplete', 'injected', 'replace', 'expired', 'revoke', 'source']) {
+    assert.deepEqual(await host.api.requestReview(...args), { status: 'unknown' });
+    assert.equal(host.exportCheckpoint().checkpoint.decisions, 0);
+    changed = false;
+    state.now = now;
+    reviewScope.user.storedRightsConfirmed = true;
+  }
 });

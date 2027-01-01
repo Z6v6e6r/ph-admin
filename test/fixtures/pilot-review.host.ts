@@ -1,4 +1,5 @@
 import { openCheckedReviewJournal, type ReviewAnchor, type TestReviewAuthority } from '../../src/pilot-admin/review-journal';
+import type { TestReviewerSource } from '../../src/pilot-admin/review-verifier';
 import { bindReviewWorkplace } from '../../src/pilot-admin/review-workplace';
 import { ensureReport } from '../../src/pilot-reports/report';
 
@@ -15,6 +16,7 @@ export function openReviewTestHost(options: {
   checkpoint: ReviewAnchor['checkpoint'];
   trustedDigest: string;
   authority: TestReviewAuthority;
+  reviewer?: TestReviewerSource;
   workplace: Bind[0];
   scope: Bind[1];
   pilot: Bind[2];
@@ -23,7 +25,7 @@ export function openReviewTestHost(options: {
   const { location, authority, workplace, scope, pilot, clock = Date.now } = options;
   ensureReport(options.enableDecisions === true && workplace.environment === 'test' &&
     pilot.environment === 'test', 'REPORT_FORBIDDEN');
-  const journal = openCheckedReviewJournal(location, authority, options.checkpoint, options.trustedDigest, clock);
+  const journal = openCheckedReviewJournal(location, authority, options.checkpoint, options.trustedDigest, clock, options.reviewer);
   let pending = 0;
   let live = true;
   const close = () => {
