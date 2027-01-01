@@ -36,6 +36,15 @@ export function eligibleClosure(slot:Slot, now:number, station:MirrorStation) {
     Number.isSafeInteger(durationMinutes) && durationMinutes>0 && durationMinutes%30===0 && startMinute+durationMinutes<=mirrorStations[station].close;
 }
 
+// Separate permission for an existing Viva break. Never use this for a new
+// hold, an exercise, or a command to Viva. Its previous slot must still be live.
+export function runningBreakChange(previous:Slot,desired:Slot|undefined,now:number) {
+  const midnight=Date.parse(previous.date+'T00:00:00+03:00');
+  const live=(s:Slot)=>s.date===previous.date && eligibleClosure(s,midnight,'Zavidovo') &&
+    midnight+(s.startMinute+s.durationMinutes)*60000>now;
+  return midnight+previous.startMinute*60000<=now && live(previous) && (!desired || live(desired));
+}
+
 function fields(slot: Slot, comment: string,station:MirrorStation): Fields {
   const time = (m:number) => new Date(Date.parse(slot.date+'T00:00:00Z')+m*60000)
     .toISOString().slice(0,16)+'+03:00';

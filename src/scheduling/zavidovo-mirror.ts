@@ -9,13 +9,14 @@ import { classifyLundaDayError, classifyLundaFeedError, LundaClub, type LundaDay
 import { type Coverage, Link, heldScope, settledPlace, openMirrorJournal, prepareMirrorJournal } from './mirror-journal';
 import { MongoSchedulingStore, type SchedulingStore } from './scheduling.store';
 import { cursorValue, operationalDay, type ChangePage, type ObservedBooking } from './simulation/observed';
-import { breakMarker, eligible as stationEligible, eligibleClosure, matchesBreak, MirrorSlot, prepareBreak, BreakChange } from './viva-break-command';
+import { breakMarker, eligible as stationEligible, eligibleClosure, runningBreakChange, matchesBreak, MirrorSlot, prepareBreak, BreakChange } from './viva-break-command';
 import { Interval, overlaps } from './viva-grid';
 
 type Settings={mode:'ZAVIDOVO_MIRROR';file:string; apiKey:string; courts:readonly string[];deltaFile?:string};
 type Dependencies={
   isolateErrors?:boolean;
   mirrorClosures?:boolean;
+  runningBreaks?:boolean;
   rollingDateMoves?:boolean;
   viva:Pick<ZavidovoSchedule,'simulationDay'> & Partial<Pick<ZavidovoSchedule,'excludesExercise'|'station'>>;
   admin:ReturnType<typeof VivaAdminService.zavidovoBreakWorker>;
@@ -23,7 +24,7 @@ type Dependencies={
   transport:typeof fetch;
   // Server-side authorization is synchronous and rechecked immediately before
   // the journal fence. No implementation is installed by the API or reviewer.
-  authorize:(operation:Readonly<{journalOnly?:true;target:'VIVA'|'LUNDA';action:BreakChange['action'];technical?:true;
+  authorize:(operation:Readonly<{journalOnly?:true;target:'VIVA'|'LUNDA';action:BreakChange['action'];technical?:true;runningBreak?:true;
     previous?:Readonly<MirrorSlot>;desired?:Readonly<MirrorSlot>}>)=>boolean;
 };
 type Observation=Pick<Link,'pair'|'closure'|'source'|'key'|'slot'|'version'|'listed'>;
@@ -186,6 +187,12 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
   const mapped=(s:Interval)=>isMirrorCourt(s.courtId,station);
   const mirrorClosures=deps.mirrorClosures===true;
   check(!mirrorClosures || (deps.rollingDateMoves && deps.isolateErrors));
+  const runningBreaks=deps.runningBreaks===true;
+  check(!runningBreaks || (mirrorClosures && station==='Zavidovo'));
+  const activeBreak=(l:Link,now=Date.now())=>runningBreaks && l.source==='VIVA' && l.closure==='BREAK' &&
+    !!l.slot && !l.coverage && !l.pair && !('operatorResolution' in l) && runningBreakChange(l.slot,undefined,now);
+  const ended=(date:string,s:Interval,at:number)=>Date.parse(date+'T00:00:00+03:00')+
+    (s.startMinute+s.durationMinutes)*60000<=at;
   const eligible=(s:MirrorSlot,now:number,closure?:Link['closure'])=>closure
     ? mirrorClosures && eligibleClosure(s,now,station) : stationEligible(s,now,station);
 
@@ -211,6 +218,10 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     const s=link.slot;
     return s && link.closureStart!==undefined ? {...s,startMinute:link.closureStart,
       durationMinutes:s.startMinute+s.durationMinutes-link.closureStart} : s;
+  }
+  function cancelledBreak(l:Link,s:Interval) {
+    return same(s,l.cancelledAt ?? originalSlot(l)!) ||
+      (!l.cancelledAt && l.closureStart!==undefined && activeBreak(l) && same(s,l.slot!));
   }
   function technical(link:Pick<Link,'closure'>) {
     return link.closure ? {technical:true as const} : {};
@@ -317,7 +328,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     // Keep the active-only endpoint authoritative. Absence can trigger a
     // separate search for an explicit cancellation, never a release by itself.
     const missing=links.filter(l=>l.closure==='BREAK' && l.slot?.date===date &&
-      Date.parse(date+'T00:00:00+03:00')+l.slot.startMinute*60000>Date.now() &&
+      (Date.parse(date+'T00:00:00+03:00')+l.slot.startMinute*60000>Date.now() || activeBreak(l)) &&
       !owned.has(l.key) && !observations.some(o=>o.key===l.key));
     let historyFailed=false;
     if (missing.length) {
@@ -330,7 +341,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         closureSlots(evidence.breaks,date,station,rows);
         for (const item of rows) {
           const prior=missing.find(l=>l.key===item.key);
-          if (prior && item.cancelledSlot && same(item.cancelledSlot,prior.cancelledAt ?? originalSlot(prior)!)) observations.push(item);
+          if (prior && item.cancelledSlot && cancelledBreak(prior,item.cancelledSlot)) observations.push(item);
         }
         historyRetry.delete(date);
       } catch {
@@ -443,14 +454,21 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         const started=Date.now();
         if (!await club.verify(link)) continue;
         const frame=await read(date);
-        if (!frame.inputs.some(i=>i.source==='VIVA' && i.key===link.key && !i.slot) ||
-            [...frame.snapshot.slots,...frame.snapshot.closures!,...frame.lunda,...frame.occupied]
-              .some(s=>overlaps(s,previous))) return 'UNKNOWN';
+        const running=runningBreaks && link.closure==='BREAK' && runningBreakChange(previous,undefined,started);
+        const observed=frame.inputs.find(i=>i.source==='VIVA' && i.key===link.key);
+        const confirmed=link.endedBreak ? running && observed?.closure==='BREAK' && observed.slot &&
+          same(observed.slot,link.endedBreak) && ended(date,link.endedBreak,started) : observed && !observed.slot;
+        if (!confirmed ||
+            [...frame.snapshot.slots,...frame.snapshot.closures!]
+              .some(s=>overlaps(s,previous) && !(running && ended(date,s,started))) ||
+            [...frame.lunda,...frame.occupied].some(s=>overlaps(s,previous))) return 'UNKNOWN';
         if (!await club.verify(link)) continue;
         fresh(started);
         fresh(Date.parse(frame.snapshot.checkedAt));
       } catch {continue;}
       check(!closed && deps.authorize(Object.freeze({target:'LUNDA',action:'REMOVE',...technical(link),
+        ...(runningBreaks && link.closure==='BREAK' && runningBreakChange(previous,undefined,Date.now())
+          ? {runningBreak:true as const} : {}),
         previous:Object.freeze({...previous})}))===true);
       if (ack) journal.append(seq,'SYNCED',link);
       else journal.completeReadback(seq,link);
@@ -535,10 +553,10 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     const now=Date.now();
     check(now>=start && now-start<90000 && operationalDay(start)===operationalDay(now));
   }
-  async function discover(old:Link,start:number,excludeOnly=false) {
+  async function discover(old:Link,start:number,excludeOnly=false,completed?:MirrorSlot) {
     const previous=old.slot!;
     if (old.pair || (!excludeOnly && old.closureStart!==undefined) || !deps.rollingDateMoves || old.source!=='VIVA' || old.coverage ||
-        !old.remote || !old.proof || !eligible(previous,Date.now(),old.closure)) return;
+        !old.remote || !old.proof || (!eligible(previous,Date.now(),old.closure) && !(excludeOnly && activeBreak(old)))) return;
     const carry=old.closure==='CARRY' && excludeOnly;
     // The original exercise, including a move without a midnight crossing,
     // is the authority for releasing a morning continuation.
@@ -562,7 +580,16 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       let observations:VivaObservation[]=[];
       if (old.closure==='BREAK') {
         const {breaks}=await readBreaks(date);
-        if (excludeOnly && present(breaks,old.key)) return;
+        if (excludeOnly && present(breaks,old.key)) {
+          // The next day's padded query also contains the shortened break.
+          // Accept that exact row only, never a continuation or a moved source.
+          if (!completed || Date.parse(date)-Date.parse(sourceDay)!==86400000) return;
+          const padded:VivaObservation[]=[];
+          check(Array.isArray(breaks));
+          const matches=breaks.filter(b=>vivaBreakKey(station,b.id)===old.key && b.canceled===false);
+          closureSlots(matches,sourceDay,station,padded);
+          if (matches.length!==1 || !padded[0]?.slot || !same(padded[0].slot,completed)) return;
+        }
         closureSlots(breaks,date,station,observations);
       } else observations=(await stationDay(date)).observations;
       trace.phase='RECONCILE';
@@ -713,7 +740,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     } catch { /* An incomplete observation never establishes availability. */ }
   }
 
-  type Checked={key:string;start:number;seq?:number};
+  type Checked={key:string;start:number;seq?:number;completed?:MirrorSlot};
 
   // A single previously protected interval may be replaced by two adjacent
   // one-hour rentals. Never shrink it between two separate provider calls.
@@ -724,6 +751,20 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     const union={...a,durationMinutes:120};
     const grid=frame.vivaGrid.filter(s=>overlaps(s,union));
     if(grid.length===2 && [a,b].every(t=>grid.some(s=>s.kind!=='closure' && same(s,t)))) return union;
+  }
+
+  // Re-read the complete Viva view immediately before releasing any part of
+  // a running block, including its cancellation evidence and unclassified slots.
+  async function stableViva(date:string,frame:Frame,touches:(s:Interval)=>boolean) {
+    const again=await checkLink(()=>stationDay(date));
+    if(!again.snapshot.closures || again.snapshot.unverifiedCourts.length || again.historyFailed ||
+        again.snapshot.rentalFailures?.panoramic || again.snapshot.rentalFailures?.single) return false;
+    const fingerprint=(rows:VivaObservation[])=>rows.map(i=>JSON.stringify([i.key,sourceKind(i),i.slot && slot(i.slot,date),
+      i.cancelledSlot])).sort().join('|');
+    const grid=(slots:VivaSlot[])=>slots.filter(touches).map(s=>JSON.stringify([s.kind,slot(s,date)])).sort().join('|');
+    fresh(Date.parse(again.snapshot.checkedAt));
+    return fingerprint(frame.observations)===fingerprint(again.observations) &&
+      grid([...frame.snapshot.slots,...frame.snapshot.closures!])===grid([...again.snapshot.slots,...again.snapshot.closures]);
   }
 
   // A handover is a journal-only operation. No free slot, matching time or
@@ -759,7 +800,13 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     for(const from of here) {
       const previous=from.slot!, original=get(from.key);
       if(checked && checked.seq===undefined || !original || original.pair || (checked?.seq!==undefined && checked.key!==from.key && checked.key!==from.pair)) continue;
-      const candidates=sources.filter(i=>i.slot && overlaps(i.slot,previous)).sort((a,b)=>a.slot!.startMinute-b.slot!.startMinute);
+      const running=activeBreak(from,started);
+      // A completed game inside the original closure must not prevent
+      // shrinking the rest. A live or upcoming game is still an obstacle.
+      const relevant=(s:Interval)=>!running || !ended(date,s,started);
+      const candidates=sources.filter(i=>i.slot && relevant(i.slot) && overlaps(i.slot,previous))
+        .sort((a,b)=>a.slot!.startMinute-b.slot!.startMinute);
+      if(running && (original.slot || !candidates.length)) continue;
       let target=candidates[0],pair:string|undefined,desired=target?.slot;
       let retired=!original.slot ? original : undefined;
       if(from.pair) {
@@ -801,11 +848,16 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       }
       focus=settledPlace(from);
       const other=target.key===from.key ? undefined : lookup(target.key);
-      if(!mutable(from) || from.closure && from.closure!=='BREAK' || original.slot && original.closure!==from.closure ||
+      // A replacement may take over only an explicitly cancelled break, never
+      // a customer's booking. Reassign the journal first, then reread for MOVE.
+      const handover=(now:number)=>running && !other && !original.slot && original.closure==='BREAK' &&
+        candidates.length===1 && target.closure==='BREAK' && !!desired && !!from.remote && !!from.proof &&
+        runningBreakChange(previous,desired,now);
+      if(!(mutable(from) || handover(Date.now())) || from.closure && from.closure!=='BREAK' || original.slot && original.closure!==from.closure ||
           target.closure && target.closure!=='BREAK' || scope?.touches(target) ||
           other && (!mutable(other) || other.coverage || other.pair || other.closure!==target.closure ||
             from.closure!==other.closure || !desired || overlaps(other.slot!,desired)) ||
-          !eligible(previous,Date.now(),target.closure)) return 'REVIEW';
+          !(handover(Date.now()) || eligible(previous,Date.now(),target.closure))) return 'REVIEW';
       if(retired && checked?.key!==retired.key) {
         const start=Date.now();
         const prior={...from,key:retired.key,coverage:undefined,pair:undefined};
@@ -816,11 +868,11 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       const affected=[previous,...(other ? [other.slot!] : []),...(desired ? [desired] : []),
         ...(other && original.slot ? [original.slot] : [])];
       const touches=(s:Interval)=>affected.some(a=>overlaps(s,a));
-      const active=sources.filter(i=>i.slot && touches(i.slot));
-      const obstacles=vivaGrid.filter(touches);
+      const active=sources.filter(i=>i.slot && relevant(i.slot) && touches(i.slot));
+      const obstacles=vivaGrid.filter(s=>relevant(s) && touches(s));
       const holds=bookings.filter(b=>b.slots.some(touches));
       if(occupied.some(touches) || holds.length!==physical.length || active.length!==obstacles.length ||
-          active.some(i=>scope?.touches(i) || !eligible(i.slot!,Date.now(),i.closure) ||
+          active.some(i=>scope?.touches(i) || (!(i===target && handover(Date.now())) && !eligible(i.slot!,Date.now(),i.closure)) ||
             obstacles.filter(s=>overlaps(s,i.slot!)).length!==1 ||
             !obstacles.some(s=>same(s,i.slot!) && (s.kind==='closure')===!!i.closure)) ||
           desired && !from.pair && !from.coverage && !overlaps(desired,previous)) return 'CONFLICT';
@@ -836,27 +888,22 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       }
       if(target.closure==='BREAK' && !await checkLink(()=>confirmBreak(target.key,previous,desired))) return 'REVIEW';
       await frame.beforeWrite('JOURNAL');
-      const again=await checkLink(()=>stationDay(date));
-      if(!again.snapshot.closures || again.snapshot.unverifiedCourts.length || again.historyFailed ||
-          again.snapshot.rentalFailures?.panoramic || again.snapshot.rentalFailures?.single) return 'REVIEW';
-      const fingerprint=(rows:VivaObservation[])=>rows.map(i=>JSON.stringify([i.key,sourceKind(i),i.slot && slot(i.slot,date)])).sort().join('|');
-      const grid=(slots:VivaSlot[])=>slots.filter(touches).map(s=>JSON.stringify([s.kind,slot(s,date)])).sort().join('|');
-      if(fingerprint(frame.observations)!==fingerprint(again.observations) ||
-        grid([...snapshot.slots,...snapshot.closures!])!==grid([...again.snapshot.slots,...again.snapshot.closures])) return 'REVIEW';
+      if(!await stableViva(date,frame,touches)) return 'REVIEW';
       const lockStart=Date.now();
       return store.withDayLocks<State>([station+':'+date],async()=>{
         for(const row of await store.listByDay(station,date)) {
           check(row.stationId===station && row.date===date && ['CONFIRMED','CANCELLED'].includes(row.status));
           if(row.status==='CONFIRMED' && touches(row)) return 'CONFLICT';
         }
-        fresh(started);fresh(Date.parse(snapshot.checkedAt));fresh(Date.parse(again.snapshot.checkedAt));
+        fresh(started);fresh(Date.parse(snapshot.checkedAt));
         if(checked) sameWindow(checked.start);
         const allowed=(l:Link,source:Observation,to?:MirrorSlot)=>
-          (!to || eligible(to,Date.now(),source.closure)) &&
+          (!to || handover(Date.now()) || eligible(to,Date.now(),source.closure)) &&
           deps.authorize(Object.freeze({target:'LUNDA',journalOnly:true,action:to?'MOVE':'REMOVE',
+            ...(running ? {runningBreak:true as const} : {}),
             ...technical(source),previous:Object.freeze({...l.slot!}),desired:to && Object.freeze({...to})}))===true;
         if(closed || !allowed(from,target,desired) || other && !allowed(other,original,original.slot) ||
-            !physical.every(mutable) || Date.now()<lockStart || Date.now()-lockStart>=7500) return 'REVIEW';
+            !(running ? handover(Date.now()) : physical.every(mutable)) || Date.now()<lockStart || Date.now()-lockStart>=7500) return 'REVIEW';
         journal.reassign(seq,from,{key:target.key,closure:target.closure,pair},other,
           retired===original && from.closure==='BREAK' && other ? from.cancelledAt ?? previous : undefined);
         return 'SYNCED';
@@ -963,11 +1010,19 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       // A cancellation from Lunda's padded query belongs only to its linked day.
       if (!desired && source==='LUNDA' && previous && previous.date!==date) continue;
       if (previous && desired && previous.date!==date) return moveDate(seq,old!,desired);
+      if (!previous && old?.endedBreak && runningBreaks && desired &&
+          old.endedBreak.date===date && same(desired,old.endedBreak) && ended(date,desired,started)) continue;
       if (old && (!previous || previous.date!==date)) return 'REVIEW';
       const sourceInterval=desired;
+      // An earlier end explicitly set on the same break is a positive release
+      // signal. Never backdate a move or treat an absent row as cancellation.
+      const completed=old && previous && desired && activeBreak(old,started) &&
+        desired.courtId===previous.courtId && desired.startMinute===originalSlot(old)!.startMinute &&
+        ended(date,desired,started) && valid(desired,Date.parse(date+'T00:00:00+03:00')) ? desired : undefined;
+      if (completed) desired=undefined;
       if (desired && old?.closureStart!==undefined) {
-        if (!same(desired,originalSlot(old)!)) return 'REVIEW';
-        desired=previous;
+        if (same(desired,originalSlot(old)!)) desired=previous;
+        else if (!activeBreak(old,started)) return 'REVIEW';
       }
       const unchanged=!!(desired && previous && same(desired,previous));
       if (old && source==='LUNDA') {
@@ -999,7 +1054,12 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         continue;
       }
       const conflicts=(s:Interval)=>occupied.some(o=>overlaps(o,s));
-      const checkDayHold=strict && source==='VIVA' && old && previous && !unchanged;
+      const running=!!old && !unchanged && activeBreak(old,started);
+      const liveChange=(at:number)=>running && !!previous && runningBreakChange(previous,desired,at);
+      if(running && (!liveChange(Date.now()) || frame.historyFailed || !old?.proof || !old.remote ||
+          (!desired && !completed && !frame.observations.some(o=>o.key===key && o.break && o.cancelledSlot &&
+            cancelledBreak(old,o.cancelledSlot))))) return 'REVIEW';
+      const checkDayHold=(strict || running) && source==='VIVA' && old && previous && !unchanged;
       const observedVersion=checkDayHold ? frame.holdVersion(old) : undefined;
       if (checkDayHold && !observedVersion) return 'REVIEW';
       // Inspect the union, even for disjoint times or a change of court.
@@ -1009,19 +1069,19 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         if (old.coverage || !old.proof || !old.remote ||
             !valid(desired,midnight) || !valid(previous,midnight)) return 'REVIEW';
         const touches=(s:Interval)=>overlaps(s,previous) || overlaps(s,desired);
-        const originals=vivaGrid.filter(touches);
+        const originals=vivaGrid.filter(s=>touches(s) && !(running && ended(date,s,started)));
         const holds=bookings.filter(b=>b.slots.some(touches));
         if (occupied.some(touches) ||
             originals.length!==1 || !same(originals[0],desired) || holds.length>1) return 'CONFLICT';
         if (holds.length!==1 || holds[0].cancelled || holds[0].slots.length!==1 ||
             !holds[0].slots[0].technical || !same(holds[0].slots[0],previous) ||
             holds[0].key!==createHmac('sha256',club.binding).update(old.remote).digest('hex') ||
-            !await checkLink(()=>verify(old,false))) return 'REVIEW';
+            !await checkLink(()=>club.verify(old,false,observedVersion))) return 'REVIEW';
         fresh(started);
         fresh(Date.parse(snapshot.checkedAt));
         const retained=journal.retainedTarget(old);
         if ((retained && retained.date===date && same(retained,desired)) ||
-            !canMoveHold(previous,desired,Date.now(),input.closure)) {
+            !(liveChange(Date.now()) || canMoveHold(previous,desired,Date.now(),input.closure))) {
           // A verified, operator-retained hold must not retry the same rejected target.
           // Never move into an elapsed slot or from a running slot into
           // the future. Keep the gap visible without starving other days.
@@ -1030,7 +1090,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
           continue;
         }
       } else {
-        if (!(inProgress && unchanged) && ((previous && !valid(previous,Date.now())) || (desired && !allowedTarget(desired,Date.now())))) {
+        if (!(inProgress && unchanged) && !liveChange(Date.now()) && ((previous && !valid(previous,Date.now())) || (desired && !allowedTarget(desired,Date.now())))) {
           if (station==='Piter') return 'REVIEW';
           issue='REVIEW';continue;
         }
@@ -1059,7 +1119,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
           }
           // Never release a former slot if another booking has appeared there.
           if (conflicts(previous) || (source==='VIVA' ? [...snapshot.slots,...snapshot.closures!] : lunda)
-              .some(s=>overlaps(s,previous))) return 'CONFLICT';
+              .some(s=>overlaps(s,previous) && !(running && ended(date,s,started)))) return 'CONFLICT';
         }
         if (desired && (targets[source].some(s=>overlaps(s,desired)) ||
             (source==='LUNDA' && !snapshot.offers.some(o=>o.courtId===desired.courtId &&
@@ -1079,21 +1139,26 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       // same key must block removal too. Re-read the day after discovery.
       if (deps.rollingDateMoves && source==='VIVA' && !desired && old && checkedCancel?.key!==key) {
         const start=Date.now();
-        if (checkedCancel || await checkLink(()=>discover(old,start,true))!==null) return 'REVIEW';
+        if (checkedCancel || await checkLink(()=>discover(old,start,true,completed))!==null) return 'REVIEW';
         try {
           console.info('MIRROR_REMOVE '+JSON.stringify({event:'discovery',date,elapsedMs:Date.now()-start}));
         } catch { /* Diagnostics cannot decide whether to release a hold. */ }
-        return step(date,false,{key,start});
+        return step(date,false,{key,start,completed});
       }
+      if (!desired && checkedCancel?.key===key && (completed || checkedCancel.completed) &&
+          (!completed || !checkedCancel.completed || !same(completed,checkedCancel.completed))) return 'REVIEW';
       if (!desired && input.closure==='CARRY' &&
           frame.observations.some(o=>o.slot && !o.break && !o.carry && vivaCarryKey(o.key)===key)) return 'REVIEW';
       if (input.closure==='BREAK' && !await checkLink(()=>confirmBreak(key,previous,sourceInterval))) return 'REVIEW';
       trace.phase='PREWRITE';
       await frame.beforeWrite(source==='VIVA'?'LUNDA':'VIVA');
+      if(running && previous && !await stableViva(date,frame,s=>overlaps(s,previous) ||
+          (!!desired && overlaps(s,desired)))) return 'REVIEW';
       club.inbox?.invalidate();
-      const link:Link={...input,...(closureStart===undefined ? {} : {slot:desired,closureStart}),previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
+      const link:Link={...input,...(closureStart===undefined ? {} : {slot:desired,closureStart}),
+        ...(completed ? {slot:undefined,endedBreak:completed} : {}),previous,origin:old?.origin ?? randomUUID(),attempt:randomUUID(),
         revision:(old?.revision ?? 0)+1,remote:old?.remote,proof:old?.proof};
-      const windowClosed=()=>moveHold && previous && desired ? !canMoveHold(previous,desired,Date.now(),link.closure) :
+      const windowClosed=()=>running ? !liveChange(Date.now()) : moveHold && previous && desired ? !canMoveHold(previous,desired,Date.now(),link.closure) :
         createHold && desired && (elapsed(desired) || (futureOnly && hasStarted()));
       let position=seq,readbackOnly=false,expiredBeforeSend=false;
       const lockStart=Date.now();
@@ -1121,12 +1186,13 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
             fresh(Date.parse(snapshot.checkedAt));
             if (checkedCancel) sameWindow(checkedCancel.start);
             const at=Date.now();
-            check(!closed && at>=lockStart && at-lockStart<lockBudget && valid(previous,at));
+            check(!closed && at>=lockStart && at-lockStart<lockBudget && (liveChange(at) || valid(previous,at)));
           };
           checkExpiry();
           check(!closed && position===seq && now>=lockStart && now-lockStart<7500 &&
-            (moveHold || ((!previous || valid(previous,now)) && (!desired || allowedTarget(desired,now)))));
+            (moveHold || liveChange(now) || ((!previous || valid(previous,now)) && (!desired || allowedTarget(desired,now)))));
           check(deps.authorize(Object.freeze({target:source==='VIVA'?'LUNDA':'VIVA',action:change(link).action,...technical(link),
+            ...(running ? {runningBreak:true as const} : {}),
             previous:previous && Object.freeze({...previous}),desired:desired && Object.freeze({...desired})}))===true);
           checkExpiry();
           checkRemoval(7500);

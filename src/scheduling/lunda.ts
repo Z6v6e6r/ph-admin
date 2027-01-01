@@ -539,9 +539,9 @@ export class LundaClub {
         const previous=target(link.previous);
         if (!before || before.uid!==link.remote || before.externalId!==link.origin ||
             !club.isTechnical(before,link.proof) || !matches(before,previous)) return 'REVIEW' as const;
-        // The dedicated worker also rechecks the UID targeted by cancel
+        // Dedicated workers and live break edits also recheck the UID targeted by cancel
         // inside the lock. A stale externalId lookup cannot release a changed hold.
-        if (dedicated(station) && (!observedVersion || before.updatedAt!==observedVersion ||
+        if ((dedicated(station) || observedVersion!==undefined) && (!observedVersion || before.updatedAt!==observedVersion ||
             !isDeepStrictEqual(before,await club.load('uid='+link.remote))))
           return 'REVIEW' as const;
         let dispatched=false;
@@ -1764,7 +1764,7 @@ export class LundaClub {
       // The public cancel command cannot atomically require an unchanged, unpaid placeholder.
       // Keep the hold for manual verification. Previously sent operations remain readback-only.
       if (dedicated(this.station) && !job.target) return review;
-      if (dedicated(this.station) && this.pinnedMirror && job.previous &&
+      if ((dedicated(this.station) || observedVersion!==undefined) && this.pinnedMirror && job.previous &&
           (!observedVersion || before?.updatedAt!==observedVersion ||
             !isDeepStrictEqual(before,await this.load('uid='+claim.lundaUid)))) return review;
       if (!await markSent()) return review;

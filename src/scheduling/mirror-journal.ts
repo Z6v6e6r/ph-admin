@@ -12,6 +12,7 @@ export type Link = {
   // Optional on new outbound technical holds. Existing exercise links keep their original keys.
   closure?:'BREAK'|'EXERCISE'|'CARRY';
   closureStart?:number;
+  endedBreak?:MirrorSlot;
   coverage?:Coverage;
   // A local handover preserves the physical hold (origin, uid and proof).
   // Only the latest assignment for a given Viva key is effective.
@@ -36,6 +37,13 @@ function decode(row:Row):Link {
     Number.isInteger(link.closureStart) && link.closureStart>=0 && link.closureStart<link.slot.startMinute);
   if (row.phase!=='SENT' || link.previous) check(link.remote &&
     (link.source==='LUNDA' || (link.proof && /^[a-f0-9]{64}$/.test(link.proof))));
+  if (link.endedBreak!==undefined) {
+    const s=link.endedBreak;
+    check(link.source==='VIVA' && link.closure==='BREAK' && !link.slot && link.previous &&
+      s.date===link.previous.date && s.courtId===link.previous.courtId &&
+      Number.isInteger(s.startMinute) && s.startMinute>=0 && Number.isInteger(s.durationMinutes) &&
+      s.durationMinutes>0 && s.startMinute+s.durationMinutes<link.previous.startMinute+link.previous.durationMinutes);
+  }
   if (link.cancelledAt!==undefined) check(link.reassignedFrom && link.closure==='BREAK' &&
     link.slot && link.cancelledAt.date===link.slot.date && Number.isInteger(link.cancelledAt.startMinute) &&
     Number.isInteger(link.cancelledAt.durationMinutes) && link.cancelledAt.durationMinutes>0);
@@ -296,7 +304,7 @@ export function openMirrorJournal(file:string,binding:string,station:MirrorStati
       const links=latest(), prior=other ? [from,other] : [from];
       for(const row of prior) {
         check(row.source==='VIVA' && row.slot && row.slot.date===from.slot?.date && row.remote && row.proof &&
-          row.closureStart===undefined && !('operatorResolution' in row) &&
+          (row.closureStart===undefined || (row===from && !other && row.closure==='BREAK' && target.closure==='BREAK' && !target.pair)) && !('operatorResolution' in row) &&
           links.some(l=>isDeepStrictEqual(row,l)) && links.filter(l=>l.source==='VIVA' &&
             (l.origin===row.origin || l.remote===row.remote)).length===1);
         if(row.coverage) check(row===from && row.coverage.key===target.key && isDeepStrictEqual(row.coverage.slot,row.slot));

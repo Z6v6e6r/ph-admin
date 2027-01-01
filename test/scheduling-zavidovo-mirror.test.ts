@@ -1103,7 +1103,7 @@ async function run(){
       slot:start?{...game(start),courtId:'court-'+court,durationMinutes}:null});
     const pause=(id:string,start:string,end:string,canceled=false)=>({id,studioId,canceled,
       roomId:mirrorRoom('court-1'),timeFrom:date+'T'+start+'+03:00',timeTo:date+'T'+end+'+03:00'});
-    let allow=true,excluded=true,denyCourt='',reads=0,drift=false;
+    let allow=true,excluded=true,denyCourt='',reads=0,drift=false,runningBreaks=false;
     const reader={
       async excludesExercise(){return excluded;},
       async simulationDay(d:string){
@@ -1118,6 +1118,9 @@ async function run(){
     };
     const multi:typeof fetch=async (url,init)=>{
       if(init?.method!=='POST') {
+        if(fail==='readback-offline') throw new DOMException('offline','TimeoutError');
+        if(fail==='version-at-lock' && locked && String(url).includes('/load?'))
+          return provider({...others[0],updatedAt:new Date(Date.parse(others[0].updatedAt)+1000).toISOString()});
         if(fail==='old-detail' && String(url).includes('/load?') && new URL(String(url)).searchParams.has('externalId'))
           return provider({...others[0],updatedAt:new Date(Date.parse(others[0].updatedAt)-1).toISOString()});
         return transport(url,init);
@@ -1134,7 +1137,12 @@ async function run(){
       const r=others[i];
       if(p.slots) {
         writes.push('LUNDA update');
+        if(fail==='reject-running') return provider({},400);
         r.slots=p.slots;r.updatedAt=stamp();
+        if(fail==='lost-running') {
+          fail='readback-offline';
+          throw new DOMException('offline','TimeoutError');
+        }
       } else {
         writes.push('LUNDA cancel');
         others.splice(i,1);
@@ -1144,7 +1152,11 @@ async function run(){
     };
     let config=settings('temporary');
     const connect=()=>openZavidovoMirror(config,{store,admin,viva:reader,transport:multi,
-      rollingDateMoves:true,isolateErrors:true,mirrorClosures:true,authorize:op=>{
+      rollingDateMoves:true,isolateErrors:true,mirrorClosures:true,runningBreaks,authorize:op=>{
+        if(op.runningBreak) {
+          assert(op.technical && op.target==='LUNDA' && op.previous && op.action!=='BLOCK');
+          if(!allow) return false;
+        }
         if(!op.journalOnly) return true;
         assert(locked && op.target==='LUNDA');
         if(!allow) return Promise.resolve(false) as unknown as boolean;
@@ -1283,6 +1295,87 @@ async function run(){
     breaks=[pause('a','12:00','13:00',true),pause('b','12:00','13:00')];
     await tick('SYNCED');await tick('SYNCED');await tick('CURRENT');
     assert.deepEqual(slots(),[['first','12:00',60]]);
+    const originalClock=clock;
+    const at=(time:string)=>clock=Date.parse(date+'T'+time+':00+03:00');
+    const onThird=(id:string,start:string,end:string,canceled=false)=>({
+      ...pause(id,start,end,canceled),roomId:mirrorRoom('court-3')});
+    // A real booking moved from another court must remain protected until its
+    // last minute. The original break may be edited or replaced under a new ID.
+    for(const replaced of [false,true]) {
+      clock=originalClock;
+      await setup('running-replace-'+replaced,[row(1,1080,60,2)],[onThird('a','16:00','23:00')]);
+      const uid=others.find(r=>r.slots[0].courtUid===courts[2]).uid;
+      count=writes.length;
+      replacements=[row(1,1140,60,3)];
+      breaks=replaced ? [onThird('a','16:00','23:00',true),onThird('b','22:00','23:00')] :
+        [onThird('a','22:00','23:00')];
+      at('19:10');
+      runningBreaks=true;
+      const w=connect();
+      assert(['REVIEW','CONFLICT'].includes(await w.syncNext(date)));
+      assert.equal(writes.length,count);
+      at('20:01');
+      // Release temporary isolation after a complete fresh pass.
+      let result=await w.syncNext(date);
+      if(result==='REVIEW'||result==='CONFLICT')result=await w.syncNext(date);
+      assert.equal(result,'SYNCED');
+      w.close();
+      if(replaced) {
+        assert.equal(writes.length,count);
+        await tick('SYNCED');
+      }
+      await tick('CURRENT');
+      assert.deepEqual(writes.slice(count),['LUNDA update']);
+      assert.deepEqual(slots(),[['second','18:00',60],['third','22:00',60]]);
+      assert.equal(others.find(r=>r.slots[0].courtUid===courts[2]).uid,uid);
+    }
+    clock=originalClock;
+    await setup('running-edit',[],[pause('a','12:00','21:00')]);
+    at('13:10');
+    count=writes.length;
+    breaks=[pause('a','12:00','19:00')];
+    runningBreaks=false;await tick('ACTIVE_GAP');runningBreaks=true;
+    reads=0;drift=true;await tick('REVIEW');drift=false;
+    fail='version-at-lock';await tick('REVIEW');fail='';
+    allow=false;await tick('REVIEW');allow=true;
+    competing=true;await tick('CONFLICT');competing=false;
+    others[0].customer.name='changed';await tick('REVIEW');others[0].customer.name='sensitive-name';
+    breaks=[];await tick('REVIEW');
+    assert.equal(writes.length,count);
+    breaks=[pause('a','12:00','19:00')];
+    await tick('SYNCED');await tick('CURRENT');
+    assert.deepEqual(slots(),[['first','12:00',420]]);
+    breaks=[pause('a','12:00','19:00',true)];
+    await tick('SYNCED');await tick('CURRENT');
+    assert.deepEqual(writes.slice(count),['LUNDA update','LUNDA cancel']);
+    clock=originalClock;
+    await setup('running-ended',[],[pause('a','12:00','21:00')]);
+    at('15:10');
+    count=writes.length;
+    breaks=[pause('a','12:00','15:00')];
+    fail='empty';await tick('SYNCED');fail='';await tick('CURRENT');
+    assert.deepEqual(writes.slice(count),['LUNDA cancel']);
+    clock=originalClock;
+    at('13:10');
+    await setup('running-clipped',[],[pause('a','12:00','21:00')]);
+    at('14:10');
+    assert.deepEqual(slots(),[['first','13:30',450]]);
+    breaks=[pause('a','13:30','21:00')];
+    await tick('CURRENT');
+    breaks=[pause('a','13:30','21:00',true)];
+    await tick('SYNCED');await tick('CURRENT');
+    for(const fault of ['lost-running','reject-running']) {
+      clock=originalClock;
+      await setup(fault,[],[pause('a','12:00','21:00')]);
+      at('13:10');
+      count=writes.length;
+      breaks=[pause('a','15:00','21:00')];
+      fail=fault;await tick('UNKNOWN');fail='';
+      await tick(fault==='lost-running'?'SYNCED':'UNKNOWN');
+      await tick(fault==='lost-running'?'CURRENT':'UNKNOWN');
+      assert.deepEqual(writes.slice(count),['LUNDA update']);
+    }
+    clock=originalClock;
     global.fetch=http;
     breaks=[];replacements=undefined;others=[];record=undefined;
   }
