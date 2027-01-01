@@ -1,5 +1,6 @@
 import { assertQuarterPublication, quarterSnapshotInput } from './subscription-create-quarter-contract';
 import { createHash } from 'node:crypto';
+import { ORBIT_COMPATIBILITY, orbitPolicyMatches, usesOrbitMode } from './orbit-booking-policy';
 import { isDeepStrictEqual } from 'node:util';
 import {
   StoredSubscriptionCanonicalTargetSnapshot,
@@ -551,7 +552,7 @@ const validateRuntimeProjection = (
     }
     oneOf(
       value.dailyUsagePolicy.limitExceeded,
-      ['BLOCK', 'PERCENT_DISCOUNT'],
+      ['BLOCK', 'PERCENT_DISCOUNT', 'KEEP_CATEGORY_DISCOUNT'],
       'SUBSCRIPTION_PUBLICATION_DAILY_USAGE_EXCEEDED_INVALID',
       'runtimeProjection.dailyUsagePolicy.limitExceeded'
     );
@@ -799,6 +800,11 @@ export function validateStoredSubscriptionPolicyPublication(
     fail('SUBSCRIPTION_PUBLICATION_PROJECTION_MISMATCH');
   }
   validateRuntimeProjection(value.runtimeProjection);
+  const orbitAdapter = value.runtimeCompatibility?.adapterId === ORBIT_COMPATIBILITY.adapterId;
+  if ((orbitAdapter || value.runtimeProjection.orbitVisit !== undefined || usesOrbitMode(value.runtimeProjection)) && (!orbitAdapter
+    || value.runtimeCompatibility?.contractVersion !== ORBIT_COMPATIBILITY.contractVersion
+    || value.runtimeCompatibility.capabilityDigest !== ORBIT_COMPATIBILITY.capabilityDigest
+    || !orbitPolicyMatches(value.runtimeProjection))) fail('SUBSCRIPTION_ORBIT_POLICY_INCOMPATIBLE');
   if (computeSubscriptionRuntimeProjectionDigest(value.runtimeProjection) !== value.policyDigest) {
     fail('SUBSCRIPTION_PUBLICATION_DIGEST_MISMATCH');
   }

@@ -1,4 +1,6 @@
 import { resolveResidencyProviderIdentity } from './subscription-provider-identity';
+import { ORBIT_PRODUCT_ID, ORBIT_COMPATIBILITY, ORBIT_TYPE, orbitRule } from './orbit-booking-policy';
+import { compileSubscriptionRuntimeProjection } from './subscription-runtime-projection';
 import { RESIDENCY_PRODUCT_ID, residencyBookingCompatibilityMatches } from './residency-booking-policy';
 import {
   ForbiddenException,
@@ -11,6 +13,7 @@ import { timingSafeEqual } from 'crypto';
 import { LkIdentityService } from '../lk-identity/lk-identity.service';
 import { SubscriptionRuntimeContextDto } from './dto/subscription-runtime-context.dto';
 import {
+  computeSubscriptionRuntimeProjectionDigest,
   validateStoredSubscriptionInstance,
   validateStoredSubscriptionPolicyPublication,
   validateStoredSubscriptionProviderMapping
@@ -410,6 +413,55 @@ export class SubscriptionRuntimeContextService {
       }
     };
     return {context, providerProductId: instance.providerProductId, publication, purchasedAt: instance.purchasedAt};
+  }
+
+  // Tenant-wide product constants only. Personal eligibility, the selected
+  // instance and the usage lock remain server-owned by the LK1 booking flow.
+  async orbitBookingPolicy(integrationToken: string | undefined) {
+    this.assertEnabled();
+    this.assertIntegrationToken(integrationToken);
+    const tenantId = this.requireConfiguredId('SUBSCRIPTIONS_RUNTIME_TENANT_ID');
+    try {
+      await this.repository.connectReadOnly();
+      const mapping = await this.repository.runtimeProviderMappingByProviderIdentity({
+        tenantId, provider: 'VIVA', providerProductId: ORBIT_PRODUCT_ID, providerScopeKind: 'TENANT', providerScopeId: tenantId
+      });
+      if (!mapping) throw new Error();
+      validateStoredSubscriptionProviderMapping(mapping);
+      if (mapping.provider !== 'VIVA' || mapping.providerProductId !== ORBIT_PRODUCT_ID || mapping.state !== 'VERIFIED'
+        || mapping.tenantId !== tenantId || mapping.providerScope.kind !== 'TENANT' || mapping.providerScope.scopeId !== tenantId) {
+        throw new Error();
+      }
+      const id = mapping.subscriptionTypeId;
+      const [type, policy, publication] = await Promise.all([
+        this.repository.subscriptionTypeById(id),
+        this.repository.policyVersionByNumber(id, 1),
+        this.repository.runtimePolicyPublicationByVersion(id, 1)
+      ]);
+      if (type?.subscriptionTypeId !== id || type.code !== ORBIT_TYPE.code || type.state !== 'ACTIVE'
+        || type.currentPolicyVersion !== 1 || policy?.subscriptionTypeId !== id || policy.status !== 'PUBLISHED'
+        || policy.providerBinding?.externalId !== ORBIT_PRODUCT_ID || policy.providerBinding.provider !== 'VIVA'
+        || policy.maxActiveServices !== policy.activeServicesLimit?.max || policy.activeServiceScope !== policy.activeServicesLimit?.scope
+        || policy.version !== 1 || policy.applyTo !== 'ACTIVE_AND_NEW' || !publication) throw new Error();
+      validateStoredSubscriptionPolicyPublication(publication);
+      const now = this.now().getTime();
+      if (!mapping.verifiedAt || Date.parse(mapping.verifiedAt) > now
+        || publication.mappingId !== mapping.mappingId || publication.subscriptionTypeId !== id
+        || publication.runtimeCompatibility?.adapterId !== ORBIT_COMPATIBILITY.adapterId
+        || publication.state !== 'PUBLISHED' || publication.policyVersion !== 1
+        || Date.parse(publication.effectiveAt) > now || Date.parse(publication.publishedAt) > now
+        || computeSubscriptionRuntimeProjectionDigest(compileSubscriptionRuntimeProjection(policy)) !== publication.policyDigest) {
+        throw new Error();
+      }
+      return {
+        schemaVersion: 1, adapterId: ORBIT_COMPATIBILITY.adapterId, contractVersion: 1,
+        publicationId: publication.publicationId, policyVersion: publication.policyVersion,
+        policyDigest: publication.policyDigest, evaluatedAt: now, rule: orbitRule(publication.runtimeProjection)
+      };
+    } catch {
+      throw new ServiceUnavailableException({ code: 'ORBIT_POLICY_UNAVAILABLE',
+        message: 'Не удалось подтвердить опубликованные условия «Орбиты»' });
+    }
   }
 
   protected now(): Date {

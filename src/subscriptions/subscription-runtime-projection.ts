@@ -1,4 +1,5 @@
 import { UnprocessableEntityException } from '@nestjs/common';
+import { ORBIT_PRODUCT_ID, orbitVisit } from './orbit-booking-policy';
 import {
   SubscriptionRuntimeProjectionSnapshot,
   SubscriptionPolicyVersion,
@@ -28,6 +29,7 @@ export function compileSubscriptionRuntimeProjection(
   }
   return {
     runtimeSchemaVersion: 1,
+    ...(policy.providerBinding?.externalId === ORBIT_PRODUCT_ID ? { orbitVisit: orbitVisit() } : {}),
     subscriptionTypeId: policy.subscriptionTypeId,
     policyVersion: policy.version,
     status: 'PUBLISHED',

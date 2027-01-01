@@ -534,6 +534,15 @@ export class SubscriptionTrustedShadowController {
     return this.residencyQuote.read(authorization, quoteToken, dto);
   }
 
+  @Get('orbit-booking-policy')
+  @SkipAdminMutationAudit()
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @Header('Referrer-Policy', 'no-referrer')
+  orbitBookingPolicy(@Headers('x-subscriptions-integration-token') token: string | undefined) {
+    return this.runtimeContext.orbitBookingPolicy(token);
+  }
+
   @Get('policy-registry')
   @SkipAdminMutationAudit()
   @HttpCode(HttpStatus.OK)

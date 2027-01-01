@@ -110,6 +110,11 @@ export function evaluateSubscriptionShadowQuote(
 
   const { publication, instance, aggregate, action, target } = input;
   const policy = publication.runtimeProjection;
+  // A generic quote has no Viva visit offer or locked LK1 usage snapshot.
+  // Never authorize a reservation or a full-price fallback through this path.
+  if (publication.runtimeCompatibility?.adapterId === 'LK1_ORBIT_BOOKING') {
+    block('ORBIT_LK1_EVIDENCE_REQUIRED', 'Для «Орбиты» нужна проверка события и посещения в ЛК1');
+  }
   const evaluatedAt = instant(input.evaluatedAt);
   const startsAt = instant(target.startsAt);
   const activeFrom = instant(instance.activeFrom);
@@ -242,7 +247,8 @@ export function evaluateSubscriptionShadowQuote(
     if (activeServices === null || maxActiveServices === null || maxActiveServices < 1) {
       block('ACTIVE_SERVICES_LIMIT_INVALID', 'Лимит активных услуг не настроен');
     } else if (activeServices >= maxActiveServices) {
-      activeServicesLimitExceeded = policy.activeServicesLimit.limitExceeded ?? 'BLOCK';
+      activeServicesLimitExceeded = policy.activeServicesLimit.limitExceeded === 'KEEP_CATEGORY_DISCOUNT'
+        ? 'BLOCK' : policy.activeServicesLimit.limitExceeded ?? 'BLOCK';
       block('ACTIVE_SERVICES_LIMIT_REACHED', 'Достигнут лимит активных услуг', {
         activeServices,
         maxActiveServices
