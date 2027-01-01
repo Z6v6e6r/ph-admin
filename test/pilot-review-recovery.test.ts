@@ -1,5 +1,6 @@
 import * as assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -448,4 +449,97 @@ test('generation two retains decisions made on the promoted queue and fences bot
     assert.equal((await resumed.decision!(commands[4], true, () => {}))?.outcome, 'rejected');
     assert.equal(resumed.exportCheckpoint().checkpoint.decisions, 4);
   } finally { resumed.close(); }
+});
+
+const unpreparedLoss = 'an unprepared outage blocks a new shift until the exact source and its history return';
+type ShiftProbe = Pick<Awaited<ReturnType<typeof setup>>, 'source' | 'anchor' | 'grant' | 'qs' | 'original'> & {
+  receipts: unknown[]; raw: Destination; candidate: Destination; custody: ReturnType<typeof prepareTestReviewCustody>;
+};
+
+// Re-use the same fixture contracts in a fresh Node process, without any open
+// SQLite handles or a chance to rely on the previous operator's in-memory state.
+async function probeShift(phase: string, input: ShiftProbe) {
+  const { source, anchor, grant, qs, original, receipts, raw, candidate, custody } = input;
+  const reviewer = testReviewSource(source, directory, clock);
+  const open = () => openCheckedReviewJournal(source.journal, authority, anchor.checkpoint,
+    anchor.trustedDigest, clock, reviewer);
+  const desk = (index: number) => testReviewDesk(source, directory, qs[index], employee, clock);
+  const dispatch = testReviewDispatcher(source, directory, () => true, clock);
+  if (phase !== 'returned') {
+    const code = phase === 'missing' ? 'ENOENT' : 'REPORT_UNAVAILABLE';
+    assert.throws(open, { code });
+    assert.equal(reviewer.current(qs[3]), null);
+    assert.throws(() => desk(3).decide('resolved'), { code });
+    assert.throws(() => dispatch.assign(commands[4].key, id(5), expires), { code });
+    assert.throws(() => recover(grant).seal(), { code });
+    const permit = { ...grant, action: 'failover' as const, backup: raw, destination: candidate, custody };
+    assert.throws(() => promote(permit, null), { code: 'REPORT_FORBIDDEN' });
+    // Even an isolation assertion cannot turn a raw copy into an armed reserve.
+    const proof: IsolationProof = { environment: 'test', purpose: 'review.isolation', proofId: id(97),
+      isolated: true, journalId: source.journal.journalId, ownerId: grant.ownerId, leaseId: grant.leaseId,
+      generation: 1, latestDigest: grant.trustedDigest, observedAt: clock(), validUntil: clock() + 1000 };
+    assert.throws(() => promote(permit, proof), { code: 'REPORT_RECHECK' });
+    return;
+  }
+  const state = recover({ ...grant, action: 'plan' }).plan();
+  assert.equal(state.trustedDigest, grant.trustedDigest);
+  assert.deepEqual([state.assignments, state.decisions, state.revoked], [4, 2, 1]);
+  const op = open();
+  try {
+    assert.deepEqual(await Promise.all(commands.map(command => op.lookup(command))), receipts);
+    assert.deepEqual(await op.decision!(commands[0], false, () => {}), original);
+    assert.equal(await op.decision!(commands[1], false, () => {}), null);
+    assert.equal(desk(1).read().status, 'rejected');
+    assert.throws(() => dispatch.assign(commands[2].key, id(5), expires));
+    assert.equal(desk(3).read().status, 'pending');
+    assert.deepEqual(op.exportCheckpoint(), anchor);
+    // Only after reconciling the two histories may the shift resume explicitly.
+    const saved = await op.decision!(commands[1], true, () => {});
+    assert.equal(saved?.outcome, 'rejected');
+    assert.deepEqual(await op.decision!(commands[1], true, () => {}), saved);
+    assert.equal(desk(3).decide('resolved').status, 'resolved');
+    assert.equal((await op.decision!(commands[3], true, () => {}))?.outcome, 'resolved');
+    const { handoffs, decisions } = op.exportCheckpoint().checkpoint;
+    assert.deepEqual([handoffs, decisions], [5, 3]);
+  } finally { op.close(); }
+}
+
+test(unpreparedLoss, async t => {
+  if (process.argv[2] === '--shift-probe') {
+    await probeShift(process.argv[3], JSON.parse(readFileSync(0, 'utf8')));
+    return;
+  }
+  const { source, anchor, grant, qs, original, operator, backup, temp } = await setup(t);
+  const receipts = await Promise.all(commands.map(command => operator.lookup(command)));
+  const raw = backup(); // neither seal() nor arm() has run
+  const custody = prepareTestReviewCustody(temp());
+  const input: ShiftProbe = { source, anchor, grant, qs, original, receipts, raw, candidate: backup(raw), custody };
+  function run(phase: string) {
+    const report = execFileSync(process.execPath, ['--test-name-pattern=^' + unpreparedLoss + '$',
+      '--test-reporter=tap', '-r', 'ts-node/register/transpile-only', __filename, '--shift-probe', phase], {
+      cwd: join(__dirname, '..'), input: JSON.stringify(input), encoding: 'utf8', timeout: 15000,
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    assert.match(report, /^# pass 1$/m);
+  }
+  const files = [pathFor(source.journal.directory), regFile(source.directory)];
+  for (const file of files) renameSync(file, file + '.offline');
+  try {
+    await assert.rejects(operator.lookup(commands[0]), { code: 'ENOENT' });
+    await assert.rejects(operator.acceptOnce(commands[4], async () => {}, () => {}), { code: 'ENOENT' });
+    run('missing');
+    for (const file of files) assert.equal(existsSync(file), false);
+    copyFileSync(pathFor(raw.journal.directory), files[0]);
+    copyFileSync(regFile(raw.directory), files[1]);
+    run('substituted');
+    for (const file of [pathFor(input.candidate.journal.directory), regFile(input.candidate.directory)]) {
+      const db = connect(file, true);
+      try { assert.equal(db.prepare('PRAGMA application_id').get<{ application_id: number }>()?.application_id, 0); }
+      finally { db.close(); }
+    }
+    const witness = connect(pathFor(custody.directory, 'cup-review-custody.sqlite'), true);
+    try { assert.equal(witness.prepare('SELECT * FROM reserve').get(), undefined); }
+    finally { witness.close(); }
+  } finally { for (const file of files) renameSync(file + '.offline', file); }
+  run('returned');
 });
