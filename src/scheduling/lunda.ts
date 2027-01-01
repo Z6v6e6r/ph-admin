@@ -57,7 +57,7 @@ type Reservation = {
 // Only decoded scheduling fields cross from a feed page into its first day read.
 // Never persist provider responses, customers or evidence of placeholder ownership.
 type FeedCard = { item: Reservation; begin: string; end: string; totalPrice: number; at: number };
-type DayRead = { initialStarted?:number; cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: ReadProbe[];
+type DayRead = { initialStarted?:number; compareOnly?:boolean; cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: ReadProbe[];
   heartbeat?:number; control?:Map<string,CardStamp>; stamps:CardStamp[];
   paddingControl?:Map<string,CardStamp>; padding:Array<()=>Promise<void>>;
   verified:Map<string,{item:Reservation;at:number;dual:boolean}> };
@@ -1059,11 +1059,14 @@ export class LundaClub {
       ensure(offset === 0 || page.items.length > 0);
       const dense=cancelled && pass && this.pinnedMirror && dedicated(this.station) &&
         page.items.length>=40 && !pass.cards && !pass.control && !this.shared;
-      // At 80+ rows, two lookups per placeholder at 129 ms can exhaust 22 s.
-      // Only a Piter sweep may use the remaining frame budget. Keep a second
-      // for reconciliation, never renew on pagination or revive a late list.
-      if (dense && this.station==='Piter' && offset===0 && page.items.length>=80 &&
-          pass.initialStarted!==undefined && pass.initialStarted<=started) {
+      // Zavidovo reads cards serially under a shared quota. At 40+ rows
+      // two lookups per hold can take as long as 80+ rows in parallel in Piter.
+      // Keep a second for reconciliation. Never renew on pagination or revive a late list.
+      const serialSweep=this.station==='Zavidovo' && this.pinnedMirror && cancelled &&
+        pass?.initialStarted!==undefined && !pass.control && !this.shared;
+      if (offset===0 && pass?.initialStarted!==undefined && pass.initialStarted<=started &&
+          ((dense && this.station==='Piter' && page.items.length>=80) ||
+           (serialSweep && !page.hasNext && page.items.length>=40))) {
         if (Date.now()>=deadline) throw new LundaWindowExpired();
         deadline=Math.min(started+26000,pass.initialStarted+29000);
       }
@@ -1217,11 +1220,14 @@ export class LundaClub {
         }
       }
       if (!page.hasNext) {
-        if (dedicated(this.station) && this.pinnedMirror && cancelled && pass) {
+        if (this.pinnedMirror && cancelled && pass) {
           // The last serial GET can finish after the deadline on a short page.
           const finished=Date.now();
           if (finished>=deadline) throw new LundaWindowExpired();
-          if (/^\d{4}-\d\d-\d\d$/.test(date)) {
+          // A slow Zavidovo comparison must not trigger a write that its
+          // 22 s control read cannot confirm. Wait for a normal full pass.
+          if (serialSweep && finished-started>=22000) pass.compareOnly=true;
+          if ((dedicated(this.station) || serialSweep) && /^\d{4}-\d\d-\d\d$/.test(date)) {
             try { console.info('LUNDA_DAY_READ '+JSON.stringify({date,count:listed.size,elapsedMs:finished-started})); }
             catch { /* Diagnostics cannot affect a day read. */ }
           }
@@ -1480,6 +1486,7 @@ export class LundaClub {
       let checkedJournal=false;
       const compared:Reservation[]=[];
       const beforeWrite=async (target:'VIVA'|'LUNDA'|'JOURNAL')=>{
+        if (pass.compareOnly) throw new LundaWindowExpired();
         for (const prior of compared) {
           const valid=(r:Reservation|null)=>r && isDeepStrictEqual({...prior,listedAt:undefined},{...r,listedAt:undefined});
           ensure(valid(await this.load('externalId='+prior.externalId)) && valid(await this.load('uid='+prior.uid)));

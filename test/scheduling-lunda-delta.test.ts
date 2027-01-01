@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { LundaClub } from '../src/scheduling/lunda';
+import { LundaClub, classifyLundaFeedError } from '../src/scheduling/lunda';
 import type { Link } from '../src/scheduling/mirror-journal';
 import { runZavidovoMirrorFeed } from '../src/scheduling/zavidovo-mirror';
 
@@ -46,6 +46,69 @@ function setup(count:number,file?:string) {
     proof:hmac(secret,JSON.stringify(['zavidovo-placeholder-v1',binding,uid,externalId,customer.name,customer.phone]))
   }));
   return {writer,review,calls,config,links,rows};
+}
+
+// Zavidovo serial reads can include both sides of midnight. A 9 ms list
+// skew requires both identifiers even for every previous-day placeholder.
+async function denseSweep() {
+  const prior='2030-01-07';
+  const sweep=async (size:number,cost:number,vivaMs:number,initial:boolean,success=false,tail=false)=>{
+    const rows=Array.from({length:size},(_,i)=>{
+      const prefix=(i<22?prior:day)+'T',hour=11+Math.floor(i/courts.length);
+      return {uid:'local-'+i,externalId:'paired-'+i,status:'NOT_PAID',begin:prefix+hour+':00:00',
+        end:prefix+(hour+1)+':00:00',updatedAt:cursor,placeholder:true,totalPrice:0,payedSum:0};
+    });
+    const seen=new Set<string>();
+    const mirror=LundaClub.zavidovoMirror(secret,courts,async()=>{now+=cost;},async (input,init)=>{
+      assert.equal(init?.method,'GET');
+      const u=new URL(String(input)),op=u.pathname.split('/').pop();
+      if(op==='courts') return reply(named);
+      if(op==='changes') return reply({items:[],nextCursor:cursor,hasNext:false});
+      if(op==='bookings') return reply({items:rows,hasNext:false});
+      assert.equal(op,'load');
+      const key=u.searchParams.has('uid')?'uid':'externalId';
+      const index=rows.findIndex(r=>r[key]===u.searchParams.get(key));
+      assert(index>=0 && !seen.has(key+index));
+      seen.add(key+index);
+      if(tail && seen.size===size*2) now+=1000;
+      const row=rows[index];
+      return reply({...row,updatedAt:detail,customer,forSplitGame:false,payments:[],extraServices:[],
+        slots:[{courtUid:courts[index%courts.length],begin:row.begin,duration:60}]});
+    },join(root,'dense-'+now));
+    const page=initial?await mirror.changes(cursor):undefined;
+    if(page) mirror.inbox!.accept(page,[]);
+    const started=now;
+    now+=vivaMs;
+    const read=()=>mirror.frame(day,page,undefined,initial?started:undefined);
+    if(!success) {
+      await assert.rejects(read(),e=>classifyLundaFeedError(e).reason==='READ_WINDOW');
+      if(tail) assert.equal(seen.size,2*size,'last response crossed the deadline');
+      return;
+    }
+    const result=await read();
+    assert.equal(result.bookings.length,size-22);
+    assert.equal(seen.size,2*size);
+    assert(now-started-vivaMs>=22000 && now-started-vivaMs<26000 && now-started<29000);
+    const links:Link[]=rows.map<Link>(({uid,externalId},i)=>({
+      source:'VIVA',key:hmac(secret,uid),origin:externalId,remote:uid,attempt:'test',revision:1,
+      slot:{date:day,courtId:'court-'+(i%courts.length+1),startMinute:(11+Math.floor(i/courts.length))*60,durationMinutes:60},
+      proof:hmac(secret,JSON.stringify(['zavidovo-placeholder-v1',binding,uid,externalId,customer.name,customer.phone]))
+    })).slice(22);
+    seen.clear();
+    links.sort((a,b)=>result.compareAt(a)-result.compareAt(b));
+    for (const link of links) assert(await result.currentHold(link) ?? await mirror.verify(link,true));
+    assert(seen.size>0 && now-started<30000,'also recheck stale cards before the frame expires');
+    for (const target of ['JOURNAL','VIVA','LUNDA'] as const) {
+      await assert.rejects(result.beforeWrite(target),e=>classifyLundaFeedError(e).reason==='READ_WINDOW');
+    }
+  };
+  await sweep(43,260,2500,true,true);
+  await sweep(43,255,2500,false); // last pair crosses 22 s
+  await sweep(43,260,2500,false); // control read
+  await sweep(43,260,7200,true); // insufficient freshness left after Viva
+  await sweep(39,300,2500,true); // small page
+  await sweep(43,315,2500,true); // too slow even for a full initial day
+  await sweep(43,292,2500,true,false,true);
 }
 
 async function safety(){
@@ -340,7 +403,7 @@ async function replay(count:number,delta:boolean) {
 async function main(){
   Date.now=()=>now;
   try {
-    await safety();await adjacent();await repeatedBoundary();await unsafePadding();
+    await denseSweep();await safety();await adjacent();await repeatedBoundary();await unsafePadding();
     await paging(false); await paging(true); await paging(false,true);
     await interrupted();
     for(const n of [0,3]){
