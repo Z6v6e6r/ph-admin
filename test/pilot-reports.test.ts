@@ -1,7 +1,7 @@
 import * as assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test, type TestContext } from 'node:test';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openTestReviewJournal, prepareTestReviewJournal, type TestReviewAuthority } from '../src/pilot-admin/review-journal';
@@ -625,7 +625,7 @@ function persistent(t: TestContext) {
     return journal;
   };
   const bind = (journal: ReviewJournal = open()) => bindReviewWorkplace(data.host, data.who, data.pilot, journal, clock);
-  const options = { enableDecisions: true as const, location, authority: owner,
+  const options = { enableDecisions: true as const, location, ...location.initial, authority: owner,
     workplace: data.host, scope: data.who, pilot: data.pilot, clock };
   return { ...data, owner, control, open, bind, options };
 }
@@ -809,7 +809,7 @@ for (const section of ['profiles', 'sales'] as const) {
     const ack = await host.api.handoff(...args);
     assert.ok(ack.status === 'accepted');
     assert.deepEqual(await host.api.decision(...args), { status: 'pending', canRequest: false, receipt: ack.receipt });
-    assert.equal((await host.api.requestReview(...args)).status, 'forbidden');
+    assert.equal((await host.api.requestReview(...args)).status, 'request_forbidden');
     permissions.request = true;
     assert.deepEqual(await host.api.decision(...args), { status: 'pending', canRequest: true, receipt: ack.receipt });
     assert.equal(control.reads, 0);
@@ -817,16 +817,19 @@ for (const section of ['profiles', 'sales'] as const) {
     const decision = await host.api.requestReview(...args);
     assert.equal(decision.status, control.change.outcome);
     assert.equal(control.reads, 1);
+    const latest = host.exportCheckpoint();
     host.close();
-    assert.equal((await host.api.read(section)).status, 'forbidden');
-    assert.equal((await host.api.requestReview(...args)).status, 'forbidden');
+    assert.throws(host.exportCheckpoint);
+    assert.equal((await host.api.read(section)).status, 'session_revoked');
+    assert.equal((await host.api.requestReview(...args)).status, 'session_revoked');
     permissions.request = false;
-    const next = openReviewTestHost(options);
+    assert.throws(() => openReviewTestHost(options));
+    const next = openReviewTestHost({ ...options, ...latest });
     t.after(next.close);
     assert.deepEqual(await next.api.decision(...args), decision);
     assert.deepEqual(await next.api.receipt(...args), ack);
     permissions.read = false;
-    assert.deepEqual(await next.api.decision(...args), { status: 'forbidden' });
+    assert.deepEqual(await next.api.decision(...args), { status: 'row_forbidden' });
     assert.equal(control.reads, 1);
   });
 }
@@ -869,6 +872,162 @@ test('closing the test host while the independent read is in flight blocks the l
   const host = openReviewTestHost(options);
   t.after(host.close);
   await host.api.handoff(...args);
-  assert.deepEqual(await host.api.requestReview(...args), { status: 'forbidden' });
+  assert.deepEqual(await host.api.requestReview(...args), { status: 'session_revoked' });
+  assert.deepEqual(await bind().decision(...args), { status: 'pending' });
+});
+
+test('cold start requires the trusted latest checkpoint, including when a stale copy has the right journal ID', async t => {
+  const { options, selected, control, first } = persistent(t);
+  const old = mkdtempSync(join(realpathSync(tmpdir()), 'cup-stale-'));
+  t.after(() => rmSync(old, { recursive: true, force: true }));
+  const db = (dir: string) => join(dir, 'cup-review.sqlite');
+  const source = db(options.location.directory);
+  const candidate = db(old);
+  const restore = { ...options, location: { ...options.location, directory: old } };
+  const host = openReviewTestHost(options);
+  t.after(host.close);
+  first.reasons = ['PAYOUT_MISMATCH'];
+  const profile = await selected('profiles'), sale = await selected('sales');
+  await host.api.handoff(...profile);
+  await host.api.handoff(...sale);
+  const decision = host.api.requestReview(...profile);
+  assert.throws(host.exportCheckpoint);
+  assert.equal((await decision).status, 'resolved');
+  const early = host.exportCheckpoint();
+  copyFileSync(source, candidate);
+  control.change = { decisionId: id(451), outcome: 'rejected' };
+  const response = await host.api.requestReview(...sale);
+  assert.equal(response.status, 'rejected');
+  const latest = host.exportCheckpoint();
+  host.close();
+  assert.equal(early.checkpoint.decisions, 1);
+  assert.equal(latest.checkpoint.decisions, 2);
+  assert.equal(early.checkpoint.handoffs, 2);
+  assert.equal(latest.checkpoint.handoffs, 2);
+  const original = readFileSync(candidate);
+  assert.throws(() => openReviewTestHost({ ...restore, ...latest }));
+  assert.throws(() => openReviewTestHost({ ...restore, ...latest, checkpoint: early.checkpoint }));
+  assert.deepEqual(readFileSync(candidate), original);
+  copyFileSync(source, candidate);
+  const accepted = { ...restore, ...latest };
+  for (const bad of [{ checkpoint: undefined }, { trustedDigest: undefined }, { trustedDigest: 'a'.repeat(64) },
+    { checkpoint: { ...latest.checkpoint, decisions: 3 } }, { checkpoint: { ...latest.checkpoint, journalId: id(999) } }]) {
+    assert.throws(() => openReviewTestHost({ ...accepted, ...bad } as typeof accepted));
+  }
+  const recovered = openReviewTestHost(accepted);
+  t.after(recovered.close);
+  assert.deepEqual(await recovered.api.decision(...sale), response);
+  assert.deepEqual(recovered.exportCheckpoint(), latest);
+  recovered.close();
+  const valid = readFileSync(candidate);
+  const changed = Buffer.from(valid);
+  const offset = changed.indexOf(id(451));
+  assert.ok(offset > 0);
+  changed.write(id(452), offset);
+  writeFileSync(candidate, changed);
+  assert.throws(() => openReviewTestHost(accepted));
+  valid[0] ^= 255;
+  writeFileSync(candidate, valid);
+  assert.throws(() => openReviewTestHost(accepted));
+  assert.deepEqual(readFileSync(candidate), valid);
+  assert.equal(control.reads, 2);
+});
+
+test('one denied task is removed before serialization, including after a queued operation, without hiding its peers', async t => {
+  const { options, owner, task, page, gate, control } = persistent(t);
+  page.items.push({ ...task, taskId: id(52) });
+  let blocked = '';
+  owner.decisionsAllowed = cmd => cmd.ref !== blocked;
+  const host = openReviewTestHost(options);
+  t.after(host.close);
+  const original = await host.api.read('profiles');
+  assert.ok('items' in original && original.items.length === 2);
+  const [one, two] = original.items;
+  assert.ok(one.ref && one.proof && two.ref && two.proof);
+  const privateArgs = ['profiles', one.ref, one.proof] as const;
+  const visibleArgs = ['profiles', two.ref, two.proof] as const;
+  await host.api.handoff(...privateArgs);
+  await host.api.requestReview(...privateArgs);
+  const sent = await host.api.handoff(...visibleArgs);
+  blocked = one.ref;
+  const view = await host.api.read('profiles');
+  assert.ok('items' in view);
+  assert.deepEqual(view.items, [two]);
+  assert.ok(!JSON.stringify(view).includes(one.proof));
+  for (const operation of [host.api.receipt, host.api.decision, host.api.handoff, host.api.requestReview]) {
+    assert.deepEqual(await operation(...privateArgs), { status: 'row_forbidden' });
+  }
+  assert.deepEqual(await host.api.receipt(...visibleArgs), sent);
+  assert.equal(control.reads, 1);
+  gate.current = false;
+  assert.deepEqual(await host.api.decision(...visibleArgs), { status: 'session_revoked' });
+  assert.equal((await host.api.read('profiles')).status, 'session_revoked');
+  assert.equal((await host.api.read('sales')).status, 'session_revoked');
+});
+
+test('losing access to one row during an owner read prevents import while the other task remains visible', async t => {
+  const { options, owner, task, page, bind } = persistent(t);
+  page.items.push({ ...task, taskId: id(52) });
+  let blocked = '';
+  owner.decisionsAllowed = cmd => cmd.ref !== blocked;
+  const prior = owner.readVerified;
+  owner.readVerified = async receipt => { blocked = receipt.ref; return prior(receipt); };
+  const host = openReviewTestHost(options);
+  t.after(host.close);
+  const result = await host.api.read('profiles');
+  assert.ok('items' in result && result.items.length === 2);
+  const [one, two] = result.items;
+  assert.ok(one.ref && one.proof);
+  const args = ['profiles', one.ref, one.proof] as const;
+  assert.equal((await host.api.handoff(...args)).status, 'accepted');
+  assert.deepEqual(await host.api.requestReview(...args), { status: 'row_forbidden' });
+  const view = await host.api.read('profiles');
+  assert.ok('items' in view);
+  assert.deepEqual(view.items, [two]);
+  blocked = '';
+  assert.deepEqual(await bind().decision(...args), { status: 'pending' });
+});
+
+test('global identity, station and token revocation differ from an independent section grant', async t => {
+  const { options, who, pilot, selected } = persistent(t);
+  const apiHost = openReviewTestHost(options);
+  t.after(apiHost.close);
+  const args = await selected('profiles');
+  const grants = who.user.permissions;
+  who.user.permissions = [roster];
+  assert.equal((await apiHost.api.read('sales')).status, 'forbidden');
+  assert.equal((await apiHost.api.read('profiles')).status, 'open');
+  who.user.permissions = grants;
+  for (const [subject, change] of [
+    [who.user, { storedRightsConfirmed: false }], [who.user, { authSource: 'header' }],
+    [who.user, { roles: [] }], [who.user, { stationIds: [id(910)] }], [who.user, { id: id(905) }],
+    [who, { sellerId: id(911) }], [pilot, { actorId: id(912) }], [pilot, { environment: 'live' }]
+  ] as const) {
+    const original = { ...subject };
+    Object.assign(subject, change);
+    assert.deepEqual(await apiHost.api.decision(...args), { status: 'session_revoked' });
+    assert.equal((await apiHost.api.read('profiles')).status, 'session_revoked');
+    assert.equal((await apiHost.api.read('sales')).status, 'session_revoked');
+    Object.assign(subject, original);
+  }
+  assert.equal((await apiHost.api.read('profiles')).status, 'open');
+});
+
+test('loss of confirmed rights during reviewer lookup invalidates both panels without recording a decision', async t => {
+  const { options, who, owner, selected, bind } = persistent(t);
+  const original = owner.readVerified;
+  owner.readVerified = async receipt => {
+    const value = await original(receipt);
+    who.user.storedRightsConfirmed = false;
+    return value;
+  };
+  const host = openReviewTestHost(options);
+  t.after(host.close);
+  const args = await selected('profiles');
+  await host.api.handoff(...args);
+  assert.deepEqual(await host.api.requestReview(...args), { status: 'session_revoked' });
+  assert.equal((await host.api.read('profiles')).status, 'session_revoked');
+  assert.equal((await host.api.read('sales')).status, 'session_revoked');
+  who.user.storedRightsConfirmed = true;
   assert.deepEqual(await bind().decision(...args), { status: 'pending' });
 });

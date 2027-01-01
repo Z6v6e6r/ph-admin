@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { STAFF_ROLES } from '../common/rbac/role.enum';
 import { uuid } from '../pilot-desk/shift';
 import { ensureReport, ReportError } from '../pilot-reports/report';
 import { PilotReportsService, type ReportScope, type ReportTarget } from '../pilot-reports/report-service';
@@ -50,7 +51,7 @@ const unknown = { status: 'unknown' } as const;
 
 // Internal test composition only. No controller, manifest, routing or role changes.
 export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test' }, scope: ReportScope,
-  pilot: PilotReviewPort, journal?: ReviewJournal, clock = Date.now) {
+  pilot: PilotReviewPort, journal?: ReviewJournal, clock = Date.now, mode?: 'decision-host') {
   const { reports, sellerId, current } = owner;
   const { tenantId, stationId, day } = scope;
   const actorId = scope.user.id;
@@ -58,13 +59,26 @@ export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test
   const { authorized, lookup, acceptOnce, decisionAllowed, decision } = journal || {};
   ensureReport(reports && owner.environment === 'test' && pilot.environment === 'test', 'REPORT_FORBIDDEN');
   const reportCurrent = reports.current;
+  const strict = mode === 'decision-host';
+  function sessionCurrent() {
+    try {
+      const user = scope.user;
+      return owner.contractVersion === 1 && owner.environment === 'test' && owner.current === current &&
+        owner.reports === reports && reports?.current === reportCurrent && owner.sellerId === sellerId &&
+        scope.tenantId === tenantId && scope.stationId === stationId && scope.sellerId === sellerId && scope.day === day &&
+        uuid(actorId) && user.id === actorId && user.authSource === 'token' && user.storedRightsConfirmed === true &&
+        Array.isArray(user.roles) && user.roles.some(role => STAFF_ROLES.includes(role)) &&
+        Array.isArray(user.stationIds) && (!user.stationIds.length || user.stationIds.includes(stationId)) &&
+        pilot.environment === 'test' && pilot.actorId === actorId && pilot.tenantId === tenantId && pilot.stationId === stationId &&
+        pilot.listProfiles === listProfiles && pilot.readVerified === readVerified &&
+        owner.current({ tenantId, stationId, day, actorId, feature: 'reports' }) === true;
+    } catch { return false; }
+  }
+  const accessDenied = () => strict && !sessionCurrent() ? { status: 'session_revoked' } as const : denied;
   const service = new PilotReportsService({
     current(target, permission) {
-      return owner.contractVersion === 1 && owner.environment === 'test' && owner.current === current &&
-        owner.reports === reports && reports.current === reportCurrent && owner.sellerId === sellerId && target.sellerId === sellerId &&
-        target.tenantId === tenantId && target.stationId === stationId && target.day === day && target.actorId === actorId &&
-        pilot.listProfiles === listProfiles && pilot.readVerified === readVerified &&
-        owner.current({ tenantId, stationId, day, actorId, feature: 'reports' }) === true &&
+      return sessionCurrent() && target.sellerId === sellerId && target.tenantId === tenantId &&
+        target.stationId === stationId && target.day === day && target.actorId === actorId &&
         reports.current(target, permission) === true;
     },
     read: async () => { throw new ReportError('REPORT_FORBIDDEN'); }
@@ -78,16 +92,36 @@ export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test
     } catch { return false; }
   }
 
+  function commandFor(target: ReportTarget, section: Queue, ref: string, proof: string): ReviewHandoff {
+    const key = handoffKey(target, section, ref, proof);
+    return Object.freeze({ ...target, environment: 'test', section, ref, proof, key });
+  }
+  function visible(command: ReviewHandoff) {
+    try {
+      return typeof decisionAllowed === 'function' && journal?.decisionAllowed === decisionAllowed &&
+        journal.decisionAllowed(command, false) === true;
+    } catch { return false; }
+  }
+
   async function read(section: Queue) {
     ensureReport(section === 'profiles' || section === 'sales', 'REPORT_INVALID');
     try {
       const { target, check } = service.reviewGuard(scope, section);
       const transfer = allowed(target, section);
+      if (strict && !transfer) return { section, ...accessDenied(), items: [] };
       const view = await service.previewTasks(scope, section, transfer);
       check();
-      if (transfer && !allowed(target, section)) return { section, ...denied, items: [] };
+      if (transfer && !allowed(target, section)) return { section, ...accessDenied(), items: [] };
+      if (strict && view.status === 'open') {
+        // Filter before serialization. A denied row must not leak its ref, reasons or proof.
+        const items = view.items.filter(item => item.ref === null ||
+          (item.proof && visible(commandFor(target, section, item.ref, item.proof))));
+        check();
+        if (!allowed(target, section) || !items.length) return { section, ...accessDenied(), items: [] };
+        return { ...view, items };
+      }
       return view;
-    } catch { return { section, ...denied, items: [] }; }
+    } catch { return { section, ...accessDenied(), items: [] }; }
   }
 
   async function operation(action: 'handoff' | 'receipt' | 'decision' | 'confirm' | 'inspect',
@@ -97,11 +131,11 @@ export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test
     try {
       const { target, check } = service.reviewGuard(scope, section);
       const resolve = action === 'decision' || action === 'inspect' || action === 'confirm';
-      const key = handoffKey(target, section, ref, proof);
-      const command: ReviewHandoff = Object.freeze({ ...target, environment: 'test', section, ref, proof, key });
+      const command = commandFor(target, section, ref, proof);
+      const { key } = command;
       const guard = () => {
         check();
-        ensureReport(allowed(target, section) && (!resolve || (typeof decision === 'function' &&
+        ensureReport(allowed(target, section) && (!strict || visible(command)) && (!resolve || (typeof decision === 'function' &&
           journal.decision === decision && typeof decisionAllowed === 'function' &&
           journal.decisionAllowed === decisionAllowed && journal.decisionAllowed(command, action === 'confirm') === true)),
           'REPORT_FORBIDDEN');
@@ -160,13 +194,32 @@ export function bindReviewWorkplace(owner: PilotWorkplace & { environment: 'test
       guard();
       return result || unknown;
     } catch (error) {
-      if (error instanceof ReportError && error.code === 'REPORT_FORBIDDEN') return denied;
+      if (error instanceof ReportError && error.code === 'REPORT_FORBIDDEN') {
+        if (strict && sessionCurrent()) {
+          try {
+            const { target, check } = service.reviewGuard(scope, section);
+            const command = commandFor(target, section, ref, proof);
+            if (allowed(target, section)) {
+              if (!visible(command)) {
+                check();
+                return { status: 'row_forbidden' } as const;
+              }
+              if (action === 'confirm' && journal.decisionAllowed!(command, true) !== true) {
+                check();
+                return { status: 'request_forbidden' } as const;
+              }
+            }
+          } catch { /* Section or session no longer active. */ }
+        }
+        return accessDenied();
+      }
       if (error instanceof ReportError && error.code === 'REPORT_RECHECK') return { status: 'recheck' } as const;
       return unknown;
     }
   }
 
   return Object.freeze({
+    sessionCurrent,
     read,
     handoff: (section: Queue, ref: string, proof: string) => operation('handoff', section, ref, proof),
     receipt: (section: Queue, ref: string, proof: string) => operation('receipt', section, ref, proof),

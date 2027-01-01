@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { uuid } from '../pilot-desk/shift';
@@ -12,11 +12,48 @@ type Database = {
   exec(sql: string): void;
   prepare(sql: string): {
     get<T>(...args: string[]): T | undefined;
+    all<T>(): T[];
     run(...args: string[]): unknown;
   };
   close(): void;
 };
 type Location = Readonly<{ directory: string; journalId: string; environment: 'test' }>;
+export type ReviewCheckpoint = Readonly<{
+  journalId: string; version: number; handoffs: number; decisions: number; rowsSha256: string;
+}>;
+export type ReviewAnchor = Readonly<{ checkpoint: ReviewCheckpoint; trustedDigest: string }>;
+type VerifiedJournal = ReviewJournal & { close(): void; exportCheckpoint(): ReviewAnchor };
+
+const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
+function checkpointDigest(value: ReviewCheckpoint) {
+  return digest(['review.checkpoint.v1', value.journalId, value.version, value.handoffs,
+    value.decisions, value.rowsSha256]);
+}
+
+// Single read snapshot. The independently held latest digest must never be
+// obtained from a backup being admitted, even if its identity and counts match.
+function snapshot(db: Database, journalId: string): ReviewAnchor {
+  db.exec('BEGIN');
+  try {
+    const version = db.prepare('PRAGMA user_version').get<{ user_version: number }>()?.user_version;
+    const ids = db.prepare('SELECT id FROM journal').all<{ id: string }>();
+    const check = db.prepare('PRAGMA integrity_check').all<{ integrity_check: string }>();
+    ensureReport(version === 1 && ids.length === 1 && ids[0].id === journalId &&
+      check.length === 1 && check[0].integrity_check === 'ok' &&
+      db.prepare('PRAGMA foreign_key_check').all().length === 0, 'REPORT_UNAVAILABLE');
+    const schema = db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all();
+    const handoffs = db.prepare('SELECT * FROM handoffs ORDER BY commandKey').all();
+    const decisions = db.prepare('SELECT * FROM decisions ORDER BY commandKey').all();
+    const checkpoint = Object.freeze({ journalId, version, handoffs: handoffs.length, decisions: decisions.length,
+      rowsSha256: digest([schema, ids, handoffs, decisions]) });
+    db.exec('COMMIT');
+    return Object.freeze({ checkpoint, trustedDigest: checkpointDigest(checkpoint) });
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export interface TestReviewAuthority {
   environment: 'test';
   authorized: ReviewJournal['authorized'];
@@ -50,7 +87,7 @@ function connect(file: string): Database {
 
 // The operator retains the returned identity outside the journal. Never prepare on
 // startup or on read failure. A missing database must not look like an empty one.
-export function prepareTestReviewJournal(directory: string): Location {
+export function prepareTestReviewJournal(directory: string): Location & { initial: ReviewAnchor } {
   const file = pathFor(directory);
   writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
   const db = connect(file);
@@ -73,7 +110,7 @@ export function prepareTestReviewJournal(directory: string): Location {
       PRAGMA user_version=1;`);
     db.prepare('INSERT INTO journal VALUES (?)').run(journalId);
     db.exec('COMMIT');
-    return Object.freeze({ directory, journalId, environment: 'test' as const });
+    return Object.freeze({ directory, journalId, environment: 'test' as const, initial: snapshot(db, journalId) });
   } finally { db.close(); }
 }
 
@@ -88,6 +125,25 @@ function payload(command: ReviewHandoff) {
 
 export function openTestReviewJournal(location: Location, owner: TestReviewAuthority, clock = Date.now):
     ReviewJournal & { close(): void } {
+  const journal = connectJournal(location, owner, clock);
+  const { exportCheckpoint: _export, ...port } = journal;
+  return Object.freeze(port);
+}
+
+// Only a previously admitted source can export the next checkpoint for this test host.
+export function openCheckedReviewJournal(location: Location, owner: TestReviewAuthority,
+  expected: ReviewCheckpoint, trustedDigest: string, clock = Date.now): VerifiedJournal {
+  ensureReport(expected && expected.journalId === location.journalId && expected.version === 1 &&
+    typeof trustedDigest === 'string' && /^[a-f0-9]{64}$/.test(trustedDigest) &&
+    checkpointDigest(expected) === trustedDigest, 'REPORT_UNAVAILABLE');
+  const journal = connectJournal(location, owner, clock);
+  try {
+    ensureReport(journal.exportCheckpoint().trustedDigest === trustedDigest, 'REPORT_UNAVAILABLE');
+    return journal;
+  } catch (error) { journal.close(); throw error; }
+}
+
+function connectJournal(location: Location, owner: TestReviewAuthority, clock: () => number): VerifiedJournal {
   const { directory, journalId } = location;
   const { authorized, decisionsAllowed, readVerified } = owner;
   ensureReport(location.environment === 'test' && owner.environment === 'test' && uuid(journalId), 'REPORT_FORBIDDEN');
@@ -209,6 +265,12 @@ export function openTestReviewJournal(location: Location, owner: TestReviewAutho
       ensureReport(saved, 'REPORT_UNAVAILABLE');
       return saved;
     },
+    exportCheckpoint() {
+      attached();
+      const state = snapshot(db, journalId);
+      attached();
+      return state;
+    },
     close() { db.close(); }
-  } satisfies ReviewJournal & { close(): void });
+  } satisfies VerifiedJournal);
 }

@@ -282,3 +282,53 @@ test('expiry and teardown invalidate old buttons and independent responses, with
   await result;
   assert.equal(ui.text().trim(), '');
 });
+
+test('row denial clears its number and controls only, session revocation then clears both panels', async () => {
+  const { ui, refresh } = decisions();
+  const second = { ...profile, ref: 'a00000000002', proof: 'd'.repeat(64) };
+  ui.values.profiles.items.push(second);
+  let mode = 'read', count = 0;
+  ui.api.decision = async (_, ref) => {
+    count++;
+    if (mode === 'session') return { status: 'session_revoked' };
+    if (mode === 'mixed' && ref === profile.ref) return { status: 'row_forbidden' };
+    return { status: 'resolved', receipt: ref === profile.ref ? 'e'.repeat(12) : 'b'.repeat(12) };
+  };
+  await refresh();
+  const old = ui.buttons().find(b => b.textContent === read);
+  assert.match(ui.text(), /Требуют проверки · 2.*E{12}.*B{12}/);
+  mode = 'mixed';
+  await old.click();
+  assert.doesNotMatch(ui.text(), /E{12}|A00000000001|Требуют проверки · 2/);
+  assert.match(ui.text(), /Задача недоступна.*A00000000002.*B{12}.*B00000000002/);
+  assert.equal(ui.buttons().filter(b => b.textContent === read).length, 1);
+  await old.click();
+  assert.equal(count, 3);
+  mode = 'session';
+  await ui.buttons().find(b => b.textContent === read).click();
+  assert.doesNotMatch(ui.text(), /B{12}|A00000000002|B00000000002/);
+  assert.equal(ui.text().match(/Нет доступа/g).length, 2);
+  assert.deepEqual(ui.buttons().map(b => b.textContent), ['Обновить задачи']);
+});
+
+test('one revoked session response invalidates even a successful simultaneous section read', async () => {
+  const { ui, refresh, calls } = decisions();
+  ui.values.sales = { section: 'sales', status: 'session_revoked', items: [] };
+  await refresh();
+  assert.equal(ui.text().match(/Нет доступа/g).length, 2);
+  assert.doesNotMatch(ui.text(), /A00000000001|B00000000002/);
+  assert.deepEqual(calls, []);
+});
+
+test('revoking just the request privilege leaves a journal-only read path', async () => {
+  const { ui, refresh, state, button } = decisions();
+  state.stored = { status: 'pending', canRequest: true, receipt: 'a'.repeat(12) };
+  await refresh();
+  ui.api.requestReview = () => {
+    state.stored.canRequest = false;
+    return { status: 'request_forbidden' };
+  };
+  await button(ask).click();
+  assert.ok(button(read) && !button(ask));
+  assert.match(ui.text(), /A00000000001.*Квитанция A{12}/);
+});

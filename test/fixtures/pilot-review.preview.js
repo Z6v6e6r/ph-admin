@@ -72,7 +72,7 @@
     const failed = { status: 'invalid' };
     if (!data || data.section !== section || !Array.isArray(data.items)) return failed;
     const { items, status, context, ttlMs } = data;
-    if (['forbidden', 'unavailable', 'invalid'].includes(status)) return items.length ? failed : { status };
+    if (['forbidden', 'session_revoked', 'unavailable', 'invalid'].includes(status)) return items.length ? failed : { status };
     const profiles = section === 'profiles';
     if (data.day !== day || typeof context !== 'string' || !/^[a-f0-9]{64}$/.test(context) ||
         !(profiles ? ['open', 'empty'] : ['open', 'matched', 'stale', 'incomplete']).includes(status) ||
@@ -143,9 +143,10 @@
 
     // Only the explicit decision host exposes these methods. Restore visible
     // rows from the journal, never by repeating a handoff or an owner request.
-    function decisionActions(index, task, row) {
+    function decisionActions(index, task, row, hideOne) {
       const request = generation, revision = revisions[index];
-      const current = () => active && !document.hidden && request === generation && revision === revisions[index];
+      let hidden = false;
+      const current = () => !hidden && active && !document.hidden && request === generation && revision === revisions[index];
       const note = node('p', '', 'phr-result');
       note.setAttribute('role', 'status');
       const group = node('div', '', 'phr-actions');
@@ -171,10 +172,21 @@
         if (!current()) return;
         const hasReceipt = value => typeof value?.receipt === 'string' && /^[a-f0-9]{12}$/.test(value.receipt);
         if ((method === 'handoff' && result?.status === 'accepted' && hasReceipt(result)) ||
-            (method === 'requestReview' && result?.status === 'pending')) {
+            (method === 'requestReview' && ['pending', 'request_forbidden'].includes(result?.status))) {
           method = 'decision';
           result = await call(method);
           if (!current()) return;
+        }
+        if (result?.status === 'session_revoked') {
+          revokeSession();
+          return;
+        }
+        if (result?.status === 'row_forbidden') {
+          hidden = true;
+          hideOne();
+          row.replaceChildren(node('p', 'Задача недоступна', 'phr-sub'));
+          if (button) refresh.focus?.();
+          return;
         }
         if (result?.status === 'forbidden' || result?.status === 'recheck') {
           if (index === 1) global.clearTimeout(expiry);
@@ -209,9 +221,9 @@
       void run('decision');
     }
 
-    function actions(index, task, row) {
+    function actions(index, task, row, hideOne) {
       if (!review || !task.proof) return;
-      if (decisions) return decisionActions(index, task, row);
+      if (decisions) return decisionActions(index, task, row, hideOne);
       const request = generation;
       const group = node('div', '', 'phr-actions');
       const send = node('button', 'Передать на разбор');
@@ -263,13 +275,19 @@
       const list = node('ul');
       const more = node('button', 'Показать ещё', 'phr-more');
       more.type = 'button';
+      let available = items.length;
+      const count = node('p', 'Требуют проверки · ' + available, 'phr-note');
+      const hideOne = () => {
+        available--;
+        count.textContent = available ? 'Требуют проверки · ' + available : 'Нет доступных задач';
+      };
       let shown = 0;
       function batch() {
         for (const task of items.slice(shown, shown + 8)) {
           const row = node('li');
           row.append(node('p', task.ref ? '№ ' + task.ref.toUpperCase() : 'Весь день', 'phr-ref'));
           for (const code of task.reasons) row.append(node('p', reasons[code]));
-          actions(index, task, row);
+          actions(index, task, row, hideOne);
           list.append(row);
           shown++;
         }
@@ -277,7 +295,7 @@
       }
       more.addEventListener('click', batch);
       batch();
-      body.replaceChildren(node('p', 'Требуют проверки · ' + items.length, 'phr-note'), list, more);
+      body.replaceChildren(count, list, more);
     }
 
     function clear() {
@@ -285,6 +303,11 @@
       global.clearTimeout(expiry);
       for (const stop of pending) stop();
       for (const body of bodies) body.replaceChildren();
+    }
+    function revokeSession() {
+      clear();
+      sections.forEach((_, i) => show(i, { status: 'forbidden' }));
+      refresh.focus?.();
     }
     function bounded(operation) {
       return new Promise(resolve => {
@@ -310,6 +333,10 @@
       const results = await Promise.all(sections.map(section =>
         bounded(async () => verified(await api.read(section), section, day))));
       if (!active || request !== generation) return;
+      if (results.some(data => data.status === 'session_revoked')) {
+        revokeSession();
+        return;
+      }
       if (results[0].context && results[1].context && results[0].context !== results[1].context) {
         sections.forEach((_, i) => show(i, { status: 'invalid' }));
         return;
