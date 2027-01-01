@@ -1,5 +1,5 @@
 import * as assert from 'node:assert/strict';
-import { copyFileSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -360,4 +360,92 @@ test('custody writer conflict leaves the destination unclaimed and allows one wi
   assert.throws(() => promote(alternate, proof));
   assert.deepEqual(promote(permit, proof), winner);
   assert.equal(desk(winner.location, 3).read().status, 'pending');
+});
+
+test('generation two retains decisions made on the promoted queue and fences both previous generations', async t => {
+  const { source, stale, permit, proof, anchor, desk, qs, original, backup, temp } = await prepared(t);
+  const first = promote(permit, proof).location;
+  assert.equal(first.journal.generation, 1);
+  const beforeReview = backup(first);
+  const open = (pin: ReviewRegisterLocation, expected: typeof anchor) =>
+    openCheckedReviewJournal(pin.journal, authority, expected.checkpoint, expected.trustedDigest,
+      clock, testReviewSource(pin, directory, clock));
+  const shift = open(first, anchor);
+  const current = await (async () => {
+    try {
+      assert.equal(desk(first, 3).decide('resolved').status, 'resolved');
+      const decisions = [];
+      for (const index of [0, 1, 3]) decisions.push(await shift.decision!(commands[index], true, () => {}));
+      assert.deepEqual(decisions[0], original);
+      assert.deepEqual(decisions.map(row => row?.outcome), ['resolved', 'rejected', 'resolved']);
+      const receipts = await Promise.all(commands.map(command => shift.lookup(command)));
+      return { receipts, decisions, state: shift.exportCheckpoint() };
+    } finally { shift.close(); }
+  })();
+  assert.throws(() => promote(permit, proof));
+  const plan = { ...permit, source: first, action: 'plan' as const, generation: 2, leaseId: id(90),
+    journalDigest: current.state.trustedDigest };
+  assert.throws(() => recover({ ...plan, journalDigest: anchor.trustedDigest }).plan());
+  const checkpoint = recover(plan).plan();
+  assert.deepEqual(checkpoint.anchor, current.state);
+  assert.deepEqual([checkpoint.anchor.checkpoint.handoffs, checkpoint.anchor.checkpoint.decisions,
+    checkpoint.assignments, checkpoint.decisions, checkpoint.revoked], [5, 3, 4, 3, 1]);
+  const seal = { ...plan, action: 'seal' as const, trustedDigest: checkpoint.trustedDigest };
+  assert.deepEqual(recover(seal).seal(), checkpoint);
+
+  // The host and all writers have stopped. Use SQLite backup for both passes.
+  async function snapshot(from: Destination) {
+    const directory = temp(), other = temp();
+    for (const [file, to] of [[regFile(from.directory), regFile(directory)],
+      [pathFor(from.journal.directory), pathFor(other)]]) {
+      const db = connect(file, true);
+      try { await require('node:sqlite').backup(db, to); } finally { db.close(); }
+      chmodSync(to, 0o600);
+    }
+    return { directory, identity: identity(regFile(directory)),
+      journal: { directory: other, identity: identity(pathFor(other)) } };
+  }
+  const arm = { ...seal, action: 'arm' as const, backup: await snapshot(first), custody: prepareTestReviewCustody(temp()) };
+  assert.throws(() => recover({ ...arm, custody: permit.custody }).arm());
+  for (const old of [stale, beforeReview, permit.backup]) assert.throws(() => recover({ ...arm, backup: old }).arm());
+  assert.deepEqual(recover(arm).arm(), checkpoint);
+  const next = { ...arm, action: 'failover' as const, destination: await snapshot(arm.backup) };
+  const isolation = { ...proof, leaseId: next.leaseId, generation: 2, latestDigest: next.trustedDigest, proofId: id(91) };
+  const removed = [first.directory, first.journal.directory];
+  for (const dir of removed) renameSync(dir, dir + '.offline');
+  const second = (() => {
+    try {
+      assert.throws(() => promote(next, null));
+      assert.throws(() => promote(next, proof));
+      const result = promote(next, isolation);
+      assert.deepEqual(promote(next, isolation), result);
+      assert.equal(result.location.journal.generation, 2);
+      return result.location;
+    } finally { for (const dir of removed) renameSync(dir + '.offline', dir); }
+  })();
+  for (const dir of [source.journal.directory, source.directory]) renameSync(dir + '.offline', dir);
+  for (const old of [source, first]) {
+    assert.throws(() => desk(old, 3).decide('resolved'));
+    assert.throws(() => open(old, old === first ? current.state : anchor));
+  }
+  assert.throws(() => promote(permit, proof));
+  assert.throws(() => promote({ ...permit, destination: backup(permit.backup) }, proof));
+  assert.throws(() => promote({ ...next, destination: backup(next.backup) }, isolation));
+  assert.throws(() => open(second, anchor));
+  assert.throws(() => desk(second, 2).read());
+  const dispatcher = testReviewDispatcher(second, directory, () => true, clock);
+  assert.throws(() => dispatcher.assign(commands[2].key, id(5), expires));
+  assert.deepEqual(dispatcher.assign(commands[3].key, id(5), expires), qs[3]);
+  const resumed = open(second, current.state);
+  try {
+    assert.deepEqual(await Promise.all(commands.map(command => resumed.lookup(command))), current.receipts);
+    const saved = await Promise.all([0, 1, 3].map(i => resumed.decision!(commands[i], true, () => {})));
+    assert.deepEqual(saved, current.decisions);
+    assert.deepEqual(resumed.exportCheckpoint(), current.state);
+    const pending = dispatcher.assign(commands[4].key, id(5), expires);
+    const review = testReviewDesk(second, directory, pending, employee, clock);
+    assert.equal(review.decide('rejected').status, 'rejected');
+    assert.equal((await resumed.decision!(commands[4], true, () => {}))?.outcome, 'rejected');
+    assert.equal(resumed.exportCheckpoint().checkpoint.decisions, 4);
+  } finally { resumed.close(); }
 });
