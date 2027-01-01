@@ -87,6 +87,8 @@ def parse(unit, msg):
     try:
         tag, _, body = msg.partition(' ')
         if unit in STATIONS:
+            if tag == 'MIRROR_ACTIVE_MOVE':
+                return move_event(unit, json.loads(body))
             if tag == 'MIRROR_GRID':
                 data = json.loads(body)
                 day = dt.date.fromisoformat(data['date']).isoformat()
@@ -230,7 +232,7 @@ def assess(now, previous, mirror, review, observed):
         heartbeat = 0
         read_incidents(events, invocation, now, last, active, recent, previous)
         for stamp, source, code, detail in events:
-            if stamp > now or code in ('GRID', 'WAIT_FEED', 'WAIT_DAY', 'WAIT_READ', 'READ_OK'):
+            if stamp > now or code in ('GRID', 'ACTIVE_MOVE', 'WAIT_FEED', 'WAIT_DAY', 'WAIT_READ', 'READ_OK'):
                 continue
             if code == 'CLEAR_HELD':
                 if running and source == invocation:
@@ -352,11 +354,68 @@ def stale_day(k):
     return day
 
 
-def notification(unit, due):
+def move_slot(key, limit=10):
+    # No provider or customer identity is needed for deduplication.
+    previous, day, *raw = key.removeprefix('MOVE:').split('/')
+    a, b, left, right, start, end = map(int, raw)
+    src, dst = dt.date.fromisoformat(previous), dt.date.fromisoformat(day)
+    if not (1 <= a <= limit and 1 <= b <= limit and 0 <= left < right <= 1440 and
+            0 <= start < end <= 1440 and abs((dst - src).days) < 14 and
+            (src, a, left, right) != (dst, b, start, end) and
+            key == f'MOVE:{src}/{dst}/{a}/{b}/{left}/{right}/{start}/{end}'):
+        raise ValueError()
+    return src, dst, a, b, left, right, start, end
+
+
+def move_event(unit, data):
+    fields = ('previousDate', 'date', 'fromCourt', 'toCourt', 'fromStart', 'fromEnd', 'start', 'end')
+    if not all(type(data[k]) is str for k in fields[:2]) or not all(type(data[k]) is int for k in fields[2:]):
+        raise ValueError()
+    key = 'MOVE:' + '/'.join(str(data[k]) for k in fields)
+    *_, start, end = move_slot(key, COURTS[unit])
+    reason = data['reason']
+    if reason not in ('REVIEW', 'NO_WINDOW', 'CANDIDATE', 'OCCUPIED', 'RESOLVED'):
+        raise ValueError()
+    candidate = data.get('remainingStart')
+    until = data.get('remainingEnd')
+    if reason == 'CANDIDATE':
+        if not (type(candidate) is int and type(until) is int and start < candidate < until
+                and candidate % 30 == 0 and until == end // 30 * 30):
+            raise ValueError()
+    elif candidate is not None or until is not None:
+        raise ValueError()
+    age = data.get('ageMs')
+    if reason in ('CANDIDATE', 'OCCUPIED'):
+        if type(age) is not int or not 0 <= age < 30000:
+            raise ValueError()
+    elif age is not None:
+        raise ValueError()
+    return 'ACTIVE_MOVE', (key, reason, candidate, age)
+
+
+def move_message(k, hint):
+    previous, day, a, b, left, right, start, end = move_slot(k)
+
+    def label(date, court, begin, until):
+        return '%s корт №%d %02d:%02d–%02d:%02d' % (
+            date.strftime('%d.%m'), court, *divmod(begin, 60), *divmod(until, 60))
+
+    reason, candidate = hint
+    note = {'NO_WINDOW': 'Нет полного получаса.', 'OCCUPIED': 'Остаток занят.'}.get(reason, 'Сверьте обе сетки.')
+    if reason == 'CANDIDATE':
+        note = 'Проверьте блокировку %02d:%02d–%02d:%02d.' % (*divmod(candidate, 60), *divmod(end // 30 * 30, 60))
+    return '🔴 Перенос в Лунду не подтверждён · МСК\n%s → %s\n%s' % (
+        label(previous, a, left, right), label(day, b, start, end), note)
+
+
+def notification(unit, due, hints=None):
     # No status dump, recovery, periodic reminder or unrelated diagnostic.
     lines = [STATIONS[unit][0] + ' · Viva ↔ Лунда']
     if 'MIRROR_DOWN' in due:
         lines.append('🔴 Синхронизация станции остановилась.')
+    for k in due:
+        if k.startswith('MOVE:'):
+            lines.append(move_message(k, (hints or {}).get(k, ('REVIEW', None))))
     for day in sorted(stale_day(k) for k in due if k.startswith('DAY_STALE:')):
         lines.append('🟠 %s · нет полной сверки уже %d мин или дольше. Проверьте расписания.' %
                      (day.strftime('%d.%m.%Y'), DAY_STALE_SECONDS // 60))
@@ -444,6 +503,8 @@ def load_state(path, now):
                     raise ValueError()
                 if k.startswith('DAY_STALE:'):
                     stale_day(k)
+                elif k.startswith('MOVE:'):
+                    move_slot(k, COURTS[unit])
                 elif k != 'MIRROR_DOWN':
                     double_slot(k)
         for name in ('since', 'sent', 'active', 'unconfirmed', 'pending', 'ids', 'failures'):
@@ -452,8 +513,10 @@ def load_state(path, now):
                 raise ValueError()
             for k, v in group.items():
                 if name in ('sent', 'active', 'unconfirmed', 'pending'):
-                    if k.startswith(('DOUBLE:', 'DAY_STALE:')):
-                        if k.startswith('DOUBLE:'):
+                    if k.startswith(('DOUBLE:', 'DAY_STALE:', 'MOVE:')):
+                        if k.startswith('MOVE:'):
+                            move_slot(k)
+                        elif k.startswith('DOUBLE:'):
                             double_slot(k)
                         else:
                             stale_day(k)
@@ -510,7 +573,12 @@ def prepare(path, now, samples, unit, receipt):
         return day in days and (day > today.isoformat() or end > minutes)
 
     same_run = running and invocation and invocation == old.get('ids', {}).get('MIRROR')
+    hints = {}
     for k, detail in old.get('active', {}).items():
+        if k.startswith('MOVE:'):
+            _, day, a, b, _, _, _, end = move_slot(k)
+            if max(a, b) <= COURTS[unit] and day == today and minutes < end:
+                active[k] = detail if same_run else 0
         if k.startswith('DOUBLE:'):
             day, court, _, end = double_slot(k)
             if court <= COURTS[unit] and live(day, end):
@@ -530,6 +598,21 @@ def prepare(path, now, samples, unit, receipt):
     verified = {}
     for stamp, source, code, detail in events:
         if not running or not invocation or source != invocation or stamp > now:
+            continue
+        if code == 'ACTIVE_MOVE':
+            k, reason, candidate, age = detail
+            _, day, _, _, _, _, start, end = move_slot(k, COURTS[unit])
+            issued = dt.datetime.fromtimestamp(stamp, MSK)
+            if reason == 'RESOLVED':
+                active.pop(k, None)
+                hints.pop(k, None)
+            elif (day == today == issued.date() and start <= issued.hour * 60 + issued.minute <= minutes < end
+                  and now - stamp <= 600):
+                active[k] = stamp
+                if ((age is not None and age + (now - stamp) * 1000 >= 30000)
+                        or (candidate is not None and candidate <= minutes)):
+                    reason, candidate = 'REVIEW', None
+                hints[k] = reason, candidate
             continue
         if code in GOOD or code == 'GRID':
             progress = max(progress, stamp)
@@ -583,18 +666,23 @@ def prepare(path, now, samples, unit, receipt):
     def priority(k):
         if k == 'MIRROR_DOWN':
             return (0,)
+        if k.startswith('MOVE:'):
+            return (1, 0, *move_slot(k))
         if k.startswith('DAY_STALE:'):
-            return (1, stale_day(k))
+            return (1, 1, stale_day(k))
         return (2, *double_slot(k))
 
     eligible = {k for k in eligible if k == 'MIRROR_DOWN' or
                 (k.startswith('DAY_STALE:') and 'MIRROR_DOWN' not in active) or
-                (k.startswith('DOUBLE:') and active[k] and 0 <= now - active[k] <= 600)}
+                (k.startswith(('DOUBLE:', 'MOVE:')) and active[k] and 0 <= now - active[k] <= 600)}
     pending = dict.fromkeys(sorted(eligible, key=priority), '')
     batch = dict(list(pending.items())[:24])
+    # Reserve room for all three stations in the shared Telegram message.
+    while len(notification(unit, batch, hints).encode('utf-16-le')) > 2 * 1350:
+        batch.popitem()
     state = dict(active=active, sent=sent, pending=pending, checked=now, gridAt=last_grid, daySince=day_since,
                  since={'MIRROR': progress}, ids={'MIRROR': invocation}, retry=old.get('retry', 0))
-    return state, batch, notification(unit, batch)
+    return state, batch, notification(unit, batch, hints)
 
 
 def process(path, now, samples, send):

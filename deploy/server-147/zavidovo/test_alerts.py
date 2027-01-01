@@ -31,6 +31,13 @@ def grid(t=0, rows=((1, 840, 900),), day=DAY, generation='a', unit=a.MIRROR):
     return NOW + t, generation, *a.parse(unit, 'MIRROR_GRID ' + json.dumps(data))
 
 
+def move(t=0, generation='a', unit=a.MIRROR, **changes):
+    data = dict(date=DAY, previousDate=DAY, fromCourt=2, toCourt=1, fromStart=780, fromEnd=900,
+                start=780, end=900, reason='REVIEW', customer='private')
+    data.update(changes)
+    return NOW + t, generation, *a.parse(unit, 'MIRROR_ACTIVE_MOVE ' + json.dumps(data))
+
+
 class AlertsTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -44,6 +51,87 @@ class AlertsTest(unittest.TestCase):
             return (delay, 'UNKNOWN') if delay else (0, 'ACCEPTED')
 
         return a.process(self.path, NOW + offset, data, send)
+
+    def test_move_immediate_fleet_once_until_resolved(self):
+        t = 98 * 60  # A 13:00 to 15:00 game moved at 14:38.
+        data = {unit: samples([move(t, unit=unit, reason='NO_WINDOW')]) for unit in a.STATIONS}
+        send = lambda text: (self.messages.append(text) or (0, 'ACCEPTED'))
+        self.assertEqual(a.fleet(self.path.parent, NOW+t, data, send), 'ACCEPTED')
+        for label, _ in a.STATIONS.values():
+            self.assertIn(label, self.messages[0])
+        for label in ('Перенос в Лунду не подтверждён', 'корт №2 13:00–15:00 → 27.12 корт №1 13:00–15:00',
+                      'Нет полного получаса.'):
+            self.assertEqual(self.messages[0].count(label), 3)
+        self.assertNotIn('private', self.messages[0])
+        self.assertEqual(a.fleet(self.path.parent, NOW+t+1, data, send), 'QUIET')
+        for unit in data:
+            data[unit] = samples([move(t+2, 'new', unit)], generation='new')
+        self.assertEqual(a.fleet(self.path.parent, NOW+t+2, data, send), 'QUIET')
+        for unit in data:
+            data[unit][0][2].append(move(t+3, 'new', unit, reason='RESOLVED'))
+        self.assertEqual(a.fleet(self.path.parent, NOW+t+3, data, send), 'QUIET')
+        for _, name in a.STATIONS.values():
+            self.assertFalse(a.load_state(self.path.parent / name, NOW+t+3)['active'])
+        self.assertEqual(len(self.messages), 1)
+        self.assertFalse(list(self.path.parent.glob('*.bad-*')))
+
+    def test_move_malformed_stale_and_wrong_run_are_silent(self):
+        for invalid in [dict(fromCourt=True), dict(toCourt=7), dict(start=-1), dict(previousDate='private'),
+                        dict(fromCourt=1), dict(reason='private'), dict(reason='CANDIDATE', remainingStart=811),
+                        dict(reason='CANDIDATE', remainingStart=810, remainingEnd=930), dict(end=1441)]:
+            self.assertEqual(move(**invalid)[2:], ('CHECK', ''))
+        self.assertEqual(self.step(601, samples([move(600, 'old'), move(602), move(0),
+                                                 move(601, start=840), move(601, end=790)])), 'QUIET')
+        self.assertEqual(self.step(602, samples([move(602), move(602, reason='RESOLVED')])), 'QUIET')
+        self.assertFalse(self.messages)
+
+    def test_move_candidate_must_be_fresh_and_respect_delivery_gate(self):
+        candidate = move(reason='CANDIDATE', remainingStart=810, remainingEnd=900, end=915, ageMs=29000)
+        self.assertEqual(self.step(0, samples([candidate]), 2), 'UNKNOWN')
+        self.assertIn('13:30–15:00', self.messages[0])
+        self.assertEqual(self.step(1, samples([candidate])), 'BACKOFF')
+        self.assertEqual(self.step(2, samples([candidate])), 'ACCEPTED')
+        self.assertNotIn('13:30', self.messages[-1])
+        self.assertIn('Сверьте обе сетки', self.messages[-1])
+        self.assertEqual(self.step(70, samples([move(70, end=915, reason='OCCUPIED', ageMs=100)])), 'QUIET')
+
+    def test_move_old_conflict_is_not_current_occupancy(self):
+        stale = move(reason='OCCUPIED', ageMs=24500)
+        self.assertEqual(self.step(6, samples([stale])), 'ACCEPTED')
+        self.assertIn('Сверьте обе сетки', self.messages[0])
+        self.assertNotIn('Остаток занят', self.messages[0])
+
+    def test_move_expiry_and_resolution_during_backoff(self):
+        self.assertEqual(self.step(0, samples([move(end=781)]), 90), 'UNKNOWN')
+        self.assertEqual(self.step(60, samples([move(end=781)])), 'QUIET')
+        self.assertEqual(self.step(70, samples([move(70)])), 'BACKOFF')
+        self.assertEqual(self.step(90, samples([move(70), move(85, reason='RESOLVED')])), 'QUIET')
+        self.assertEqual(len(self.messages), 1)
+
+    def test_move_bounded_fleet_with_overflow(self):
+        data = {unit: samples([move(unit=unit, fromStart=700+i) for i in range(25)]) for unit in a.STATIONS}
+        for t in range(6):
+            if a.fleet(self.path.parent, NOW+t, data,
+                       lambda text: (self.messages.append(text) or (0, 'ACCEPTED'))) == 'QUIET':
+                break
+            self.assertLessEqual(len(self.messages[-1].encode('utf-16-le')), 2*4096)
+        self.assertEqual(sum(m.count('Перенос в Лунду') for m in self.messages), 75)
+        self.assertFalse(list(self.path.parent.glob('*.bad-*')))
+
+    def test_journal_wakeup_and_polling_fallback(self):
+        with patch.object(runner, 'alerts', a, create=True), patch.object(runner.subprocess, 'Popen') as popen, \
+                patch.object(runner.select, 'select', return_value=([1], [], [])), patch.object(runner.time, 'sleep') as sleep:
+            runner.wait_for_move(NOW, 30)
+            cmd = popen.call_args[0][0]
+            self.assertIn('^MIRROR_ACTIVE_MOVE ', cmd)
+            self.assertTrue(set(a.STATIONS).issubset(cmd))
+            reader = popen.return_value.__enter__.return_value
+            reader.stdout.read.assert_called_once_with(1)
+            reader.kill.assert_called_once()
+            sleep.assert_not_called()
+            popen.side_effect = OSError()
+            runner.wait_for_move(NOW, 30)
+            self.assertTrue(0 < sleep.call_args[0][0] <= 30)
 
     def test_day_deadline_is_per_date_and_only_full_results_reset_it(self):
         self.assertEqual(self.step(0, samples([event('CURRENT'), event('COVERED', 0, NEXT)])), 'QUIET')

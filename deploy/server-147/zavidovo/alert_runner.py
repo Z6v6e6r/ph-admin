@@ -2,6 +2,8 @@
 import fcntl
 import hashlib
 import socket
+import select
+import subprocess
 import stat
 import types
 import json
@@ -120,6 +122,26 @@ def deliver(user, samples, chat, bot, mode):
             require(result == 'ACCEPTED')
 
 
+def wait_for_move(since, seconds):
+    """Wake normal delivery on an urgent event, retaining its shared retry gate."""
+    deadline = time.monotonic() + seconds
+    args = ['/usr/bin/journalctl', '--follow', '--quiet', '--no-pager', '-o', 'cat',
+            '--since', '@%.6f' % since, '--grep', '^MIRROR_ACTIVE_MOVE ']
+    for unit in alerts.STATIONS:
+        args.extend(('-u', unit))
+    try:
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as reader:
+            try:
+                if select.select([reader.stdout], [], [], seconds)[0] and reader.stdout.read(1):
+                    return
+            finally:
+                reader.kill()
+    except OSError:
+        pass
+    # Fall back to the original cadence if follow/grep is unavailable.
+    time.sleep(max(0, deadline - time.monotonic()))
+
+
 def main():
     global require, trusted, source_identity, alerts
     guard = module('source_guard', BASE, PINS['source_guard'])
@@ -141,6 +163,7 @@ def main():
     first = True
     while True:
         started = time.monotonic()
+        since = time.time()
         samples = {unit: collect(unit, diagnostics=mode == '--check') for unit in alerts.STATIONS}
         child = os.fork()
         if child == 0:
@@ -155,7 +178,7 @@ def main():
             return
         notify(address, 'READY=1\nWATCHDOG=1' if first else 'WATCHDOG=1')
         first = False
-        time.sleep(max(1, 30 - (time.monotonic() - started)))
+        wait_for_move(since, max(1, 30 - (time.monotonic() - started)))
 
 
 if __name__ == '__main__':
