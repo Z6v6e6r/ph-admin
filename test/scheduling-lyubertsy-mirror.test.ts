@@ -12,7 +12,7 @@ import { LundaClub, configuredClubs } from '../src/scheduling/lunda';
 import { provisionLyubertsyMirror, startLyubertsyMirror } from '../src/scheduling/lyubertsy-mirror';
 import { provisionPiterMirror, startPiterMirror } from '../src/scheduling/piter-mirror';
 import { MongoSchedulingStore } from '../src/scheduling/scheduling.store';
-import { breakMarker, eligible } from '../src/scheduling/viva-break-command';
+import { breakMarker, eligible, runningBreakChange } from '../src/scheduling/viva-break-command';
 import { openPiterMirror, preparePiterMirror, openLyubertsyMirror, openZavidovoMirror, prepareLyubertsyMirror, prepareZavidovoMirror } from '../src/scheduling/zavidovo-mirror';
 
 const original=global.fetch, now=Date.now, info=console.info, warn=console.warn;
@@ -243,7 +243,7 @@ async function run(){
     for (const id of ['court-0','court-01','court-11','court-10a']) assert.throws(()=>mirrorRoom(id,station));
     assert.throws(()=>mirrorRoom('court-10','Lyubertsy'));
   }
-  const deps={isolateErrors:false,mirrorClosures:false,store,admin,transport,
+  const deps={isolateErrors:false,mirrorClosures:false,runningBreaks:false,store,admin,transport,
     authorize:(op:{action:string;technical?:true;target:string})=>authorized && !(denyRemove && op.action==='REMOVE') &&
       (!checkingBreaks || op.target==='LUNDA' && op.technical===true)};
   const openWith=(config:ReturnType<typeof settings>,connection:ReturnType<typeof makeAdmin>=admin)=>{
@@ -658,6 +658,54 @@ async function run(){
   rescheduled=true;
   assert.equal(await worker.syncNext(date),'REVIEW','a new daytime occurrence vetoes removal of the morning carry');
   assert.deepEqual(writes.slice(beforeBreaks+1),[createPath,updatePath,cancelPath,createPath]);
+  worker.close();
+  // Real station reader, adapter and journal, including the last court outside Zavidovo's range.
+  const current=Date.parse(date+'T07:15:00+03:00');
+  const late={...early,courtId:'court-'+courts.length,startMinute:1410,durationMinutes:30};
+  assert(runningBreakChange(early,late,current,station));
+  assert(!runningBreakChange(early,late,current,'Zavidovo'));
+  assert(!runningBreakChange(early,{...late,courtId:'court-'+(courts.length+1)},current,station));
+  assert(!runningBreakChange(early,{...late,durationMinutes:60},current,station));
+  assert(!runningBreakChange(early,{...late,date:next},current,station));
+  assert(!runningBreakChange(early,undefined,Date.parse(date+'T08:00:00+03:00'),station));
+  technicalName='';overnight=rescheduled=false;
+  record=undefined;
+  const offset=writes.length;
+  breaks=[manual];
+  worker=create('running-break');
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  worker.close();
+  clock=current;
+  moved=true;exerciseCourt=last;
+  breaks=[movedBreak];
+  worker=open('running-break');
+  assert.equal(await worker.syncNext(date),'ACTIVE_GAP');
+  worker.close();
+  deps.runningBreaks=true;
+  const coverage=()=>JSON.parse(logs.filter(line=>line.startsWith('MIRROR_OCCUPANCY ')).at(-1)!.split(' ')[1]);
+  worker=open('running-break');
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  const beforeMove=coverage();
+  assert.equal(beforeMove.vivaOnly,60);
+  assert(beforeMove.lundaOnly>0 && beforeMove.lundaOnly<=45 && beforeMove.both===0);
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  assert.deepEqual(coverage(),{date,courts:courts.length,vivaOnly:0,lundaOnly:0,both:60});
+  worker.close();
+  clock=Date.parse(date+'T09:10:00+03:00');
+  excluded.clear();
+  breaks=[{...movedBreak,canceled:true}];
+  changedAtSend=true;
+  worker=open('running-break');
+  assert.equal(await worker.syncNext(date),'REVIEW');
+  assert.deepEqual(writes.slice(offset),[createPath,updatePath]);
+  worker.close();
+  changedAtSend=false;
+  worker=open('running-break');
+  assert.equal(await worker.syncNext(date),'SYNCED');
+  worker.close();
+  worker=open('running-break');
+  assert.equal(await worker.syncNext(date),'CURRENT');
+  assert.deepEqual(writes.slice(offset),[createPath,updatePath,cancelPath]);
   worker.close();
   delete process.env[proofName];
   assert(!logs.join('').includes(contactPin));

@@ -34,13 +34,19 @@ def dedicated(host, station, commit):
     old, = re.findall(r"const sha='([0-9a-f]{40})';", host)
     host = once(host, old, commit)
     host = once(host, "['MIRROR_DAY',", "['MIRROR_PAUSE','MIRROR_HELD','MIRROR_DAY',")
-    host = once(host, "['MIRROR_PAUSE',", "['LUNDA_ERROR','MIRROR_ACTIVE_MOVE','MIRROR_GRID','MIRROR_PAUSE',")
+    host = once(host, "['MIRROR_PAUSE',", "['LUNDA_ERROR','MIRROR_ACTIVE_MOVE','MIRROR_GRID','MIRROR_OCCUPANCY','MIRROR_PAUSE',")
     host = once(host, "    line(tag,clean);", """    if(tag==='MIRROR_ACTIVE_MOVE') {
       if(typeof d.previousDate==='string' && /^\\d{4}-\\d\\d-\\d\\d$/.test(d.previousDate))
         clean.previousDate=d.previousDate;
       if(Number.isSafeInteger(d.ageMs) && d.ageMs>=0 && d.ageMs<30000)clean.ageMs=d.ageMs;
       for(const field of ['fromCourt','toCourt','fromStart','fromEnd','start','end','remainingStart','remainingEnd'])
         if(Number.isSafeInteger(d[field]) && d[field]>=0 && d[field]<=1440)clean[field]=d[field];
+    }
+    if(tag==='MIRROR_OCCUPANCY') {
+      const {courts,vivaOnly,lundaOnly,both}=d;
+      if(clean.date && [courts,vivaOnly,lundaOnly,both].every(v=>Number.isSafeInteger(v) && v>=0 && v<=14400))
+        line(tag,{date:clean.date,courts,vivaOnly,lundaOnly,both});
+      return;
     }
     if(tag==='MIRROR_GRID') {
       const slots=d.conflicts;
@@ -64,9 +70,11 @@ def dedicated(host, station, commit):
                     "['SYNCED','OBSERVED','ACK','SENT'].includes(initial.phase)")
     host = once(host, '  permission=op;return true;',
                 '  permission=op.journalOnly===true?undefined:op;return true;')
-    host = once(host, 'const {eligible,matchesBreak,breakMarker}', 'const {eligible,eligibleClosure,matchesBreak,breakMarker}')
+    host = once(host, 'const {eligible,matchesBreak,breakMarker}', 'const {eligible,eligibleClosure,runningBreakChange,matchesBreak,breakMarker}')
     host = once(host, '  for(const s of [op.previous,op.desired].filter(Boolean)){', """  const technical=op.technical===true;
   if(technical && (op.target!=='LUNDA'||which!=='run'))return false;
+  if(op.runningBreak===true)return technical && !!op.previous &&
+    runningBreakChange(op.previous,op.desired,at,station);
   const valid=technical?eligibleClosure:eligible;
   for(const s of [op.previous,op.desired].filter(Boolean)){""")
     host = once(host, '||!eligible(s,midnight,station)', '||!valid(s,midnight,station)')
@@ -81,8 +89,22 @@ def dedicated(host, station, commit):
     assert(!policy('run',{...op,desired:{...d,durationMinutes:45}},at));
     assert(!policy('canary',op,at));
     assert(!policy('run',op,Date.parse(date+'T10:00:00+03:00')));
+  }
+  {
+    const current=Date.parse(date+'T07:15:00+03:00');
+    const previous={...d,startMinute:420,durationMinutes:1020};
+    const desired={...d,startMinute:1410,durationMinutes:30};
+    const op={target:'LUNDA',action:'MOVE',technical:true,runningBreak:true,previous,desired};
+    assert(policy('run',op,current));
+    assert(policy('run',{...op,action:'REMOVE',desired:undefined},current));
+    assert(!policy('canary',op,current));
+    for(const override of [{target:'VIVA'},{technical:false},{runningBreak:false},
+        {action:'BLOCK',previous:undefined},{action:'REMOVE'},{previous:desired},
+        {desired:{...desired,date:mirrorDays(current)[1]}},{desired:{...desired,startMinute:1411}},
+        {desired:{...desired,courtId:'court-11'}}])
+      assert(!policy('run',{...op,...override},current));
   }""")
-    return once(host, 'start'+name+'Mirror(authorize)', 'start'+name+'Mirror(authorize,true,true)')
+    return once(host, 'start'+name+'Mirror(authorize)', 'start'+name+'Mirror(authorize,true,true,true)')
 
 
 def zavidovo(host):
@@ -90,7 +112,7 @@ def zavidovo(host):
   const authorize=(op)=>{
     if(op.runningBreak===true){
       if(op.technical!==true || op.target!=='LUNDA' || !op.previous ||
-          op.action!==(op.desired?'MOVE':'REMOVE') || !runningBreakChange(op.previous,op.desired,Date.now()))return false;
+          op.action!==(op.desired?'MOVE':'REMOVE') || !runningBreakChange(op.previous,op.desired,Date.now(),'Zavidovo'))return false;
     }else if(op.technical===true && (op.target!=='LUNDA'||![op.previous,op.desired].filter(Boolean)
         .every(s=>eligibleClosure(s,Date.now(),'Zavidovo'))))return false;""")
     host = once(host, 'rollingDateMoves:true', 'rollingDateMoves:true,isolateErrors:true,mirrorClosures:true,runningBreaks:true')
