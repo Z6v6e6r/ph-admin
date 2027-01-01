@@ -2,12 +2,11 @@ import { createHash } from 'node:crypto';
 import { dirname } from 'node:path';
 import { uuid } from '../pilot-desk/shift';
 import { ensureReport } from '../pilot-reports/report';
+import { reserveEntry, type Destination, type IsolationProof, type Reserve } from './review-custody';
 import { reviewJournalState } from './review-journal';
 import type { ReviewRegisterLocation } from './review-register';
 import { connect, identity, pathFor, reviewFileState, type Database } from './review-storage';
 
-type FilePin = Readonly<{ directory: string; identity: string }>;
-type Destination = Readonly<FilePin & { journal: FilePin }>;
 type Permit = Readonly<{
   environment: 'test'; purpose: 'review.recovery'; ownerId: string; leaseId: string;
   exclusive: true; writersStopped: true; expiresAt: number; generation: number;
@@ -16,7 +15,8 @@ type Permit = Readonly<{
   { action: 'plan' } |
   { action: 'seal'; trustedDigest: string } |
   { action: 'restore'; destination: Destination; trustedDigest: string } |
-  { action: 'cancel'; trustedDigest: string }
+  { action: 'cancel'; trustedDigest: string } |
+  (Reserve & ({ action: 'arm' } | { action: 'failover'; destination: Destination }))
 )>;
 
 // Private Node-only composition. The independent custodian authenticates its
@@ -25,9 +25,11 @@ type Permit = Readonly<{
 export interface ReviewRecoveryOwner {
   environment: 'test';
   current(): Permit | null;
+  // Obtained independently of the files and permit for every offline promotion.
+  isolation?(): IsolationProof | null;
 }
 
-type Alias = 'main' | 'registry' | 'restored' | 'candidate';
+type Alias = 'main' | 'registry' | 'restored' | 'candidate' | 'custody';
 type Attachment = { alias: Alias; file: string; expected: string };
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 
@@ -90,7 +92,7 @@ function inspect(db: Database, grant: Permit, original: boolean) {
 }
 
 export function bindTestReviewRecovery(owner: ReviewRecoveryOwner, clock = Date.now) {
-  const current = owner.current;
+  const { current, isolation } = owner;
   function permission(action: Permit['action']) {
     ensureReport(owner.environment === 'test' && typeof current === 'function' && owner.current === current,
       'REPORT_FORBIDDEN');
@@ -109,20 +111,36 @@ export function bindTestReviewRecovery(owner: ReviewRecoveryOwner, clock = Date.
   function run(action: Permit['action']) {
     const permit = permission(action);
     const { source, generation } = permit;
-    const original = attachments(source, true);
-    const copy = permit.action === 'restore' ? attachments(permit.destination, false) : [];
+    const offline = permit.action === 'failover';
+    const reserve = offline || permit.action === 'arm' ? permit : null;
+    // In failover, the sealed standby is main. Never open or recreate the missing source.
+    const original = attachments(offline ? permit.backup : source, true);
+    const copy = permit.action === 'arm' ? attachments(permit.backup, false) :
+      permit.action === 'restore' || offline ? attachments(permit.destination, false) : [];
     const files = [...original, ...copy];
+    if (reserve) files.push({ alias: 'custody', expected: reserve.custody.identity,
+      file: pathFor(reserve.custody.directory, 'cup-review-custody.sqlite') });
+    const proof = offline && isolation ? structuredClone(owner.isolation?.()) : null;
     const verify = () => {
       ensureReport(digest(permission(action)) === digest(permit), 'REPORT_FORBIDDEN');
+      if (offline) {
+        const now = clock();
+        ensureReport(proof && owner.isolation === isolation && digest(owner.isolation?.()) === digest(proof) &&
+          proof.isolated === true && Number.isSafeInteger(now) && proof.observedAt <= now && now < proof.validUntil,
+          'REPORT_FORBIDDEN');
+      }
       // pathFor validates each private canonical directory. Two valid files
       // with different names must never share a source or destination folder.
       const parents = files.map(({ file }) => dirname(file));
-      ensureReport(new Set(parents).size === files.length, 'REPORT_FORBIDDEN');
+      if (offline) parents.push(source.journal.directory, source.directory);
+      ensureReport(new Set(parents).size === parents.length, 'REPORT_FORBIDDEN');
       const actual = files.map(({ file, expected, alias }) => {
-        const name = alias === 'main' || alias === 'restored' ? 'cup-review.sqlite' : 'cup-review-register.sqlite';
+        const name = alias === 'custody' ? 'cup-review-custody.sqlite' :
+          alias === 'main' || alias === 'restored' ? 'cup-review.sqlite' : 'cup-review-register.sqlite';
         ensureReport(pathFor(dirname(file), name) === file && identity(file) === expected, 'REPORT_UNAVAILABLE');
         return expected;
       });
+      if (offline) actual.push(source.journal.identity, source.identity);
       ensureReport(new Set(actual).size === actual.length &&
         new Set(actual.map(value => value.split('/')[0])).size === 1, 'REPORT_FORBIDDEN');
     };
@@ -156,9 +174,29 @@ export function bindTestReviewRecovery(owner: ReviewRecoveryOwner, clock = Date.
             ensureReport(state(db, original, previous), 'REPORT_RECHECK');
             mark(db, original, sealed);
           }
-        } else if (permit.action === 'restore') {
+        } else if (permit.action === 'restore' || permit.action === 'arm' || permit.action === 'failover') {
           ensureReport(inspect(db, permit, false).trustedDigest === permit.trustedDigest, 'REPORT_RECHECK');
-          if (!state(db, original, retired) || !state(db, copy, active)) {
+          const standby = reviewFileState(generation, 'standby');
+          if (permit.action === 'arm') {
+            const isolated = reviewFileState(generation, 'isolated');
+            const receipt = reserveEntry(db, permit);
+            if (!receipt.existing) {
+              ensureReport(state(db, original, sealed) && state(db, copy, sealed), 'REPORT_RECHECK');
+              receipt.arm(clock());
+              mark(db, original, isolated);
+              mark(db, copy, standby);
+            } else {
+              ensureReport(!receipt.existing.destination && state(db, original, isolated) &&
+                state(db, copy, standby), 'REPORT_RECHECK');
+            }
+          } else if (permit.action === 'failover') {
+            const receipt = reserveEntry(db, permit);
+            ensureReport(receipt.existing && proof && state(db, original, standby), 'REPORT_RECHECK');
+            const retry = receipt.existing.destination !== null;
+            ensureReport(state(db, copy, retry ? active : standby), 'REPORT_RECHECK');
+            receipt.claim(permit.destination, proof, clock());
+            if (!retry) mark(db, copy, active);
+          } else if (!state(db, original, retired) || !state(db, copy, active)) {
             ensureReport(state(db, original, sealed) && state(db, copy, sealed), 'REPORT_RECHECK');
             mark(db, original, retired);
             mark(db, copy, active);
@@ -171,7 +209,7 @@ export function bindTestReviewRecovery(owner: ReviewRecoveryOwner, clock = Date.
       verify();
       db.exec('COMMIT');
       verify();
-      const pins = permit.action === 'restore' ? permit.destination : source;
+      const pins = permit.action === 'restore' || offline ? permit.destination : source;
       const location: ReviewRegisterLocation = Object.freeze({ environment: 'test',
         directory: pins.directory, identity: pins.identity, journal: Object.freeze({ environment: 'test',
           directory: pins.journal.directory, identity: pins.journal.identity, generation,
@@ -183,6 +221,8 @@ export function bindTestReviewRecovery(owner: ReviewRecoveryOwner, clock = Date.
     plan: () => run('plan').checkpoint,
     seal: () => run('seal').checkpoint,
     restore: () => run('restore'),
+    arm: () => run('arm').checkpoint,
+    failover: () => run('failover'),
     cancel: () => run('cancel')
   });
 }

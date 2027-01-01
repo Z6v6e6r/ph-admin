@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { openCheckedReviewJournal, prepareTestReviewJournal } from '../src/pilot-admin/review-journal';
+import { prepareTestReviewCustody, type Destination, type IsolationProof } from '../src/pilot-admin/review-custody';
 import { bindTestReviewRecovery, type ReviewRecoveryOwner } from '../src/pilot-admin/review-recovery';
 import { prepareTestReviewRegister, testReviewDesk, testReviewDispatcher, testReviewSource,
   type ReviewDirectory, type ReviewRegisterLocation } from '../src/pilot-admin/review-register';
@@ -39,7 +40,7 @@ async function setup(t: TestContext) {
   }
   const journal = prepareTestReviewJournal(temp());
   const source = prepareTestReviewRegister(temp(), journal);
-  function backup(from = source) {
+  function backup(from: Destination = source) {
     const directory = temp(), other = temp();
     copyFileSync(pathFor(from.journal.directory), pathFor(other));
     copyFileSync(regFile(from.directory), regFile(directory));
@@ -73,7 +74,7 @@ async function setup(t: TestContext) {
     return { ...grant, action: 'restore' as const, trustedDigest: checkpoint.trustedDigest,
       destination, checkpoint };
   }
-  return { journal, source, operator, desk, qs, original, backup, stale, grant, seal, anchor };
+  return { journal, source, operator, desk, qs, original, backup, stale, grant, seal, anchor, temp };
 }
 
 test('standby copy has no rights until the independent custodian approves the full pair', async t => {
@@ -243,4 +244,120 @@ test('generation zero accepts the legacy descriptor but enforces an explicit ide
   open({ ...source.journal, generation: 0 }).close();
   assert.throws(() => open({ ...source.journal, directory: copied.directory }));
   assert.throws(() => open({ ...source.journal, generation: 0, directory: copied.directory }));
+});
+
+async function prepared(t: TestContext) {
+  const ctx = await setup(t);
+  const { grant, source, desk, seal, backup, temp } = ctx;
+  const { destination: standby, checkpoint } = seal();
+  const arm = { ...grant, action: 'arm' as const, backup: standby, custody: prepareTestReviewCustody(temp()) };
+  assert.deepEqual(recover(arm).arm(), checkpoint);
+  assert.deepEqual(recover(arm).arm(), checkpoint);
+  assert.throws(() => recover({ ...grant, action: 'cancel' }).cancel());
+  assert.throws(() => recover({ ...grant, action: 'restore', destination: standby }).restore());
+  assert.throws(() => desk(source, 3).decide('resolved'));
+  const permit = { ...arm, action: 'failover' as const, destination: backup(standby) };
+  const proof: IsolationProof = { environment: 'test', purpose: 'review.isolation', proofId: id(66), isolated: true,
+    journalId: source.journal.journalId, ownerId: grant.ownerId, leaseId: grant.leaseId,
+    generation: grant.generation, latestDigest: grant.trustedDigest, observedAt: clock(), validUntil: clock() + 1000 };
+  for (const dir of [source.journal.directory, source.directory]) {
+    const hidden = dir + '.offline';
+    renameSync(dir, hidden);
+    t.after(() => rmSync(hidden, { recursive: true, force: true }));
+  }
+  return { ...ctx, arm, permit, proof, standby };
+}
+
+const promote = (permit: Permit, proof: IsolationProof | null) => bindTestReviewRecovery({
+  environment: 'test', current: () => permit, isolation: () => proof
+}, clock).failover();
+
+test('preparation verifies a sealed reserve and rolls back isolation on loss of authority', async t => {
+  const { seal, grant, stale, temp, desk } = await setup(t);
+  const { destination } = seal();
+  const arm = { ...grant, action: 'arm' as const, backup: destination, custody: prepareTestReviewCustody(temp()) };
+  assert.throws(() => recover({ ...arm, backup: stale }).arm());
+  let reads = 0;
+  const owner: ReviewRecoveryOwner = { environment: 'test', current: () => ++reads === 4 ? null : arm };
+  assert.throws(() => bindTestReviewRecovery(owner, clock).arm());
+  assert.equal(reads, 4);
+  const resumed = recover({ ...grant, action: 'cancel' }).cancel();
+  assert.equal(desk(resumed.location, 3).read().status, 'pending');
+  assert.throws(() => recover(arm).arm());
+});
+
+test('missing originals require external isolation and a current independently retained checkpoint', async t => {
+  const { permit, proof, standby, temp, backup } = await prepared(t);
+  assert.throws(() => recover(permit).failover());
+  assert.throws(() => promote(permit, null));
+  for (const patch of [{ isolated: false }, { validUntil: clock() }, { observedAt: clock() + 1 },
+    { observedAt: clock() - 1 }, { journalId: id(27) }, { generation: 2 }, { ownerId: id(4) },
+    { leaseId: id(33) }, { latestDigest: 'a'.repeat(64) }]) {
+    assert.throws(() => promote(permit, { ...proof, ...patch } as IsolationProof));
+  }
+  assert.throws(() => promote({ ...permit, generation: 2 }, proof));
+  assert.throws(() => promote({ ...permit, custody: prepareTestReviewCustody(temp()) }, proof));
+  assert.throws(() => promote({ ...permit, backup: backup(standby) }, proof));
+  const other = temp(), name = 'cup-review-custody.sqlite';
+  const file = pathFor(other, name);
+  copyFileSync(pathFor(permit.custody.directory, name), file);
+  assert.throws(() => promote({ ...permit, custody: { directory: other, identity: identity(file) } }, proof));
+  const corrupt = backup(standby);
+  const db = connect(regFile(corrupt.directory));
+  try { db.exec('UPDATE assignments SET revokedAt=NULL'); } finally { db.close(); }
+  assert.throws(() => promote({ ...permit, destination: corrupt }, proof));
+  let reads = 0;
+  const owner: ReviewRecoveryOwner = { environment: 'test', current: () => permit,
+    isolation: () => ++reads === 4 ? null : proof };
+  assert.throws(() => bindTestReviewRecovery(owner, clock).failover());
+  assert.equal(reads, 4);
+  // A pre-COMMIT failure cannot consume the release slot.
+  assert.equal(promote({ ...permit, destination: backup(standby) }, proof).location.journal.generation, 1);
+});
+
+test('one target after loss of the reply, no old generation reissue or resurrection on source return', async t => {
+  const { permit, proof, backup, standby, desk, qs, source, anchor, original, grant } = await prepared(t);
+  let reads = 0;
+  const owner: ReviewRecoveryOwner = { environment: 'test', current: () => ++reads === 5 ? null : permit,
+    isolation: () => proof };
+  assert.throws(() => bindTestReviewRecovery(owner, clock).failover());
+  assert.equal(reads, 5);
+  const { location } = promote(permit, proof);
+  const alternate = { ...permit, destination: backup(standby) };
+  assert.throws(() => promote(alternate, { ...proof, proofId: id(81) }));
+  assert.throws(() => promote({ ...permit, destination: backup(location) }, proof));
+  assert.throws(() => desk(location, 2).read());
+  assert.equal(desk(location, 3).read().status, 'pending');
+  const op = openCheckedReviewJournal(location.journal, authority, anchor.checkpoint, anchor.trustedDigest,
+    clock, testReviewSource(location, directory, clock));
+  try {
+    assert.deepEqual(await op.decision!(commands[0], true, () => {}), original);
+    assert.deepEqual(op.exportCheckpoint(), anchor);
+    assert.equal((await op.decision!(commands[1], true, () => {}))?.outcome, 'rejected');
+    assert.equal(desk(location, 3).decide('resolved').status, 'resolved');
+    assert.deepEqual(testReviewDispatcher(location, directory, () => true, clock)
+      .assign(commands[0].key, id(5), expires), qs[0]);
+    assert.throws(() => promote(permit, proof));
+  } finally { op.close(); }
+  for (const dir of [source.journal.directory, source.directory]) renameSync(dir + '.offline', dir);
+  assert.throws(() => desk(source, 3).read());
+  assert.throws(() => recover({ ...grant, action: 'cancel' }).cancel());
+  assert.throws(() => recover({ ...grant, action: 'restore', destination: standby }).restore());
+});
+
+test('custody writer conflict leaves the destination unclaimed and allows one winner on retry', async t => {
+  const { permit, proof, backup, standby, desk } = await prepared(t);
+  const alternate = { ...permit, destination: backup(standby) };
+  const writer = connect(pathFor(permit.custody.directory, 'cup-review-custody.sqlite'));
+  try {
+    writer.exec('BEGIN IMMEDIATE');
+    assert.throws(() => promote(permit, proof), /locked/);
+    assert.throws(() => promote(alternate, proof), /locked/);
+    assert.equal(writer.prepare('SELECT destination FROM reserve WHERE slot=1')
+      .get<{ destination: string | null }>()?.destination, null);
+  } finally { writer.close(); }
+  const winner = promote(permit, proof);
+  assert.throws(() => promote(alternate, proof));
+  assert.deepEqual(promote(permit, proof), winner);
+  assert.equal(desk(winner.location, 3).read().status, 'pending');
 });
