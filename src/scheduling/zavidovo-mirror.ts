@@ -57,6 +57,30 @@ function reportSync(link:Link,started:number,sentAt:number,state:State) {
   } catch { /* Logging must not alter command or recovery state. */ }
 }
 
+// Compare occupied minutes per court, including technical blocks and unmatched
+// placeholders. Only aggregate counts leave the worker. Never drive writes from them.
+function reportOccupancy(station:MirrorStation,date:string,viva:readonly Interval[],lunda:readonly Interval[],started:number) {
+  try {
+    fresh(started);
+    const {open,close,rooms}=mirrorStations[station];
+    const midnight=Date.parse(date+'T00:00:00+03:00');
+    const first=Math.max(open,Math.floor((Date.now()-midnight)/60000));
+    const grid=new Uint8Array(rooms.length*1440);
+    function mark(slots:readonly Interval[],flag:number) {
+      for(const s of slots) {
+        check(isMirrorCourt(s.courtId,station) && Number.isInteger(s.startMinute) && Number.isInteger(s.durationMinutes));
+        const base=(Number(s.courtId.slice(6))-1)*1440;
+        const end=Math.min(close,s.startMinute+s.durationMinutes);
+        for(let m=Math.max(first,s.startMinute);m<end;m++) grid[base+m]|=flag;
+      }
+    }
+    mark(viva,1);mark(lunda,2);
+    const counts=[0,0,0,0];
+    for(const flags of grid) counts[flags]++;
+    console.info('MIRROR_OCCUPANCY '+JSON.stringify({date,courts:rooms.length,vivaOnly:counts[1],lundaOnly:counts[2],both:counts[3]}));
+  } catch { /* Diagnostics cannot change the reconciliation result. */ }
+}
+
 // Only a complete, validated pair of grids can prove a double booking.
 // Report the intersection, never identities or the command planner's generic CONFLICT.
 function reportGrid(date:string, slots:readonly VivaSlot[], bookings:readonly ObservedBooking[], started:number) {
@@ -188,9 +212,9 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
   const mirrorClosures=deps.mirrorClosures===true;
   check(!mirrorClosures || (deps.rollingDateMoves && deps.isolateErrors));
   const runningBreaks=deps.runningBreaks===true;
-  check(!runningBreaks || (mirrorClosures && station==='Zavidovo'));
+  check(!runningBreaks || mirrorClosures);
   const activeBreak=(l:Link,now=Date.now())=>runningBreaks && l.source==='VIVA' && l.closure==='BREAK' &&
-    !!l.slot && !l.coverage && !l.pair && !('operatorResolution' in l) && runningBreakChange(l.slot,undefined,now);
+    !!l.slot && !l.coverage && !l.pair && !('operatorResolution' in l) && runningBreakChange(l.slot,undefined,now,station);
   const ended=(date:string,s:Interval,at:number)=>Date.parse(date+'T00:00:00+03:00')+
     (s.startMinute+s.durationMinutes)*60000<=at;
   const eligible=(s:MirrorSlot,now:number,closure?:Link['closure'])=>closure
@@ -438,6 +462,8 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     }
     check(new Set(inputs.map(o=>o.source+o.key)).size===inputs.length);
     fresh(started);
+    if(initial && runningBreaks && station!=='Zavidovo') reportOccupancy(station,date,vivaGrid,
+      bookings.filter(b=>!b.cancelled).flatMap(b=>b.slots),started);
     trace.phase='RECONCILE';
     return {started,inputs,observations,snapshot,vivaGrid,historyFailed,occupied,bookings,beforeWrite,currentHold,holdVersion,compareAt,lunda:bookings.flatMap(b=>b.slots)};
   }
@@ -454,7 +480,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         const started=Date.now();
         if (!await club.verify(link)) continue;
         const frame=await read(date);
-        const running=runningBreaks && link.closure==='BREAK' && runningBreakChange(previous,undefined,started);
+        const running=runningBreaks && link.closure==='BREAK' && runningBreakChange(previous,undefined,started,station);
         const observed=frame.inputs.find(i=>i.source==='VIVA' && i.key===link.key);
         const confirmed=link.endedBreak ? running && observed?.closure==='BREAK' && observed.slot &&
           same(observed.slot,link.endedBreak) && ended(date,link.endedBreak,started) : observed && !observed.slot;
@@ -467,7 +493,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
         fresh(Date.parse(frame.snapshot.checkedAt));
       } catch {continue;}
       check(!closed && deps.authorize(Object.freeze({target:'LUNDA',action:'REMOVE',...technical(link),
-        ...(runningBreaks && link.closure==='BREAK' && runningBreakChange(previous,undefined,Date.now())
+        ...(runningBreaks && link.closure==='BREAK' && runningBreakChange(previous,undefined,Date.now(),station)
           ? {runningBreak:true as const} : {}),
         previous:Object.freeze({...previous})}))===true);
       if (ack) journal.append(seq,'SYNCED',link);
@@ -852,7 +878,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       // a customer's booking. Reassign the journal first, then reread for MOVE.
       const handover=(now:number)=>running && !other && !original.slot && original.closure==='BREAK' &&
         candidates.length===1 && target.closure==='BREAK' && !!desired && !!from.remote && !!from.proof &&
-        runningBreakChange(previous,desired,now);
+        runningBreakChange(previous,desired,now,station);
       if(!(mutable(from) || handover(Date.now())) || from.closure && from.closure!=='BREAK' || original.slot && original.closure!==from.closure ||
           target.closure && target.closure!=='BREAK' || scope?.touches(target) ||
           other && (!mutable(other) || other.coverage || other.pair || other.closure!==target.closure ||
@@ -1055,7 +1081,7 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
       }
       const conflicts=(s:Interval)=>occupied.some(o=>overlaps(o,s));
       const running=!!old && !unchanged && activeBreak(old,started);
-      const liveChange=(at:number)=>running && !!previous && runningBreakChange(previous,desired,at);
+      const liveChange=(at:number)=>running && !!previous && runningBreakChange(previous,desired,at,station);
       if(running && (!liveChange(Date.now()) || frame.historyFailed || !old?.proof || !old.remote ||
           (!desired && !completed && !frame.observations.some(o=>o.key===key && o.break && o.cancelledSlot &&
             cancelledBreak(old,o.cancelledSlot))))) return 'REVIEW';
