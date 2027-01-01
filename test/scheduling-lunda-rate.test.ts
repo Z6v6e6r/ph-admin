@@ -11,7 +11,7 @@ import { LundaClub, classifyLundaFeedError } from '../src/scheduling/lunda';
 
 // Two adjacent fully booked days. A 1 ms list skew still requires fresh
 // lookups by both identifiers, including every row of yesterday's padding.
-async function denseDay(ids:string[], scenario?:{total:number;prior:number;early:boolean;latency?:number;lateTail?:boolean;skew?:'timer'|'quota'}) {
+async function denseDay(ids:string[], scenario?:{total:number;prior:number;early:boolean;latency?:number;lateTail?:boolean;seed?:number;skew?:'timer'|'quota'}) {
   const station=ids.length===7 ? 'Lyubertsy' : 'Piter';
   const mirror=station==='Lyubertsy' ? LundaClub.lyubertsyMirror : LundaClub.piterMirror;
   const size=scenario?.total ?? 67, padding=scenario?.prior ?? 38;
@@ -32,7 +32,7 @@ async function denseDay(ids:string[], scenario?:{total:number;prior:number;early
   let deny=false,throttle=false,pause=0,reconcile=false,slow=false,reverse=false;
   const timers:{until:number;fn:()=>void}[]=[];
   let tick=false,lease=0,collisions=0;
-  let seed=111;
+  let seed=scenario?.seed ?? 111;
   function vary(range:number) {
     seed=(1664525*seed+1013904223)>>>0;
     return Math.floor(seed*range/4294967296);
@@ -136,6 +136,7 @@ async function denseDay(ids:string[], scenario?:{total:number;prior:number;early
       links.sort((a,b)=>frame.compareAt(a)-frame.compareAt(b));
       for (const link of links) assert(await frame.currentHold(link) ?? await client.verify(link,true));
       assert(at-started<30000,'full reconciliation must fit the original freshness window');
+      if(scenario.skew) assert.equal(collisions,0,'no early quota calls after the page either');
       assert.equal(grants.length,calls.length);
       for (const times of [grants,calls]) assert(times.slice(1).every((t,i)=>t-times[i]>=125));
       // A 30 ms response completes before the next permitted dispatch.
@@ -359,6 +360,8 @@ async function run() {
     await denseDay(seven,{total:61,prior:32,early:false});
     await denseDay(seven,{total:67,prior:38,early:true,skew:'quota'});
     await denseDay(seven,{total:73,prior:44,early:false,skew:'timer'});
+    // A delayed last quota grant must still pace the first no-op verification.
+    await denseDay(seven,{total:67,prior:38,early:true,skew:'timer',seed:474100142});
     await denseDay(seven,{total:39,prior:20,early:false,latency:180,lateTail:true});
     await denseDay(seven); // duplicate rows, quota denial, 429, partial and late responses
     assert.deepEqual(calls.sort(),['Lyubertsy','Piter','Zavidovo']);

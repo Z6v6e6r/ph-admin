@@ -74,6 +74,7 @@ type ReadProbe = {
 // Local to a single list page. Grants and dispatches have separate clocks.
 // Failure closes admission immediately, including requests waiting on Mongo.
 class DetailPage {
+  static readonly grantGapMs=129;
   admission=Promise.resolve();
   turn=Promise.resolve();
   grantedAt=0;
@@ -727,7 +728,7 @@ export class LundaClub {
       // the grant time, but let the quota round trips overlap. Allow 4 ms
       // for the store to look up its collection before dating a 125 ms lease.
       await priorGrant;
-      await this.waitForGap(page.grantedAt+129,page);
+      await this.waitForGap(page.grantedAt+DetailPage.grantGapMs,page);
       page.check();
       if (Date.now()<this.pauseUntil) throw new LundaCooldown(0,this.pauseUntil);
       const now=Date.now();
@@ -771,7 +772,11 @@ export class LundaClub {
     if (page) {
       ensure(card);
       release=await this.admitDetail(page);
-    } else await this.reserve();
+    } else {
+      // A late timer must not shorten the following serial quota interval.
+      if (card && this.station==='Lyubertsy') this.next=Math.max(this.next,Date.now()+DetailPage.grantGapMs);
+      await this.reserve();
+    }
     if (pinned && !page) {
       // The quota round trip can use the time between sequential card GETs.
       // Independently bound dispatch after admission, including a late grant.
@@ -1023,6 +1028,9 @@ export class LundaClub {
       } catch (error) {page.stop(error);}
     };
     await Promise.all([worker(),worker()]);
+    // The final grant can be later than the slot originally reserved in next.
+    // Carry its spacing into the first serial lookup, including after a denial.
+    if (this.station==='Lyubertsy') this.next=Math.max(this.next,page.grantedAt+DetailPage.grantGapMs);
     page.check();
     ensure(results.size===items.length);
     return results;
