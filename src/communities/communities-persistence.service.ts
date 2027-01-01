@@ -9,7 +9,7 @@ import {
   ServiceUnavailableException
 } from '@nestjs/common';
 import { CommunityType, CommunityTypeSettings, communityType, parseCommunityTypeSettings } from './community-policy';
-import { stationLifetime, stationLifetimePresent, stationLifetimeEnabled, stationLifetimeFence, stationModerationTransition } from './station-membership-lifetime';
+import { stationPlayerId, stationLifetime, stationLifetimePresent, stationLifetimeEnabled, stationLifetimeFence, stationModerationTransition } from './station-membership-lifetime';
 import { CommunityResultsExportSource } from './community-results-export';
 import { CommunityRatingSnapshot } from './canonical-rating/aggregates';
 import { CommunityRatingFact } from './canonical-rating/facts';
@@ -371,13 +371,14 @@ export class CommunitiesPersistenceService implements OnModuleDestroy {
 
     const policyChanged = mutation.communityType !== undefined || mutation.typeSettings !== undefined;
     const revision = Number(match.document.typeSettingsRevision) || 0;
+    const implicitFriends = stationLifetimePresent(match.document) && match.document.communityType === undefined;
     if (policyChanged) {
       if (mutation.communityType === null || mutation.typeSettings === null) throw new BadRequestException('COMMUNITY_POLICY_INVALID_SETTINGS');
       if (mutation.expectedTypeSettingsRevision !== revision) {
         throw new ConflictException('COMMUNITY_POLICY_REVISION_CONFLICT');
       }
       const nextType = mutation.communityType ?? communityType(match.document.communityType);
-      if (stationLifetimePresent(match.document) && nextType !== match.document.communityType) {
+      if (stationLifetimePresent(match.document) && nextType !== communityType(match.document.communityType)) {
         throw new ConflictException('STATION_LIFETIME_TYPE_LOCKED');
       }
       let settings: CommunityTypeSettings;
@@ -387,7 +388,8 @@ export class CommunitiesPersistenceService implements OnModuleDestroy {
       } catch (error) {
         throw new BadRequestException((error as Error).message);
       }
-      updated.communityType = nextType;
+      // An adopted legacy FRIENDS group keeps its absent type in the roster fence.
+      if (!implicitFriends) updated.communityType = nextType;
       updated.typeSettings = settings;
       updated.typeSettingsRevision = revision + 1;
       updated.typeSettingsEffectiveAt = nextType !== communityType(match.document.communityType)
@@ -402,7 +404,7 @@ export class CommunitiesPersistenceService implements OnModuleDestroy {
     }
     const identity = match.document._id !== undefined ? { _id: match.document._id } : this.buildIdFilter(id);
     const typeChanging = policyChanged && updated.communityType !== match.document.communityType;
-    const typeFence = typeChanging ? [{
+    const typeFence = implicitFriends && policyChanged ? [stationLifetimeFence(match.document)] : typeChanging ? [{
       stationMembershipLifetime: { $exists: false },
       communityType: Object.prototype.hasOwnProperty.call(match.document, 'communityType') ? { $eq: match.document.communityType, $exists: true } : { $exists: false }
     }] : [];
@@ -447,6 +449,30 @@ export class CommunitiesPersistenceService implements OnModuleDestroy {
     const now = new Date().toISOString();
     const actor = this.toActorRecord(mutation.actor, now);
 
+    const sharedChat = match.document.communityType !== 'STATION' && stationLifetimeEnabled(match.document);
+    if (sharedChat) {
+      stationLifetime(match.document);
+      // The panel uses REMOVE both for rejecting a request and for deleting a member.
+      // Derive the source from storage. A supplied status is only a stale-action guard.
+      const source = existingMember && pendingMembers.includes(existingMember) ? 'PENDING'
+        : existingMember && bannedMembers.includes(existingMember) ? 'BANNED' : 'ACTIVE';
+      const allowed: Record<CommunityMemberStatus, CommunityMemberManageAction[]> = {
+        ACTIVE: ['REMOVE', 'BAN', 'WARN', 'PROMOTE', 'DEMOTE'],
+        PENDING: ['APPROVE', 'REMOVE', 'BAN'],
+        BANNED: ['UNBAN', 'WARN', 'REMOVE']
+      };
+      // A retry without a status must not move to a newly allowed list.
+      const legacySource = mutation.action === 'APPROVE' ? 'PENDING'
+        : mutation.action === 'UNBAN' ? 'BANNED' : 'ACTIVE';
+      const matches = members.length - membersFiltered.length + pendingMembers.length - pendingFiltered.length
+        + bannedMembers.length - bannedFiltered.length;
+      if (matches !== 1 || !existingMember || !allowed[source].includes(mutation.action) ||
+        (mutation.member.status ?? legacySource) !== source ||
+        (existingMember.status !== undefined && String(existingMember.status).trim().toUpperCase() !== source) ||
+        !stationPlayerId(existingMember) || stationPlayerId(existingMember) !== stationPlayerId(mutation.member)) {
+        throw new ConflictException('COMMUNITY_MEMBERS_CHANGED');
+      }
+    }
     updated.members = membersFiltered;
     updated.pendingMembers = pendingFiltered;
     updated.bannedMembers = bannedFiltered;
@@ -478,7 +504,8 @@ export class CommunitiesPersistenceService implements OnModuleDestroy {
           : this.readWarningsCount(existingMember);
       const targetMember = this.buildStoredMember(existingMember, mutation.member, {
         role: targetRole,
-        status: this.normalizeMemberStatus(existingMember?.status, 'ACTIVE'),
+        status: sharedChat && existingMember && bannedMembers.includes(existingMember)
+          ? 'BANNED' : this.normalizeMemberStatus(existingMember?.status, 'ACTIVE'),
         warningsCount: warningsCount,
         ...(mutation.action === 'WARN'
           ? {
@@ -519,6 +546,10 @@ export class CommunitiesPersistenceService implements OnModuleDestroy {
 
     const lifetime = stationModerationTransition(match.document, mutation.action, existingMember ?? mutation.member);
     if (lifetime !== undefined) updated.stationMembershipLifetime = lifetime;
+    if (sharedChat) {
+      try { stationLifetime(updated); }
+      catch { throw new ConflictException('COMMUNITY_MEMBERS_CHANGED'); }
+    }
     await this.persistDocument(updated, match.collection, match.document);
     return this.toCommunity(updated);
   }

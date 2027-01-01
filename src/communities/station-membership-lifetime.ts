@@ -4,6 +4,7 @@ type Row = Record<string, any>;
 export interface StationLifetime {
   version: 1 | 2;
   streamId?: string;
+  chatType?: string;
   revision: number;
   players: Row[];
 }
@@ -26,13 +27,19 @@ function stationStream(community: Row): Row | null {
   return stream;
 }
 export function stationLifetime(community: Row): StationLifetime {
-  if (stationLifetimeEnabled(community) && community.communityType !== 'STATION') throw Error('STATION_LIFETIME_TYPE_INVALID');
+
   const value = community.stationMembershipLifetime;
   const stream = stationStream(community);
+  const group = community.communityType !== 'STATION';
+  const type = community.communityType === undefined ? 'FRIENDS' : community.communityType;
+  if (group && stationLifetimeEnabled(community) &&
+    (!stream || !['FRIENDS', 'CORPORATE', 'LEAGUE', 'EVENT'].includes(type) || value?.chatType !== type)) {
+    throw Error('STATION_LIFETIME_TYPE_INVALID');
+  }
   if (!stationLifetimePresent(community) && !stream) return { version: 1, revision: 0, players: [] };
-  if (!value || Object.keys(value).sort().join(',') !== (stream ? 'players,revision,streamId,version' : 'players,revision,version') || value.version !== (stream ? 2 : 1) || (stream && value.streamId !== stream.streamId) ||
+  if (!value || Object.keys(value).sort().join(',') !== (stream ? (group ? 'chatType,players,revision,streamId,version' : 'players,revision,streamId,version') : 'players,revision,version') || value.version !== (stream ? 2 : 1) || (stream && value.streamId !== stream.streamId) ||
     !Number.isSafeInteger(value.revision) || value.revision < 0 || value.revision >= Number.MAX_SAFE_INTEGER || !Array.isArray(value.players)) throw Error('STATION_LIFETIME_INVALID');
-  const seen = new Set<string>();
+  const seen = new Set<string>(), activeIds = new Set<string>();
   for (const row of value.players) {
     if (!row || stationPlayerId({ id: row.playerId }) !== row.playerId || seen.has(row.playerId) ||
       !Number.isSafeInteger(row.epoch) || row.epoch < 0 || row.epoch >= Number.MAX_SAFE_INTEGER ||
@@ -43,15 +50,18 @@ export function stationLifetime(community: Row): StationLifetime {
       if (!position || Object.keys(position).sort().join(',') !== 'baselineSequence,readThroughSequence,streamId' || position.streamId !== stream.streamId ||
         !sequence(position.baselineSequence) || !sequence(position.readThroughSequence) || position.baselineSequence > position.readThroughSequence || position.readThroughSequence > stream.publishedSequence) throw Error('STATION_READ_POSITION_INVALID');
     }
+    if (row.state === 'ACTIVE') activeIds.add(row.playerId);
     seen.add(row.playerId);
   }
-  if (stream && (!Array.isArray(community.members) || community.members.some((member: Row) => !stationPlayerId(member) || !value.players.some((player: Row) => player.playerId === stationPlayerId(member) && player.state === 'ACTIVE')))) throw Error('STATION_STREAM_MEMBER_INVALID');
+  if (stream && (!Array.isArray(community.members) || community.members.some((member: Row) => !activeIds.has(stationPlayerId(member) ?? '')))) throw Error('STATION_STREAM_MEMBER_INVALID');
   return value;
 }
 export function stationLifetimeFence(community: Row): Row {
   const value = stationLifetime(community);
   return community.stationMembershipLifetime === undefined ? { stationMembershipLifetime: { $exists: false } }
-    : { 'stationMembershipLifetime.version': value.version, 'stationMembershipLifetime.revision': value.revision, ...(value.version === 2 ? { communityMessageOutbox: community.communityMessageOutbox } : {}) };
+    : { 'stationMembershipLifetime.version': value.version, 'stationMembershipLifetime.revision': value.revision, ...(value.version === 2 ? { communityMessageOutbox: community.communityMessageOutbox,
+      ...(value.chatType ? { 'stationMembershipLifetime.chatType': value.chatType,
+        communityType: community.communityType === undefined ? { $exists: false } : community.communityType } : {}) } : {}) };
 }
 export function stationModerationTransition(community: Row, action: string, member: Row): StationLifetime | undefined {
   if (!stationLifetimeEnabled(community)) return community.stationMembershipLifetime;
