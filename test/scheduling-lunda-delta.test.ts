@@ -98,6 +98,9 @@ async function denseSweep() {
     links.sort((a,b)=>result.compareAt(a)-result.compareAt(b));
     for (const link of links) assert(await result.currentHold(link) ?? await mirror.verify(link,true));
     assert(seen.size>0 && now-started<30000,'also recheck stale cards before the frame expires');
+    for (const target of ['JOURNAL','VIVA','LUNDA'] as const) {
+      await assert.rejects(result.beforeWrite(target),e=>classifyLundaFeedError(e).reason==='READ_WINDOW');
+    }
   };
   await sweep(43,260,2500,true,true);
   await sweep(43,255,2500,false); // last pair crosses 22 s
