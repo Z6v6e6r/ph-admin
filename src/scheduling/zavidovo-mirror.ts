@@ -419,7 +419,8 @@ function openMirror(station:MirrorStation,settings:Omit<Settings,'mode'>,
     trace.partialViva=!snapshot.closures || !!snapshot.rentalFailures?.panoramic ||
       snapshot.unverifiedCourts.some(id=>mapped({courtId:id,startMinute:0,durationMinutes:1}));
     trace.phase='LUNDA_DAY';
-    const {bookings,beforeWrite,currentHold,holdVersion,compareAt}=await club.frame(date,page,trace.lunda);
+    const {bookings,beforeWrite,currentHold,holdVersion,compareAt}=await club.frame(date,page,trace.lunda,
+      initial && station==='Piter' && !trace.partialViva ? started : undefined);
     trace.phase='CUP_DAY';
     const local=await store.listByDay(station,date);
     trace.phase='VALIDATE';

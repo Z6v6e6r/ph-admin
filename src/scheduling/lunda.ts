@@ -57,7 +57,7 @@ type Reservation = {
 // Only decoded scheduling fields cross from a feed page into its first day read.
 // Never persist provider responses, customers or evidence of placeholder ownership.
 type FeedCard = { item: Reservation; begin: string; end: string; totalPrice: number; at: number };
-type DayRead = { cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: ReadProbe[];
+type DayRead = { initialStarted?:number; cards?: Map<string, FeedCard>; reused: Reservation[]; probes?: ReadProbe[];
   heartbeat?:number; control?:Map<string,CardStamp>; stamps:CardStamp[];
   paddingControl?:Map<string,CardStamp>; padding:Array<()=>Promise<void>>;
   verified:Map<string,{item:Reservation;at:number;dual:boolean}> };
@@ -530,7 +530,8 @@ export class LundaClub {
       pauseUntil:()=>club.readPauseUntil,
       flushCounts:()=>club.flushCounts(),
       read:(date:string)=>club.observedDay(date),
-      frame:(date:string,page?:ChangePage,trace?:LundaDayTrace)=>club.observedFrame(date,trace,page),
+      frame:(date:string,page?:ChangePage,trace?:LundaDayTrace,initialStarted?:number)=>
+        club.observedFrame(date,trace,page,undefined,initialStarted),
       changes:(cursor?:string,trace?:LundaDayTrace)=>club.changes(cursor,trace),
       async remove(link:Link, sent:()=>void, observedVersion?:string) {
         ensure(link.source==='VIVA' && link.previous && !link.slot && identifier(link.origin) &&
@@ -774,7 +775,7 @@ export class LundaClub {
       release=await this.admitDetail(page);
     } else {
       // A late timer must not shorten the following serial quota interval.
-      if (card && this.station==='Lyubertsy') this.next=Math.max(this.next,Date.now()+DetailPage.grantGapMs);
+      if (card) this.next=Math.max(this.next,Date.now()+DetailPage.grantGapMs);
       await this.reserve();
     }
     if (pinned && !page) {
@@ -1030,7 +1031,7 @@ export class LundaClub {
     await Promise.all([worker(),worker()]);
     // The final grant can be later than the slot originally reserved in next.
     // Carry its spacing into the first serial lookup, including after a denial.
-    if (this.station==='Lyubertsy') this.next=Math.max(this.next,page.grantedAt+DetailPage.grantGapMs);
+    this.next=Math.max(this.next,page.grantedAt+DetailPage.grantGapMs);
     page.check();
     ensure(results.size===items.length);
     return results;
@@ -1041,7 +1042,7 @@ export class LundaClub {
     if (span!==1) ensure(Number.isInteger(span) && span>=2 && span<=4 && this.shared &&
       this.mode==='observe' && this.standalone && !this.singleCourtPilot && joint?.fresh && cancelled && !pass);
     const started=Date.now();
-    const deadline = started + 22000;
+    let deadline = started + 22000;
     await this.verifyCourts(!!joint,!!pass && (!this.pinnedMirror || !!pass.cards));
     const day = Date.parse(date + 'T00:00:00Z');
     // Include the previous operational day for slots crossing midnight.
@@ -1058,6 +1059,14 @@ export class LundaClub {
       ensure(offset === 0 || page.items.length > 0);
       const dense=cancelled && pass && this.pinnedMirror && dedicated(this.station) &&
         page.items.length>=40 && !pass.cards && !pass.control && !this.shared;
+      // At 80+ rows, two lookups per placeholder at 129 ms can exhaust 22 s.
+      // Only a Piter sweep may use the remaining frame budget. Keep a second
+      // for reconciliation, never renew on pagination or revive a late list.
+      if (dense && this.station==='Piter' && offset===0 && page.items.length>=80 &&
+          pass.initialStarted!==undefined && pass.initialStarted<=started) {
+        if (Date.now()>=deadline) throw new LundaWindowExpired();
+        deadline=Math.min(started+26000,pass.initialStarted+29000);
+      }
       if (dense) {
         if (trace) trace.phase='DETAIL';
         const ids=new Set<string>();
@@ -1069,7 +1078,14 @@ export class LundaClub {
       // Fetch previous-day padding first, so current holds are still fresh
       // when the entire page is validated. Hints never filter rows or change
       // the list order used to build the grid and check both identifiers.
-      const current=(row:any)=>Number(typeof row.begin==='string' && row.begin.slice(0,10)===date);
+      const current=(row:any)=>{
+        if (typeof row.begin!=='string' || row.begin.slice(0,10)!==date) return 0;
+        // Already elapsed rows still get both checks. Read them before live
+        // Piter holds so their details do not displace the latter from the 8 s window.
+        if (this.station==='Piter' && (row.status==='CANCELLED' ||
+            (typeof row.end==='string' && Date.parse(row.end+'+03:00')<=started))) return 1;
+        return 2;
+      };
       const checked=dense ? await this.denseDetails(
         [...page.items].sort((a,b)=>current(a)-current(b)),pass,deadline,trace) : undefined;
       for (const row of page.items) {
@@ -1201,7 +1217,7 @@ export class LundaClub {
         }
       }
       if (!page.hasNext) {
-        if (this.station==='Lyubertsy' && this.pinnedMirror && cancelled && pass) {
+        if (dedicated(this.station) && this.pinnedMirror && cancelled && pass) {
           // The last serial GET can finish after the deadline on a short page.
           const finished=Date.now();
           if (finished>=deadline) throw new LundaWindowExpired();
@@ -1424,7 +1440,8 @@ export class LundaClub {
     return (await this.observedFrame(date,trace,page,controlCursor)).bookings;
   }
 
-  private async observedFrame(date:string,trace?:LundaDayTrace,page?:ChangePage,controlCursor?:string) {
+  private async observedFrame(date:string,trace?:LundaDayTrace,page?:ChangePage,controlCursor?:string,
+    initialStarted?:number) {
     ensure(this.observationBinding);
     const evidence=controlCursor ? this.shared?.evidence() : undefined;
     const days=evidence && evidence.feed?.page.next===controlCursor ? evidence.days : undefined;
@@ -1442,7 +1459,7 @@ export class LundaClub {
           paddingControl.set(key,stamp);
       }
     }
-    const pass:DayRead={reused:[],padding:[],heartbeat:evidence?.feed?.at,verified:new Map(),stamps:[],
+    const pass:DayRead={initialStarted,reused:[],padding:[],heartbeat:evidence?.feed?.at,verified:new Map(),stamps:[],
       paddingControl,control:days && new Map(days[date]?.map(s=>[s.booking.key,s])),
       // A dedicated worker requires a new detail even for yesterday's padding.
       cards:this.station==='Zavidovo' && page && this.handoff?.page===page ? this.handoff.cards : undefined,
