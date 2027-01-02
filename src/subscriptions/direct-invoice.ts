@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { Collection } from 'mongodb';
-import { evaluate, Lookup, products, uuid } from './checkout-policy';
+import { evaluate, evaluateDirect, Lookup, products, uuid } from './checkout-policy';
 import { PAID_RESIDENCY_ORDER_AMOUNT_MINOR, exactProviderId, providerObject, residencyClientAliases, residencyTransactionAliases } from './residency-provider-observation';
 import type { VivaAdminService } from '../integrations/viva/viva-admin.service';
 
@@ -173,23 +173,23 @@ export function directIntent(body: unknown, key: string, origin: string): Intent
 
 type Provider = Pick<VivaAdminService, 'checkoutEvidence' | 'residencyInvoiceHistory' | 'createStorefrontWidget' | 'storefrontQuote'>;
 
-const isResidency = (v: unknown) => typeof v === 'string' && v.toLowerCase() === products.residency;
-function referencesResidency(aliases: unknown[]) {
+function referencesProduct(aliases: unknown[], productId: string) {
   if (!aliases.some(x => (typeof x === 'string' && x.trim()) || Number.isSafeInteger(x))) {
     throw new Error('Missing product identity');
   }
-  return aliases.some(isResidency);
+  return aliases.some(x => typeof x === 'string' && x.trim().toLowerCase() === productId);
 }
 
 // Pre-journal clients used the same local marker. Absence in Mongo alone cannot release it.
-async function residencyClear(viva: Provider, actor: Actor, prior: Attempt[], deadline: number) {
+export async function directHistoryClear(viva: Pick<Provider, 'residencyInvoiceHistory'>, actor: Actor,
+  prior: { transactionId?: string }[], deadline: number, productId: string) {
   const { transactions, rights } = await viva.residencyInvoiceHistory(actor.id, deadline);
   const expired = new Map<string, Record<string, unknown>>();
   for (const value of rights.values()) {
     const right = providerObject(value);
     const aliases = [right.productId, right.subscriptionProductId, right.product?.id, right.product?.uuid];
-    if (!referencesResidency(aliases)) continue;
-    exactProviderId(aliases, products.residency);
+    if (!referencesProduct(aliases, productId)) continue;
+    exactProviderId(aliases, productId);
     const id = exactProviderId([...residencyTransactionAliases(right), right.purchaseTransactionId]);
     if (expired.has(id) || exactProviderId([right.status, right.state, right.subscriptionStatus]) !== 'EXPIRED')
       return false;
@@ -201,21 +201,18 @@ async function residencyClear(viva: Provider, actor: Actor, prior: Attempt[], de
     if (!Array.isArray(transaction.products) || !transaction.products.length) return false;
     const included = transaction.products.map(item => {
       const line = providerObject(item);
-      return referencesResidency([line.id, line.uuid, line.productId, line.product?.id, line.product?.uuid]);
+      return referencesProduct([line.id, line.uuid, line.productId, line.product?.id, line.product?.uuid], productId);
     });
     const top = [transaction.productId, transaction.subscriptionProductId, transaction.product?.id, transaction.product?.uuid];
     if (!included.some(Boolean)) {
-      if (top.some(isResidency)) return false;
+      if (top.some(x => typeof x === 'string' && x.trim().toLowerCase() === productId)) return false;
       continue;
     }
     const line = providerObject(transaction.products[0]);
-    exactProviderId([line.id, line.uuid, line.productId, line.product?.id, line.product?.uuid, ...top], products.residency);
+    exactProviderId([line.id, line.uuid, line.productId, line.product?.id, line.product?.uuid, ...top], productId);
     exactProviderId(residencyClientAliases(transaction), actor.id);
     const right = expired.get(id);
-    const decision = evaluate({
-      input: { version: 1, offer: 'residency', transactionId: id, resume: false },
-      actor, transaction, rights: right ? [right] : [],
-    });
+    const decision = evaluateDirect({ actor, transaction, rights: right ? [right] : [] }, productId, id);
     if (decision?.state !== (right ? 'paid' : 'closed')) return false;
     expired.delete(id);
     confirmed.add(id);
@@ -312,7 +309,7 @@ export async function directInvoice(
     if (!checks) return unavailable;
     const wait = await checks.verify(_id, sha(JSON.stringify([ref, amountMinor, snapshot?.revision])), async () => {
       const until = Date.now() + 12000;
-      if (!await residencyClear(viva, actor, snapshot?.attempts ?? [], until)) return false;
+      if (!await directHistoryClear(viva, actor, snapshot?.attempts ?? [], until, productId)) return false;
       const latest = await journal.findOne({ _id }, read);
       return Date.now() < until && latest?.revision === snapshot?.revision &&
         (!latest || (latest.offer === offer && latest.tenant_id === tenant));
