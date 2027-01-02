@@ -67,21 +67,27 @@ export function identify(t: RecordData) {
     ? { id, phone: number }
     : null;
 }
-export function evaluate({
-  input: b,
-  actor,
-  sale,
-  transaction: t,
-  rights,
-  now = Date.now(),
-}: {
-  input: Lookup;
+type Evidence = {
   actor: { id: string; phone: string } | null;
-  sale?: RecordData;
   transaction: RecordData;
   rights: RecordData[];
   now?: number;
-}): {
+};
+
+export function evaluate(facts: Evidence & { input: Lookup; sale?: RecordData }) {
+  if (!validBody(facts.input)) return null;
+  return evaluateEvidence(facts, products[facts.input.offer]);
+}
+
+// Internal read-only policy. The HTTP lookup allowlist and the quota-owner contract stay unchanged.
+export function evaluateDirect(facts: Evidence, productId: string, transactionId: string, amountMinor?: number) {
+  if (!uuid(productId) || !uuid(transactionId)) return null;
+  return evaluateEvidence({ ...facts, input: { transactionId, amountMinor, resume: false } }, productId);
+}
+
+function evaluateEvidence({ input: b, actor, sale, transaction: t, rights, now = Date.now() }: Evidence & {
+  input: Partial<Lookup>; sale?: RecordData;
+}, product: string): {
   transactionId: string;
   amountMinor: number;
   productId: string;
@@ -89,16 +95,13 @@ export function evaluate({
   paymentUrl?: string;
   expiresAt?: string;
 } | null {
-  if (!validBody(b)) return null;
   const owner = identify(t),
-    product = products[b.offer],
     line = t?.products?.[0],
     card = t?.cardPaymentInfo;
   if (
     !owner ||
     owner.id !== actor?.id ||
     owner.phone !== actor.phone ||
-    !validBody(b) ||
     !uuid(t.id) ||
     !matches(t.id, t.uuid, t.transactionId, t.transactionUuid, b.transactionId, sale?.transactionId) ||
     (!b.transactionId && !sale) ||
@@ -128,7 +131,7 @@ export function evaluate({
   if (
     sale &&
     (sale.paymentRef !== b.paymentRef ||
-      sale.counterKey !== counter(b.offer) ||
+      !b.offer || sale.counterKey !== counter(b.offer) ||
       sale.productId !== product ||
       sale.transactionId !== t.id ||
       !matches(owner.id, sale.clientId) ||

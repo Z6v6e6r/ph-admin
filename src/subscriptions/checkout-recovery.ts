@@ -1,3 +1,4 @@
+import { savedCheck, reconcileSaved } from './saved-checkout';
 import { ResidencyProviderSyncService } from './residency-provider-sync.service';
 import { exactProviderId, residencyDigest, withinResidencyDeadline } from './residency-provider-observation';
 import { VivaRequestGovernorService } from '../integrations/viva/viva-request-governor.service';
@@ -179,7 +180,7 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     if (!enabled()) throw new ServiceUnavailableException();
     if (typeof auth !== 'string' || !/^Bearer [A-Za-z0-9._~-]{20,8000}$/.test(auth))
       throw new UnauthorizedException();
-    const input = directIntent(body, key, origin);
+    const input = savedCheck(body, key, origin) ?? directIntent(body, key, origin);
     if (!input) return { state: 'unavailable', code: 'INVOICE_REQUEST_INVALID' };
     if (input.action === 'create' && process.env.SUBSCRIPTION_STOREFRONT_WIDGET_CREATE !== 'true')
       return { state: 'unavailable', code: 'INVOICE_CREATION_DISABLED', providerAttempted: false,
@@ -188,6 +189,16 @@ export class CheckoutRecovery implements OnModuleInit, OnModuleDestroy {
     this.invoiceInflight++;
     try {
       const actor = await this.profile(auth);
+      if (input.action === 'reconcile') {
+        const proof = await this.invoiceGovernor.run({
+          bucket: 'storefront-history',
+          key: createHash('sha256').update(JSON.stringify([actor.id, actor.phone, input])).digest('hex'),
+          priority: 'command', timeoutMs: 16000,
+          execute: () => reconcileSaved(this.db(), this.viva, actor, input, this.missingChecks),
+        });
+        this.logger.log('STOREFRONT_SAVED_CHECK ' + proof.state);
+        return proof;
+      }
       const journal = this.db().collection<InvoiceJournal>('lk_storefront_invoice_v1');
       const result = input.action === 'lookup' && !input.verifyMissing
         ? await directInvoice(journal, this.viva, actor, auth, input)

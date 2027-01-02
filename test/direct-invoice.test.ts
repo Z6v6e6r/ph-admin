@@ -1,6 +1,7 @@
+import { reconcileSaved, savedCheck } from '../src/subscriptions/saved-checkout';
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   directIntent,
   directInvoice,
@@ -484,4 +485,202 @@ test('late invoice visibility, interrupted observations and per-buyer/global adm
   await assert.rejects(checks.verify('a', 'ref', async () => { throw Error('read failed'); }));
   clock += 31000;
   assert.equal(await checks.verify('a', 'ref', fresh), 1500000);
+});
+
+function reconcileFixture(offer: string, exact = false) {
+  const f = fixture();
+  f.flags.closed = true;
+  const paymentRef = ref();
+  const b = { action: 'reconcile', version: 1, offer, paymentRef, amountMinor: 79000,
+    ...(exact ? { transactionId: f.id } : {}) };
+  const input = savedCheck(b, paymentRef, origin);
+  assert.ok(input);
+  let clock = 0, calls = 0, row: any = null;
+  const checks = new MissingResidencyChecks(() => clock);
+  const db: any = { collection: (name: string) => {
+    assert.equal(name, offer === 'ra-boost' ? 'lk_ra_boost_checkout_ops' : 'lk_storefront_invoice_v1');
+    return { findOne: async (_query: unknown, opts: any) => {
+      assert.equal(opts.readConcern.level, 'majority');
+      return structuredClone(row);
+    } };
+  } };
+  const history: any = { transactions: new Map(), rights: new Map() };
+  f.viva.residencyInvoiceHistory = async (id: string) => {
+    assert.equal(id, actor.id); calls++;
+    return history;
+  };
+  return { ...f, input, db, history, advance: () => { clock += 1500000; }, reads: () => calls,
+    set: (v: any) => { row = v; },
+    check: () => reconcileSaved(db, f.viva, actor, input, checks) };
+}
+
+test('reconciliation is disjoint from create and cannot act for an arbitrary owner, SKU or quota', async () => {
+  const { input, viva, db, posts } = reconcileFixture('ra-boost');
+  assert.equal(directIntent(input, input.paymentRef, origin), null);
+  for (const patch of [{ offer: 'friendship' }, { offer: 'friendship-year' }, { offer: 'trk-leto' },
+    { offer: '__proto__' }, { version: 2 }, { paymentRef: ref() }, { transactionId: randomUUID() },
+    { returnUrl: origin }, { action: 'create' }, { clientId: actor.id }, { amountMinor: 0 }, { promoCode: 'TEST' }])
+    assert.equal(savedCheck({ ...input, ...patch }, input.paymentRef, origin), null);
+  assert.equal(savedCheck(input, input.paymentRef, origin + '.example'), null);
+  const prev = process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+  process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = 'true';
+  try {
+    const service: any = new CheckoutRecovery(viva, {} as any);
+    service.db = () => db;
+    service.profile = async (auth: string) => { assert.equal(auth, bearer); return actor; };
+    const controller = new CheckoutController(service);
+    await assert.rejects(controller.invoice('', input.paymentRef, origin, input));
+    const r = await controller.invoice(bearer, input.paymentRef, origin, input) as any;
+    assert.equal(r.state, 'recheck');
+    assert.equal(r.productId, products['ra-boost']);
+    assert.equal(posts.length, 0);
+  } finally {
+    if (prev === undefined) delete process.env.SUBSCRIPTION_CHECKOUT_RECOVERY;
+    else process.env.SUBSCRIPTION_CHECKOUT_RECOVERY = prev;
+  }
+});
+
+test('missing invoice: two complete observations for each direct offer, no retry writes or payment links', async () => {
+  for (const key of ['ra', 'residency', 'energy5', 'friendship-two-hours', 'ra-boost', 'orbit',
+    'academy', 'atlanty', 'patriots', 'vsk', 'topocraty', 'academy-promo', 'ra-promo', 'friendship-promo']) {
+    const f = reconcileFixture(key);
+    const first = await f.check() as any;
+    assert.equal(first.state, 'recheck');
+    assert.equal(first.retryAfterSeconds, 1500);
+    assert.deepEqual(await f.check(), first);
+    assert.equal(f.reads(), 1);
+    f.advance();
+    const final = await f.check() as any;
+    assert.equal(final.state, 'no-open-invoice');
+    assert.equal(final.offer, key);
+    assert.equal(final.paymentRef, f.input.paymentRef);
+    assert.equal(final.paymentUrl, undefined);
+    assert.equal(f.reads(), 2);
+    assert.equal(f.posts.length, 0);
+  }
+});
+
+test('RA Boost: require the actual server order in Viva and veto races, active cards, ambiguous dispatch or entitlement', async () => {
+  for (const mode of ['closed','missing','active','wrong-sku','wrong-buyer','paid','issued','race','dispatch','different-order']) {
+    const f = reconcileFixture('ra-boost');
+    const order = { kind: 'RA_BOOST_RB05_V1', state: 'ORDER', orderId: f.id, claim: randomUUID() };
+    f.set(order);
+    const { transaction: tx } = await f.viva.checkoutEvidence(f.id, 0, actor.id);
+    tx.products[0].id = products['ra-boost'];
+    f.history.transactions.set(f.id, tx);
+    assert.equal((await f.check()).state, 'recheck');
+    f.advance();
+    if (mode === 'missing') f.history.transactions.clear();
+    if (mode === 'active') tx.cardPaymentInfo.status = 'NEW';
+    if (mode === 'wrong-sku') tx.products[0].id = products.ra;
+    if (mode === 'wrong-buyer') tx.client = { ...actor, id: f.other };
+    if (mode === 'paid') tx.status = 'PAID';
+    if (mode === 'issued') f.history.rights.set(f.id, { transactionId: f.id, productId: products['ra-boost'], status: 'ACTIVE' });
+    if (mode === 'dispatch') f.set({ ...order, state: 'DISPATCHING' });
+    if (mode === 'different-order') f.set({ ...order, orderId: f.other });
+    if (mode === 'race') f.viva.residencyInvoiceHistory = async () => {
+      f.set({ ...order, claim: randomUUID() });
+      return f.history;
+    };
+    const result = await f.check().catch(() => unavailable);
+    if (mode === 'closed') assert.equal(result.state, 'no-open-invoice');
+    else assert.deepEqual(result, unavailable, mode);
+    assert.equal(f.posts.length, 0);
+  }
+});
+
+test('journal in progress or already bound never produces an absence proof', async () => {
+  const f = reconcileFixture('ra');
+  for (const revision of [1, 2]) {
+    f.set({ revision, tenant_id: 'iSkq6G', offer: 'ra', attempts: [{
+      ref: createHash('sha256').update(f.input.paymentRef).digest('hex'), transactionId: f.id,
+    }] });
+    assert.deepEqual(await f.check(), unavailable);
+  }
+  assert.equal(f.reads(), 0);
+});
+
+test('club receipts require the correct owner, product, amount, exact transaction and terminal provider state', async () => {
+  const f = reconcileFixture('academy', true);
+  const fact = await f.viva.checkoutEvidence(f.id, 0, actor.id);
+  fact.transaction.products[0].id = '9eb8a7a4-c195-492a-95e4-3fb82899ac10';
+  f.viva.checkoutEvidence = async () => fact;
+  assert.deepEqual(await f.check(), unavailable);
+  f.history.transactions.set(f.id, fact.transaction);
+  const receipt = await f.check() as any;
+  assert.equal(receipt.state, 'closed');
+  const second = { ...fact.transaction, id: f.other, cardPaymentInfo: { ...fact.transaction.cardPaymentInfo, status: 'NEW' } };
+  f.history.transactions.set(f.other, second);
+  assert.deepEqual(await f.check(), unavailable);
+  f.history.transactions.delete(f.other);
+  assert.equal(receipt.transactionId, f.id);
+  assert.equal(receipt.paymentUrl, undefined);
+  for (const patch of [{ id: f.other }, { client: { ...actor, id: f.other } }, { products: [] },
+    { toPay: 1 }, { status: 'PAID' }, { possibleDoublePayment: true }, { receiptPending: true }]) {
+    f.viva.checkoutEvidence = async () => ({ ...fact, transaction: { ...fact.transaction, ...patch } });
+    assert.deepEqual(await f.check(), unavailable);
+  }
+});
+
+test('journal restores a missing ID only for the unique latest reference, never a payment decision', async () => {
+  for (const mode of ['exact', 'no-amount', 'wrong-amount', 'duplicate', 'superseded', 'incomplete']) {
+    const f = reconcileFixture('ra');
+    const entry = { ref: createHash('sha256').update(f.input.paymentRef).digest('hex'),
+      transactionId: f.id, amount: mode === 'wrong-amount' ? 100 : 79000 };
+    if (mode === 'no-amount') delete f.input.amountMinor;
+    const attempts = [entry];
+    if (mode === 'duplicate') attempts.push(entry);
+    if (mode === 'superseded') attempts.push({ ...entry, ref: 'a'.repeat(64), transactionId: f.other });
+    f.set({ tenant_id: 'iSkq6G', offer: 'ra', revision: mode === 'incomplete' ? 1 : attempts.length * 2, attempts });
+    const result = await f.check() as any;
+    if (['exact','no-amount'].includes(mode)) {
+      assert.equal(result.state, 'bound');
+      assert.equal(result.transactionId, f.id);
+      assert.equal(result.amountMinor, 79000);
+      assert.equal(result.paymentUrl, undefined);
+    } else assert.deepEqual(result, unavailable);
+    assert.equal(f.reads(), 0);
+    assert.equal(f.posts.length, 0);
+  }
+});
+
+test('legacy catalog is restricted to the signed-in buyer history and never queries a supplied ID', async () => {
+  const f = reconcileFixture('academy', true);
+  const sku = randomUUID();
+  const body = { ...f.input, offer: 'catalog', productId: sku };
+  delete body.amountMinor;
+  const input = savedCheck(body, body.paymentRef, origin);
+  assert.ok(input);
+  for (const productId of [undefined, 'wrong', products.ra, products['ra-boost']]) {
+    assert.equal(savedCheck({ ...body, productId }, body.paymentRef, origin), null);
+  }
+  assert.equal(savedCheck({ ...body, offer: 'ra' }, body.paymentRef, origin), null);
+  const { transaction } = await f.viva.checkoutEvidence(f.id, 0, actor.id);
+  f.viva.checkoutEvidence = async () => { throw new Error('must not fetch foreign ID'); };
+  const check = () => reconcileSaved(f.db, f.viva, actor, input, new MissingResidencyChecks());
+  assert.deepEqual(await check(), unavailable);
+  f.history.transactions.set(f.id, transaction);
+  assert.deepEqual(await check(), unavailable);
+  transaction.products[0].id = sku;
+  assert.equal((await check()).state, 'closed');
+  assert.equal(f.posts.length, 0);
+});
+
+test('direct cabinet with no transaction needs two complete observations even for the monthly SKU', async () => {
+  const f = reconcileFixture('academy');
+  const body = { ...f.input, offer: 'catalog', productId: products.friendship };
+  delete body.amountMinor;
+  const input = savedCheck(body, body.paymentRef, origin);
+  assert.ok(input);
+  let now = 0;
+  const checks = new MissingResidencyChecks(() => now);
+  const check = () => reconcileSaved(f.db, f.viva, actor, input, checks);
+  assert.equal((await check()).state, 'recheck');
+  now = 1499999;
+  assert.equal((await check()).state, 'recheck');
+  assert.equal(f.reads(), 1);
+  now++;
+  assert.equal((await check()).state, 'no-open-invoice');
+  assert.equal(f.reads(), 2);
+  assert.equal(f.posts.length, 0);
 });
