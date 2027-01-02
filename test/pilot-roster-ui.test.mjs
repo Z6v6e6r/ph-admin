@@ -19,17 +19,19 @@ function mount(adapter = {}) {
   function createElement(tag) {
     return { tag, style: {}, children: [], textContent: '', disabled: false,
       setAttribute(name, value) { this[name] = value; },
+      focus() { document.activeElement = this; },
       addEventListener(name, fn) { this[name] = fn; },
       append(...nodes) { this.children.push(...nodes); },
       replaceChildren(...nodes) { this.children = nodes; }
     };
   }
+  const document = { createElement };
   const main = createElement('main');
   const window = {};
   let tick;
   let now = 0;
   runInNewContext(script, {
-    window, document: { createElement }, crypto: { randomUUID },
+    window, document, crypto: { randomUUID },
     Date: class extends Date { static now() { return now; } },
     setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; }
   });
@@ -444,12 +446,75 @@ test('closing a top-up review never converts technical seat holds to funded seat
       card.status = status;
       card.reconcile = status === 'reconciling';
       await ui.load(gameId);
-      assert.match(ui.text(), new RegExp('Покрыто ' + paid + ' из 4 · На сверке 0 · Без подтверждения ' + (4 - paid)));
+      if (status === 'reconciling') {
+        assert.match(ui.text(), new RegExp('Покрыто ' + paid + ' из 4 · На сверке 0 · Без подтверждения ' + (4 - paid)));
+      }
       assert.doesNotMatch(ui.text(), /₽|Мест на сверке доплаты|Удержано до сверки|Покрыто доплатой|Доплата поступила/);
       if (status === 'cancelled') {
         assert.match(ui.text(), /Игра отменена/);
-        assert.doesNotMatch(ui.text(), /добровольно доплатить|Пока идёт сверка/);
+        assert.doesNotMatch(ui.text(), /Оплатили|Покрыто|Оплачено|добровольно доплатить|Пока идёт сверка/);
       }
     }
   }
+});
+
+test('cancellation never presents seat bookkeeping as a current payment, refund or invitation', async () => {
+  for (const original of ['pending', 'available', 'paid', 'invited']) {
+    const card = { ...row, status: 'cancelled', offer: null, queueLength: 0,
+      seats: topUpSeats(2).map(s => s.seat <= 2 ? { ...s, state: original,
+        ...(original === 'invited' ? { expiresAt: when('15:55') } : {}) } : s) };
+    const ui = mount({ card: () => card });
+    await ui.load(gameId);
+    assert.match(ui.text(), /Игра отменена/);
+    assert.match(ui.text(), /Статус возврата уточните у финансовой смены/);
+    assert.match(ui.text(), /Только просмотр/);
+    assert.doesNotMatch(ui.text(), /Оплатили|Покрыто|Оплачено|Возврат подтверждён|Деньги возвращены|Доли по составу|До 15:55|очереди|доплатить|₽/);
+    assert.equal(ui.button('Пригласить'), undefined);
+    assert.equal(ui.find('article'), undefined);
+  }
+});
+
+test('a late reply cannot restore an old top-up after cancellation or a shift change', async () => {
+  const review = { ...row, status: 'reconciling', offer: null, reconcile: true, seats: topUpSeats(1),
+    topUpReview: { reason: 'LATE_CAPTURE', amountMinor: 600000 } };
+  const closed = { ...row, status: 'cancelled', offer: null, seats: topUpSeats(1), rosterVersion: 6 };
+  let snapshot = review;
+  const ui = mount({ card: () => snapshot });
+  await ui.load(gameId);
+  assert.match(ui.text(), /₽/);
+  snapshot = closed;
+  await ui.load(gameId);
+  assert.match(ui.text(), /Игра отменена/);
+  assert.doesNotMatch(ui.text(), /₽|Оплатили|Покрыто/);
+  snapshot = review;
+  await ui.load(gameId);
+  assert.match(ui.text(), /Не удалось проверить/);
+  assert.doesNotMatch(ui.text(), /₽|Доплата поступила/);
+  let deliver;
+  snapshot = new Promise(done => { deliver = done; });
+  const result = ui.load(gameId);
+  ui.destroy();
+  deliver({ ...review, rosterVersion: 7 });
+  await result;
+  assert.equal(ui.text(), '');
+});
+
+test('refresh keeps its keyboard target, blocks double submission and announces cancellation', async () => {
+  let calls = 0, release;
+  const ui = mount({ card: () => ++calls === 1 ? row : new Promise(done => { release = done; }) });
+  await ui.load(gameId);
+  const refresh = ui.button('Обновить');
+  const status = ui.find('div');
+  assert.equal(status.role, 'status');
+  refresh.focus();
+  const reading = refresh.click();
+  assert.equal(refresh.disabled, false);
+  assert.equal(refresh['aria-disabled'], 'true');
+  await refresh.click();
+  assert.equal(calls, 2);
+  release({ ...row, status: 'cancelled', offer: null, rosterVersion: 6 });
+  await reading;
+  assert.equal(refresh['aria-disabled'], 'false');
+  assert.match(status.textContent, /Игра отменена · Состав №6/);
+  assert.equal(ui.text().match(/Игра отменена/g).length, 1);
 });

@@ -60,13 +60,16 @@
       epoch++;
       clearInterval(timer);
       busy = true;
-      refresh.disabled = true;
+      // Keep the keyboard target during refresh. load() ignores repeat clicks while busy.
+      refresh.disabled = !!pending || document.activeElement !== refresh;
+      refresh.setAttribute('aria-disabled', 'true');
       note.textContent = message;
       body.replaceChildren();
     }
     function finish(message) {
       busy = false;
       refresh.disabled = !!pending;
+      refresh.setAttribute('aria-disabled', String(!!pending));
       note.textContent = message;
     }
     async function load(gameId) {
@@ -84,7 +87,8 @@
         minimum = row.rosterVersion;
         if (recovery) recovery.latest.set(gameId, minimum);
         render(row, sentAt);
-        finish('Состав №' + row.rosterVersion + ' · Данные на ' + clock.format(new Date(row.asOf)) + ' МСК');
+        var stage = row.status === 'cancelled' ? stages.cancelled + ' · ' : '';
+        finish(stage + 'Состав №' + row.rosterVersion + ' · Данные на ' + clock.format(new Date(row.asOf)) + ' МСК');
       } catch {
         if (closed) return;
         clearInterval(timer);
@@ -141,18 +145,27 @@
       var covered = row.status === 'confirmed' || row.status === 'converted' ? reserved : 0;
       var vacant = 4 - paid - covered;
       var title = el('header', null, 'display:block');
-      title.append(el('div', stages[row.status], 'color:#146349;font-weight:650'),
-        el('h2', day.format(new Date(row.startsAt)) + ' · ' + clock.format(new Date(row.startsAt)) + ' МСК',
+      if (row.status !== 'cancelled') title.append(el('div', stages[row.status], 'color:#146349;font-weight:650'));
+      title.append(el('h2', day.format(new Date(row.startsAt)) + ' · ' + clock.format(new Date(row.startsAt)) + ' МСК',
           'margin:4px 0;font:700 23px/1.25 system-ui'),
         el('div', court(row) + ' · Бронь ' + row.bookingId.slice(-6) +
           ' · Игра ' + row.gameId.slice(-6), 'font-size:14px;color:#405b53'));
-      var grid = el('div', null, 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:10px');
       row.seats.forEach(function (seat, i) {
         if (!seat || seat.seat !== i + 1 || !Object.hasOwn(states, seat.state)) throw Error();
+      });
+      // Seat claims can outlive cancellation and carry no proof of a refund.
+      if (row.status === 'cancelled') {
+        if (row.topUpReview !== undefined) throw Error();
+        body.append(title, el('div', 'Статус возврата уточните у финансовой смены по исходному заказу.'),
+          el('div', 'Только просмотр', 'color:#405b53;font-size:14px'));
+        return;
+      }
+      var grid = el('div', null, 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:10px');
+      row.seats.forEach(function (seat) {
         var state = states[seat.state];
         if (seat.state === 'covered' && !covered) {
           state = held ? ['Удержано до сверки', '#654108', '#fff4d9'] :
-            [row.status === 'cancelled' ? 'Игра отменена' : 'Оплата не подтверждена', '#4b5b54', '#f1f4f3'];
+            ['Оплата не подтверждена', '#4b5b54', '#f1f4f3'];
         }
         var cell = el('article', null, 'padding:12px;border-radius:12px;color:' + state[1] + ';background:' + state[2]);
         cell.append(el('div', 'Место ' + seat.seat, 'font-size:13px'), el('strong', state[0]));
@@ -169,9 +182,8 @@
         ' · В очереди ' + row.queueLength, 'font-weight:600');
       var rules = el('div', null, 'border-left:3px solid #abc8bd;padding-left:12px;display:grid;gap:4px');
       var closes = Date.parse(row.recruitmentClosesAt), until = Date.parse(row.topUpExpiresAt);
-      rules.append(el('strong', row.status === 'cancelled' ? 'Возвраты проверяет финансовая смена' :
-        (row.reconcile ? 'Сначала нужна сверка в ЛК2' :
-          (vacant ? 'Пока без подтверждённой оплаты мест — ' + vacant : 'Стоимость корта покрыта'))));
+      rules.append(el('strong', row.reconcile ? 'Сначала нужна сверка в ЛК2' :
+        (vacant ? 'Пока без подтверждённой оплаты мест — ' + vacant : 'Стоимость корта покрыта')));
       if (row.status === 'recruiting' || row.status === 'topup') {
         var deadline = el('div', '', 'font-variant-numeric:tabular-nums');
         rules.append(deadline);
@@ -194,7 +206,7 @@
         rules.append(notice);
       } else if (row.status === 'reconciling') {
         rules.append(el('div', 'Пока идёт сверка, не запрашивайте оплату повторно. Результат уточните у финансовой смены.'));
-      } else if (row.status !== 'cancelled') rules.append(el('div', 'Набор до ' + clock.format(new Date(closes)) + ' МСК. При недоборе организатор может ' +
+      } else rules.append(el('div', 'Набор до ' + clock.format(new Date(closes)) + ' МСК. При недоборе организатор может ' +
         'добровольно доплатить до ' + clock.format(new Date(until)) + ' МСК. Без согласия ЛК2 отменяет игру ' +
         'и оформляет положенные возвраты после сверки.'),
         el('div', 'Одному игроку нужно отдельно подтвердить аренду всего корта. Покрытые места не продаются повторно.'),
