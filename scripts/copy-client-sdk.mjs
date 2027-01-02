@@ -20,6 +20,7 @@ const files = [
   'phab-admin-panel.js',
   'phab-pilot-finance.js',
   'phab-pilot-desk.js',
+  'phab-pilot-roster.js',
   'phab-pilot-reports.js',
   'phab-pilot-catalog.js',
   'phab-customers.js',

@@ -19,16 +19,24 @@ export interface AdminOpenGameRoster {
   seats: readonly { seat: number; state: SeatState; seatVersion: number }[];
   applications: readonly Application[];
 }
+type ShiftItem = Pick<AdminOpenGameRoster, 'gameId' | 'courtId' | 'startsAt' | 'rosterVersion'>;
+export type RosterDay = Omit<Target, 'gameId'>;
+export type RosterSchedule = RosterDay & { complete: true; items: readonly ShiftItem[] };
+
 type Invitation = Readonly<{ expectedVersion: number; seat: number; applicationId: string }>;
 export interface RosterDispatch extends Target {
   body: Invitation; idempotencyKey: string; correlationId: string; fingerprint: string;
 }
+export type InviteReference = Readonly<Target & {
+  key: string; issuedAt: string; expiresAt: string; fingerprint: string;
+}>;
 export interface RosterPort {
   // D08 binds these server-only functions to the same personal session and LK2 tenant.
   current(target: Target, grant: Grant): boolean;
   load(target: Target): Promise<{ tenantId: string; actorId: string; roster: AdminOpenGameRoster }>;
   // Only a committed receipt from the original owner is admissible. No in-memory journal here.
   lookup?(target: Target, key: string): Promise<{ fingerprint: string; rosterVersion: number } | null>;
+  reserveInvite?(ref: InviteReference): Promise<'inserted' | 'existing'>;
   invite?(command: RosterDispatch): Promise<AdminOpenGameRoster>;
 }
 
@@ -47,6 +55,24 @@ function instant(value: unknown) {
     new Date(value.slice(0, 10)).toISOString().slice(0, 10) === value.slice(0, 10));
   return Date.parse(value);
 }
+// A complete station day or no projection. Never return the identity envelope or owner extras.
+export function rosterSchedule(target: RosterDay, page: RosterSchedule): ShiftItem[] {
+  check(page?.tenantId === target.tenantId && page.actorId === target.actorId &&
+    page.stationId === target.stationId && page.day === target.day && page.complete === true &&
+    Array.isArray(page.items) && page.items.length <= 100);
+  const seen = new Set<string>();
+  const entries: ShiftItem[] = [];
+  for (const row of page.items) {
+    check(row && uuid(row.gameId) && !seen.has(row.gameId) && uuid(row.courtId) && version(row.rosterVersion));
+    const at = instant(row.startsAt);
+    check(new Date(at + 3 * 3600000).toISOString().slice(0, 10) === target.day);
+    seen.add(row.gameId);
+    entries.push({ gameId: row.gameId, courtId: row.courtId, startsAt: row.startsAt, rosterVersion: row.rosterVersion });
+  }
+  return entries.sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt) ||
+    a.courtId.localeCompare(b.courtId) || a.gameId.localeCompare(b.gameId));
+}
+
 const isSeat = (n: unknown): n is number => version(n) && n <= 4;
 
 function project(t: Target, row: AdminOpenGameRoster, now: number, canInvite: boolean) {
@@ -116,6 +142,13 @@ function parse(input: unknown): Invitation {
   return Object.freeze({ expectedVersion: cmd.expectedVersion, seat: cmd.seat, applicationId: cmd.applicationId });
 }
 
+export function invitationFingerprint(t: Target, body: Invitation) {
+  const { tenantId, stationId, day, actorId, gameId } = t;
+  const { expectedVersion, seat, applicationId } = body;
+  return createHash('sha256').update(JSON.stringify([invite, { tenantId, stationId, day, actorId, gameId },
+    { expectedVersion, seat, applicationId }])).digest('hex');
+}
+
 export class PilotRosterService {
   constructor(private readonly port: RosterPort, private readonly clock: () => number = Date.now) {}
 
@@ -163,21 +196,58 @@ export class PilotRosterService {
     authorize(true);
     const body = parse(input);
     check(uuid(key) && uuid(correlationId), 'ROSTER_INVALID');
-    const fingerprint = createHash('sha256').update(JSON.stringify([invite, t, body])).digest('hex');
+    const fingerprint = invitationFingerprint(t, body);
     const row = await this.load(t);
     authorize(true);
-    let receipt;
-    try { receipt = await this.port.lookup!(t, key); }
-    catch { throw new RosterError('ROSTER_UNKNOWN'); }
-    authorize(true);
-    const view = project(t, row, this.clock(), true);
-    if (receipt !== null) {
-      check(receipt && receipt.fingerprint === fingerprint, 'IDEMPOTENCY_KEY_REUSED');
-      check(receipt.rosterVersion === body.expectedVersion + 1, 'ROSTER_UNKNOWN');
+    const lookup = async () => {
+      authorize(true);
+      try { return await this.port.lookup!(t, key); }
+      catch { throw new RosterError('ROSTER_UNKNOWN'); }
+      finally { authorize(true); }
+    };
+    const replay = (receipt: { fingerprint: string; rosterVersion: number }, current: AdminOpenGameRoster) => {
+      const view = project(t, current, this.clock(), true);
+      check(receipt.fingerprint === fingerprint, 'IDEMPOTENCY_KEY_REUSED');
+      check(receipt.rosterVersion === body.expectedVersion + 1 && view.rosterVersion >= receipt.rosterVersion,
+        'ROSTER_UNKNOWN');
       return { replayed: true, rosterVersion: receipt.rosterVersion };
+    };
+    // A competing request or an ambiguous return can only resolve from D07.
+    const reconcile = async () => {
+      const receipt = await lookup();
+      check(receipt, 'ROSTER_UNKNOWN');
+      const current = await this.load(t);
+      authorize(true);
+      return replay(receipt, current);
+    };
+    const receipt = await lookup();
+    authorize(true);
+    if (receipt !== null) return replay(receipt, row);
+    function eligible(view: ReturnType<typeof project>) {
+      check(view.offer && view.offer.expectedVersion === body.expectedVersion &&
+        view.offer.applicationId === body.applicationId && view.offer.seat === body.seat, 'ROSTER_CONFLICT');
     }
-    check(view.offer && view.offer.expectedVersion === body.expectedVersion &&
-      view.offer.applicationId === body.applicationId && view.offer.seat === body.seat, 'ROSTER_CONFLICT');
+    const now = this.clock();
+    const view = project(t, row, now, true);
+    eligible(view);
+    if (this.port.reserveInvite) {
+      const expires = Math.min(now + 300000, instant(view.recruitmentClosesAt));
+      const reference = Object.freeze({ ...t, key, fingerprint, issuedAt: new Date(now).toISOString(),
+        expiresAt: new Date(expires).toISOString() });
+      let result;
+      try { result = await this.port.reserveInvite(reference); }
+      catch { return reconcile(); }
+      authorize(true);
+      if (result !== 'inserted') return reconcile();
+      const refreshed = await this.load(t);
+      authorize(true);
+      const at = this.clock();
+      check(at >= now && at < expires, 'ROSTER_UNKNOWN');
+      const current = project(t, refreshed, at, true);
+      check(current.bookingId === view.bookingId && current.courtId === view.courtId &&
+        current.startsAt === view.startsAt, 'ROSTER_CONFLICT');
+      eligible(current);
+    }
     // LK2 checks the first queued application, version, deadline and grant atomically with the receipt.
     let response: AdminOpenGameRoster;
     try {
@@ -186,6 +256,7 @@ export class PilotRosterService {
       const status = (error as { status?: number })?.status;
       if (status === 409) throw new RosterError('ROSTER_CONFLICT');
       if (status === 401 || status === 403) throw new RosterError('ROSTER_FORBIDDEN');
+      if (this.port.reserveInvite) return reconcile();
       throw new RosterError('ROSTER_UNKNOWN');
     }
     authorize(true);

@@ -3,7 +3,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import { MEDIA_GAME_SALES_CANDIDATE_SDK_SHA256, MEDIA_GAME_WORKPLACE_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
-import { MEDIA_GAME_MVP1_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
+import { MEDIA_GAME_MVP1_CANDIDATE_SDK_SHA256, MEDIA_GAME_ROSTER_CANDIDATE_SDK_SHA256, MEDIA_GAME_ROSTER_LIST_CANDIDATE_SDK_SHA256 } from '../scripts/lib/cup-media-recovery-closure.mjs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -140,10 +140,28 @@ test('only semantically equivalent union-order declarations can be restored; run
   assert.throws(() => restoreEquivalentRecoveryDeclarations(before, root), /semantics changed/);
 });
 
+test('D10 schedule and D08 roster pin exact panels without replacing the historical recovery SDK', () => {
+  assert.equal(MEDIA_GAME_ROSTER_CANDIDATE_SDK_SHA256, 'd11556b3b46d787a7210834baca0ac0b460285019ae241015c96b66b716c0230');
+  assert.equal(MEDIA_GAME_ROSTER_LIST_CANDIDATE_SDK_SHA256, createHash('sha256').update(fs.readFileSync(
+    new URL('../client-sdk/phab-admin-panel.js', import.meta.url))).digest('hex'));
+  assert.notEqual(MEDIA_GAME_ROSTER_LIST_CANDIDATE_SDK_SHA256, MEDIA_GAME_ROSTER_CANDIDATE_SDK_SHA256);
+  for (const hash of [MEDIA_GAME_ROSTER_CANDIDATE_SDK_SHA256, MEDIA_GAME_ROSTER_LIST_CANDIDATE_SDK_SHA256])
+    checkRosterPanel(hash);
+});
+
+function checkRosterPanel(hash) {
+  assert.notEqual(hash, MEDIA_GAME_MVP1_CANDIDATE_SDK_SHA256);
+  const drift = (hash[0] === '0' ? '1' : '0') + hash.slice(1);
+  for (const name of ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js']) {
+    verifyMediaRecoveryCandidateHash(name, hash, MEDIA_RECOVERY_SDK_SHA256);
+    assert.throws(() => verifyMediaRecoveryCandidateHash(name, drift, MEDIA_RECOVERY_SDK_SHA256), /candidate SDK drift/);
+    assert.throws(() => verifyMediaRecoveryCandidateHash(name, hash, hash), /recovery SDK drift/);
+  }
+}
+
 test('combined CUP pilot accepts its exact panel while preserving historical recovery', () => {
   const hash = MEDIA_GAME_MVP1_CANDIDATE_SDK_SHA256;
-  assert.equal(hash, createHash('sha256').update(fs.readFileSync(
-    new URL('../client-sdk/phab-admin-panel.js', import.meta.url))).digest('hex'));
+  assert.equal(hash, '8b82d33f6f9086458f0d65fd9aa63c8e2f3accf498077919b260f90d03f67689');
   assert.notEqual(hash, MEDIA_GAME_WORKPLACE_CANDIDATE_SDK_SHA256);
   for (const name of ['phab-admin-panel.js', 'client-sdk/phab-admin-panel.js']) {
     verifyMediaRecoveryCandidateHash(name, hash, MEDIA_RECOVERY_SDK_SHA256);

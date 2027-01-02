@@ -32,6 +32,8 @@ export const ADMIN_PERMISSION_CATALOG = [
   { key: 'schedule:read', label: 'Расписание: просмотр' },
   { key: 'schedule:write', label: 'Расписание: создание и изменение событий' },
   { key: 'schedule:cancel', label: 'Расписание: отмена событий' },
+  { key: 'game_sales.roster.read', label: 'Продажи игр · посмотреть состав открытой игры' },
+  { key: 'game_sales.roster.invite', label: 'Продажи игр · пригласить первого из очереди' },
   { key: 'game_sales.shift.read', label: 'Продажи игр · посмотреть смену' },
   { key: 'game_sales.attendance.write', label: 'Продажи игр · отметить явку и услугу' },
   { key: 'game_sales.attendance.correct', label: 'Продажи игр · исправить отметку по основанию' },

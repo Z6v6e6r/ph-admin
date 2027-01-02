@@ -14,6 +14,8 @@ import { isUuid, isVersion } from '../legal-entities/seller-profile';
 import { PilotFinanceService } from '../pilot-finance/finance-service';
 import { CatalogOwner, catalogProjection } from './catalog-adapter';
 import { FinanceOwner, financeAdapter } from './finance-adapter';
+import { type BoundRoster, rosterAccess, rosterOperation, rosterRequest } from './roster-adapter';
+import { readTestTopUpCard, type TopUpReviewOwner } from './topup-review';
 import { SellerOwner, sellerOperation } from './seller-adapter';
 import { localWorkplaceServices, PilotWorkplace, WORKPLACE_SERVICES, WorkplaceServices,
   workplaceAccess, workplaceOperation } from './workplace';
@@ -49,6 +51,8 @@ export interface PilotSession extends Station {
   catalog?: CatalogOwner;
   seller?: SellerOwner;
   workplace?: PilotWorkplace;
+  roster?: BoundRoster;
+  topUpReview?: TopUpReviewOwner;
 }
 export interface PilotBackend {
   current(): Readonly<PilotBinding> | undefined;
@@ -56,7 +60,7 @@ export interface PilotBackend {
 
 const noAccess = () => new ForbiddenException('GAME_SALES_FORBIDDEN');
 const unavailable = () => new ServiceUnavailableException('GAME_SALES_UNAVAILABLE');
-type Feature = 'finance' | 'catalog' | 'seller' | 'desk' | 'reports';
+type Feature = 'finance' | 'catalog' | 'seller' | 'desk' | 'reports' | 'roster';
 const keyPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 function implemented(value: unknown, methods: string[]) {
   return !!value && methods.every(method => typeof (value as Record<string, unknown>)[method] === 'function');
@@ -95,9 +99,10 @@ export class PilotAdminService {
     const directory = route.actorDirectory;
     const { actorId, identityRevision, expiresAt } = requirePilotActor(directory, route, cupActorId);
     const session = await route.open({ cupActorId, actorId, identityRevision, correlationId, signal });
+    const review = session.topUpReview;
     const granted = JSON.stringify([session.grants, session.sellerPublisher]);
     const check = () => {
-      if (signal.aborted || this.backend?.current() !== route || route.enabled !== true ||
+      if (signal.aborted || session.topUpReview !== review || this.backend?.current() !== route || route.enabled !== true ||
           route.contractVersion !== 1 || route.actorDirectory !== directory || !this.auth.isEnabled() ||
           !this.persistence.isEnabled() || session.current() !== true || session.contractVersion !== 1 ||
           session.cupActorId !== cupActorId || session.identityRevision !== identityRevision ||
@@ -119,14 +124,22 @@ export class PilotAdminService {
     const seller = access.seller && implemented(session.seller, ['selected', 'deliverInOrder', 'isAcknowledged', 'publishGameSaleSellerProfile']) &&
       implemented(session.seller?.journal, ['read', 'append']) && implemented(session.seller?.routes, ['isApproved']);
     const workplace = workplaceAccess(session.workplace, access.financeUser, this.modules);
-    if (!finance && !catalog && !seller && !workplace.desk && !workplace.reports) throw noAccess();
+    const roster = rosterAccess(session.roster, access.financeUser, route);
+    // A dedicated read-only test shift. Do not silently drop finance evidence
+    // or change invitation/recovery behavior on a mixed or incomplete binding.
+    if (review !== undefined && (!review || route.environment !== 'test' || review.environment !== 'test' ||
+        review.tenantId !== route.tenantId || review.stationId !== route.stationId || review.actorId !== actorId ||
+        !access.finance || !roster?.rosterList || roster.rosterInvite || review.roster !== session.roster ||
+        !implemented(review, ['current', 'read']))) throw noAccess();
+    if (!finance && !catalog && !seller && !workplace.desk && !workplace.reports && !roster) throw noAccess();
     const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Moscow' }).format(new Date());
     const context = createHash('sha256').update(JSON.stringify([route.tenantId, route.stationId,
       route.cupStationKey, route.environment, route.revision, cupActorId, actorId, identityRevision, day,
-      ...(workplace.desk || workplace.reports ? [workplace] : [])])).digest('hex');
+      ...(workplace.desk || workplace.reports ? [workplace] : []), ...(roster ? [roster] : []),
+      ...(review ? ['top-up-review'] : [])])).digest('hex');
     const manifest = { version: 1, stationId: route.stationId, stationName: route.stationName,
-      day, timeZone: 'Europe/Moscow', context, finance, catalog, seller, ...workplace };
-    return { manifest, session, access, check };
+      day, timeZone: 'Europe/Moscow', context, finance, catalog, seller, ...workplace, ...roster };
+    return { manifest, session, access, check, review };
   }
 
   // UI bootstrap never exposes backend ports, grants or route identifiers.
@@ -147,18 +160,41 @@ export class PilotAdminService {
       if (request.authSource !== 'token' || request.user?.authSource !== 'token' ||
           request.user.storedRightsConfirmed === false) throw noAccess();
       if (request.get('X-Game-Sales-Version') !== '1' || Object.keys(request.query || {}).length ||
-          !['finance', 'catalog', 'seller', 'desk', 'reports'].includes(feature)) throw new BadRequestException();
+          !['finance', 'catalog', 'seller', 'desk', 'reports', 'roster'].includes(feature)) throw new BadRequestException();
       const origin = request.get('Origin');
       if ((command || origin !== undefined) && origin !== route.origin) throw noAccess();
       const key = request.get('Idempotency-Key') ?? '';
       if (command && (!keyPattern.test(key) || !request.is('application/json'))) throw new BadRequestException();
       const actorId = request.user.id;
       return await this.bounded(async signal => {
-        const { session, access, manifest, check } = await this.open(request, actorId, route, correlationId, signal);
+        const { session, access, manifest, check, review } = await this.open(request, actorId, route, correlationId, signal);
         if (!manifest[feature as Feature] || request.get('X-Game-Sales-Context') !== manifest.context) throw noAccess();
         const { tenantId, stationId, cupStationKey, environment } = route;
         const { user, financeUser } = access;
         const execute = async () => {
+          if (feature === 'roster') {
+            if (!command) throw new BadRequestException();
+            const owner = session.roster;
+            if (!owner || environment !== 'test') throw noAccess();
+            const active = () => {
+              check();
+              const allow = rosterAccess(owner, financeUser, route);
+              if (session.roster !== owner || !allow || allow.rosterInvite !== manifest.rosterInvite ||
+                  allow.rosterList !== manifest.rosterList || allow.rosterNames !== manifest.rosterNames ||
+                  allow.rosterRecovery !== manifest.rosterRecovery ||
+                  allow.rosterReservation !== manifest.rosterReservation) throw noAccess();
+            };
+            if (review) {
+              const input = rosterRequest(command.body);
+              if (input.op === 'card') {
+                if (review.roster !== owner) throw noAccess();
+                return readTestTopUpCard(review, { tenantId, stationId, day: input.day, user: financeUser },
+                  input.gameId, active);
+              }
+            }
+            return rosterOperation(owner, { tenantId, stationId, user: financeUser }, command.body, key,
+              correlationId, manifest.rosterInvite === true, active);
+          }
           if (feature === 'desk' || feature === 'reports') {
             if (!command || !session.workplace) throw new BadRequestException();
             return workplaceOperation(this.modules, session.workplace, feature, command.body, key, correlationId,

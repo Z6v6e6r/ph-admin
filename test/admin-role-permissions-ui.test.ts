@@ -47,6 +47,14 @@ function main(): void {
     assert.match(option.label, /[А-Яа-яЁё]/, 'permission label must be in Russian: ' + option.key);
   }
 
+  // D08 grants are independent and require an explicit assignment on both sides.
+  for (const key of ['game_sales.roster.read', 'game_sales.roster.invite']) {
+    assert.ok(unique.has(key), 'missing roster permission ' + key);
+    for (const [role, grants] of Object.entries(DEFAULT_ROLE_PERMISSIONS)) {
+      assert.equal(grants.includes(key), false, 'implicit roster grant for ' + role);
+    }
+  }
+
   const trainingRead = options.find((option) => option.key === 'training-restrictions:read');
   assert.ok(trainingRead, 'training-restrictions:read must be selectable in the role editor');
   assert.equal(trainingRead!.label, 'Ограничения тренировок — просмотр');
