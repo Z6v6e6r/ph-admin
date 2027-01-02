@@ -1310,3 +1310,91 @@ test('D11 changing the reservation capability inside a request invalidates the u
   assert.equal(f.schedule.lists, 1);
   assert.equal(f.data.reads + f.data.reserves + f.rosterState.journal + f.rosterState.calls, 0);
 });
+
+function financialRoster() {
+  const f = shiftSchedule();
+  const permissions = [rosterRead, 'game_sales.shift.read', 'game_sales.refund.read'];
+  f.staff.permissions = f.roles[0].permissions = f.session.grants = permissions;
+  f.staff.permissionStationScopes = Object.fromEntries(permissions.map(p => [p, [cupStationKey]]));
+  const item = { orderId, kind: 'TOPUP', currency: 'RUB', reason: 'LATE_CAPTURE', amountMinor: 400000 } as const;
+  const snapshot = { tenantId, stationId, gameId, rosterVersion: 4, items: [item] };
+  const flow = { active: true, reads: 0, afterRead: () => {} };
+  const before = f.owner.client.roster;
+  f.owner.client.roster = async target => {
+    const data = await before(target);
+    return { ...data, status: 'reconciling',
+      seats: data.seats.map(s => s.seat <= 2 ? s : { ...s, state: 'covered' }),
+      applications: data.applications.slice(0, 2) };
+  };
+  const roster = f.session.roster = bindRoster(f.owner);
+  const review = {
+    tenantId, stationId, actorId, environment: 'test' as const, roster,
+    current: (target: { gameId: string; day: string }) =>
+      flow.active && target.gameId === gameId && target.day === gameDay,
+    read: async (target: { rosterVersion: number }) => {
+      flow.reads++;
+      assert.deepEqual(target, { tenantId, stationId, gameId, actorId, day: gameDay, rosterVersion: 4 });
+      flow.afterRead();
+      return snapshot;
+    }
+  };
+  Object.assign(f.session, { topUpReview: review });
+  const reply: Record<string, string> = {};
+  const endpoint = new PilotAdminController(f.service);
+  const load = () => endpoint.command(f.req, 'roster', {
+    setHeader(name: string, value: string) { reply[name] = value; }
+  } as unknown as Response, readRoster);
+  return { ...f, flow, review, snapshot, load, reply };
+}
+
+test('financial roster rechecks a resolved top-up even at the same revision through the existing POST card', async () => {
+  const f = financialRoster();
+  const view = await f.preview();
+  assert.ok(view?.rosterList && !view.rosterInvite);
+  assert.doesNotMatch(JSON.stringify(view), /topUpReview|amountMinor|LATE_CAPTURE/);
+  const first = await f.load();
+  assert.ok(first && typeof first === 'object' && 'topUpReview' in first);
+  assert.deepEqual(first.topUpReview, { reason: 'LATE_CAPTURE', amountMinor: 400000 });
+  assert.doesNotMatch(JSON.stringify(first), /tenantId|orderId|actorId|payerId|private/);
+  assert.equal(f.reply['Cache-Control'], 'private, no-store');
+  assert.equal(f.reply['X-Game-Sales-Version'], '1');
+  f.snapshot.items = [];
+  const refreshed = await f.load();
+  assert.doesNotMatch(JSON.stringify(refreshed), /topUpReview|amountMinor|LATE_CAPTURE/);
+  assert.equal(f.flow.reads, 2);
+  assert.equal(f.rosterState.reads, 2);
+  await f.run('roster', listRoster);
+  await assert.rejects(f.run('roster', issueInvite), /FORBIDDEN/);
+  for (const extra of [{ topUpReview: true }, { command: invitation }, { day: '2098-02-31' }, { gameId: 'viva_123' }])
+    await assert.rejects(f.run('roster', { ...readRoster, ...extra }), /INVALID/);
+  assert.equal(f.flow.reads, 2);
+  assert.equal(f.rosterState.calls + f.writes.length, 0);
+});
+
+test('financial card rejects missing, mismatched and revoked test bindings without falling back to the regular roster', async () => {
+  for (const change of ['missing', 'station', 'actor', 'tenant', 'production', 'port', 'role', 'invite', 'revoked',
+    'duringList', 'duringRead', 'replace', 'failed', 'conflict']) {
+    const f = financialRoster();
+    await f.preview();
+    if (change === 'missing') Reflect.deleteProperty(f.session, 'topUpReview');
+    if (change === 'station') f.review.stationId = id(27);
+    if (change === 'actor') f.review.actorId = id(27);
+    if (change === 'tenant') f.review.tenantId = id(27);
+    if (change === 'production') Object.assign(f.review, { environment: 'production' });
+    if (change === 'port') f.review.roster = bindRoster(f.owner);
+    if (change === 'role') f.staff.permissionStationScopes!['game_sales.refund.read'] = ['other'];
+    if (change === 'invite') {
+      f.session.grants = f.staff.permissions = f.roles[0].permissions = [...f.session.grants, rosterInvite];
+      f.staff.permissionStationScopes![rosterInvite] = [cupStationKey];
+    }
+    if (change === 'revoked') f.flow.active = false;
+    if (change === 'duringList') f.schedule.onList = () => { f.state.active = false; };
+    if (change === 'duringRead') f.flow.afterRead = () => { f.state.active = false; };
+    if (change === 'replace') f.flow.afterRead = () => { Object.assign(f.session, { topUpReview: { ...f.review } }); };
+    if (change === 'failed') f.flow.afterRead = () => { throw Error('private payment reference'); };
+    if (change === 'conflict') f.snapshot.rosterVersion++;
+    await assert.rejects(f.load(), /GAME_SALES_(FORBIDDEN|UNAVAILABLE)/, change);
+    assert.equal(f.flow.reads, ['duringRead', 'replace', 'failed', 'conflict'].includes(change) ? 1 : 0, change);
+    assert.equal(f.rosterState.calls + f.writes.length, 0);
+  }
+});

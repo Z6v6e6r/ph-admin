@@ -368,13 +368,14 @@ test('D10 journal uncertainty suppresses invitations, changed names and malforme
 
 const topUpSeats = paid => [1, 2, 3, 4].map(seat => ({ seat, state: seat <= paid ? 'paid' : 'covered' }));
 
-test('technical coverage is held for review even without finance access, and confirmed coverage stays visible', async () => {
+test('technical coverage without a live incident is unconfirmed until the game is confirmed or converted', async () => {
   for (const paid of [2, 1]) {
     const card = { ...row, offer: null, seats: topUpSeats(paid), status: 'reconciling', reconcile: true };
     const ui = mount({ card: () => card });
     await ui.load(gameId);
-    assert.equal(ui.text().match(/Удержано до сверки/g).length, 4 - paid);
-    assert.doesNotMatch(ui.text(), /Покрыто доплатой|Покрыто 4 из 4|На сверке 0|₽/);
+    assert.equal(ui.text().match(/Оплата не подтверждена/g).length, 4 - paid);
+    assert.match(ui.text(), new RegExp('Покрыто ' + paid + ' из 4 · На сверке 0 · Без подтверждения ' + (4 - paid)));
+    assert.doesNotMatch(ui.text(), /Покрыто доплатой|Покрыто 4 из 4|Удержано до сверки|₽/);
     card.status = paid === 1 ? 'converted' : 'confirmed';
     card.reconcile = false;
     await ui.load(gameId);
@@ -428,5 +429,27 @@ test('review details clear after a new observation, and invalid amounts or a con
     assert.match(ui.text(), /Не удалось/);
     assert.doesNotMatch(ui.text(), /₽|private/);
     assert.equal(ui.button('Пригласить'), undefined);
+  }
+});
+
+test('closing a top-up review never converts technical seat holds to funded seats on cancellation', async () => {
+  for (const paid of [1, 2]) {
+    const card = { ...row, status: 'reconciling', reconcile: true, offer: null, seats: topUpSeats(paid),
+      topUpReview: { reason: 'LATE_CAPTURE', amountMinor: (4 - paid) * 200000 } };
+    const ui = mount({ card: () => card });
+    await ui.load(gameId);
+    assert.match(ui.text(), /Доплата поступила/);
+    delete card.topUpReview;
+    for (const status of ['reconciling', 'cancelled']) {
+      card.status = status;
+      card.reconcile = status === 'reconciling';
+      await ui.load(gameId);
+      assert.match(ui.text(), new RegExp('Покрыто ' + paid + ' из 4 · На сверке 0 · Без подтверждения ' + (4 - paid)));
+      assert.doesNotMatch(ui.text(), /₽|Мест на сверке доплаты|Удержано до сверки|Покрыто доплатой|Доплата поступила/);
+      if (status === 'cancelled') {
+        assert.match(ui.text(), /Игра отменена/);
+        assert.doesNotMatch(ui.text(), /добровольно доплатить|Пока идёт сверка/);
+      }
+    }
   }
 });

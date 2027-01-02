@@ -135,10 +135,10 @@
       var version = epoch;
       var timers = [];
       var paid = row.seats.filter(function (s) { return s.state === 'paid'; }).length;
-      // A top-up reserves these seats before the bank outcome is known.
+      // Technical reservations can outlive the finance incident and cancellation.
       var reserved = row.seats.filter(function (s) { return s.state === 'covered'; }).length;
-      var held = row.status === 'reconciling' ? reserved : 0;
-      var covered = reserved - held;
+      var held = row.status === 'reconciling' && row.topUpReview !== undefined ? reserved : 0;
+      var covered = row.status === 'confirmed' || row.status === 'converted' ? reserved : 0;
       var vacant = 4 - paid - covered;
       var title = el('header', null, 'display:block');
       title.append(el('div', stages[row.status], 'color:#146349;font-weight:650'),
@@ -149,7 +149,11 @@
       var grid = el('div', null, 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:10px');
       row.seats.forEach(function (seat, i) {
         if (!seat || seat.seat !== i + 1 || !Object.hasOwn(states, seat.state)) throw Error();
-        var state = held && seat.state === 'covered' ? ['Удержано до сверки', '#654108', '#fff4d9'] : states[seat.state];
+        var state = states[seat.state];
+        if (seat.state === 'covered' && !covered) {
+          state = held ? ['Удержано до сверки', '#654108', '#fff4d9'] :
+            [row.status === 'cancelled' ? 'Игра отменена' : 'Оплата не подтверждена', '#4b5b54', '#f1f4f3'];
+        }
         var cell = el('article', null, 'padding:12px;border-radius:12px;color:' + state[1] + ';background:' + state[2]);
         cell.append(el('div', 'Место ' + seat.seat, 'font-size:13px'), el('strong', state[0]));
         if (seat.replacement) cell.append(el('div', 'Замена после выхода', 'font-size:13px'));
@@ -161,7 +165,7 @@
         grid.append(cell);
       });
       var summary = el('div', 'Оплатили ' + paid + ' из 4' +
-        (held ? ' · Мест на сверке доплаты ' + held : ' · Покрыто доплатой ' + covered) +
+        (held ? ' · Мест на сверке доплаты ' + held : covered ? ' · Покрыто доплатой ' + covered : '') +
         ' · В очереди ' + row.queueLength, 'font-weight:600');
       var rules = el('div', null, 'border-left:3px solid #abc8bd;padding-left:12px;display:grid;gap:4px');
       var closes = Date.parse(row.recruitmentClosesAt), until = Date.parse(row.topUpExpiresAt);
@@ -190,7 +194,7 @@
         rules.append(notice);
       } else if (row.status === 'reconciling') {
         rules.append(el('div', 'Пока идёт сверка, не запрашивайте оплату повторно. Результат уточните у финансовой смены.'));
-      } else rules.append(el('div', 'Набор до ' + clock.format(new Date(closes)) + ' МСК. При недоборе организатор может ' +
+      } else if (row.status !== 'cancelled') rules.append(el('div', 'Набор до ' + clock.format(new Date(closes)) + ' МСК. При недоборе организатор может ' +
         'добровольно доплатить до ' + clock.format(new Date(until)) + ' МСК. Без согласия ЛК2 отменяет игру ' +
         'и оформляет положенные возвраты после сверки.'),
         el('div', 'Одному игроку нужно отдельно подтвердить аренду всего корта. Покрытые места не продаются повторно.'),

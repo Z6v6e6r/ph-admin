@@ -171,17 +171,24 @@ export function rosterAccess(owner: BoundRoster | undefined, user: RequestUser, 
     ...(mayInvite && owner.reserveInvite ? { rosterReservation: true as const } : {}) };
 }
 
-export async function rosterOperation(owner: BoundRoster, station: Omit<DeskScope, 'day'>, raw: unknown,
-  key: string, correlationId: string, allowInvite: boolean, active: () => void) {
+export function rosterRequest(raw: unknown) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new BadRequestException();
   const { op, gameId, day, command } = raw as Record<string, unknown>;
   const fields = op === 'list' ? ['op', 'day'] : op === 'card' ? ['op', 'gameId', 'day'] :
     ['op', 'gameId', 'day', 'command'];
   if (op !== 'list' && op !== 'card' && op !== 'invite' ||
       Object.keys(raw).length !== fields.length || !fields.every(k => Object.prototype.hasOwnProperty.call(raw, k)) ||
-      (op !== 'list' && !uuid(gameId)) || typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) ||
+      typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) ||
       !Number.isFinite(Date.parse(day)) || new Date(day).toISOString().slice(0, 10) !== day)
     throw new BadRequestException();
+  if (op === 'list') return { op, day } as const;
+  if (!uuid(gameId)) throw new BadRequestException();
+  return { op, gameId, day, command } as const;
+}
+
+export async function rosterOperation(owner: BoundRoster, station: Omit<DeskScope, 'day'>, raw: unknown,
+  key: string, correlationId: string, allowInvite: boolean, active: () => void) {
+  const { op, gameId, day, command } = rosterRequest(raw);
   if (op === 'invite' && !allowInvite) throw new ForbiddenException();
   if (op === 'list' && !owner.list) throw new ForbiddenException();
   const scope = { ...station, day };

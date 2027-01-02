@@ -42,13 +42,15 @@ function project(target: Target, rosterVersion: number, status: string, page: Ob
 
 // D08 remains unchanged for the regular shift. This separate read-only card
 // requires a complete station day and the finance operator's scoped grants.
-export async function readTestTopUpCard(owner: TopUpReviewOwner, scope: FinanceScope, gameId: string) {
+export async function readTestTopUpCard(owner: TopUpReviewOwner, scope: FinanceScope, gameId: string,
+  active?: () => void) {
   const { tenantId, stationId, day, user } = scope;
   const actorId = user.id;
   const target = Object.freeze({ tenantId, stationId, day, actorId, gameId });
   const { roster, current, read } = owner;
   const verify = () => {
     try {
+      active?.();
       requireFinance(scope);
       if (scope.tenantId !== tenantId || scope.stationId !== stationId || scope.day !== day ||
           scope.user !== user || user.id !== actorId || ![tenantId, stationId, actorId, gameId].every(isPilotActorId) ||
