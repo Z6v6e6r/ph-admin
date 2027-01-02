@@ -16,7 +16,7 @@ import { Collection, Db, MongoClient } from 'mongodb';
 import { DEFAULT_DIALOGS_MONGODB_DB } from '../../common/constants/dialogs-mongo.constants';
 import { ensureMongoIndex, isMongoIndexReadinessError } from '../../common/mongo-index.guard';
 import { RESIDENCY_PRODUCT_ID } from '../../subscriptions/residency-booking-policy';
-import { evaluate, identify } from '../../subscriptions/checkout-policy';
+import { evaluate, identify, uuid } from '../../subscriptions/checkout-policy';
 import { confirmedResidencyPromos, residencyPromoAmount, type InvoiceJournal } from '../../subscriptions/direct-invoice';
 import { PAID_RESIDENCY_ORDER_AMOUNT_MINOR, confirmedFreeResidency, exactProviderId, hasConfirmedResidencyCard, normalizeResidencyProviderFacts, providerObject, residencyClientAliases,
   listedResidencyPayment, ResidencyPaymentReference, residencyFailure, residencyTransactionAliases, validateResidencyPublicPayment } from '../../subscriptions/residency-provider-observation';
@@ -25,6 +25,15 @@ import { VIVA_RESIDENT_DAY_SERVICE } from '../../tournaments/residency-7291-viva
 
 // Identify server-side widget traffic consistently, including preview and the single dispatch.
 export const STOREFRONT_USER_AGENT = 'PadlHub-LK-Subscription-Checkout/1.0';
+
+// All five observed storefront dispatches without a provider ID started in second 00.
+// Avoid that window once, after the journal claim. This is not a retry or a timeout extension.
+export function storefrontDispatchDelay(now: number): number {
+  const ms = now % 60_000;
+  if (ms < 1_000) return 1_000 - ms;
+  // Leave 250 ms for the request to reach Viva before the minute changes.
+  return ms >= 59_750 ? 61_000 - ms : 0;
+}
 
 export const ZAVIDOVO_STUDIO_ID = mirrorStations.Zavidovo.studio;
 const SCHEDULE_USER_AGENT = 'PadlHub/1.0';
@@ -1647,11 +1656,15 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
     promoCode?: string
   ) {
     const url = 'https://api.vivacrm.ru/end-user/api/v1/iSkq6G/transactions';
+    const signal = AbortSignal.timeout(12000);
+    const delay = storefrontDispatchDelay(Date.now());
+    if (delay) await new Promise<void>(resolve => setTimeout(resolve, delay));
+    signal.throwIfAborted();
     const response = await fetch(url, {
       method: 'POST',
       redirect: 'error',
       cache: 'no-store',
-      signal: AbortSignal.timeout(12000),
+      signal,
       headers: { 'User-Agent': STOREFRONT_USER_AGENT, Authorization: auth, 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({
         clientPhone: '+' + phone,
@@ -1671,10 +1684,23 @@ export class VivaAdminService implements OnModuleInit, OnModuleDestroy {
         successUrl: returnUrl,
       }),
     });
-    if (response.status === 429 || response.status >= 500)
-      throw Object.assign(new Error('STOREFRONT_WIDGET_UNAVAILABLE'), { status: response.status });
-    if (response.url !== url || ![200, 201].includes(response.status)) return null;
-    return (await response.json()) as { id?: unknown; transactionId?: unknown; uuid?: unknown };
+    // Never log provider payloads, links, user identifiers or authentication data.
+    if (response.url !== url || ![200, 201].includes(response.status)) {
+      this.logger.warn(`STOREFRONT_WIDGET_UNCONFIRMED http=${response.status} delayed=${delay > 0}`);
+      if (response.status === 429 || response.status >= 500)
+        throw Object.assign(new Error('STOREFRONT_WIDGET_UNAVAILABLE'), { status: response.status });
+      return null;
+    }
+    const result = await response.json().catch(() => {
+      this.logger.warn(`STOREFRONT_WIDGET_UNCONFIRMED invalid_json http=${response.status} delayed=${delay > 0}`);
+      throw new Error('STOREFRONT_WIDGET_INVALID_RESPONSE');
+    }) as { id?: unknown; transactionId?: unknown; uuid?: unknown } | null;
+    const id = result?.id ?? result?.transactionId;
+    if (!result || !uuid(id) || [result.id, result.transactionId, result.uuid].some(v => v != null && v !== id)) {
+      this.logger.warn(`STOREFRONT_WIDGET_UNCONFIRMED invalid_id http=${response.status} delayed=${delay > 0}`);
+      return null;
+    }
+    return result;
   }
 
   /** Complete client-scoped evidence for a missing browser reference. Never infer a payable ID. */
